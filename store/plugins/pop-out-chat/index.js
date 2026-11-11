@@ -98,6 +98,8 @@ var t = import_api.defineStrings({
     "menu.popOut": "Pop Out Chat",
     "button.popOut": "Pop out chat",
     "button.show": "Show popped-out chat",
+    "button.pin": "Keep on top",
+    "button.unpin": "Stop keeping on top",
     "settings.headerButton": "Button in the chat header",
     "settings.headerButton.description": "A pop-out button with the chat's other header buttons, and in a call's chat.",
     "settings.shortcut": "Shortcut",
@@ -110,6 +112,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Chat auslagern",
       "button.popOut": "Chat auslagern",
       "button.show": "Ausgelagerten Chat zeigen",
+      "button.pin": "Immer im Vordergrund",
+      "button.unpin": "Nicht mehr im Vordergrund halten",
       "settings.headerButton": "Button in der Chat-Kopfzeile",
       "settings.headerButton.description": "Ein Auslagern-Button bei den anderen Buttons der Chat-Kopfzeile und im Chat eines Anrufs.",
       "settings.shortcut": "Tastenkürzel",
@@ -123,6 +127,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Abrir chat en ventana",
       "button.popOut": "Abrir chat en ventana",
       "button.show": "Mostrar la ventana del chat",
+      "button.pin": "Mantener siempre visible",
+      "button.unpin": "Dejar de mantener siempre visible",
       "settings.headerButton": "Botón en la cabecera del chat",
       "settings.headerButton.description": "Un botón para abrir el chat en una ventana, junto a los demás botones de la cabecera y en el chat de una llamada.",
       "settings.shortcut": "Atajo",
@@ -136,6 +142,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Ouvrir le chat dans une fenêtre",
       "button.popOut": "Ouvrir le chat dans une fenêtre",
       "button.show": "Afficher la fenêtre du chat",
+      "button.pin": "Garder au premier plan",
+      "button.unpin": "Ne plus garder au premier plan",
       "settings.headerButton": "Bouton dans l'en-tête du chat",
       "settings.headerButton.description": "Un bouton pour ouvrir le chat dans une fenêtre, avec les autres boutons de l'en-tête et dans le chat d'un appel.",
       "settings.shortcut": "Raccourci",
@@ -149,6 +157,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "チャットをポップアウト",
       "button.popOut": "チャットをポップアウト",
       "button.show": "ポップアウトしたチャットを表示",
+      "button.pin": "常に手前に表示",
+      "button.unpin": "常に手前に表示しない",
       "settings.headerButton": "チャットのヘッダーのボタン",
       "settings.headerButton.description": "チャットのヘッダーの他のボタンの横と、通話のチャットにポップアウトボタンを表示します。",
       "settings.shortcut": "ショートカット",
@@ -162,6 +172,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Otwórz czat w oknie",
       "button.popOut": "Otwórz czat w oknie",
       "button.show": "Pokaż okno czatu",
+      "button.pin": "Zawsze na wierzchu",
+      "button.unpin": "Nie trzymaj na wierzchu",
       "settings.headerButton": "Przycisk w nagłówku czatu",
       "settings.headerButton.description": "Przycisk otwierający czat w oknie, obok innych przycisków nagłówka i w czacie rozmowy.",
       "settings.shortcut": "Skrót",
@@ -175,6 +187,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Abrir chat em janela",
       "button.popOut": "Abrir chat em janela",
       "button.show": "Mostrar a janela do chat",
+      "button.pin": "Manter sempre visível",
+      "button.unpin": "Deixar de manter sempre visível",
       "settings.headerButton": "Botão no cabeçalho do chat",
       "settings.headerButton.description": "Um botão para abrir o chat em uma janela, junto aos outros botões do cabeçalho e no chat de uma chamada.",
       "settings.shortcut": "Atalho",
@@ -188,6 +202,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Открыть чат в окне",
       "button.popOut": "Открыть чат в окне",
       "button.show": "Показать окно чата",
+      "button.pin": "Поверх других окон",
+      "button.unpin": "Не держать поверх других окон",
       "settings.headerButton": "Кнопка в шапке чата",
       "settings.headerButton.description": "Кнопка, открывающая чат в отдельном окне, рядом с другими кнопками шапки и в чате звонка.",
       "settings.shortcut": "Сочетание клавиш",
@@ -201,6 +217,8 @@ var t = import_api.defineStrings({
       "menu.popOut": "Sohbeti Pencerede Aç",
       "button.popOut": "Sohbeti pencerede aç",
       "button.show": "Sohbet penceresini göster",
+      "button.pin": "Her zaman üstte tut",
+      "button.unpin": "Üstte tutmayı bırak",
       "settings.headerButton": "Sohbet başlığında düğme",
       "settings.headerButton.description": "Sohbet başlığındaki diğer düğmelerin yanında ve aramanın sohbetinde, sohbeti pencerede açan bir düğme.",
       "settings.shortcut": "Kısayol",
@@ -284,6 +302,8 @@ var PopOutIcon = svgIcon([
   "M15 2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 1 1-2 0V4.41l-4.3 4.3a1 1 0 1 1-1.4-1.42L19.58 3H16a1 1 0 0 1-1-1Z",
   "M5 2a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-6a1 1 0 1 0-2 0v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h6a1 1 0 1 0 0-2H5Z"
 ]);
+var PinIcon = svgIcon(["M16.91 5C18.61 5 20 3.48 20 1.6v-.1a.5.5 0 0 0-.5-.5h-15a.5.5 0 0 0-.5.5v.1C4 3.49 5.38 5 7.09 5H8v4.35l-3.39 3.26A2 2 0 0 0 4 14.05V15a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-.95a2 2 0 0 0-.61-1.44L16 9.35V5h.91ZM13.37 17.25c.33 0 .56.3.5.61l-1.08 4.75a.5.5 0 0 1-.49.39h-.6a.5.5 0 0 1-.49-.39l-1.07-4.75a.5.5 0 0 1 .49-.61h2.74Z"]);
+var UnpinIcon = svgIcon(["M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4l20-20ZM4.5 1h13.17a.5.5 0 0 1 .36.85L4.62 15.25c-.2.22-.56.2-.6-.1A1 1 0 0 1 4 15v-.95a2 2 0 0 1 .61-1.44L8 9.35V5h-.91C5.39 5 4 3.48 4 1.6v-.1c0-.28.22-.5.5-.5ZM17.77 11.05a.5.5 0 0 0-.7 0l-4.1 4.1a.5.5 0 0 0 .36.85H19a1 1 0 0 0 1-1v-.95a2 2 0 0 0-.61-1.44l-1.62-1.56ZM11.08 17.25a.5.5 0 0 0-.36.15l-.36.37a.5.5 0 0 0-.14.46l.99 4.38a.5.5 0 0 0 .49.39h.6a.5.5 0 0 0 .49-.39l1.07-4.75a.5.5 0 0 0-.49-.61h-2.3Z"]);
 var ChatIcon = svgIcon(["M12 22a10 10 0 1 0-8.45-4.64c.13.19.11.44-.04.61l-2.06 2.37A1 1 0 0 0 2.2 22H12Z"]);
 function useStore(name, read) {
   const subscribe = import_api2.React.useCallback((onChange) => {
@@ -361,6 +381,49 @@ function mirrorStyles(win) {
     copies.clear();
   };
 }
+var canKeepOnTop = () => typeof window.DiscordNative?.window?.setAlwaysOnTop === "function";
+function useOnTop(key) {
+  const onTop = useStore("PopoutWindowStore", (store) => !!store?.getIsAlwaysOnTop?.(key));
+  const toggle = () => context?.flux.dispatch({ type: "POPOUT_WINDOW_SET_ALWAYS_ON_TOP", key, alwaysOnTop: !onTop });
+  return { onTop, toggle, label: t(onTop ? "button.unpin" : "button.pin") };
+}
+function PinButton({ windowKey: key }) {
+  const { onTop, toggle, label } = useOnTop(key);
+  const button = /* @__PURE__ */ jsx_runtime.jsx("button", {
+    type: "button",
+    className: "evi-pop-out-chat-pin" + (onTop ? " evi-pop-out-chat-pinned" : ""),
+    "aria-label": label,
+    "aria-pressed": onTop,
+    onClick: toggle,
+    onDoubleClick: (e) => e.stopPropagation(),
+    children: onTop ? /* @__PURE__ */ jsx_runtime.jsx(UnpinIcon, {
+      width: 18,
+      height: 18
+    }) : /* @__PURE__ */ jsx_runtime.jsx(PinIcon, {
+      width: 18,
+      height: 18
+    })
+  });
+  const Tooltip = import_api2.Components.Tooltip;
+  return Tooltip ? /* @__PURE__ */ jsx_runtime.jsx(Tooltip, {
+    text: label,
+    position: "bottom",
+    children: button
+  }) : button;
+}
+function HeaderPinButton({ windowKey: key }) {
+  const { onTop, toggle, label } = useOnTop(key);
+  const Icon = header?.Icon;
+  if (!Icon)
+    return null;
+  return /* @__PURE__ */ jsx_runtime.jsx(Icon, {
+    icon: onTop ? UnpinIcon : PinIcon,
+    tooltip: label,
+    "aria-label": label,
+    selected: onTop,
+    onClick: toggle
+  });
+}
 function ChatWindow({ windowKey: key, channelId }) {
   import_api2.useLocale();
   const channel = useStore("ChannelStore", (store) => store?.getChannel?.(channelId));
@@ -380,6 +443,7 @@ function ChatWindow({ windowKey: key, channelId }) {
   if (gone || !PopoutWindow || !ChannelChat)
     return null;
   const title = titleOf(channel);
+  const keepOnTop = canKeepOnTop();
   return /* @__PURE__ */ jsx_runtime.jsx(PopoutWindow, {
     windowKey: key,
     title,
@@ -395,6 +459,9 @@ function ChatWindow({ windowKey: key, channelId }) {
         TitleBar ? !fullScreen && /* @__PURE__ */ jsx_runtime.jsx(TitleBar, {
           windowKey: key,
           className: "evi-pop-out-chat-title-bar",
+          trailing: keepOnTop ? /* @__PURE__ */ jsx_runtime.jsx(PinButton, {
+            windowKey: key
+          }) : undefined,
           title: /* @__PURE__ */ jsx_runtime.jsxs("span", {
             className: "evi-pop-out-chat-title",
             children: [
@@ -409,6 +476,9 @@ function ChatWindow({ windowKey: key, channelId }) {
           })
         }) : Header && /* @__PURE__ */ jsx_runtime.jsxs(Header, {
           "aria-label": title,
+          toolbar: keepOnTop ? /* @__PURE__ */ jsx_runtime.jsx(HeaderPinButton, {
+            windowKey: key
+          }) : undefined,
           children: [
             /* @__PURE__ */ jsx_runtime.jsx(Header.ChannelIcon, {
               icon: ChatIcon,
@@ -482,11 +552,19 @@ var pop_out_chat_default = import_api2.definePlugin({
         .evi-pop-out-chat-title-bar { flex: none; --custom-app-top-bar-height: 40px; border-bottom: 1px solid var(--border-subtle);
             background: var(--background-gradient-app-frame, var(--background-base-lowest)); }
         /* The title slot centres its content: the auto margin puts the name at the start, as in a chat header */
-        .evi-pop-out-chat-title { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: calc(100% - 152px);
+        .evi-pop-out-chat-title { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: calc(100% - 196px);
             margin-inline-end: auto; padding-inline-start: 16px;
             color: var(--header-primary, var(--text-strong)); font-size: 16px; font-weight: 600; line-height: 20px; }
         .evi-pop-out-chat-title > svg { flex: none; color: var(--channel-icon, var(--icon-muted)); }
         .evi-pop-out-chat-title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .evi-pop-out-chat-pin { display: flex; align-items: center; justify-content: center; flex: none; width: 28px; height: 28px; margin-inline: 4px 8px; padding: 0;
+            border: 0; border-radius: 8px; background: none; color: var(--interactive-icon-default, var(--interactive-normal)); cursor: pointer;
+            -webkit-app-region: no-drag; transition: background-color 0.15s ease, color 0.15s ease; }
+        .evi-pop-out-chat-pin:hover { background: var(--background-modifier-hover, var(--background-mod-subtle)); color: var(--interactive-icon-hover, var(--interactive-hover)); }
+        .evi-pop-out-chat-pin:active { transform: translateY(1px); }
+        .evi-pop-out-chat-pin:focus-visible { outline: 2px solid var(--focus-primary, var(--brand-500)); outline-offset: 1px; }
+        .evi-pop-out-chat-pinned, .evi-pop-out-chat-pinned:hover { background: var(--background-modifier-selected, var(--background-mod-strong)); color: var(--interactive-icon-active, var(--interactive-active)); }
+        @media (prefers-reduced-motion: reduce) { .evi-pop-out-chat-pin { transition: none; } .evi-pop-out-chat-pin:active { transform: none; } }
         .evi-pop-out-chat-body { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
     `,
   start(ctx) {

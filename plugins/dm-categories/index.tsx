@@ -14,7 +14,7 @@
  * DMs are added from their right-click menu ("user-context" for DMs, "gdm-context" for group DMs);
  * a category's header has its own menu for renaming, reordering and deleting it.
  */
-import { definePlugin, Dispatcher, filters, find, getStore, Menu, openLayer, React } from "@evi/api";
+import { definePlugin, Dispatcher, filters, find, findStore, Menu, openLayer, React, waitFor } from "@evi/api";
 import type { CloseLayer, PluginContext } from "@evi/api";
 import type { FormEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 
@@ -103,23 +103,26 @@ function commit(next: CategoryState) {
     refresh();
 }
 
-const hasUnread = (channelId: string) => {
+/** A Flux store, or undefined while Discord hasn't loaded it (never throws, unlike getStore) */
+function store(name: string): any {
     try {
-        return !!getStore("ReadStateStore")?.hasUnread?.(channelId);
+        return findStore(name);
     } catch {
-        return false;
+        return undefined;
     }
-};
+}
+
+const hasUnread = (channelId: string) => !!store("ReadStateStore")?.hasUnread?.(channelId);
 
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
 /** A DM's name as the list shows it: the group DM's name, or its people's nicknames or names */
 function channelName(channelId: string): string {
-    const channel = getStore("ChannelStore")?.getChannel?.(channelId);
+    const channel = store("ChannelStore")?.getChannel?.(channelId);
     if (!channel) return "";
     if (channel.name) return channel.name;
-    const users = getStore("UserStore");
-    const relationships = getStore("RelationshipStore");
+    const users = store("UserStore");
+    const relationships = store("RelationshipStore");
     const ids: string[] = channel.recipients ?? [];
     return ids.map(id => {
         const user = users?.getUser?.(id);
@@ -469,11 +472,14 @@ export default definePlugin({
         state = parseState(storage()?.get(STORAGE_KEY));
         context.settings.onChange(refresh);
 
-        const readStates = getStore("ReadStateStore");
-        if (readStates?.addChangeListener) {
+        // Read states, once Discord has loaded the store (a start this early used to throw)
+        let stopped = false;
+        context.onDispose(() => void (stopped = true));
+        context.onDispose(waitFor(filters.byStoreName("ReadStateStore"), (readStates: any) => {
+            if (stopped || !readStates?.addChangeListener) return;
             readStates.addChangeListener(onReadState);
             context.onDispose(() => readStates.removeChangeListener?.(onReadState));
-        }
+        }));
 
         // A DM in the list (or its chat): the menu is the other person's, with the DM as its channel
         context.contextMenu("user-context", (children, props) => {

@@ -617,22 +617,23 @@ function commit(next) {
   storage()?.set(STORAGE_KEY, state);
   refresh();
 }
-var hasUnread = (channelId) => {
+function store(name) {
   try {
-    return !!import_api2.getStore("ReadStateStore")?.hasUnread?.(channelId);
+    return import_api2.findStore(name);
   } catch {
-    return false;
+    return;
   }
-};
+}
+var hasUnread = (channelId) => !!store("ReadStateStore")?.hasUnread?.(channelId);
 var collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 function channelName(channelId) {
-  const channel = import_api2.getStore("ChannelStore")?.getChannel?.(channelId);
+  const channel = store("ChannelStore")?.getChannel?.(channelId);
   if (!channel)
     return "";
   if (channel.name)
     return channel.name;
-  const users = import_api2.getStore("UserStore");
-  const relationships = import_api2.getStore("RelationshipStore");
+  const users = store("UserStore");
+  const relationships = store("RelationshipStore");
   const ids = channel.recipients ?? [];
   return ids.map((id) => {
     const user = users?.getUser?.(id);
@@ -1062,11 +1063,14 @@ var dm_categories_default = import_api2.definePlugin({
     ctx = context;
     state = parseState(storage()?.get(STORAGE_KEY));
     context.settings.onChange(refresh);
-    const readStates = import_api2.getStore("ReadStateStore");
-    if (readStates?.addChangeListener) {
+    let stopped = false;
+    context.onDispose(() => void (stopped = true));
+    context.onDispose(import_api2.waitFor(import_api2.filters.byStoreName("ReadStateStore"), (readStates) => {
+      if (stopped || !readStates?.addChangeListener)
+        return;
       readStates.addChangeListener(onReadState);
       context.onDispose(() => readStates.removeChangeListener?.(onReadState));
-    }
+    }));
     context.contextMenu("user-context", (children, props) => {
       const channel = props?.channel;
       if (channel?.id && channel.type === DM && !channel.guild_id)

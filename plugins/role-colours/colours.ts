@@ -86,10 +86,12 @@ export const PATCHES = {
      * A user @mention in a message. Discord has the component twice (the main bundle and a lazy
      * chunk), so `all`. Its text is `@${nick??name}`, inside a popout's render function:
      *     M=(0,r.bG)([...],()=>x.Ay.getNickname(T,E,j));...function M(e){return(0,l.jsx)(d.A,{ref:N,className:t,onContextMenu:R,...e,children:`@${L??O}`})}
-     * getNickname(guildId, channelId, user) names the guild and the user for us.
+     * getNickname(guildId, channelId, user) names the guild and the user for us. Found by its
+     * analytics location: since Discord's 2026-11-13 build its context menu is a hook in another
+     * module, so it no longer has targetIsUser.
      */
     mention: {
-        find: "targetIsUser:!0})})},",
+        find: ".USER_MENTION),",
         all: true,
         replace: {
             match: /(getNickname\((\i),\i,(\i)\)\);[^]*?onContextMenu:\i,\.\.\.\i,children:)(`@\$\{\i\?\?\i\}`)/,

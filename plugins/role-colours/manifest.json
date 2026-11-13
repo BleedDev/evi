@@ -2,7 +2,7 @@
     "id": "role-colours",
     "name": "Role Colours Everywhere",
     "description": "People's role colours show in mentions, the typing indicator, voice channels and reactions, not only on names in chat.",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "authors": [
         "Evi"
     ],
@@ -12,6 +12,12 @@
     ],
     "permissions": {},
     "changelog": [
+        {
+            "version": "1.0.1",
+            "notes": [
+                "@mentions in messages show role colours again after Discord's latest update."
+            ]
+        },
         {
             "version": "1.0.0",
             "notes": [
@@ -25,6 +31,9 @@
             "name": "Rollenfarben überall",
             "description": "Rollenfarben erscheinen in Erwähnungen, der Tippanzeige, Sprachkanälen und Reaktionen, nicht nur an Namen im Chat.",
             "changelog": {
+                "1.0.1": [
+                    "@Erwähnungen in Nachrichten zeigen nach dem neuesten Discord-Update wieder Rollenfarben."
+                ],
                 "1.0.0": [
                     "Erste Version."
                 ]
@@ -34,6 +43,9 @@
             "name": "Colores de rol en todas partes",
             "description": "Los colores de rol aparecen en menciones, el indicador de escritura, los canales de voz y las reacciones, no solo en los nombres del chat.",
             "changelog": {
+                "1.0.1": [
+                    "Las @menciones en los mensajes vuelven a mostrar los colores de rol tras la última actualización de Discord."
+                ],
                 "1.0.0": [
                     "Primera versión."
                 ]
@@ -43,6 +55,9 @@
             "name": "Couleurs de rôle partout",
             "description": "Les couleurs de rôle apparaissent dans les mentions, l'indicateur d'écriture, les salons vocaux et les réactions, pas seulement sur les noms du chat.",
             "changelog": {
+                "1.0.1": [
+                    "Les @mentions dans les messages affichent de nouveau les couleurs de rôle après la dernière mise à jour de Discord."
+                ],
                 "1.0.0": [
                     "Première version."
                 ]
@@ -52,6 +67,9 @@
             "name": "どこでもロールの色",
             "description": "ロールの色を、チャットの名前だけでなく、メンション、入力中の表示、ボイスチャンネル、リアクションにも表示します。",
             "changelog": {
+                "1.0.1": [
+                    "Discord の最新アップデート後も、メッセージ内の @メンションにロールの色が再び表示されます。"
+                ],
                 "1.0.0": [
                     "初回リリース。"
                 ]
@@ -61,6 +79,9 @@
             "name": "Kolory ról wszędzie",
             "description": "Kolory ról pokazują się we wzmiankach, wskaźniku pisania, kanałach głosowych i reakcjach, nie tylko przy imionach na czacie.",
             "changelog": {
+                "1.0.1": [
+                    "@wzmianki w wiadomościach znów mają kolory ról po najnowszej aktualizacji Discorda."
+                ],
                 "1.0.0": [
                     "Pierwsze wydanie."
                 ]
@@ -70,6 +91,9 @@
             "name": "Cores de cargo em todo lugar",
             "description": "As cores dos cargos aparecem em menções, no indicador de digitação, nos canais de voz e nas reações, não só nos nomes do chat.",
             "changelog": {
+                "1.0.1": [
+                    "As @menções nas mensagens voltam a mostrar as cores dos cargos após a última atualização do Discord."
+                ],
                 "1.0.0": [
                     "Primeira versão."
                 ]
@@ -79,6 +103,9 @@
             "name": "Цвета ролей везде",
             "description": "Цвета ролей видны в упоминаниях, индикаторе набора, голосовых каналах и реакциях, а не только у имён в чате.",
             "changelog": {
+                "1.0.1": [
+                    "@упоминания в сообщениях снова показывают цвета ролей после последнего обновления Discord."
+                ],
                 "1.0.0": [
                     "Первый выпуск."
                 ]
@@ -88,6 +115,9 @@
             "name": "Her Yerde Rol Renkleri",
             "description": "Rol renkleri yalnızca sohbetteki isimlerde değil; bahsetmelerde, yazıyor göstergesinde, ses kanallarında ve tepkilerde de görünür.",
             "changelog": {
+                "1.0.1": [
+                    "Discord'un son güncellemesinden sonra mesajlardaki @bahsetmeler yeniden rol renkleriyle görünür."
+                ],
                 "1.0.0": [
                     "İlk sürüm."
                 ]

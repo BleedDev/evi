@@ -2,7 +2,7 @@
     "id": "fake-deafen",
     "name": "Fake Deafen",
     "description": "Appear deafened and muted to everyone in voice while you still hear them. A ghost button next to deafen, a keyboard shortcut, or /fakedeafen.",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "authors": [
         "Evi"
     ],
@@ -12,6 +12,12 @@
     ],
     "permissions": {},
     "changelog": [
+        {
+            "version": "1.2.2",
+            "notes": [
+                "Works again after Discord's latest update."
+            ]
+        },
         {
             "version": "1.2.1",
             "notes": [
@@ -50,6 +56,9 @@
             "name": "Fake Deafen",
             "description": "Wirke im Sprachkanal taub und stummgeschaltet, während du alle weiter hörst. Ein Geist-Button neben Ton aus, ein Tastenkürzel oder /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Funktioniert nach dem neuesten Discord-Update wieder."
+                ],
                 "1.2.1": [
                     "Du siehst dich jetzt auch selbst in Sprachkanälen als taub und stummgeschaltet, so wie alle anderen dich sehen. Vorher sahen das nur die anderen."
                 ],
@@ -71,6 +80,9 @@
             "name": "Ensordecido falso",
             "description": "Aparece ensordecido y silenciado ante todos en voz mientras los sigues oyendo. Un botón de fantasma junto a ensordecer, un atajo de teclado o /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Vuelve a funcionar tras la última actualización de Discord."
+                ],
                 "1.2.1": [
                     "Ahora también te ves ensordecido y silenciado en los canales de voz, igual que te ven los demás. Antes solo lo veían los demás."
                 ],
@@ -92,6 +104,9 @@
             "name": "Fausse sourdine",
             "description": "Apparais en sourdine et muet pour tout le monde en vocal tout en les entendant. Un bouton fantôme à côté de sourdine, un raccourci clavier ou /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Fonctionne de nouveau après la dernière mise à jour de Discord."
+                ],
                 "1.2.1": [
                     "Tu te vois maintenant toi aussi en sourdine et muet dans les salons vocaux, comme tout le monde te voit. Avant, seuls les autres le voyaient."
                 ],
@@ -113,6 +128,9 @@
             "name": "フェイクスピーカーミュート",
             "description": "全員の声を聞きながら、ボイスチャンネルではスピーカーミュートとマイクミュート中に見せます。スピーカーミュートの横のおばけボタン、キーボードショートカット、または /fakedeafen で操作できます。",
             "changelog": {
+                "1.2.2": [
+                    "Discord の最新アップデート後も再び動作します。"
+                ],
                 "1.2.1": [
                     "ボイスチャンネルで、他の人から見えるのと同じように、自分にもスピーカーミュート・マイクミュート中と表示されるようになりました。以前は他の人にしか表示されませんでした。"
                 ],
@@ -134,6 +152,9 @@
             "name": "Udawane wyciszenie",
             "description": "Wyglądaj na kanale głosowym, jakbyś miał wyciszony dźwięk i mikrofon, nadal wszystkich słysząc. Przycisk ducha obok wyciszenia dźwięku, skrót klawiszowy albo /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Znów działa po najnowszej aktualizacji Discorda."
+                ],
                 "1.2.1": [
                     "Teraz także Ty widzisz siebie na kanałach głosowych z wyciszonym dźwiękiem i mikrofonem, tak jak widzą Cię inni. Wcześniej widzieli to tylko inni."
                 ],
@@ -155,6 +176,9 @@
             "name": "Ensurdecer falso",
             "description": "Apareça ensurdecido e silenciado para todos na voz enquanto continua ouvindo. Um botão de fantasma ao lado de ensurdecer, um atalho de teclado ou /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Volta a funcionar após a última atualização do Discord."
+                ],
                 "1.2.1": [
                     "Agora você também se vê ensurdecido e silenciado nos canais de voz, como todo mundo te vê. Antes, só os outros viam."
                 ],
@@ -176,6 +200,9 @@
             "name": "Фальшивое отключение звука",
             "description": "Для всех в голосовом канале у вас выключены звук и микрофон, а вы продолжаете их слышать. Кнопка с призраком рядом с выключением звука, сочетание клавиш или /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Снова работает после последнего обновления Discord."
+                ],
                 "1.2.1": [
                     "Теперь вы и сами видите у себя выключенные звук и микрофон в голосовых каналах, как видят все остальные. Раньше это видели только другие."
                 ],
@@ -197,6 +224,9 @@
             "name": "Sahte Ses Kapatma",
             "description": "Herkesi duymaya devam ederken seste sesin ve mikrofonun kapalı görünsün. Sesi kapatma düğmesinin yanında bir hayalet düğmesi, klavye kısayolu ya da /fakedeafen.",
             "changelog": {
+                "1.2.2": [
+                    "Discord'un son güncellemesinden sonra yeniden çalışıyor."
+                ],
                 "1.2.1": [
                     "Artık ses kanallarında kendini de herkesin gördüğü gibi sesi ve mikrofonu kapalı görüyorsun. Önceden bunu yalnızca diğerleri görüyordu."
                 ],

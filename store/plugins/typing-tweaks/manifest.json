@@ -2,7 +2,7 @@
     "id": "typing-tweaks",
     "name": "Typing Tweaks",
     "description": "See who's typing at a glance: their avatars and role colours in the \"is typing\" line, and three dots on channels and DMs in your lists while someone types there.",
-    "version": "1.1.3",
+    "version": "1.1.4",
     "authors": [
         "Evi"
     ],
@@ -12,6 +12,12 @@
     ],
     "permissions": {},
     "changelog": [
+        {
+            "version": "1.1.4",
+            "notes": [
+                "Works again after Discord's update: DMs in the DM list show the typing dots again."
+            ]
+        },
         {
             "version": "1.1.3",
             "notes": [
@@ -50,6 +56,9 @@
             "name": "Tipp-Anpassungen",
             "description": "Sieh auf einen Blick, wer schreibt: ihre Avatare und Rollenfarben in der Zeile „schreibt gerade“ und drei Punkte bei Kanälen und DMs in deinen Listen, solange dort jemand schreibt.",
             "changelog": {
+                "1.1.4": [
+                    "Funktioniert nach dem Discord-Update wieder: Direktnachrichten in der DM-Liste zeigen wieder die Tipp-Punkte."
+                ],
                 "1.1.3": [
                     "Funktioniert nach Discords Update wieder: Kanäle in der Serverliste zeigen wieder die Tipp-Punkte."
                 ],
@@ -71,6 +80,9 @@
             "name": "Ajustes de escritura",
             "description": "Mira de un vistazo quién está escribiendo: sus avatares y colores de rol en la línea «está escribiendo», y tres puntos en los canales y MD de tus listas mientras alguien escribe en ellos.",
             "changelog": {
+                "1.1.4": [
+                    "Vuelve a funcionar tras la actualización de Discord: los MD de la lista de mensajes directos vuelven a mostrar los puntos de escritura."
+                ],
                 "1.1.3": [
                     "Vuelve a funcionar tras la actualización de Discord: los canales de la lista del servidor vuelven a mostrar los puntos de escritura."
                 ],
@@ -92,6 +104,9 @@
             "name": "Améliorations d'écriture",
             "description": "Vois d'un coup d'œil qui est en train d'écrire : leurs avatars et les couleurs de leurs rôles dans la ligne « est en train d'écrire », et trois points sur les salons et MP de tes listes pendant que quelqu'un y écrit.",
             "changelog": {
+                "1.1.4": [
+                    "Fonctionne de nouveau après la mise à jour de Discord : les MP de la liste des messages privés affichent de nouveau les points de saisie."
+                ],
                 "1.1.3": [
                     "Fonctionne de nouveau après la mise à jour de Discord : les salons de la liste du serveur affichent de nouveau les points de saisie."
                 ],
@@ -113,6 +128,9 @@
             "name": "入力表示の改善",
             "description": "誰が入力中かがひと目でわかります。「入力中」の表示にアバターとロールの色を加え、誰かが入力している間はリストのチャンネルやDMに3つのドットを表示します。",
             "changelog": {
+                "1.1.4": [
+                    "Discord のアップデート後も再び動作します。DM リストの DM に入力中のドットが再び表示されます。"
+                ],
                 "1.1.3": [
                     "Discordのアップデート後も動くようになりました。サーバーのチャンネル一覧に入力中のドットが再び表示されます。"
                 ],
@@ -134,6 +152,9 @@
             "name": "Ulepszenia pisania",
             "description": "Zobacz od razu, kto pisze: awatary i kolory ról w linii „pisze” oraz trzy kropki przy kanałach i DM-ach na twoich listach, gdy ktoś w nich pisze.",
             "changelog": {
+                "1.1.4": [
+                    "Znów działa po aktualizacji Discorda: wiadomości prywatne na liście DM znów pokazują kropki pisania."
+                ],
                 "1.1.3": [
                     "Znów działa po aktualizacji Discorda: kanały na liście serwera znów pokazują kropki pisania."
                 ],
@@ -155,6 +176,9 @@
             "name": "Ajustes de digitação",
             "description": "Veja de relance quem está digitando: os avatares e as cores dos cargos na linha “está digitando” e três pontinhos nos canais e DMs das suas listas enquanto alguém digita neles.",
             "changelog": {
+                "1.1.4": [
+                    "Volta a funcionar após a atualização do Discord: as DMs na lista de mensagens diretas voltam a mostrar os pontinhos de digitação."
+                ],
                 "1.1.3": [
                     "Volta a funcionar depois da atualização do Discord: os canais na lista do servidor voltam a mostrar os pontinhos de digitação."
                 ],
@@ -176,6 +200,9 @@
             "name": "Кто печатает",
             "description": "Сразу видно, кто печатает: аватары и цвета ролей в строке «печатает» и три точки у каналов и ЛС в списках, пока в них кто-то печатает.",
             "changelog": {
+                "1.1.4": [
+                    "Снова работает после обновления Discord: личные сообщения в списке ЛС снова показывают точки набора текста."
+                ],
                 "1.1.3": [
                     "Снова работает после обновления Discord: каналы в списке сервера снова показывают точки набора."
                 ],
@@ -197,6 +224,9 @@
             "name": "Yazma İyileştirmeleri",
             "description": "Kimin yazdığını tek bakışta gör: “yazıyor” satırında avatarları ve rol renkleri, listelerindeki kanallarda ve DM'lerde ise birisi yazarken üç nokta.",
             "changelog": {
+                "1.1.4": [
+                    "Discord güncellemesinden sonra yeniden çalışıyor: DM listesindeki özel mesajlar yeniden yazıyor noktalarını gösteriyor."
+                ],
                 "1.1.3": [
                     "Discord’un güncellemesinden sonra yine çalışıyor: sunucu listesindeki kanallar yine yazıyor noktalarını gösteriyor."
                 ],

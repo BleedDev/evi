@@ -86,11 +86,12 @@ export const PATCHES = {
      * now an object of its own:
      *     (0,i.jsxs)("div",{className:s()(eP._q,{[eP.EY]:eJ}),children:[null!=eZ&&(0,i.jsx)(eg,{callMessageId:eZ,className:s()(eP.R4,{[eP.jd]:eJ,...})}),e$?(0,i.jsx)(eB,{}):eK?(0,i.jsx)(eF,{}):ej?(0,i.jsx)(ek,{}):null,...
      * It's inside a render-prop arrow function, so arguments[0] is still the row's props.
+     * Since 2026-11-25 the call icon is an imported component (`(0,i.jsx)(ex.A,{callMessageId:...`).
      */
     dm: {
         find: "PrivateChannel.renderAvatar",
         replace: {
-            match: /(?<=\(0,\i\.jsxs\)\("div",\{className:\i\(\)\(\i\.\i,\{\[\i\.\i\]:\i\}\),children:\[)(?=(?:null!=\i&&\(0,\i\.jsx\)\(\i,\{callMessageId:[^;]{0,300}?\}\),)?\i\?\(0,\i\.jsx\)\(\i,\{\}\):\i\?\(0,\i\.jsx\)\(\i,\{\}\):\i\?\(0,\i\.jsx\)\(\i,\{\}\):null,)/,
+            match: /(?<=\(0,\i\.jsxs\)\("div",\{className:\i\(\)\(\i\.\i,\{\[\i\.\i\]:\i\}\),children:\[)(?=(?:null!=\i&&\(0,\i\.jsx\)\(\i(?:\.\i)?,\{callMessageId:[^;]{0,300}?\}\),)?\i\?\(0,\i\.jsx\)\(\i,\{\}\):\i\?\(0,\i\.jsx\)\(\i,\{\}\):\i\?\(0,\i\.jsx\)\(\i,\{\}\):null,)/,
             with: "$self?.renderIndicator?.(arguments[0]?.channel,\"dm\"),",
         },
     },

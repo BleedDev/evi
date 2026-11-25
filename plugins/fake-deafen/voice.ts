@@ -48,12 +48,12 @@ export function fakeFlags<T extends { selfMute?: boolean; selfDeaf?: boolean; }>
 export const PATCHES = {
     /**
      * Discord's voice state committer, the one that calls socket.voiceStateUpdate:
-     *     H=new class extends M{socket;constructor(e){super(),this.socket=e}get guildId(){...}...computeVoiceFlags(){...}
+     *     H=new class extends M{socket;constructor(e){super(),this.socket=e}get guildId(){...}...computeVoiceFlags(e,t){...}
      * Its forceUpdate() resends the whole real state (camera, regions, recording and clips flags),
      * so toggling doesn't have to rebuild it. The object isn't exported, so the constructor hands it over.
      */
     committer: {
-        find: "computeVoiceFlags(){",
+        find: "flags:this.computeVoiceFlags(",
         replace: {
             match: /(constructor\((\i)\)\{super\(\),this\.socket=\2)(?=\}get guildId\(\))/,
             with: "$1,$self?.captureCommitter?.(this)",

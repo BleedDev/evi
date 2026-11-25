@@ -352,7 +352,8 @@ export default definePlugin({
             // The user area's panels, checked 2026-10-01:
             //   children:[…,(0,y.jsx)(C$,{}),(0,y.jsx)(sv.A,{section:F.JJy.RTC_CONNECTION_PANEL,children:(0,y.jsx)(RV,{})}),(…ACCOUNT_PANEL…)]
             // The player goes in right before Voice Connected, at the top of the stack.
-            find: '"--custom-app-panels-height"',
+            // Since 2026-11-25 a lazy chunk also reads the variable (getPropertyValue), so find its setter.
+            find: 'setProperty("--custom-app-panels-height"',
             replace: {
                 match: /(?=\(0,\i\.jsx\)\(\i\.\i,\{section:\i\.\i\.RTC_CONNECTION_PANEL,)/,
                 with: "$self?.renderPlayer?.(),",

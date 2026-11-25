@@ -6,7 +6,7 @@ import { fakeFlags, fakeState, PATCHES } from "../plugins/fake-deafen/voice";
 
 // Verbatim from Discord's web build (test-results/chunks), trimmed to the patched spots
 const SOURCES = {
-    committer: 'H=new class extends M{socket;constructor(e){super(),this.socket=e}get guildId(){return this.getState().guildId}get channelId(){return this.getState().channelId}computeVoiceFlags(){return 0}}(B);',
+    committer: 'H=new class extends M{socket;constructor(e){super(),this.socket=e}get guildId(){return this.getState().guildId}get channelId(){return this.getState().channelId}computeVoiceFlags(e,t){return 0}getNextState(){return{flags:this.computeVoiceFlags(1,2)}}}(B);',
     // Build of 2026-10-31
     localState: 'function s(){return{sessionId:l.default.getSessionId(),selfMute:r.Ay.isSelfMute()||r.Ay.isSelfMutedTemporarily(),selfDeaf:r.Ay.isSelfDeaf()}}function i(e,n){let{sessionId:t,selfMute:u,selfDeaf:l}=n;return null!=e&&null!=t&&e.sessionId===t?e.merge({selfMute:u,selfDeaf:l}):e}',
 };

@@ -30,3 +30,9 @@ tests/bans.test.ts
 tests/pluginDrop.test.ts
 tests/autoReview.test.ts
 tests/clashes.test.ts
+
+# Evi for Phoenix (Rust) build output
+/phoenix/**/target/
+/plugins/*/phoenix/target/
+/plugins/*/phoenix/Cargo.lock
+/phoenix/store-build/vendor/

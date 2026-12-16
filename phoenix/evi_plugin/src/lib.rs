@@ -1,0 +1,1004 @@
+//! Evi for Phoenix plugins, in Rust.
+//!
+//! A plugin is a DLL (`crate-type = ["cdylib"]`) that Evi loads into Phoenix while it runs, and
+//! unloads the moment it's switched off. Evi owns every hook in Phoenix; a plugin only answers what
+//! Evi asks:
+//! - `gateway`: a gateway event it asked for (`EVENTS`), as the JSON payload Phoenix is about to read.
+//!   It may change the bytes in place (same length), e.g. zero an id so Phoenix skips a delete.
+//! - `settings`: its options, whenever they change (the JSON of `plugins.<id>.settings`).
+//! - `watched` + `draw_chat`: chat messages it wants found on screen, then a chance to draw over them.
+//! - `tinted`: chat messages Phoenix itself tints (a deleted message's row: status-danger at 8%, with a
+//!   2px red bar down its left), drawn with the message so it never trails it while scrolling.
+//! - `labels` + `notes`: a short label where Phoenix puts "(edited)", or lines under a message's
+//!   text, on Phoenix builds where Evi finds where to put them (`has(Feature::Labels)` /
+//!   `has(Feature::Notes)`; not on 2.0.101652). Changing the message itself (`Evi::replace_event`)
+//!   works on every build.
+//!
+//! ```ignore
+//! use evi_plugin::*;
+//!
+//! struct Hello { evi: Evi }
+//! impl Plugin for Hello {
+//!     const EVENTS: &'static str = "MESSAGE_CREATE";
+//!     fn new(evi: Evi) -> Self { Hello { evi } }
+//!     fn gateway(&self, event: &str, payload: &mut [u8]) { self.evi.log(&format!("{event}: {} bytes", payload.len())) }
+//! }
+//! export!(Hello);
+//! ```
+//!
+//! And from Evi, through `Evi`: who you are and which channel is open (`me`, `here`), storage that
+//! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), and which
+//! of these work on the Phoenix build running (`has`). Store builds can't touch files, the network
+//! or threads themselves: these are how they do.
+//!
+//! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
+//! end, and each side reads an entry only if the other's table is big enough to have it. A plugin
+//! built with a newer `evi_plugin` runs on an older Evi (what that Evi lacks answers "no"), and an
+//! older plugin runs on a newer Evi.
+//!
+//! Every call is caught: a plugin that panics is logged and stops being called, and Phoenix keeps
+//! running. Build plugins with `panic = "unwind"` (the default) for that to work.
+//!
+//! Calls come from different threads (the gateway's, Evi's renderer), so a plugin is `Send + Sync`
+//! and keeps its state behind a `Mutex`.
+
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The interface's family. Within it, `Host` and `Vtable` only grow (see their `size`), so this
+/// stays 2; Evi refuses a plugin of another family.
+pub const ABI: u32 = 2;
+
+// ---- the C interface (what crosses the DLL boundary) ---------------------------------------------
+
+/// A borrowed UTF-8 string
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Str {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl Str {
+    pub fn new(s: &str) -> Str {
+        Str { ptr: s.as_ptr(), len: s.len() }
+    }
+    /// # Safety
+    /// The string must still be alive and UTF-8.
+    pub unsafe fn get<'a>(self) -> &'a str {
+        if self.ptr.is_null() {
+            return "";
+        }
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr, self.len))
+    }
+}
+
+/// In Phoenix's window, in CSS px (Evi's zoom and DPI already applied)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
+    }
+}
+
+/// Premultiplied-free RGBA, 0..1
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Colour(pub [f32; 4]);
+
+impl Colour {
+    pub fn alpha(self, a: f32) -> Colour {
+        let [r, g, b, o] = self.0;
+        Colour([r, g, b, o * a])
+    }
+}
+
+/// Discord's text: size and line height in px, weight 400/500/600/700, gg sans (or gg mono)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle {
+    pub size: f32,
+    pub weight: u32,
+    pub colour: Colour,
+    pub line_height: f32,
+    pub mono: bool,
+}
+
+impl TextStyle {
+    pub fn new(size: f32, weight: u32, colour: Colour, line_height: f32) -> TextStyle {
+        TextStyle { size, weight, colour, line_height, mono: false }
+    }
+    pub fn mono(mut self) -> TextStyle {
+        self.mono = true;
+        self
+    }
+}
+
+/// Borrowed bytes
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bytes {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl Bytes {
+    pub fn new(b: &[u8]) -> Bytes {
+        Bytes { ptr: b.as_ptr(), len: b.len() }
+    }
+    /// # Safety
+    /// The bytes must still be alive.
+    pub unsafe fn get<'a>(self) -> &'a [u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(self.ptr, self.len)
+    }
+}
+
+/// Receives a string from Evi (called once per string)
+pub type Sink = unsafe extern "C" fn(*mut c_void, Str);
+
+/// A web request, for `Host::fetch`
+#[repr(C)]
+pub struct RawRequest {
+    pub method: Str,
+    pub url: Str,
+    /// "Name: value" lines, separated by "\n"
+    pub headers: Str,
+    pub body: Bytes,
+}
+
+/// Its answer: `status` 0 when there's none (then `error` says why)
+#[repr(C)]
+pub struct RawResponse {
+    pub status: u32,
+    pub error: Str,
+    /// "Name: value" lines, separated by "\n"
+    pub headers: Str,
+    pub body: Bytes,
+}
+
+/// Called once with the answer, on one of Evi's threads
+pub type FetchDone = unsafe extern "C" fn(*mut c_void, *const RawResponse);
+
+/// A chat message Evi found on screen
+#[repr(C)]
+pub struct RawMessage {
+    pub id: Str,
+    pub row: Rect,
+    pub has_content: bool,
+    /// The message text's box (as wide as the message) and its text
+    pub content: Rect,
+    pub text: Str,
+}
+
+/// What Evi gives a plugin for its whole life. Grows at the end only; `size` says how much of it
+/// the running Evi has.
+#[repr(C)]
+pub struct Host {
+    pub abi: u32,
+    /// Bytes of this table the running Evi has
+    pub size: u32,
+    pub ctx: *mut c_void,
+    pub log: unsafe extern "C" fn(*mut c_void, Str),
+    /// Look for the plugin's watched messages again and redraw
+    pub refresh: unsafe extern "C" fn(*mut c_void),
+    /// The local time now, in minutes past midnight
+    pub local_minutes: unsafe extern "C" fn(*mut c_void) -> i32,
+    /// Local time minus UTC, in minutes
+    pub utc_offset: unsafe extern "C" fn(*mut c_void) -> i32,
+    /// Whether a feature works on the Phoenix build running (`Feature::name`)
+    pub has: unsafe extern "C" fn(*mut c_void, Str) -> bool,
+    /// Your user id, once Discord has said (one string, or nothing)
+    pub me: unsafe extern "C" fn(*mut c_void, *mut c_void, Sink),
+    /// The open channel's id then its server's ("" for a DM), or nothing when no chat is open
+    pub here: unsafe extern "C" fn(*mut c_void, *mut c_void, Sink),
+    /// The value saved under a key (one string); false when there's none
+    pub load: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink) -> bool,
+    /// Saves a value under a key (a null `ptr` forgets it); false when it couldn't
+    pub save: unsafe extern "C" fn(*mut c_void, Str, Str) -> bool,
+    /// Starts a web request; `done` gets its answer later, on another thread. False when Evi
+    /// won't make it (then `done` isn't called).
+    pub fetch: unsafe extern "C" fn(*mut c_void, *const RawRequest, *mut c_void, FetchDone) -> bool,
+    /// During `Plugin::gateway`: Phoenix gets this JSON instead of the event (any length). False
+    /// outside `gateway`, or when this Phoenix can't take it.
+    pub replace: unsafe extern "C" fn(*mut c_void, Str) -> bool,
+    /// A message Phoenix has (channel id, message id): Discord's JSON for it, one string; false
+    /// when Phoenix doesn't have it, or it isn't one the event being handled is about
+    pub message: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink) -> bool,
+    // New entries go here, at the end
+}
+
+/// Drawing, valid during `draw_chat` only
+#[repr(C)]
+pub struct RawCanvas {
+    pub ctx: *mut c_void,
+    pub fill: unsafe extern "C" fn(*mut c_void, Rect, f32, Colour),
+    pub stroke: unsafe extern "C" fn(*mut c_void, Rect, f32, f32, Colour),
+    /// (text, x, y, max width, style, wrap) -> height drawn
+    pub text: unsafe extern "C" fn(*mut c_void, Str, f32, f32, f32, *const TextStyle, bool) -> f32,
+    /// (text, style, wrap width or 0, out width, out height)
+    pub measure: unsafe extern "C" fn(*mut c_void, Str, *const TextStyle, f32, *mut f32, *mut f32),
+    /// Where text laid out at a width ends: (text, style, width, out x, out top of its last line)
+    pub text_end: unsafe extern "C" fn(*mut c_void, Str, *const TextStyle, f32, *mut f32, *mut f32),
+    /// One of Evi's colours by name (see `Canvas::colour`)
+    pub colour: unsafe extern "C" fn(*mut c_void, Str) -> Colour,
+    /// (key, target, seconds) -> the value now, easing towards target frame by frame
+    pub ease: unsafe extern "C" fn(*mut c_void, Str, f32, f32) -> f32,
+    pub clip: unsafe extern "C" fn(*mut c_void, Rect),
+    pub unclip: unsafe extern "C" fn(*mut c_void),
+    /// (bounds, opacity, scale, origin x, origin y): what's drawn until `pop_layer` is faded and scaled
+    pub push_layer: unsafe extern "C" fn(*mut c_void, Rect, f32, f32, f32, f32),
+    pub pop_layer: unsafe extern "C" fn(*mut c_void),
+}
+
+/// What a plugin gives Evi, from its `evi_plugin` export. Grows at the end only, like `Host`.
+#[repr(C)]
+pub struct Vtable {
+    pub abi: u32,
+    /// Bytes of this table the plugin has
+    pub size: u32,
+    pub state: *mut c_void,
+    /// Gateway events it reads, comma-separated
+    pub events: Str,
+    pub gateway: unsafe extern "C" fn(*mut c_void, Str, *mut u8, usize),
+    pub settings: unsafe extern "C" fn(*mut c_void, Str),
+    /// Calls the sink once per watched message id
+    pub watched: unsafe extern "C" fn(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, Str)),
+    /// (canvas, messages, count, chat list rect, has mouse, mouse x, mouse y)
+    pub draw_chat: unsafe extern "C" fn(*mut c_void, *const RawCanvas, *const RawMessage, usize, Rect, bool, f32, f32),
+    /// Last call: free everything. Evi unloads the DLL right after.
+    pub stop: unsafe extern "C" fn(*mut c_void),
+    /// Sites `fetch` may reach, comma-separated hosts ("api.example.com,*.example.org")
+    pub hosts: Str,
+    // New entries go here, at the end
+}
+
+/// Whether a table of `size` bytes has the entry at `offset` (of `len` bytes)
+#[doc(hidden)]
+pub const fn covers(size: u32, offset: usize, len: usize) -> bool {
+    size as usize >= offset + len
+}
+
+/// What a plugin can ask Evi for (`Evi::has`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    /// Gateway events (`Plugin::EVENTS`, `Plugin::gateway`)
+    Gateway,
+    /// Finding messages on screen and drawing near them (`watched`, `draw_chat`)
+    Chat,
+    /// Phoenix tinting rows (`Plugin::tinted`)
+    Tint,
+    /// Phoenix's labels after a message's text (`Plugin::labels`)
+    Labels,
+    /// Phoenix's lines under a message's text (`Plugin::notes`)
+    Notes,
+    /// Who you are (`Evi::me`)
+    Me,
+    /// Which channel is open (`Evi::here`)
+    Here,
+    /// Storage (`Evi::load`, `Evi::save`)
+    Storage,
+    /// Web requests (`Evi::fetch`)
+    Fetch,
+    /// Replacing a gateway event with one of any length (`Evi::replace_event`), so Phoenix itself
+    /// shows what a plugin changed (a message's text, say) as if Discord had sent it
+    Rewrite,
+    /// The message a delete or edit is about, as Phoenix has it (`Evi::message`)
+    Messages,
+    /// Text marked with `RED` is drawn red (by GPUI, Phoenix's UI library, whatever Phoenix draws)
+    Colour,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 12] = [Feature::Gateway, Feature::Chat, Feature::Tint, Feature::Labels, Feature::Notes, Feature::Me, Feature::Here, Feature::Storage, Feature::Fetch, Feature::Rewrite, Feature::Messages, Feature::Colour];
+    /// Its name between Evi and plugins
+    pub fn name(self) -> &'static str {
+        match self {
+            Feature::Gateway => "gateway",
+            Feature::Chat => "chat",
+            Feature::Tint => "tint",
+            Feature::Labels => "labels",
+            Feature::Notes => "notes",
+            Feature::Me => "me",
+            Feature::Here => "here",
+            Feature::Storage => "storage",
+            Feature::Fetch => "fetch",
+            Feature::Rewrite => "rewrite",
+            Feature::Messages => "messages",
+            Feature::Colour => "colour",
+        }
+    }
+}
+
+/// Where you are in Discord (`Evi::here`)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Here {
+    /// The open channel (a DM's too)
+    pub channel: String,
+    /// Its server: None for a DM (or a server channel Evi hasn't heard of yet)
+    pub guild: Option<String>,
+    /// A DM or group DM. False in a server, and while Evi can't tell (then `guild` is None too)
+    pub dm: bool,
+}
+
+/// A web request (`Evi::fetch`)
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    pub method: String,
+    /// https only, to a site in the plugin's `HOSTS`
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn get(url: impl Into<String>) -> Request {
+        Request { method: "GET".into(), url: url.into(), ..Default::default() }
+    }
+    pub fn post(url: impl Into<String>, body: impl Into<Vec<u8>>) -> Request {
+        Request { method: "POST".into(), url: url.into(), body: body.into(), ..Default::default() }
+    }
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Request {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// The answer to a `Request`, whatever its status
+#[derive(Clone, Debug, Default)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+fn header_lines(h: &[(String, String)]) -> String {
+    h.iter().map(|(k, v)| format!("{}: {}", k.replace(['\r', '\n', ':'], ""), v.replace(['\r', '\n'], " "))).collect::<Vec<_>>().join("\n")
+}
+
+fn parse_headers(s: &str) -> Vec<(String, String)> {
+    s.lines().filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()
+}
+
+unsafe extern "C" fn push_string(sink: *mut c_void, s: Str) {
+    (*(sink as *mut Vec<String>)).push(s.get().to_string());
+}
+
+type FetchJob = (Evi, Box<dyn FnOnce(Result<Response, String>) + Send>);
+
+unsafe extern "C" fn fetch_done(user: *mut c_void, res: *const RawResponse) {
+    let (evi, done) = *Box::from_raw(user as *mut FetchJob);
+    let r = &*res;
+    let answer = if r.status == 0 {
+        Err(r.error.get().to_string())
+    } else {
+        Ok(Response { status: r.status as u16, headers: parse_headers(r.headers.get()), body: r.body.get().to_vec() })
+    };
+    if catch_unwind(AssertUnwindSafe(|| done(answer))).is_err() {
+        evi.log("a fetch's callback crashed");
+    }
+}
+
+/// The export Evi looks for: `evi_plugin`
+pub type Entry = unsafe extern "C" fn(*const Host) -> *const Vtable;
+
+// ---- the Rust side ------------------------------------------------------------------------------
+
+/// Talking to Evi
+#[derive(Clone, Copy)]
+pub struct Evi {
+    host: *const Host,
+}
+
+// The host lives as long as the plugin and its functions are thread-safe
+unsafe impl Send for Evi {}
+unsafe impl Sync for Evi {}
+
+impl Evi {
+    /// A line in Evi's log, under the plugin's name
+    pub fn log(&self, line: &str) {
+        unsafe { ((*self.host).log)((*self.host).ctx, Str::new(line)) }
+    }
+    /// The watched messages changed: find them again and redraw
+    pub fn refresh(&self) {
+        unsafe { ((*self.host).refresh)((*self.host).ctx) }
+    }
+    /// The local time now, in minutes past midnight
+    pub fn local_minutes(&self) -> i32 {
+        unsafe { ((*self.host).local_minutes)((*self.host).ctx) }
+    }
+    /// Local time minus UTC, in minutes
+    pub fn utc_offset(&self) -> i32 {
+        unsafe { ((*self.host).utc_offset)((*self.host).ctx) }
+    }
+    /// Whether the running Evi has the host entry at `offset`
+    fn host_has(&self, offset: usize) -> bool {
+        unsafe { covers((*self.host).size, offset, std::mem::size_of::<usize>()) }
+    }
+    /// Whether a feature works here: on this Evi and this Phoenix build. A feature a Discord update
+    /// broke answers false until Evi catches up, so a plugin can say so or do without.
+    pub fn has(&self, f: Feature) -> bool {
+        self.host_has(std::mem::offset_of!(Host, has)) && unsafe { ((*self.host).has)((*self.host).ctx, Str::new(f.name())) }
+    }
+    fn strings(&self, offset: usize, call: impl FnOnce(*mut c_void, Sink)) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.host_has(offset) {
+            call(&mut out as *mut Vec<String> as *mut c_void, push_string);
+        }
+        out
+    }
+    /// Your user id, once Discord has said (right after Phoenix connects)
+    pub fn me(&self) -> Option<String> {
+        self.strings(std::mem::offset_of!(Host, me), |sink, push| unsafe { ((*self.host).me)((*self.host).ctx, sink, push) }).into_iter().next().filter(|s| !s.is_empty())
+    }
+    /// The open channel and its server, None when no chat is open
+    pub fn here(&self) -> Option<Here> {
+        let v = self.strings(std::mem::offset_of!(Host, here), |sink, push| unsafe { ((*self.host).here)((*self.host).ctx, sink, push) });
+        let channel = v.first().filter(|c| !c.is_empty())?.clone();
+        // An older Evi sends only the channel and server
+        Some(Here { channel, guild: v.get(1).filter(|g| !g.is_empty()).cloned(), dm: v.get(2).is_some_and(|k| k == "dm") })
+    }
+    /// What was saved under `key` (this plugin's own; it survives restarts and updates)
+    pub fn load(&self, key: &str) -> Option<String> {
+        let mut found = false;
+        let v = self.strings(std::mem::offset_of!(Host, load), |sink, push| found = unsafe { ((*self.host).load)((*self.host).ctx, Str::new(key), sink, push) });
+        if found {
+            v.into_iter().next()
+        } else {
+            None
+        }
+    }
+    /// Saves `value` under `key` (any key up to 64 bytes; values up to 8 MB, 64 MB in all).
+    /// False when it couldn't.
+    pub fn save(&self, key: &str, value: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, save)) && unsafe { ((*self.host).save)((*self.host).ctx, Str::new(key), Str::new(value)) }
+    }
+    /// Forgets what was saved under `key`
+    pub fn forget(&self, key: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, save)) && unsafe { ((*self.host).save)((*self.host).ctx, Str::new(key), Str { ptr: std::ptr::null(), len: 0 }) }
+    }
+    /// Makes a web request on Evi's threads; `done` gets the answer (any status) or why there's
+    /// none, later, on another thread. https only, only to the plugin's `HOSTS`, answers up to
+    /// 16 MB, 30 s at most. False when Evi won't make it (then `done` isn't called).
+    pub fn fetch(&self, req: Request, done: impl FnOnce(Result<Response, String>) + Send + 'static) -> bool {
+        if !self.host_has(std::mem::offset_of!(Host, fetch)) {
+            return false;
+        }
+        let headers = header_lines(&req.headers);
+        let raw = RawRequest { method: Str::new(&req.method), url: Str::new(&req.url), headers: Str::new(&headers), body: Bytes::new(&req.body) };
+        let job: *mut FetchJob = Box::into_raw(Box::new((*self, Box::new(done))));
+        let started = unsafe { ((*self.host).fetch)((*self.host).ctx, &raw, job as *mut c_void, fetch_done) };
+        if !started {
+            drop(unsafe { Box::from_raw(job) });
+        }
+        started
+    }
+    /// Inside `Plugin::gateway` only: Phoenix gets `json` instead of the event, whatever its length
+    /// (the whole gateway message: `{"t":...,"s":...,"op":0,"d":{...}}`). Plugins after this one
+    /// see the new one. Changing a message's text this way makes Phoenix draw it as part of the
+    /// message, with its own markdown. False when this Phoenix can't (`Feature::Rewrite`).
+    pub fn replace_event(&self, json: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, replace)) && unsafe { ((*self.host).replace)((*self.host).ctx, Str::new(json)) }
+    }
+    /// Inside `Plugin::gateway`, for a `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` or `MESSAGE_UPDATE`
+    /// from Discord: the message it's about, as Phoenix has it (its JSON: id, channel_id, author,
+    /// content, timestamp...), even one from older history or from before Evi started. None for any
+    /// other message, outside `gateway`, or when Phoenix doesn't have it (`Feature::Messages`):
+    /// plugins can't read chats through this.
+    pub fn message(&self, channel: &str, id: &str) -> Option<String> {
+        let mut found = false;
+        let v = self.strings(std::mem::offset_of!(Host, message), |sink, push| found = unsafe { ((*self.host).message)((*self.host).ctx, Str::new(channel), Str::new(id), sink, push) });
+        if found {
+            v.into_iter().next()
+        } else {
+            None
+        }
+    }
+    /// Under `for_tests`: `message` finds this one
+    #[doc(hidden)]
+    pub fn put_message_for_tests(channel: &str, id: &str, json: &str) {
+        TEST_MESSAGES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{channel}:{id}"), json.to_string());
+    }
+    /// What `replace_event` was last given on this thread, under `for_tests`
+    #[doc(hidden)]
+    pub fn replaced_for_tests() -> Option<String> {
+        TEST_REPLACED.with(|r| r.borrow_mut().take())
+    }
+    /// A time as Discord's English UI shows it: "1:05 AM", from minutes past midnight
+    pub fn clock(minutes: i32) -> String {
+        let m = minutes.rem_euclid(1440);
+        let (h24, min) = (m / 60, m % 60);
+        let h = h24 % 12;
+        format!("{}:{:02} {}", if h == 0 { 12 } else { h }, min, if h24 < 12 { "AM" } else { "PM" })
+    }
+    /// The time now, as Discord shows it
+    pub fn now_label(&self) -> String {
+        Self::clock(self.local_minutes())
+    }
+    /// The date and time now, as Discord's English UI shows a full timestamp: "Saturday, December
+    /// 13, 2026 1:05 AM"
+    pub fn now_long_label(&self) -> String {
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        Self::long_date(utc / 60 + self.utc_offset() as i64)
+    }
+    /// "Saturday, December 13, 2026 1:05 AM", from local minutes since 1970-01-01 00:00
+    pub fn long_date(minutes: i64) -> String {
+        const DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let days = minutes.div_euclid(1440);
+        // Days to a civil date (Howard Hinnant's days_from_civil, inverted)
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + (m <= 2) as i64;
+        format!("{}, {} {d}, {y} {}", DAYS[days.rem_euclid(7) as usize], MONTHS[(m - 1) as usize], Self::clock(minutes.rem_euclid(1440) as i32))
+    }
+    /// A Discord timestamp ("2026-12-13T01:39:12.345000+00:00") in local time, as Discord shows it
+    pub fn time_label(&self, iso: &str) -> String {
+        let num = |r: std::ops::Range<usize>| iso.get(r).and_then(|v| v.parse::<i32>().ok());
+        match (num(11..13), num(14..16)) {
+            (Some(h), Some(m)) => Self::clock(h * 60 + m + self.utc_offset()),
+            _ => self.now_label(),
+        }
+    }
+    /// For tests: an Evi that logs nowhere, at local time = UTC, 1:05 AM, with storage in memory
+    /// (shared by every test Evi), you as user "1", no chat open and no web requests
+    #[doc(hidden)]
+    pub fn for_tests() -> Evi {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static STORE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+        unsafe extern "C" fn log(_: *mut c_void, _: Str) {}
+        unsafe extern "C" fn refresh(_: *mut c_void) {}
+        unsafe extern "C" fn minutes(_: *mut c_void) -> i32 {
+            65
+        }
+        unsafe extern "C" fn offset(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour")
+        }
+        unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
+            push(sink, Str::new("1"));
+        }
+        unsafe extern "C" fn here(_: *mut c_void, _: *mut c_void, _: Sink) {}
+        unsafe extern "C" fn load(_: *mut c_void, key: Str, sink: *mut c_void, push: Sink) -> bool {
+            let g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref().and_then(|m| m.get(key.get())) {
+                Some(v) => {
+                    push(sink, Str::new(v));
+                    true
+                }
+                None => false,
+            }
+        }
+        unsafe extern "C" fn save(_: *mut c_void, key: Str, value: Str) -> bool {
+            let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(HashMap::new);
+            if value.ptr.is_null() {
+                m.remove(key.get());
+            } else {
+                m.insert(key.get().to_string(), value.get().to_string());
+            }
+            true
+        }
+        unsafe extern "C" fn fetch(_: *mut c_void, _: *const RawRequest, _: *mut c_void, _: FetchDone) -> bool {
+            false
+        }
+        unsafe extern "C" fn replace(_: *mut c_void, json: Str) -> bool {
+            TEST_REPLACED.with(|r| *r.borrow_mut() = Some(json.get().to_string()));
+            true
+        }
+        unsafe extern "C" fn message(_: *mut c_void, channel: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+            let g = TEST_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref().and_then(|m| m.get(&format!("{}:{}", channel.get(), id.get()))) {
+                Some(v) => {
+                    push(sink, Str::new(v));
+                    true
+                }
+                None => false,
+            }
+        }
+        let host: &'static Host = Box::leak(Box::new(Host {
+            abi: ABI,
+            size: std::mem::size_of::<Host>() as u32,
+            ctx: std::ptr::null_mut(),
+            log,
+            refresh,
+            local_minutes: minutes,
+            utc_offset: offset,
+            has,
+            me,
+            here,
+            load,
+            save,
+            fetch,
+            replace,
+            message,
+        }));
+        Evi { host }
+    }
+}
+
+static TEST_MESSAGES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+std::thread_local! {
+    static TEST_REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
+/// draw that text red, wherever Phoenix draws it (`Feature::Colour`). Three rare spaces (U+2005
+/// U+200A U+2005): where colour isn't on, they show as a little space at the end of the line. Phoenix
+/// strips invisible characters like U+2063 before drawing, so the marker is spaces. Message Logger marks
+/// a deleted message's lines with it, in the text it sends Phoenix (`Evi::replace_event`).
+pub const RED: &str = "\u{2005}\u{200A}\u{2005}";
+
+/// A label Phoenix shows after a message's text (see `Plugin::labels`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    /// The message's id
+    pub id: String,
+    /// Short, in the theme's red, with the message's text red too: "Deleted 1:05 AM". Empty keeps
+    /// Phoenix's own "(edited)" as it is and only sets its tooltip (for a message Phoenix knows was
+    /// edited: on any other message Phoenix would show "(edited)").
+    pub text: String,
+    /// Shown on hover, line breaks kept: "Deleted Saturday, December 13, 2026 1:05 AM"
+    pub tooltip: String,
+}
+
+/// A line Phoenix shows under a message's text, small and in the muted text colour (see
+/// `Plugin::notes`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    /// The message's id
+    pub id: String,
+    /// One line: "8:16 AM  see you at 8" (line breaks become spaces; long text is cut with "…")
+    pub text: String,
+    /// Shown on hover, line breaks kept (the whole text, say)
+    pub tooltip: String,
+    /// The text is Discord markdown, drawn as Phoenix draws a message's text (formatting, emoji,
+    /// links, line breaks kept) in the muted colour at 14px, not cut. Mentions show as Phoenix
+    /// shows unknown ones. Evi hosts older than this show it as plain text.
+    pub formatted: bool,
+}
+
+/// Between a label's parts on their way to Evi (in the `watched` call)
+#[doc(hidden)]
+pub const LABEL_SEP: char = '\u{1f}';
+
+/// A message on screen
+pub struct Message<'a> {
+    pub id: &'a str,
+    pub row: Rect,
+    /// The text's box (as wide as the message) and the text, when it has text
+    pub content: Option<(Rect, &'a str)>,
+}
+
+/// Drawing over Phoenix's chat, with Discord's fonts and Evi's colours
+pub struct Canvas<'a> {
+    raw: &'a RawCanvas,
+}
+
+impl Canvas<'_> {
+    pub fn fill(&mut self, r: Rect, radius: f32, c: Colour) {
+        unsafe { (self.raw.fill)(self.raw.ctx, r, radius, c) }
+    }
+    pub fn stroke(&mut self, r: Rect, radius: f32, width: f32, c: Colour) {
+        unsafe { (self.raw.stroke)(self.raw.ctx, r, radius, width, c) }
+    }
+    /// Draws text at (x, y), at most `w` wide; returns its height
+    pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, style: &TextStyle, wrap: bool) -> f32 {
+        unsafe { (self.raw.text)(self.raw.ctx, Str::new(s), x, y, w, style, wrap) }
+    }
+    /// (width, height) of text, wrapped at `wrap` when it's above 0
+    pub fn measure(&self, s: &str, style: &TextStyle, wrap: f32) -> (f32, f32) {
+        let (mut w, mut h) = (0.0, 0.0);
+        unsafe { (self.raw.measure)(self.raw.ctx, Str::new(s), style, wrap, &mut w, &mut h) };
+        (w, h)
+    }
+    /// Where text laid out `width` wide ends: (x after its last character, top of its last line),
+    /// relative to where it starts
+    pub fn text_end(&self, s: &str, style: &TextStyle, width: f32) -> (f32, f32) {
+        let (mut x, mut y) = (0.0, 0.0);
+        unsafe { (self.raw.text_end)(self.raw.ctx, Str::new(s), style, width, &mut x, &mut y) };
+        (x, y)
+    }
+    /// Evi's colours, from Phoenix's theme: "default", "strong", "muted", "subtle", "critical",
+    /// "danger", "positive", "warning", "brand", "pane", "popout", "popout_border", "hover", "divider"
+    pub fn colour(&self, name: &str) -> Colour {
+        unsafe { (self.raw.colour)(self.raw.ctx, Str::new(name)) }
+    }
+    /// A value easing towards `target` over about `secs`, kept per key between frames; Evi keeps
+    /// drawing while it moves
+    pub fn ease(&mut self, key: &str, target: f32, secs: f32) -> f32 {
+        unsafe { (self.raw.ease)(self.raw.ctx, Str::new(key), target, secs) }
+    }
+    pub fn clip(&mut self, r: Rect) {
+        unsafe { (self.raw.clip)(self.raw.ctx, r) }
+    }
+    pub fn unclip(&mut self) {
+        unsafe { (self.raw.unclip)(self.raw.ctx) }
+    }
+    /// What `draw` draws is faded to `opacity` and scaled by `scale` about `origin`
+    pub fn layer(&mut self, bounds: Rect, opacity: f32, scale: f32, origin: (f32, f32), draw: impl FnOnce(&mut Self)) {
+        unsafe { (self.raw.push_layer)(self.raw.ctx, bounds, opacity, scale, origin.0, origin.1) };
+        draw(self);
+        unsafe { (self.raw.pop_layer)(self.raw.ctx) };
+    }
+}
+
+/// A plugin. Only `new` is required.
+pub trait Plugin: Send + Sync + Sized + 'static {
+    /// Gateway events to receive, comma-separated ("MESSAGE_CREATE,MESSAGE_DELETE")
+    const EVENTS: &'static str = "";
+    /// Sites `Evi::fetch` may reach, comma-separated hosts; "*.example.com" takes its subdomains
+    /// too. Store review checks the list; empty (the default) means no web requests.
+    const HOSTS: &'static str = "";
+    fn new(evi: Evi) -> Self;
+    /// A gateway event's JSON payload (`{"t":…,"s":…,"op":0,"d":…}`), before Phoenix reads it.
+    /// Change it only in place: the length can't change.
+    fn gateway(&self, _event: &str, _payload: &mut [u8]) {}
+    /// Its settings (the JSON object of `plugins.<id>.settings`, `{}` when there are none)
+    fn settings(&self, _json: &str) {}
+    /// Message ids to find on screen for `draw_chat`
+    fn watched(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Message ids Phoenix tints red as part of their row (as Message Logger does for deleted
+    /// messages): drawn by Phoenix with the message, so the tint never trails it while scrolling.
+    /// Evi hosts older than this ignore it.
+    fn tinted(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Labels Phoenix shows after a message's text, in place of its "(edited)" (as Message Logger's
+    /// "Deleted 1:05 AM"), in the theme's red, with a tooltip; or, with no text, a tooltip of its
+    /// own on Phoenix's "(edited)" (Message Logger's previous versions). Drawn by Phoenix with the
+    /// message, so they never trail it while scrolling. Evi hosts older than this ignore it.
+    fn labels(&self) -> Vec<Label> {
+        Vec::new()
+    }
+    /// Lines Phoenix shows under a message's text, in this order, small and in the muted text
+    /// colour, each with a tooltip (Message Logger's "Edited from:" and the previous versions).
+    /// Drawn by Phoenix with the message, so they never trail it while scrolling. Evi hosts older
+    /// than this ignore it.
+    fn notes(&self) -> Vec<Note> {
+        Vec::new()
+    }
+    /// Draw over the chat: the watched messages on screen, the chat list's rect, the mouse
+    fn draw_chat(&self, _canvas: &mut Canvas, _messages: &[Message], _clip: Rect, _mouse: Option<(f32, f32)>) {}
+}
+
+struct Boxed<P> {
+    plugin: P,
+    evi: Evi,
+    /// It panicked once: it's not called again
+    broken: AtomicBool,
+}
+
+impl<P> Boxed<P> {
+    fn guard(&self, what: &str, f: impl FnOnce()) {
+        if self.broken.load(Ordering::Relaxed) {
+            return;
+        }
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            self.broken.store(true, Ordering::Relaxed);
+            self.evi.log(&format!("stopped after a crash in {what}"));
+        }
+    }
+}
+
+unsafe extern "C" fn gateway<P: Plugin>(s: *mut c_void, event: Str, ptr: *mut u8, len: usize) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("gateway", || b.plugin.gateway(event.get(), std::slice::from_raw_parts_mut(ptr, len)));
+}
+
+unsafe extern "C" fn settings<P: Plugin>(s: *mut c_void, json: Str) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("settings", || b.plugin.settings(json.get()));
+}
+
+unsafe extern "C" fn watched<P: Plugin>(s: *mut c_void, sink: *mut c_void, push: unsafe extern "C" fn(*mut c_void, Str)) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("watched", || {
+        for id in b.plugin.watched() {
+            push(sink, Str::new(&id));
+        }
+        // Tinted ids go through the same call, marked (the host tells them apart)
+        for id in b.plugin.tinted() {
+            push(sink, Str::new(&format!("tint:{id}")));
+        }
+        // And labels, as "label:<id>" then the text and the tooltip, each after a LABEL_SEP
+        for l in b.plugin.labels() {
+            let clean = |s: &str| s.replace(LABEL_SEP, " ");
+            push(sink, Str::new(&format!("label:{}{LABEL_SEP}{}{LABEL_SEP}{}", l.id, clean(&l.text), clean(&l.tooltip))));
+        }
+        // And notes, as "note:<id>" then their place, 1 if formatted, the text and the tooltip
+        // (the host sorts what it's given, so the place keeps them in order)
+        for (i, n) in b.plugin.notes().into_iter().enumerate() {
+            let clean = |s: &str| s.replace(LABEL_SEP, " ");
+            let f = if n.formatted { "1" } else { "0" };
+            push(sink, Str::new(&format!("note:{}{LABEL_SEP}{i}{LABEL_SEP}{f}{LABEL_SEP}{}{LABEL_SEP}{}", n.id, clean(&n.text), clean(&n.tooltip))));
+        }
+    });
+}
+
+unsafe extern "C" fn draw_chat<P: Plugin>(s: *mut c_void, canvas: *const RawCanvas, msgs: *const RawMessage, n: usize, clip: Rect, has_mouse: bool, mx: f32, my: f32) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("draw_chat", || {
+        let raw = if n == 0 { &[][..] } else { std::slice::from_raw_parts(msgs, n) };
+        let list: Vec<Message> = raw.iter().map(|m| Message { id: m.id.get(), row: m.row, content: m.has_content.then(|| (m.content, m.text.get())) }).collect();
+        b.plugin.draw_chat(&mut Canvas { raw: &*canvas }, &list, clip, has_mouse.then_some((mx, my)));
+    });
+}
+
+unsafe extern "C" fn stop<P: Plugin>(s: *mut c_void) {
+    drop(Box::from_raw(s as *mut Boxed<P>));
+}
+
+#[doc(hidden)]
+pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
+    // Evi's own interface family, with at least what this family started with
+    if host.is_null() || (*host).abi != ABI || !covers((*host).size, std::mem::offset_of!(Host, fetch), std::mem::size_of::<usize>()) {
+        return std::ptr::null();
+    }
+    let evi = Evi { host };
+    let made = catch_unwind(|| P::new(evi));
+    let Ok(plugin) = made else {
+        evi.log("couldn't start: it crashed");
+        return std::ptr::null();
+    };
+    let state = Box::into_raw(Box::new(Boxed { plugin, evi, broken: AtomicBool::new(false) })) as *mut c_void;
+    // One table per load (tiny); Evi keeps it until it unloads the DLL
+    Box::into_raw(Box::new(Vtable {
+        abi: ABI,
+        size: std::mem::size_of::<Vtable>() as u32,
+        state,
+        events: Str::new(P::EVENTS),
+        gateway: gateway::<P>,
+        settings: settings::<P>,
+        watched: watched::<P>,
+        draw_chat: draw_chat::<P>,
+        stop: stop::<P>,
+        hosts: Str::new(P::HOSTS),
+    }))
+}
+
+/// Makes the type the DLL's plugin: `export!(MyPlugin);`
+///
+/// In the store's builds (`--cfg evi_store_build`) it only names the type: evi.rest's own wrapper
+/// crate makes the export, so the plugin's code needs no `unsafe` at all (the store forbids it).
+#[macro_export]
+macro_rules! export {
+    ($t:ty) => {
+        #[cfg(not(evi_store_build))]
+        #[no_mangle]
+        pub unsafe extern "C" fn evi_plugin(host: *const $crate::Host) -> *const $crate::Vtable {
+            $crate::__export::<$t>(host)
+        }
+        #[cfg(evi_store_build)]
+        pub type __EviPlugin = $t;
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_round_trip() {
+        let evi = Evi::for_tests();
+        assert_eq!(evi.load("sdk-test"), None);
+        assert!(evi.save("sdk-test", "hello"));
+        assert_eq!(evi.load("sdk-test").as_deref(), Some("hello"));
+        assert!(evi.forget("sdk-test"));
+        assert_eq!(evi.load("sdk-test"), None);
+    }
+
+    #[test]
+    fn who_and_what() {
+        let evi = Evi::for_tests();
+        assert_eq!(evi.me().as_deref(), Some("1"));
+        assert_eq!(evi.here(), None);
+        assert!(evi.has(Feature::Storage));
+        assert!(!evi.has(Feature::Fetch));
+        assert!(!evi.fetch(Request::get("https://example.com"), |_| panic!("not called")));
+    }
+
+    #[test]
+    fn where_you_are() {
+        fn with(here: unsafe extern "C" fn(*mut c_void, *mut c_void, Sink)) -> Option<Here> {
+            let mut h: Host = unsafe { std::ptr::read(Evi::for_tests().host) };
+            h.here = here;
+            Evi { host: Box::leak(Box::new(h)) }.here()
+        }
+        unsafe extern "C" fn dm(_: *mut c_void, sink: *mut c_void, push: Sink) {
+            push(sink, Str::new("5"));
+            push(sink, Str::new(""));
+            push(sink, Str::new("dm"));
+        }
+        unsafe extern "C" fn server(_: *mut c_void, sink: *mut c_void, push: Sink) {
+            push(sink, Str::new("6"));
+            push(sink, Str::new("7"));
+            push(sink, Str::new("server"));
+        }
+        unsafe extern "C" fn older(_: *mut c_void, sink: *mut c_void, push: Sink) {
+            push(sink, Str::new("6"));
+            push(sink, Str::new("7"));
+        }
+        assert_eq!(with(dm), Some(Here { channel: "5".into(), guild: None, dm: true }));
+        assert_eq!(with(server), Some(Here { channel: "6".into(), guild: Some("7".into()), dm: false }));
+        assert_eq!(with(older), Some(Here { channel: "6".into(), guild: Some("7".into()), dm: false }));
+    }
+
+    #[test]
+    fn older_evi_answers_no() {
+        // An Evi whose table ends before `has`: everything newer is "not supported", without calling
+        let host = Evi::for_tests().host;
+        let mut old: Host = unsafe { std::ptr::read(host) };
+        old.size = std::mem::offset_of!(Host, has) as u32;
+        let old: &'static Host = Box::leak(Box::new(old));
+        let evi = Evi { host: old };
+        assert!(!evi.has(Feature::Storage));
+        assert_eq!(evi.me(), None);
+        assert_eq!(evi.load("x"), None);
+        assert!(!evi.save("x", "y"));
+        assert!(!evi.fetch(Request::get("https://example.com"), |_| ()));
+        assert_eq!(evi.local_minutes(), 65);
+    }
+
+    #[test]
+    fn headers_survive_the_trip() {
+        let h = header_lines(&[("A".into(), "1".into()), ("Bad:\nName".into(), "x\r\ny".into())]);
+        assert_eq!(parse_headers(&h), vec![("A".to_string(), "1".to_string()), ("BadName".to_string(), "x  y".to_string())]);
+    }
+
+    #[test]
+    fn tables_only_grow() {
+        // The first entries keep their places for good
+        assert_eq!(std::mem::offset_of!(Host, size), 4);
+        assert_eq!(std::mem::offset_of!(Host, ctx), 8);
+        assert_eq!(std::mem::offset_of!(Vtable, size), 4);
+        assert_eq!(std::mem::offset_of!(Vtable, state), 8);
+        assert_eq!(Feature::ALL.len(), 12);
+        assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
+        assert_eq!(std::mem::offset_of!(Host, message), std::mem::offset_of!(Host, replace) + 8);
+    }
+}

@@ -1,0 +1,21 @@
+disallowed-types = [
+    "std::fs::File", "std::fs::OpenOptions", "std::fs::DirBuilder", "std::fs::ReadDir",
+    "std::net::TcpStream", "std::net::TcpListener", "std::net::UdpSocket",
+    "std::process::Command", "std::process::Child",
+]
+disallowed-methods = [
+    "std::fs::read", "std::fs::read_to_string", "std::fs::write", "std::fs::read_dir", "std::fs::remove_file",
+    "std::fs::remove_dir", "std::fs::remove_dir_all", "std::fs::create_dir", "std::fs::create_dir_all", "std::fs::copy",
+    "std::fs::rename", "std::fs::metadata", "std::fs::hard_link", "std::fs::set_permissions", "std::fs::canonicalize",
+    "std::fs::File::open", "std::fs::File::create", "std::fs::File::create_new", "std::fs::OpenOptions::new",
+    "std::net::TcpStream::connect", "std::net::TcpStream::connect_timeout", "std::net::TcpListener::bind", "std::net::UdpSocket::bind",
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    "std::process::Command::new", "std::process::exit", "std::process::abort",
+    "std::env::var", "std::env::var_os", "std::env::vars", "std::env::vars_os", "std::env::set_var", "std::env::remove_var",
+    "std::env::current_dir", "std::env::set_current_dir", "std::env::current_exe", "std::env::home_dir", "std::env::temp_dir", "std::env::args", "std::env::args_os",
+    "std::thread::spawn", "std::thread::Builder::spawn",
+]
+disallowed-macros = [
+    "std::include", "std::include_bytes", "std::include_str", "std::env", "std::option_env",
+    "core::include", "core::include_bytes", "core::include_str", "core::env", "core::option_env",
+]

@@ -1,0 +1,16 @@
+# Store builds: a Windows DLL from Linux, offline, from the vendored crates only
+[build]
+target = "x86_64-pc-windows-gnu"
+rustflags = ["--cfg", "evi_store_build", "--check-cfg", "cfg(evi_store_build)"]
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true

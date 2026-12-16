@@ -1,0 +1,11 @@
+# evi.rest's build of a Phoenix plugin. The plugin's own files go in plugin/src (only .rs files);
+# everything else here is evi.rest's: the dependencies it may use, the lints that keep it safe Rust
+# with no file, network, process or environment access, and the wrapper that makes the DLL's export.
+[workspace]
+resolver = "2"
+members = ["plugin", "wrapper"]
+
+[profile.release]
+opt-level = 2
+panic = "unwind"
+strip = true

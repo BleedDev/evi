@@ -1,0 +1,12 @@
+[package]
+name = "wrapper"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+evi_plugin = { path = "../../evi_plugin" }
+plugin = { path = "../plugin" }

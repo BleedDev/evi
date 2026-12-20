@@ -26,6 +26,9 @@
 //! - `CHANNEL_SELECT` (`Feature::ChannelSelect`): `{guild_id, channel_id}` for a chat you opened,
 //!   `guild_id` null for a DM.
 //! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type, at most ten a second.
+//! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself made to
+//!   Discord's API ("DELETE", "/users/@me/relationships/5"), the path without its query. Never a
+//!   body, never a route Evi refuses plugins (`Evi::discord`), and never a plugin's own requests.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -42,8 +45,10 @@
 //! And from Evi, through `Evi`: who you are and which channel is open (`me`, `here`), storage that
 //! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), a call back
 //! later (`timer`), what Phoenix knows of servers, channels and people (`lookup`), toasts,
-//! notifications and sounds (`notice`), and which of these work on the Phoenix build running
-//! (`has`). Store builds can't touch files, the network or threads themselves: these are how they do.
+//! notifications and sounds (`notice`), requests to Discord as you (`discord`, to the routes in
+//! `API`), joining, leaving and muting in voice (`voice`), and which of these work on the Phoenix
+//! build running (`has`). Store builds can't touch files, the network or threads themselves: these
+//! are how they do.
 //!
 //! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
 //! end, and each side reads an entry only if the other's table is big enough to have it. A plugin
@@ -254,6 +259,12 @@ pub struct Host {
     pub lookup: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink) -> bool,
     /// Tells you something (`Notice::line`); false when it couldn't
     pub notice: unsafe extern "C" fn(*mut c_void, Str) -> bool,
+    /// Starts a request to Discord's API as you, `url` a path under the API; `done` gets its
+    /// answer later, on another thread. False when Evi won't make it (`Evi::discord`; then `done`
+    /// isn't called).
+    pub discord: unsafe extern "C" fn(*mut c_void, *const RawRequest, *mut c_void, FetchDone) -> bool,
+    /// Changes where you are in voice (`Voice::line`); false when it couldn't
+    pub voice: unsafe extern "C" fn(*mut c_void, Str) -> bool,
     // New entries go here, at the end
 }
 
@@ -316,6 +327,8 @@ pub struct Vtable {
     /// decoration (`Decoration::line`). An Evi that calls this doesn't also call `under_name`:
     /// in the DM list, `under_name`'s line comes first here
     pub person: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink),
+    /// Requests `Host::discord` may make, comma-separated ("GET /users/*/profile")
+    pub api: Str,
     // New entries go here, at the end
 }
 
@@ -389,10 +402,18 @@ pub enum Feature {
     ChannelSelect,
     /// `DRAFT_CHANGE` in `EVENTS`: what's in the message box, as you type
     Drafts,
+    /// Requests to Discord's API as you (`Plugin::API`, `Evi::discord`)
+    Discord,
+    /// `API_REQUEST` in `EVENTS`: the method and path of a request Phoenix itself made
+    Requests,
+    /// Joining and leaving voice (`Voice::Join`, `Voice::Leave`)
+    Voice,
+    /// Muting yourself (`Voice::Mute`)
+    Mute,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 30] = [
+    pub const ALL: [Feature; 34] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -423,6 +444,10 @@ impl Feature {
         Feature::VoiceSelect,
         Feature::ChannelSelect,
         Feature::Drafts,
+        Feature::Discord,
+        Feature::Requests,
+        Feature::Voice,
+        Feature::Mute,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -457,6 +482,10 @@ impl Feature {
             Feature::VoiceSelect => "voice_select",
             Feature::ChannelSelect => "channel_select",
             Feature::Drafts => "drafts",
+            Feature::Discord => "discord",
+            Feature::Requests => "requests",
+            Feature::Voice => "voice",
+            Feature::Mute => "mute",
         }
     }
 }
@@ -624,13 +653,31 @@ impl Evi {
     /// none, later, on another thread. https only, only to the plugin's `HOSTS`, answers up to
     /// 16 MB, 30 s at most. False when Evi won't make it (then `done` isn't called).
     pub fn fetch(&self, req: Request, done: impl FnOnce(Result<Response, String>) + Send + 'static) -> bool {
-        if !self.host_has(std::mem::offset_of!(Host, fetch)) {
+        self.send(std::mem::offset_of!(Host, fetch), &req, Box::new(done), |raw, job| unsafe { ((*self.host).fetch)((*self.host).ctx, raw, job, fetch_done) })
+    }
+    /// Makes a request to Discord's API as you (the account `me` names), through Phoenix's own
+    /// client, so it waits behind Phoenix's rate limits for its route. `req.url` is a path under
+    /// the API, a query allowed ("/channels/5/messages?limit=100"); `done` gets the status,
+    /// Discord's headers (its rate limit ones too) and body, later, on another thread. The plugin
+    /// never holds your token: of its own headers only `Content-Type` and `X-Audit-Log-Reason` go.
+    ///
+    /// False when Evi won't make it (then `done` isn't called): a request the plugin's `API`
+    /// doesn't list (`api_allows`); a route Evi never makes for a plugin, whatever it lists
+    /// (signing in and out, tokens, MFA, your email, phone and password, payments, deleting or
+    /// disabling the account, OAuth); while another of its requests is out; after Discord answered
+    /// one with 401 or asked for a captcha or a verification, when Evi stops the plugin's
+    /// requests and tells you; or on an Evi without it (`Feature::Discord`).
+    pub fn discord(&self, req: Request, done: impl FnOnce(Result<Response, String>) + Send + 'static) -> bool {
+        self.send(std::mem::offset_of!(Host, discord), &req, Box::new(done), |raw, job| unsafe { ((*self.host).discord)((*self.host).ctx, raw, job, fetch_done) })
+    }
+    fn send(&self, offset: usize, req: &Request, done: Box<dyn FnOnce(Result<Response, String>) + Send>, call: impl FnOnce(*const RawRequest, *mut c_void) -> bool) -> bool {
+        if !self.host_has(offset) {
             return false;
         }
         let headers = header_lines(&req.headers);
         let raw = RawRequest { method: Str::new(&req.method), url: Str::new(&req.url), headers: Str::new(&headers), body: Bytes::new(&req.body) };
-        let job: *mut FetchJob = Box::into_raw(Box::new((*self, Box::new(done))));
-        let started = unsafe { ((*self.host).fetch)((*self.host).ctx, &raw, job as *mut c_void, fetch_done) };
+        let job: *mut FetchJob = Box::into_raw(Box::new((*self, done)));
+        let started = call(&raw, job as *mut c_void);
         if !started {
             drop(unsafe { Box::from_raw(job) });
         }
@@ -740,6 +787,39 @@ impl Evi {
     pub fn notice(&self, n: Notice) -> bool {
         self.host_has(std::mem::offset_of!(Host, notice)) && unsafe { ((*self.host).notice)((*self.host).ctx, Str::new(&n.line())) }
     }
+    /// Changes where you are in voice as Phoenix's own buttons do, so its voice engine and its UI
+    /// both follow. Joining puts your microphone live, so Evi joins only a channel you were in
+    /// during the last minute, at most six times a minute. False when it couldn't
+    /// (`Feature::Voice`, `Feature::Mute`).
+    pub fn voice(&self, v: Voice) -> bool {
+        self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
+    }
+    /// The `discord` requests waiting on this thread under `for_tests`, as (method, path, body),
+    /// oldest first
+    #[doc(hidden)]
+    pub fn discord_for_tests() -> Vec<(String, String, Vec<u8>)> {
+        TEST_DISCORD.with(|r| r.borrow().iter().map(|w| (w.method.clone(), w.path.clone(), w.body.clone())).collect())
+    }
+    /// Under `for_tests`: the oldest waiting `discord` request gets this answer now, on this
+    /// thread (status 0 for none, with `body` as why). False when none waits.
+    #[doc(hidden)]
+    pub fn answer_discord_for_tests(status: u16, body: &str) -> bool {
+        let Some(w) = TEST_DISCORD.with(|r| {
+            let mut waiting = r.borrow_mut();
+            (!waiting.is_empty()).then(|| waiting.remove(0))
+        }) else {
+            return false;
+        };
+        let (error, body) = if status == 0 { (body, "") } else { ("", body) };
+        let res = RawResponse { status: status as u32, error: Str::new(error), headers: Str::new(""), body: Bytes::new(body.as_bytes()) };
+        unsafe { (w.done)(w.user, &res) };
+        true
+    }
+    /// What `voice` was given on this thread, under `for_tests`, as lines (`Voice::line`)
+    #[doc(hidden)]
+    pub fn voice_for_tests() -> Vec<String> {
+        TEST_VOICE.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
     /// Under `for_tests`: `lookup` finds this
     #[doc(hidden)]
     pub fn put_for_tests(kind: &str, id: &str, json: &str) {
@@ -814,7 +894,8 @@ impl Evi {
         }
     }
     /// For tests: an Evi that logs nowhere, at local time = UTC, 1:05 AM, with storage in memory
-    /// (shared by every test Evi), you as user "1", no chat open and no web requests
+    /// (shared by every test Evi), you as user "1", no chat open and no web requests. Requests to
+    /// Discord wait for `answer_discord_for_tests`.
     #[doc(hidden)]
     pub fn for_tests() -> Evi {
         use std::collections::HashMap;
@@ -829,7 +910,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -919,6 +1000,15 @@ impl Evi {
             TEST_NOTICES.with(|r| r.borrow_mut().push(line.get().to_string()));
             true
         }
+        unsafe extern "C" fn discord(_: *mut c_void, req: *const RawRequest, user: *mut c_void, done: FetchDone) -> bool {
+            let r = &*req;
+            TEST_DISCORD.with(|l| l.borrow_mut().push(TestRequest { method: r.method.get().into(), path: r.url.get().into(), body: r.body.get().to_vec(), user, done }));
+            true
+        }
+        unsafe extern "C" fn voice(_: *mut c_void, line: Str) -> bool {
+            TEST_VOICE.with(|r| r.borrow_mut().push(line.get().to_string()));
+            true
+        }
         let host: &'static Host = Box::leak(Box::new(Host {
             abi: ABI,
             size: std::mem::size_of::<Host>() as u32,
@@ -941,6 +1031,8 @@ impl Evi {
             timer,
             lookup,
             notice,
+            discord,
+            voice,
         }));
         Evi { host }
     }
@@ -955,6 +1047,27 @@ std::thread_local! {
     static TEST_DISPATCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_TIMERS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_DISCORD: std::cell::RefCell<Vec<TestRequest>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_VOICE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct TestRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    user: *mut c_void,
+    done: FetchDone,
+}
+
+/// Whether a plugin's `API` list lets it make a request, as Evi checks it: each entry is a method,
+/// a space and a path, `*` standing for any one part of it ("DELETE /channels/*/messages/*").
+/// The query isn't matched.
+pub fn api_allows(api: &str, method: &str, path: &str) -> bool {
+    let path: Vec<&str> = path.split('?').next().unwrap_or("").split('/').collect();
+    api.split(',').filter_map(|entry| entry.trim().split_once(' ')).any(|(m, pattern)| {
+        let pattern: Vec<&str> = pattern.trim().split('/').collect();
+        m.eq_ignore_ascii_case(method) && pattern.len() == path.len() && pattern.iter().zip(&path).all(|(p, part)| (*p == "*" && !part.is_empty()) || p == part)
+    })
 }
 
 /// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
@@ -1462,6 +1575,30 @@ impl Notice {
     }
 }
 
+/// A change to where you are in voice (`Evi::voice`)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Voice {
+    /// Joins a voice channel as clicking it does; `guild` None for a DM or group call
+    Join { guild: Option<String>, channel: String },
+    Leave,
+    /// Mutes (true) or unmutes you, as the mute button does
+    Mute(bool),
+}
+
+impl Voice {
+    pub fn join(guild: Option<&str>, channel: &str) -> Voice {
+        Voice::Join { guild: guild.map(String::from), channel: channel.into() }
+    }
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        match self {
+            Voice::Join { guild, channel } => ui_line(&["join", guild.as_deref().unwrap_or(""), channel]),
+            Voice::Leave => ui_line(&["leave"]),
+            Voice::Mute(on) => ui_line(&["mute", if *on { "1" } else { "0" }]),
+        }
+    }
+}
+
 /// Between a label's parts on their way to Evi (in the `watched` call)
 #[doc(hidden)]
 pub const LABEL_SEP: char = '\u{1f}';
@@ -1534,6 +1671,10 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     /// Sites `Evi::fetch` may reach, comma-separated hosts; "*.example.com" takes its subdomains
     /// too. Store review checks the list; empty (the default) means no web requests.
     const HOSTS: &'static str = "";
+    /// Requests `Evi::discord` may make, comma-separated: a method, a space and a path under
+    /// Discord's API, `*` for any one part of it ("GET /users/*/profile,DELETE
+    /// /users/@me/relationships/*"). Store review checks the list; empty (the default) means none.
+    const API: &'static str = "";
     fn new(evi: Evi) -> Self;
     /// A gateway event's JSON payload (`{"t":…,"s":…,"op":0,"d":…}`), before Phoenix reads it.
     /// Change it only in place: the length can't change.
@@ -1776,6 +1917,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         under_name: under_name::<P>,
         timer: timer::<P>,
         person: person::<P>,
+        api: Str::new(P::API),
     }))
 }
 
@@ -1862,6 +2004,47 @@ mod tests {
         assert_eq!(evi.local_minutes(), 65);
         assert_eq!(evi.guild("1"), None);
         assert!(!evi.notice(Notice::toast("x", Tone::Info)));
+        assert!(!evi.discord(Request::get("/users/@me"), |_| panic!("not called")));
+        assert!(!evi.voice(Voice::Leave));
+    }
+
+    #[test]
+    fn discord_as_you_and_voice() {
+        let evi = Evi::for_tests();
+        assert!([Feature::Discord, Feature::Voice, Feature::Mute].into_iter().all(|f| evi.has(f)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let again = tx.clone();
+        assert!(evi.discord(Request { method: "DELETE".into(), url: "/users/@me/relationships/5".into(), ..Default::default() }, move |r| tx.send(r.map(|r| r.status)).unwrap()));
+        assert!(evi.discord(Request::post("/users/@me/channels", r#"{"recipient_id":"5"}"#), move |r| again.send(r.map(|r| r.status)).unwrap()));
+        assert_eq!(
+            Evi::discord_for_tests(),
+            [("DELETE".into(), "/users/@me/relationships/5".into(), Vec::new()), ("POST".into(), "/users/@me/channels".into(), br#"{"recipient_id":"5"}"#.to_vec())]
+        );
+        assert!(rx.try_recv().is_err(), "answered only when the test says");
+        assert!(Evi::answer_discord_for_tests(204, ""));
+        assert!(Evi::answer_discord_for_tests(0, "offline"));
+        assert!(!Evi::answer_discord_for_tests(200, ""), "none left");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Ok(204), Err("offline".into())]);
+
+        assert!(evi.voice(Voice::join(Some("10"), "20")));
+        assert!(evi.voice(Voice::join(None, "30")));
+        assert!(evi.voice(Voice::Mute(true)));
+        assert!(evi.voice(Voice::Leave));
+        let told: Vec<Vec<String>> = Evi::voice_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
+        assert_eq!(told, [vec!["join", "10", "20"], vec!["join", "", "30"], vec!["mute", "1"], vec!["leave"]]);
+    }
+
+    #[test]
+    fn api_lists() {
+        let api = "GET /users/*/profile, DELETE /channels/*/messages/*,delete /users/@me/relationships/*";
+        assert!(api_allows(api, "GET", "/users/5/profile?with_mutual_guilds=true"));
+        assert!(api_allows(api, "DELETE", "/channels/1/messages/2"));
+        assert!(api_allows(api, "DELETE", "/users/@me/relationships/5"));
+        assert!(!api_allows(api, "PUT", "/users/@me/relationships/5"), "another method");
+        assert!(!api_allows(api, "GET", "/users/5/profile/x"), "a longer path");
+        assert!(!api_allows(api, "GET", "/users//profile"), "* is never nothing");
+        assert!(!api_allows(api, "DELETE", "/channels/1/messages"));
+        assert!(!api_allows("", "GET", "/users/@me"));
     }
 
     #[test]
@@ -1922,7 +2105,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 30);
+        assert_eq!(Feature::ALL.len(), 34);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
@@ -1934,6 +2117,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, notice), std::mem::offset_of!(Host, lookup) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, timer), std::mem::offset_of!(Vtable, under_name) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, person), std::mem::offset_of!(Vtable, timer) + 8);
+        assert_eq!(std::mem::offset_of!(Host, discord), std::mem::offset_of!(Host, notice) + 8);
+        assert_eq!(std::mem::offset_of!(Host, voice), std::mem::offset_of!(Host, discord) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, api), std::mem::offset_of!(Vtable, person) + 8);
     }
 
     #[test]

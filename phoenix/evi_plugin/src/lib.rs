@@ -14,6 +14,9 @@
 //!   `has(Feature::Notes)`; not on 2.0.101652). Changing the message itself (`Evi::replace_event`)
 //!   works on every build.
 //! - `timer`: a timer it set (`Evi::timer`) is due.
+//! - `person`: what it adds to someone's row in the DM, member or voice list, a line under the
+//!   name or Discord's own icons after it (`Decoration`), on Phoenix builds where Evi finds that
+//!   list (`Place::feature`). `under_name` is the DM list's line, answered here too.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -294,6 +297,10 @@ pub struct Vtable {
     pub under_name: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink),
     /// A timer it set is due (its id)
     pub timer: unsafe extern "C" fn(*mut c_void, Str),
+    /// What it adds to someone's row: (user id, `Place::name`) -> one line through the sink per
+    /// decoration (`Decoration::line`). An Evi that calls this doesn't also call `under_name`:
+    /// in the DM list, `under_name`'s line comes first here
+    pub person: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink),
     // New entries go here, at the end
 }
 
@@ -347,10 +354,16 @@ pub enum Feature {
     TextOptions,
     /// A tick in front of a menu item (`MenuItem::checked`)
     Checks,
+    /// Decorations on rows in the DM list (`Plugin::person`, `Place::DmList`)
+    DecorateDms,
+    /// Decorations on rows in a server's member list (`Place::MemberList`)
+    DecorateMembers,
+    /// Decorations on the people under a voice channel (`Place::VoiceList`)
+    DecorateVoice,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 20] = [
+    pub const ALL: [Feature; 23] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -371,6 +384,9 @@ impl Feature {
         Feature::Timers,
         Feature::TextOptions,
         Feature::Checks,
+        Feature::DecorateDms,
+        Feature::DecorateMembers,
+        Feature::DecorateVoice,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -395,6 +411,9 @@ impl Feature {
             Feature::Timers => "timers",
             Feature::TextOptions => "text_options",
             Feature::Checks => "checks",
+            Feature::DecorateDms => "decorate_dms",
+            Feature::DecorateMembers => "decorate_members",
+            Feature::DecorateVoice => "decorate_voice",
         }
     }
 }
@@ -713,7 +732,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -1099,6 +1118,157 @@ pub struct Note {
     pub formatted: bool,
 }
 
+/// A list of people where Phoenix draws a name (`Plugin::person`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The DM list
+    DmList,
+    /// A server's member list
+    MemberList,
+    /// The people under a voice channel in the channel list
+    VoiceList,
+}
+
+impl Place {
+    pub const ALL: [Place; 3] = [Place::DmList, Place::MemberList, Place::VoiceList];
+    /// Its name between Evi and plugins
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::DmList => "dm",
+            Place::MemberList => "members",
+            Place::VoiceList => "voice",
+        }
+    }
+    #[doc(hidden)]
+    pub fn parse(name: &str) -> Option<Place> {
+        Place::ALL.into_iter().find(|p| p.name() == name)
+    }
+    /// The feature that says Evi draws decorations in this list on the Phoenix build running
+    pub fn feature(self) -> Feature {
+        match self {
+            Place::DmList => Feature::DecorateDms,
+            Place::MemberList => Feature::DecorateMembers,
+            Place::VoiceList => Feature::DecorateVoice,
+        }
+    }
+}
+
+/// One of Discord's own icons, by the name Phoenix knows it by, drawn by Phoenix at the row's
+/// icon size. Discord's marks of who someone is (staff, badges, crowns, moderators, Nitro and
+/// boosts) are refused, so a plugin's icon can't pass for Discord's word about a person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icon(&'static str);
+
+impl Icon {
+    pub const VOICE: Icon = Icon("VoiceNormal");
+    pub const MICROPHONE: Icon = Icon("Microphone");
+    pub const MUTED: Icon = Icon("MicrophoneSlash");
+    pub const HEADPHONES: Icon = Icon("Headphones");
+    pub const DEAFENED: Icon = Icon("HeadphonesSlash");
+    pub const STREAMING: Icon = Icon("ScreenStream");
+    pub const VIDEO: Icon = Icon("Video");
+    pub const CLOCK: Icon = Icon("Clock");
+    pub const CALENDAR: Icon = Icon("Calendar");
+    pub const STAR: Icon = Icon("Star");
+    pub const HEART: Icon = Icon("Heart");
+    pub const BELL: Icon = Icon("Bell");
+    pub const EYE: Icon = Icon("Eye");
+    pub const PIN: Icon = Icon("Pin");
+    pub const LOCK: Icon = Icon("Lock");
+    pub const GLOBE: Icon = Icon("GlobeEarth");
+    pub const INFO: Icon = Icon("CircleInformation");
+    pub const CHECK: Icon = Icon("CircleCheck");
+    pub const WARNING: Icon = Icon("Warning");
+
+    const WHO_SOMEONE_IS: [&'static str; 6] = ["Badge", "Staff", "Crown", "Moderator", "Nitro", "Boost"];
+
+    /// Any other icon of Discord's, by its name ("CalendarPlus"); `None` for one Discord uses to
+    /// say who someone is, or a name that can't be one. Evi draws nothing for a name its Phoenix
+    /// build doesn't have.
+    pub fn named(name: &'static str) -> Option<Icon> {
+        let shaped = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric());
+        let says_who = Icon::WHO_SOMEONE_IS.iter().any(|w| name.contains(w));
+        (shaped && !says_who).then_some(Icon(name))
+    }
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+}
+
+/// One of Discord's colour tokens, as its themes name them, so a colour follows the theme
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token(&'static str);
+
+impl Token {
+    pub const TEXT_DEFAULT: Token = Token("text-default");
+    pub const TEXT_MUTED: Token = Token("text-muted");
+    pub const TEXT_STRONG: Token = Token("text-strong");
+    pub const TEXT_BRAND: Token = Token("text-brand");
+    pub const ICON_DEFAULT: Token = Token("icon-default");
+    pub const ICON_MUTED: Token = Token("icon-muted");
+    pub const STATUS_DANGER: Token = Token("status-danger");
+    pub const STATUS_POSITIVE: Token = Token("status-positive");
+    pub const STATUS_WARNING: Token = Token("status-warning");
+
+    /// Any other token of Discord's, by its name ("status-idle"); `None` for a name that can't
+    /// be one. Evi uses its default colour for a name its Phoenix build doesn't have.
+    pub fn named(name: &'static str) -> Option<Token> {
+        let shaped = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        shaped.then_some(Token(name))
+    }
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+}
+
+/// A small icon after someone's name, with a tooltip
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub icon: Icon,
+    /// Shown on hover: "In General, muted"
+    pub tooltip: String,
+    /// `Token::ICON_MUTED` unless set
+    pub colour: Token,
+}
+
+impl Mark {
+    pub fn new(icon: Icon, tooltip: &str) -> Mark {
+        Mark { icon, tooltip: tooltip.into(), colour: Token::ICON_MUTED }
+    }
+    pub fn colour(mut self, token: Token) -> Mark {
+        self.colour = token;
+        self
+    }
+}
+
+/// Something a plugin adds to a person's row (`Plugin::person`), drawn by Phoenix in the row's
+/// own style
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decoration {
+    /// A line under the name, small and in `Token::TEXT_MUTED`, where the row has room for one
+    /// (the DM and member lists, where Phoenix shows no line of its own); one per row, the first
+    /// plugin's
+    Line(String),
+    /// An icon after the name; several plugins' sit side by side
+    Mark(Mark),
+}
+
+impl From<Mark> for Decoration {
+    fn from(m: Mark) -> Decoration {
+        Decoration::Mark(m)
+    }
+}
+
+impl Decoration {
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        match self {
+            Decoration::Line(text) => ui_line(&["line", text]),
+            Decoration::Mark(m) => ui_line(&["mark", m.icon.name(), m.colour.name(), &m.tooltip]),
+        }
+    }
+}
+
 /// Between a label's parts on their way to Evi (in the `watched` call)
 #[doc(hidden)]
 pub const LABEL_SEP: char = '\u{1f}';
@@ -1229,6 +1399,15 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     /// A timer set with `Evi::timer` is due (its id). Called on one of Evi's threads, one call at a
     /// time for a plugin's timers. Evis older than this never call it.
     fn timer(&self, _id: &str) {}
+    /// What it adds to someone's row (`user`, their id) in one of Phoenix's lists of people: a
+    /// line under the name, icons after it (a speaker for people in voice, a clock for their
+    /// time zone). Phoenix draws them in the row's own style. Called as Phoenix draws the row,
+    /// so keep it quick (`try_lock`, and nothing for a row it can't answer at once). Evi doesn't
+    /// call it for a list it can't find on the Phoenix build running (`Place::feature`); an Evi
+    /// older than this calls it only for the DM list's line (`Feature::UnderNames`).
+    fn person(&self, _user: &str, _place: Place) -> Vec<Decoration> {
+        Vec::new()
+    }
 }
 
 struct Boxed<P> {
@@ -1337,7 +1516,14 @@ unsafe extern "C" fn menu_pressed<P: Plugin>(s: *mut c_void, id: Str, target: St
 unsafe extern "C" fn under_name<P: Plugin>(s: *mut c_void, user: Str, sink: *mut c_void, push: Sink) {
     let b = &*(s as *const Boxed<P>);
     b.guard("under_name", || {
-        if let Some(line) = b.plugin.under_name(user.get()) {
+        let user = user.get();
+        let from_person = || {
+            b.plugin.person(user, Place::DmList).into_iter().find_map(|d| match d {
+                Decoration::Line(text) => Some(text),
+                Decoration::Mark(_) => None,
+            })
+        };
+        if let Some(line) = b.plugin.under_name(user).or_else(from_person) {
             push(sink, Str::new(&line));
         }
     });
@@ -1346,6 +1532,19 @@ unsafe extern "C" fn under_name<P: Plugin>(s: *mut c_void, user: Str, sink: *mut
 unsafe extern "C" fn timer<P: Plugin>(s: *mut c_void, id: Str) {
     let b = &*(s as *const Boxed<P>);
     b.guard("timer", || b.plugin.timer(id.get()));
+}
+
+unsafe extern "C" fn person<P: Plugin>(s: *mut c_void, user: Str, place: Str, sink: *mut c_void, push: Sink) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("person", || {
+        // A list this SDK doesn't know gets nothing, rather than a guess at which one it is
+        let Some(place) = Place::parse(place.get()) else { return };
+        let user = user.get();
+        let under = (place == Place::DmList).then(|| b.plugin.under_name(user)).flatten().map(Decoration::Line);
+        for d in under.into_iter().chain(b.plugin.person(user, place)) {
+            push(sink, Str::new(&d.line()));
+        }
+    });
 }
 
 unsafe extern "C" fn stop<P: Plugin>(s: *mut c_void) {
@@ -1383,6 +1582,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         menu_pressed: menu_pressed::<P>,
         under_name: under_name::<P>,
         timer: timer::<P>,
+        person: person::<P>,
     }))
 }
 
@@ -1505,7 +1705,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 20);
+        assert_eq!(Feature::ALL.len(), 23);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
@@ -1514,6 +1714,67 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, file_url), std::mem::offset_of!(Host, keep_file) + 8);
         assert_eq!(std::mem::offset_of!(Host, timer), std::mem::offset_of!(Host, file_url) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, timer), std::mem::offset_of!(Vtable, under_name) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, person), std::mem::offset_of!(Vtable, timer) + 8);
+    }
+
+    #[test]
+    fn decorations_on_people() {
+        struct InVoice;
+        impl Plugin for InVoice {
+            fn new(_: Evi) -> Self {
+                InVoice
+            }
+            fn person(&self, user: &str, place: Place) -> Vec<Decoration> {
+                match (user, place) {
+                    ("5", Place::VoiceList) => vec![Mark::new(Icon::MUTED, &format!("muted{LABEL_SEP}in General")).colour(Token::STATUS_DANGER).into()],
+                    ("5", _) => vec![Decoration::Line("In General".into()), Mark::new(Icon::VOICE, "In General").into()],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        struct OnlyUnder;
+        impl Plugin for OnlyUnder {
+            fn new(_: Evi) -> Self {
+                OnlyUnder
+            }
+            fn under_name(&self, _: &str) -> Option<String> {
+                Some("Last seen 3h ago".into())
+            }
+        }
+        unsafe fn ask(vt: &Vtable, user: &str, place: &str) -> Vec<Vec<String>> {
+            let mut out: Vec<String> = Vec::new();
+            (vt.person)(vt.state, Str::new(user), Str::new(place), &mut out as *mut Vec<String> as *mut c_void, push_string);
+            out.iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect()
+        }
+        unsafe fn under(vt: &Vtable, user: &str) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            (vt.under_name)(vt.state, Str::new(user), &mut out as *mut Vec<String> as *mut c_void, push_string);
+            out
+        }
+        let voice = unsafe { &*__export::<InVoice>(Evi::for_tests().host) };
+        let old = unsafe { &*__export::<OnlyUnder>(Evi::for_tests().host) };
+        unsafe {
+            assert_eq!(ask(voice, "5", "dm"), [vec!["line", "In General"], vec!["mark", "VoiceNormal", "icon-muted", "In General"]]);
+            assert_eq!(ask(voice, "5", "voice"), [["mark", "MicrophoneSlash", "status-danger", "muted in General"]]);
+            assert!(ask(voice, "6", "members").is_empty());
+            assert!(ask(voice, "5", "a list from a newer Evi").is_empty());
+            assert_eq!(under(voice, "5"), ["In General"], "an older Evi gets the DM list's line");
+            assert_eq!(ask(old, "1", "dm"), [["line", "Last seen 3h ago"]], "under_name, for a newer Evi");
+            assert!(ask(old, "1", "members").is_empty());
+            assert_eq!(under(old, "1"), ["Last seen 3h ago"]);
+            (voice.stop)(voice.state);
+            (old.stop)(old.state);
+        }
+        for p in Place::ALL {
+            assert_eq!(Place::parse(p.name()), Some(p));
+            assert!(Evi::for_tests().has(p.feature()));
+        }
+        assert_eq!(Icon::named("CalendarPlus").map(Icon::name), Some("CalendarPlus"));
+        for who in ["StaffBadge", "Badge", "Crown", "StageModerator", "NitroWheel", "BoostTier3", "", "Clock\u{1f}x"] {
+            assert_eq!(Icon::named(who), None, "{who}");
+        }
+        assert_eq!(Token::named("status-idle").map(Token::name), Some("status-idle"));
+        assert_eq!(Token::named("Status Idle"), None);
     }
 
     #[test]

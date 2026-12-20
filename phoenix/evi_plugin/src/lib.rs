@@ -18,6 +18,15 @@
 //!   name or Discord's own icons after it (`Decoration`), on Phoenix builds where Evi finds that
 //!   list (`Place::feature`). `under_name` is the DM list's line, answered here too.
 //!
+//! `EVENTS` may also name what you do in Phoenix, sent to `gateway` in gateway form as Evi sends
+//! `LOAD_MESSAGES_SUCCESS`, on Phoenix builds where Evi finds them. Changing one changes nothing,
+//! and `replace_event` answers false for it:
+//! - `VOICE_CHANNEL_SELECT` (`Feature::VoiceSelect`): `{guild_id, channel_id}` for a voice channel
+//!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`.
+//! - `CHANNEL_SELECT` (`Feature::ChannelSelect`): `{guild_id, channel_id}` for a chat you opened,
+//!   `guild_id` null for a DM.
+//! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type, at most ten a second.
+//!
 //! ```ignore
 //! use evi_plugin::*;
 //!
@@ -239,6 +248,11 @@ pub struct Host {
     /// Calls `Vtable::timer` with this id once, about this many ms from now (a timer already set
     /// under the id moves; `u64::MAX` forgets it); false when it couldn't
     pub timer: unsafe extern "C" fn(*mut c_void, Str, u64) -> bool,
+    /// What Phoenix knows of a thing: (kind, id) -> Discord's JSON for it, one string; false when
+    /// Phoenix doesn't have it or the kind isn't one Evi answers (`Evi::lookup`)
+    pub lookup: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink) -> bool,
+    /// Tells you something (`Notice::line`); false when it couldn't
+    pub notice: unsafe extern "C" fn(*mut c_void, Str) -> bool,
     // New entries go here, at the end
 }
 
@@ -360,10 +374,24 @@ pub enum Feature {
     DecorateMembers,
     /// Decorations on the people under a voice channel (`Place::VoiceList`)
     DecorateVoice,
+    /// What Phoenix knows of servers, channels and people (`Evi::lookup`)
+    Lookup,
+    /// Discord's own toasts (`Notice::Toast`)
+    Toasts,
+    /// Windows notifications (`Notice::System`)
+    SystemNotices,
+    /// Discord's own sounds (`Notice::Sound`)
+    Sounds,
+    /// `VOICE_CHANNEL_SELECT` in `EVENTS`: a voice channel you joined or left yourself
+    VoiceSelect,
+    /// `CHANNEL_SELECT` in `EVENTS`: a chat you opened
+    ChannelSelect,
+    /// `DRAFT_CHANGE` in `EVENTS`: what's in the message box, as you type
+    Drafts,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 23] = [
+    pub const ALL: [Feature; 30] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -387,6 +415,13 @@ impl Feature {
         Feature::DecorateDms,
         Feature::DecorateMembers,
         Feature::DecorateVoice,
+        Feature::Lookup,
+        Feature::Toasts,
+        Feature::SystemNotices,
+        Feature::Sounds,
+        Feature::VoiceSelect,
+        Feature::ChannelSelect,
+        Feature::Drafts,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -414,6 +449,13 @@ impl Feature {
             Feature::DecorateDms => "decorate_dms",
             Feature::DecorateMembers => "decorate_members",
             Feature::DecorateVoice => "decorate_voice",
+            Feature::Lookup => "lookup",
+            Feature::Toasts => "toasts",
+            Feature::SystemNotices => "system_notices",
+            Feature::Sounds => "sounds",
+            Feature::VoiceSelect => "voice_select",
+            Feature::ChannelSelect => "channel_select",
+            Feature::Drafts => "drafts",
         }
     }
 }
@@ -653,6 +695,60 @@ impl Evi {
     pub fn forget_timer(&self, id: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), u64::MAX) }
     }
+    /// What Phoenix knows of a thing, as Discord's JSON, any time: what Discord already sent this
+    /// account, never a request. Kinds: "guild", "channel", "user", "member", "voice_state" (the
+    /// helpers below). Never message text, and nothing of your own account's settings (email,
+    /// phone, tokens): plugins can't read chats or your account through this. None when Phoenix
+    /// doesn't have it, for a kind this Evi doesn't know, or on an Evi without it
+    /// (`Feature::Lookup`).
+    pub fn lookup(&self, kind: &str, id: &str) -> Option<String> {
+        let mut found = false;
+        let v = self.strings(std::mem::offset_of!(Host, lookup), |sink, push| found = unsafe { ((*self.host).lookup)((*self.host).ctx, Str::new(kind), Str::new(id), sink, push) });
+        if found {
+            v.into_iter().next()
+        } else {
+            None
+        }
+    }
+    /// A server: id, name, icon, owner_id, roles, emojis and its channels' ids (not the channels)
+    pub fn guild(&self, id: &str) -> Option<String> {
+        self.lookup("guild", id)
+    }
+    /// A channel you can see: id, type, name, guild_id, parent_id, position,
+    /// permission_overwrites; None for one hidden from you
+    pub fn channel(&self, id: &str) -> Option<String> {
+        self.lookup("channel", id)
+    }
+    /// Someone's public profile: id, username, global_name, avatar, bot
+    pub fn user(&self, id: &str) -> Option<String> {
+        self.lookup("user", id)
+    }
+    /// Someone in a server: nick, roles, joined_at, avatar
+    pub fn member(&self, guild: &str, user: &str) -> Option<String> {
+        self.lookup("member", &format!("{guild}/{user}"))
+    }
+    /// Where someone is in voice, as Discord's voice state (guild_id, channel_id, self_mute,
+    /// self_deaf, self_stream, self_video...); None when they aren't in a channel you can see
+    pub fn voice_state(&self, user: &str) -> Option<String> {
+        self.lookup("voice_state", user)
+    }
+    /// Tells you something: a toast in Phoenix, a Windows notification, or one of Discord's
+    /// sounds. Evi names the plugin in every one, follows Discord's notification settings and
+    /// volume, and drops bursts. False when it couldn't (`Feature::Toasts`,
+    /// `Feature::SystemNotices`, `Feature::Sounds`).
+    pub fn notice(&self, n: Notice) -> bool {
+        self.host_has(std::mem::offset_of!(Host, notice)) && unsafe { ((*self.host).notice)((*self.host).ctx, Str::new(&n.line())) }
+    }
+    /// Under `for_tests`: `lookup` finds this
+    #[doc(hidden)]
+    pub fn put_for_tests(kind: &str, id: &str, json: &str) {
+        TEST_LOOKUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{kind}:{id}"), json.to_string());
+    }
+    /// What `notice` was given on this thread, under `for_tests`, as lines (`Notice::line`)
+    #[doc(hidden)]
+    pub fn notices_for_tests() -> Vec<String> {
+        TEST_NOTICES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
     /// The timers waiting on this thread under `for_tests`, as (id, ms), in the order they were set.
     /// A test then calls `Plugin::timer` itself.
     #[doc(hidden)]
@@ -732,7 +828,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "sounds")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -808,6 +904,20 @@ impl Evi {
             });
             true
         }
+        unsafe extern "C" fn lookup(_: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+            let g = TEST_LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref().and_then(|m| m.get(&format!("{}:{}", kind.get(), id.get()))) {
+                Some(v) => {
+                    push(sink, Str::new(v));
+                    true
+                }
+                None => false,
+            }
+        }
+        unsafe extern "C" fn notice(_: *mut c_void, line: Str) -> bool {
+            TEST_NOTICES.with(|r| r.borrow_mut().push(line.get().to_string()));
+            true
+        }
         let host: &'static Host = Box::leak(Box::new(Host {
             abi: ABI,
             size: std::mem::size_of::<Host>() as u32,
@@ -828,18 +938,22 @@ impl Evi {
             keep_file,
             file_url,
             timer,
+            lookup,
+            notice,
         }));
         Evi { host }
     }
 }
 
 static TEST_MESSAGES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+static TEST_LOOKUPS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
 static TEST_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<u8>>>> = std::sync::Mutex::new(None);
 
 std::thread_local! {
     static TEST_REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_DISPATCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_TIMERS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
@@ -1269,6 +1383,84 @@ impl Decoration {
     }
 }
 
+/// Which of Discord's toasts
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Info,
+    Success,
+    Failure,
+}
+
+impl Tone {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tone::Info => "info",
+            Tone::Success => "success",
+            Tone::Failure => "failure",
+        }
+    }
+}
+
+/// One of Discord's own sounds, by the name Phoenix knows it by
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sound(&'static str);
+
+impl Sound {
+    pub const MESSAGE: Sound = Sound("message1");
+    pub const MENTION: Sound = Sound("mention2");
+    pub const SUCCESS: Sound = Sound("success");
+    pub const USER_JOIN: Sound = Sound("user_join");
+    pub const USER_LEAVE: Sound = Sound("user_leave");
+    pub const USER_MOVED: Sound = Sound("user_moved");
+    pub const DISCONNECT: Sound = Sound("disconnect");
+
+    /// Any other sound of Discord's, by its name ("stream_started"); `None` for a name that can't
+    /// be one. Evi plays nothing for a name its Phoenix build doesn't have.
+    pub fn named(name: &'static str) -> Option<Sound> {
+        let shaped = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        shaped.then_some(Sound(name))
+    }
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Something to tell you (`Evi::notice`), shown or played by Phoenix and Windows
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// One of Discord's toasts at the bottom of Phoenix's window
+    Toast { text: String, tone: Tone, icon: Option<Icon> },
+    /// A Windows notification, shown only while Phoenix isn't in front; clicking it brings
+    /// Phoenix forward
+    System { title: String, text: String },
+    Sound(Sound),
+}
+
+impl Notice {
+    pub fn toast(text: &str, tone: Tone) -> Notice {
+        Notice::Toast { text: text.into(), tone, icon: None }
+    }
+    pub fn system(title: &str, text: &str) -> Notice {
+        Notice::System { title: title.into(), text: text.into() }
+    }
+    /// A toast's icon; nothing for other notices
+    pub fn icon(mut self, with: Icon) -> Notice {
+        if let Notice::Toast { icon, .. } = &mut self {
+            *icon = Some(with);
+        }
+        self
+    }
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        match self {
+            Notice::Toast { text, tone, icon } => ui_line(&["toast", tone.name(), icon.map_or("", Icon::name), text]),
+            Notice::System { title, text } => ui_line(&["system", title, text]),
+            Notice::Sound(s) => ui_line(&["sound", s.name()]),
+        }
+    }
+}
+
 /// Between a label's parts on their way to Evi (in the `watched` call)
 #[doc(hidden)]
 pub const LABEL_SEP: char = '\u{1f}';
@@ -1667,6 +1859,29 @@ mod tests {
         assert!(!evi.save("x", "y"));
         assert!(!evi.fetch(Request::get("https://example.com"), |_| ()));
         assert_eq!(evi.local_minutes(), 65);
+        assert_eq!(evi.guild("1"), None);
+        assert!(!evi.notice(Notice::toast("x", Tone::Info)));
+    }
+
+    #[test]
+    fn lookups_and_notices() {
+        let evi = Evi::for_tests();
+        Evi::put_for_tests("guild", "10", r#"{"id":"10","name":"Evi"}"#);
+        Evi::put_for_tests("member", "10/5", r#"{"nick":"Five"}"#);
+        Evi::put_for_tests("voice_state", "5", r#"{"guild_id":"10","channel_id":"20"}"#);
+        assert_eq!(evi.guild("10").as_deref(), Some(r#"{"id":"10","name":"Evi"}"#));
+        assert_eq!(evi.member("10", "5").as_deref(), Some(r#"{"nick":"Five"}"#));
+        assert!(evi.voice_state("5").is_some());
+        assert_eq!(evi.channel("20"), None, "not one Phoenix has");
+        assert_eq!(evi.lookup("messages", "20"), None, "not a kind there is");
+
+        assert!(evi.notice(Notice::toast(&format!("Saved{LABEL_SEP}twice"), Tone::Success).icon(Icon::CHECK)));
+        assert!(evi.notice(Notice::system("Removed", "Five left Evi").icon(Icon::CHECK)));
+        assert!(evi.notice(Notice::Sound(Sound::MENTION)));
+        let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
+        assert_eq!(told, [vec!["toast", "success", "CircleCheck", "Saved twice"], vec!["system", "Removed", "Five left Evi"], vec!["sound", "mention2"]]);
+        assert_eq!(Sound::named("stream_started").map(Sound::name), Some("stream_started"));
+        assert_eq!(Sound::named("../x.mp3"), None);
     }
 
     #[test]
@@ -1705,7 +1920,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 23);
+        assert_eq!(Feature::ALL.len(), 30);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
@@ -1713,6 +1928,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, dispatch), std::mem::offset_of!(Host, message) + 8);
         assert_eq!(std::mem::offset_of!(Host, file_url), std::mem::offset_of!(Host, keep_file) + 8);
         assert_eq!(std::mem::offset_of!(Host, timer), std::mem::offset_of!(Host, file_url) + 8);
+        assert_eq!(std::mem::offset_of!(Host, lookup), std::mem::offset_of!(Host, timer) + 8);
+        assert_eq!(std::mem::offset_of!(Host, notice), std::mem::offset_of!(Host, lookup) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, timer), std::mem::offset_of!(Vtable, under_name) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, person), std::mem::offset_of!(Vtable, timer) + 8);
     }

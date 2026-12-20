@@ -13,6 +13,7 @@
 //!   text, on Phoenix builds where Evi finds where to put them (`has(Feature::Labels)` /
 //!   `has(Feature::Notes)`; not on 2.0.101652). Changing the message itself (`Evi::replace_event`)
 //!   works on every build.
+//! - `timer`: a timer it set (`Evi::timer`) is due.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -27,9 +28,9 @@
 //! ```
 //!
 //! And from Evi, through `Evi`: who you are and which channel is open (`me`, `here`), storage that
-//! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), and which
-//! of these work on the Phoenix build running (`has`). Store builds can't touch files, the network
-//! or threads themselves: these are how they do.
+//! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), a call back
+//! later (`timer`), and which of these work on the Phoenix build running (`has`). Store builds can't
+//! touch files, the network or threads themselves: these are how they do.
 //!
 //! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
 //! end, and each side reads an entry only if the other's table is big enough to have it. A plugin
@@ -232,6 +233,9 @@ pub struct Host {
     pub keep_file: unsafe extern "C" fn(*mut c_void, Str, Bytes) -> bool,
     /// A kept file's address for Phoenix (one string); false when it isn't kept
     pub file_url: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink) -> bool,
+    /// Calls `Vtable::timer` with this id once, about this many ms from now (a timer already set
+    /// under the id moves; `u64::MAX` forgets it); false when it couldn't
+    pub timer: unsafe extern "C" fn(*mut c_void, Str, u64) -> bool,
     // New entries go here, at the end
 }
 
@@ -288,6 +292,8 @@ pub struct Vtable {
     pub menu_pressed: unsafe extern "C" fn(*mut c_void, Str, Str),
     /// The line under someone's name (their user id), through the sink; nothing for none
     pub under_name: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink),
+    /// A timer it set is due (its id)
+    pub timer: unsafe extern "C" fn(*mut c_void, Str),
     // New entries go here, at the end
 }
 
@@ -335,10 +341,16 @@ pub enum Feature {
     Hide,
     /// A line under people's names in Phoenix's lists (`Plugin::under_name`)
     UnderNames,
+    /// Being called again later (`Evi::timer`, `Plugin::timer`)
+    Timers,
+    /// Text and choice settings (`Opt::text`, `Opt::select`)
+    TextOptions,
+    /// A tick in front of a menu item (`MenuItem::checked`)
+    Checks,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 17] = [
+    pub const ALL: [Feature; 20] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -356,6 +368,9 @@ impl Feature {
         Feature::Menus,
         Feature::Hide,
         Feature::UnderNames,
+        Feature::Timers,
+        Feature::TextOptions,
+        Feature::Checks,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -377,6 +392,9 @@ impl Feature {
             Feature::Menus => "menus",
             Feature::Hide => "hide",
             Feature::UnderNames => "under_names",
+            Feature::Timers => "timers",
+            Feature::TextOptions => "text_options",
+            Feature::Checks => "checks",
         }
     }
 }
@@ -605,6 +623,23 @@ impl Evi {
             None
         }
     }
+    /// Calls `Plugin::timer` with `id` once, about `after_ms` from now, on one of Evi's threads.
+    /// Setting an id that's already waiting moves it. Evi rounds short waits up to 250 ms, keeps at
+    /// most 32 timers a plugin, and drops them all when the plugin stops. For work that repeats,
+    /// set it again from `Plugin::timer`. False when Evi can't (`Feature::Timers`).
+    pub fn timer(&self, id: &str, after_ms: u64) -> bool {
+        self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), after_ms.min(u64::MAX - 1)) }
+    }
+    /// Forgets a timer that hasn't come due
+    pub fn forget_timer(&self, id: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), u64::MAX) }
+    }
+    /// The timers waiting on this thread under `for_tests`, as (id, ms), in the order they were set.
+    /// A test then calls `Plugin::timer` itself.
+    #[doc(hidden)]
+    pub fn timers_for_tests() -> Vec<(String, u64)> {
+        TEST_TIMERS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
     /// What `dispatch` was given on this thread, under `for_tests`
     #[doc(hidden)]
     pub fn dispatched_for_tests() -> Vec<String> {
@@ -678,7 +713,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -744,6 +779,16 @@ impl Evi {
                 false
             }
         }
+        unsafe extern "C" fn timer(_: *mut c_void, id: Str, ms: u64) -> bool {
+            TEST_TIMERS.with(|r| {
+                let mut list = r.borrow_mut();
+                list.retain(|(i, _)| i != id.get());
+                if ms != u64::MAX {
+                    list.push((id.get().to_string(), ms));
+                }
+            });
+            true
+        }
         let host: &'static Host = Box::leak(Box::new(Host {
             abi: ABI,
             size: std::mem::size_of::<Host>() as u32,
@@ -763,6 +808,7 @@ impl Evi {
             dispatch,
             keep_file,
             file_url,
+            timer,
         }));
         Evi { host }
     }
@@ -774,6 +820,7 @@ static TEST_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, Vec
 std::thread_local! {
     static TEST_REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_DISPATCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_TIMERS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
@@ -820,6 +867,12 @@ pub enum OptKind {
     Switch(bool),
     /// A whole number from `min` to `max` in steps of `step`
     Number { default: i64, min: i64, max: i64, step: i64 },
+    /// One line of text, at most `max` bytes, with a hint shown while it's empty. `secret` shows
+    /// dots in place of the text (an API key)
+    Text { default: String, placeholder: String, max: usize, secret: bool },
+    /// One of a few choices, each a value and the label shown for it, and the value it has until
+    /// changed
+    Select { default: String, choices: Vec<(String, String)> },
 }
 
 impl Opt {
@@ -828,6 +881,36 @@ impl Opt {
     }
     pub fn number(key: &str, label: &str, description: &str, default: i64, min: i64, max: i64, step: i64) -> Opt {
         Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Number { default, min, max, step: step.max(1) } }
+    }
+    /// A line of text (a string in `plugins.<id>.settings`, as desktop's `string` setting). Evi
+    /// shows it on hosts with `Feature::TextOptions`; others leave it out, and the plugin gets no
+    /// value for it.
+    pub fn text(key: &str, label: &str, description: &str, default: &str, placeholder: &str) -> Opt {
+        Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Text { default: default.into(), placeholder: placeholder.into(), max: 2000, secret: false } }
+    }
+    /// At most this many bytes (for a text setting)
+    pub fn max(mut self, bytes: usize) -> Opt {
+        if let OptKind::Text { max, .. } = &mut self.kind {
+            *max = bytes.max(1);
+        }
+        self
+    }
+    /// Shown as dots, never written to Evi's log (for a text setting)
+    pub fn secret(mut self) -> Opt {
+        if let OptKind::Text { secret, .. } = &mut self.kind {
+            *secret = true;
+        }
+        self
+    }
+    /// One of `choices`, each (value, label); the value is a string in `plugins.<id>.settings`
+    pub fn select(key: &str, label: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Opt {
+        let choices = choices.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+        Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Select { default: default.into(), choices } }
+    }
+    /// Whether every Evi that shows settings shows this one (switches and numbers)
+    #[doc(hidden)]
+    pub fn basic(&self) -> bool {
+        matches!(self.kind, OptKind::Switch(_) | OptKind::Number { .. })
     }
 }
 
@@ -920,11 +1003,20 @@ pub struct MenuItem {
     pub subtext: Option<String>,
     /// Red, as Discord's own destructive items
     pub danger: bool,
+    /// A tick box in front, ticked or not, as Discord's own checkbox items; None for a plain item
+    pub checked: Option<bool>,
 }
 
 impl MenuItem {
     pub fn new(id: &str, label: &str) -> MenuItem {
-        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false }
+        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false, checked: None }
+    }
+
+    /// A tick box in front of the label. Evis without `Feature::Checks` show a plain item, so say
+    /// which it is in the label or the subtext there.
+    pub fn checked(mut self, on: bool) -> MenuItem {
+        self.checked = Some(on);
+        self
     }
 
     pub fn subtext(mut self, text: &str) -> MenuItem {
@@ -939,7 +1031,12 @@ impl MenuItem {
 
     #[doc(hidden)]
     pub fn line(&self) -> String {
-        ui_line(&[&self.id, &self.label, if self.danger { "1" } else { "0" }, self.subtext.as_deref().unwrap_or("")])
+        let mut fields = vec![self.id.as_str(), self.label.as_str(), if self.danger { "1" } else { "0" }, self.subtext.as_deref().unwrap_or("")];
+        // A plain item's line is what it always was; a tick box adds a fifth field
+        if let Some(on) = self.checked {
+            fields.push(if on { "1" } else { "0" });
+        }
+        ui_line(&fields)
     }
 
     #[doc(hidden)]
@@ -948,7 +1045,13 @@ impl MenuItem {
         let (id, label) = (p.next()?, p.next()?);
         let danger = p.next() == Some("1");
         let subtext = p.next().filter(|s| !s.is_empty()).map(String::from);
-        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger })
+        // Plugins built before ticks send no fifth field
+        let checked = match p.next() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger, checked })
     }
 }
 
@@ -959,6 +1062,15 @@ impl Opt {
             OptKind::Switch(on) => ui_line(&["opt", &self.key, "switch", &self.label, &self.description, if *on { "1" } else { "0" }]),
             OptKind::Number { default, min, max, step } => {
                 ui_line(&["opt", &self.key, "number", &self.label, &self.description, &default.to_string(), &min.to_string(), &max.to_string(), &step.to_string()])
+            }
+            OptKind::Text { default, placeholder, max, secret } => {
+                ui_line(&["opt", &self.key, "text", &self.label, &self.description, default, placeholder, &max.to_string(), if *secret { "1" } else { "0" }])
+            }
+            // The choices follow the default: value, label, value, label...
+            OptKind::Select { default, choices } => {
+                let mut fields = vec!["opt", self.key.as_str(), "select", self.label.as_str(), self.description.as_str(), default.as_str()];
+                fields.extend(choices.iter().flat_map(|(v, l)| [v.as_str(), l.as_str()]));
+                ui_line(&fields)
             }
         }
     }
@@ -1114,6 +1226,9 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     fn under_name(&self, _user: &str) -> Option<String> {
         None
     }
+    /// A timer set with `Evi::timer` is due (its id). Called on one of Evi's threads, one call at a
+    /// time for a plugin's timers. Evis older than this never call it.
+    fn timer(&self, _id: &str) {}
 }
 
 struct Boxed<P> {
@@ -1182,8 +1297,12 @@ unsafe extern "C" fn draw_chat<P: Plugin>(s: *mut c_void, canvas: *const RawCanv
 unsafe extern "C" fn ui<P: Plugin>(s: *mut c_void, sink: *mut c_void, push: Sink) {
     let b = &*(s as *const Boxed<P>);
     b.guard("ui", || {
+        // An Evi from before text and choice settings is never sent one
+        let newer = b.evi.has(Feature::TextOptions);
         for o in b.plugin.options() {
-            push(sink, Str::new(&o.line()));
+            if newer || o.basic() {
+                push(sink, Str::new(&o.line()));
+            }
         }
         for r in b.plugin.panel() {
             push(sink, Str::new(&r.line()));
@@ -1199,7 +1318,12 @@ unsafe extern "C" fn pressed<P: Plugin>(s: *mut c_void, id: Str) {
 unsafe extern "C" fn menu<P: Plugin>(s: *mut c_void, target: Str, sink: *mut c_void, push: Sink) {
     let b = &*(s as *const Boxed<P>);
     b.guard("menu", || {
-        for i in b.plugin.menu(&MenuTarget::parse(target.get())) {
+        // An Evi from before tick boxes gets plain items
+        let ticks = b.evi.has(Feature::Checks);
+        for mut i in b.plugin.menu(&MenuTarget::parse(target.get())) {
+            if !ticks {
+                i.checked = None;
+            }
             push(sink, Str::new(&i.line()));
         }
     });
@@ -1217,6 +1341,11 @@ unsafe extern "C" fn under_name<P: Plugin>(s: *mut c_void, user: Str, sink: *mut
             push(sink, Str::new(&line));
         }
     });
+}
+
+unsafe extern "C" fn timer<P: Plugin>(s: *mut c_void, id: Str) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("timer", || b.plugin.timer(id.get()));
 }
 
 unsafe extern "C" fn stop<P: Plugin>(s: *mut c_void) {
@@ -1253,6 +1382,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         menu: menu::<P>,
         menu_pressed: menu_pressed::<P>,
         under_name: under_name::<P>,
+        timer: timer::<P>,
     }))
 }
 
@@ -1375,12 +1505,58 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 17);
+        assert_eq!(Feature::ALL.len(), 20);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
         assert_eq!(std::mem::offset_of!(Host, message), std::mem::offset_of!(Host, replace) + 8);
         assert_eq!(std::mem::offset_of!(Host, dispatch), std::mem::offset_of!(Host, message) + 8);
         assert_eq!(std::mem::offset_of!(Host, file_url), std::mem::offset_of!(Host, keep_file) + 8);
+        assert_eq!(std::mem::offset_of!(Host, timer), std::mem::offset_of!(Host, file_url) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, timer), std::mem::offset_of!(Vtable, under_name) + 8);
+    }
+
+    #[test]
+    fn timers_set_move_and_forget() {
+        let evi = Evi::for_tests();
+        assert!(evi.has(Feature::Timers));
+        assert!(evi.timer("poll", 5000));
+        assert!(evi.timer("save", 60_000));
+        assert!(evi.timer("poll", 15_000));
+        assert!(evi.forget_timer("save"));
+        assert_eq!(Evi::timers_for_tests(), vec![("poll".to_string(), 15_000)]);
+        // An Evi from before timers: nothing is set
+        let mut old: Host = unsafe { std::ptr::read(evi.host) };
+        old.size = std::mem::offset_of!(Host, timer) as u32;
+        let old = Evi { host: Box::leak(Box::new(old)) };
+        assert!(!old.timer("poll", 5000));
+        assert!(!old.forget_timer("poll"));
+        assert_eq!(Evi::timers_for_tests(), vec![]);
+    }
+
+    #[test]
+    fn text_and_choices_as_lines() {
+        let sep = LABEL_SEP.to_string();
+        let t = Opt::text("apiKey", "API key", "From your VirusTotal profile.", "", "64 letters and digits").max(64).secret();
+        assert_eq!(t.line().split(LABEL_SEP).collect::<Vec<_>>(), ["opt", "apiKey", "text", "API key", "From your VirusTotal profile.", "", "64 letters and digits", "64", "1"]);
+        assert!(!t.basic());
+        let s = Opt::select("gap", "Time between deletions", "", "1500", &[("1000", "1 s"), ("1500", &format!("1.5{sep}s"))]);
+        assert_eq!(s.line().split(LABEL_SEP).collect::<Vec<_>>(), ["opt", "gap", "select", "Time between deletions", "", "1500", "1000", "1 s", "1500", "1.5 s"]);
+        assert!(Opt::switch("on", "On", "", true).basic());
+        // `max` and `secret` are for text only
+        assert_eq!(Opt::switch("on", "On", "", true).max(3).secret(), Opt::switch("on", "On", "", true));
+    }
+
+    #[test]
+    fn ticked_menu_items_round_trip() {
+        let i = MenuItem::new("move", "Don't F Move Me").checked(true);
+        assert_eq!(i.line().split(LABEL_SEP).collect::<Vec<_>>(), ["move", "Don't F Move Me", "0", "", "1"]);
+        assert_eq!(MenuItem::parse(&i.line()), Some(i));
+        let off = MenuItem::new("move", "Don't F Move Me").checked(false);
+        assert_eq!(MenuItem::parse(&off.line()), Some(off));
+        // A plain item's line is as it was before ticks, and reads back plain
+        let plain = MenuItem::new("clear", "Clear").danger();
+        assert_eq!(plain.line(), ui_line(&["clear", "Clear", "1", ""]));
+        assert_eq!(MenuItem::parse(&plain.line()), Some(plain));
     }
 }

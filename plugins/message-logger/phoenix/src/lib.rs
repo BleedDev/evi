@@ -16,6 +16,12 @@
 //!   from", then each version's time and text), as desktop's Message Logger shows them. Phoenix's
 //!   own "(edited)" is left off those: it would go after the last line, under the versions.
 //!
+//! - `LOAD_MESSAGES_SUCCESS` (Evi hands on the history Phoenix loads from Discord when a channel
+//!   opens): Discord's answer leaves deleted messages out, and Phoenix would drop the kept ones
+//!   then, so they go back in, with their "Deleted" line (those not older than the oldest loaded);
+//!   edited ones get their previous versions under the text again. Evis older than 0.1.1 don't
+//!   send it.
+//!
 //! Phoenix draws it all as the message's own text, with its own markdown, so it scrolls with the
 //! message and nothing depends on where Phoenix keeps its drawing code. A deleted message's lines
 //! and its "Deleted" line end with `evi_plugin::RED`, so GPUI draws them red, as on desktop. Phoenix keeps the lines in
@@ -24,8 +30,8 @@
 //! into them (Discord would get the previous versions back if you edited one again).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use evi_plugin::*;
 use serde_json::Value;
@@ -35,6 +41,12 @@ const AUTHORS_MAX: usize = 50_000;
 const RAW_MAX: usize = 5_000;
 /// Bulk-deleted messages waiting for a gateway message to go in
 const PENDING_MAX: usize = 1_000;
+/// Kept pictures, videos and files, on this PC in all (the oldest go first)
+const FILES_MAX: u64 = 500 << 20;
+/// Files other than pictures are kept up to this size, as on desktop
+const FILE_MAX: u64 = 5 << 20;
+/// Pictures are kept as a smaller copy, at most this wide or tall
+const PICTURE_MAX: u64 = 1600;
 
 /// A message that arrived while Phoenix ran
 struct Seen {
@@ -44,6 +56,13 @@ struct Seen {
     content: Option<String>,
     /// When that version was written, as Discord shows times
     at: String,
+}
+
+impl State {
+    /// A message you wrote
+    fn mine(&self, id: &str) -> bool {
+        self.seen.get(id).is_some_and(|s| self.me.as_deref() == Some(s.author.as_str()))
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +81,16 @@ struct State {
     rewritten: std::collections::HashSet<String>,
     /// Bulk-deleted messages with their "Deleted" line (`d`), for the next typing indicators
     pending: VecDeque<Value>,
+    /// channel id -> its logged messages (deleted or edited), oldest first, for the limit
+    logged: HashMap<String, VecDeque<String>>,
+}
+
+/// Kept copies of attachments: (file name, bytes), oldest first; saved as "files" so the oldest
+/// still go first after a restart
+#[derive(Default)]
+struct Files {
+    kept: VecDeque<(String, u64)>,
+    loaded: bool,
 }
 
 struct Options {
@@ -70,16 +99,22 @@ struct Options {
     ignore_own_deletes: AtomicBool,
     ignore_self: AtomicBool,
     ignore_bots: AtomicBool,
+    save_media: AtomicBool,
+    /// Messages logged per channel
+    limit: AtomicUsize,
 }
 
 pub struct MessageLogger {
     evi: Evi,
     state: Mutex<State>,
     o: Options,
+    files: Arc<Mutex<Files>>,
 }
 
 impl Plugin for MessageLogger {
-    const EVENTS: &'static str = "READY,MESSAGE_CREATE,MESSAGE_UPDATE,MESSAGE_DELETE,MESSAGE_DELETE_BULK,TYPING_START";
+    const EVENTS: &'static str = "READY,MESSAGE_CREATE,MESSAGE_UPDATE,MESSAGE_DELETE,MESSAGE_DELETE_BULK,TYPING_START,LOAD_MESSAGES_SUCCESS";
+    /// Attachments, for keeping a copy (Discord's own copies go when the message is deleted)
+    const HOSTS: &'static str = "cdn.discordapp.com,media.discordapp.net";
 
     fn new(evi: Evi) -> Self {
         MessageLogger {
@@ -91,7 +126,10 @@ impl Plugin for MessageLogger {
                 ignore_own_deletes: AtomicBool::new(true),
                 ignore_self: AtomicBool::new(false),
                 ignore_bots: AtomicBool::new(false),
+                save_media: AtomicBool::new(true),
+                limit: AtomicUsize::new(50),
             },
+            files: Arc::new(Mutex::new(Files::default())),
         }
     }
 
@@ -103,6 +141,12 @@ impl Plugin for MessageLogger {
         self.o.ignore_own_deletes.store(opt("ignoreOwnDeletes", true), Ordering::Relaxed);
         self.o.ignore_self.store(opt("ignoreSelf", false), Ordering::Relaxed);
         self.o.ignore_bots.store(opt("ignoreBots", false), Ordering::Relaxed);
+        self.o.save_media.store(opt("saveMedia", true), Ordering::Relaxed);
+        let limit = v.get("limit").and_then(|x| x.as_u64()).unwrap_or(50).clamp(10, 200) as usize;
+        let was = self.o.limit.swap(limit, Ordering::Relaxed);
+        if limit < was {
+            self.trim_all();
+        }
     }
 
     fn gateway(&self, event: &str, buf: &mut [u8]) {
@@ -123,6 +167,7 @@ impl Plugin for MessageLogger {
                     if let Some(raw) = raw {
                         self.keep_raw(id, raw);
                     }
+                    self.save_media(&channel, &d);
                 }
             }
             "MESSAGE_UPDATE" => {
@@ -134,6 +179,10 @@ impl Plugin for MessageLogger {
                     self.edited(&id, content, s(&d, "edited_timestamp").map(|t| self.evi.time_label(&t)));
                     if let Some(raw) = raw {
                         self.keep_raw(id.clone(), raw);
+                    }
+                    let logged = self.state.lock().unwrap().edits.contains_key(&id);
+                    if logged {
+                        self.logged(&channel, &id);
                     }
                     // Its previous versions under its text, every time Discord sends its text again
                     if let Some(m) = self.with_lines(&id, d, None) {
@@ -153,6 +202,7 @@ impl Plugin for MessageLogger {
                         hide_top_level_id(&mut buf[start..end]);
                     }
                     self.remember(&id, at, long, shown);
+                    self.logged(&channel, &id);
                 }
             }
             "MESSAGE_DELETE_BULK" => {
@@ -168,6 +218,7 @@ impl Plugin for MessageLogger {
                             zero(&mut buf[start + p + 1..start + p + 1 + id.len()]);
                             let ready = message.and_then(|m| self.with_lines(id, m, Some(&at)));
                             self.remember(id, at.clone(), long.clone(), ready.is_some());
+                            self.logged(&channel, id);
                             shown.extend(ready);
                         }
                         None => all_kept = false,
@@ -189,6 +240,12 @@ impl Plugin for MessageLogger {
                     g.pending.pop_front();
                 }
             }
+            "LOAD_MESSAGES_SUCCESS" => {
+                if let Some(d) = self.loaded(&channel, d) {
+                    let json = format!(r#"{{"t":"LOAD_MESSAGES_SUCCESS","s":null,"op":0,"d":{d}}}"#);
+                    self.evi.replace_event(&json);
+                }
+            }
             "TYPING_START" => {
                 let next = self.state.lock().unwrap().pending.pop_front();
                 if let Some(m) = next {
@@ -199,6 +256,75 @@ impl Plugin for MessageLogger {
             }
             _ => {}
         }
+    }
+
+    /// The desktop copy's settings, with the same keys (Evi keeps them in one place for both)
+    fn options(&self) -> Vec<Opt> {
+        vec![
+            Opt::switch("keepDeleted", "Keep deleted messages", "Deleted messages stay in the chat, tinted red and marked Deleted.", true),
+            Opt::switch("logEdits", "Keep edit history", "Edited messages show what they said before, under the message.", true),
+            Opt::switch("ignoreOwnDeletes", "Ignore my own deletes", "Messages you delete yourself disappear as usual.", true),
+            Opt::switch("ignoreSelf", "Ignore my own messages", "Never log your messages, whoever deletes or edits them.", false),
+            Opt::switch("ignoreBots", "Ignore bots", "Don't log messages from bots and apps.", false),
+            Opt::switch(
+                "saveMedia",
+                "Keep deleted pictures, videos and files",
+                "Saves the attachments in the channel you're looking at as they arrive (pictures as a smaller copy, other files up to 5 MB, on this PC), so a deleted message still shows them.",
+                true,
+            ),
+            Opt::number("limit", "Messages logged per channel", "Past this, the oldest are forgotten, and deleted ones among them disappear for real.", 50, 10, 200, 10),
+        ]
+    }
+
+    /// How much is logged, and a button to forget it
+    fn panel(&self) -> Vec<Row> {
+        let (deleted, edited) = self.counts();
+        vec![Row {
+            id: "clear".into(),
+            title: "Logged right now".into(),
+            text: format!("{deleted} deleted, {edited} edited since Discord started."),
+            button: Some("Clear logged messages".into()),
+            danger: true,
+            enabled: deleted + edited > 0,
+        }]
+    }
+
+    fn pressed(&self, id: &str) {
+        if id == "clear" {
+            let (deleted, edited) = self.clear();
+            self.evi.log(&format!("cleared {deleted} deleted, {edited} edited"));
+        }
+    }
+
+    /// "Clear Logged Messages" on a channel, thread, group DM, DM or server with logged messages
+    fn menu(&self, target: &MenuTarget) -> Vec<MenuItem> {
+        let ids = self.logged_in(&self.menu_channels(target));
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let (deleted, edited) = {
+            let g = self.state.lock().unwrap();
+            let deleted = ids.iter().filter(|i| g.deleted.contains_key(*i)).count();
+            (deleted, ids.len() - deleted)
+        };
+        vec![MenuItem::new("clear-channels", "Clear Logged Messages").subtext(&count_label(deleted, edited)).danger()]
+    }
+
+    fn menu_pressed(&self, id: &str, target: &MenuTarget) {
+        if id != "clear-channels" {
+            return;
+        }
+        let ids = self.logged_in(&self.menu_channels(target));
+        self.purge(&ids);
+        let mut g = self.state.lock().unwrap();
+        for id in &ids {
+            g.deleted.remove(id);
+            g.edits.remove(id);
+            g.rewritten.remove(id);
+        }
+        drop(g);
+        self.evi.log(&format!("cleared {} logged messages from a menu", ids.len()));
+        self.evi.refresh();
     }
 
     /// Deleted messages: Phoenix tints their rows red itself (so the tint scrolls with them)
@@ -217,14 +343,19 @@ impl Plugin for MessageLogger {
             .collect()
     }
 
-    /// An edited message's previous versions, under its text
+    /// An edited message's previous versions, under its text. Where Phoenix can take a new text
+    /// (`lines`) they're in the message's own text. Your own messages until they're deleted get
+    /// them there only after `HIDE` (Phoenix fills the edit box with a message's text, and keeps
+    /// what follows the marker out of it); without that, here, drawn by Phoenix under the text
     fn notes(&self) -> Vec<Note> {
-        // Phoenix shows them in the message's own text (`lines`) where it can take a new one
-        if self.evi.has(Feature::Rewrite) {
-            return Vec::new();
-        }
+        let rewrite = self.evi.has(Feature::Rewrite);
+        let hide = self.evi.has(Feature::Hide);
         let g = self.state.lock().unwrap();
-        g.edits.iter().flat_map(|(id, versions)| history(id, versions)).collect()
+        g.edits
+            .iter()
+            .filter(|(id, _)| !rewrite || !hide && g.mine(id) && !g.deleted.contains_key(*id))
+            .flat_map(|(id, versions)| history(id, versions))
+            .collect()
     }
 }
 
@@ -271,7 +402,7 @@ fn one_line(text: &str) -> String {
 /// Message Logger wrote (`subtext`), as Phoenix keeps it in its copy
 fn split_ours(content: &str) -> (String, Vec<(String, String)>, Option<String>) {
     // RED, and the marker Message Logger 1.3.0 used (Phoenix keeps it in what it saved)
-    let unmarked = [RED, OLD_RED].iter().fold(content.to_string(), |c, m| c.replace(&format!(" {m}"), "").replace(m, ""));
+    let unmarked = [RED, OLD_RED, HIDE].iter().fold(content.to_string(), |c, m| c.replace(&format!(" {m}"), "").replace(m, ""));
     let mut text = unmarked.as_str();
     let mut deleted = None;
     let is_time = |t: &str| (t.ends_with(" AM") || t.ends_with(" PM")) && t.len() <= 8 && t.contains(':');
@@ -348,21 +479,247 @@ fn subtext(versions: &[(String, String)], deleted: Option<&str>) -> String {
 }
 
 impl MessageLogger {
-    /// What goes under a message's text: its previous versions (not in your own messages: Discord
-    /// would get them back if you edited it again), and "Deleted" with the time it was deleted
+    /// (deleted, edited) messages logged since Phoenix started
+    fn counts(&self) -> (usize, usize) {
+        let g = self.state.lock().unwrap();
+        (g.deleted.len(), g.edits.keys().filter(|id| !g.deleted.contains_key(*id)).count())
+    }
+
+    /// Clears everything logged: deleted messages go for real and edited ones lose their previous
+    /// versions (`purge`); returns how many there were
+    fn clear(&self) -> (usize, usize) {
+        let counts = self.counts();
+        let ids: Vec<String> = {
+            let g = self.state.lock().unwrap();
+            g.deleted.keys().chain(g.edits.keys()).cloned().collect()
+        };
+        self.purge(&ids);
+        let mut g = self.state.lock().unwrap();
+        g.deleted.clear();
+        g.edits.clear();
+        g.rewritten.clear();
+        g.pending.clear();
+        g.logged.clear();
+        drop(g);
+        self.evi.refresh();
+        counts
+    }
+
+    /// Logged messages gone for real, as without Message Logger: Phoenix gets Discord's delete for a
+    /// deleted one and the message as Discord has it now for an edited one (its previous versions
+    /// leave its text), and Message Logger forgets them and their kept attachments
+    fn purge(&self, ids: &[String]) {
+        let dispatch = self.evi.has(Feature::Dispatch);
+        let mut events = Vec::new();
+        let mut files = Vec::new();
+        {
+            let mut g = self.state.lock().unwrap();
+            for id in ids {
+                let raw = g.raw.get(id).and_then(|r| serde_json::from_str::<Value>(r).ok());
+                let mine = g.mine(id);
+                let deleted = g.deleted.remove(id).is_some();
+                let edited = g.edits.remove(id).is_some();
+                let rewritten = g.rewritten.remove(id);
+                if deleted {
+                    if let Some(m) = raw.as_ref() {
+                        files.extend(attachment_files(m));
+                    }
+                }
+                if !dispatch {
+                    continue;
+                }
+                if deleted {
+                    // Its channel: from the message, or from the channel it was logged in
+                    let channel = raw.as_ref().and_then(|m| m.get("channel_id").and_then(Value::as_str).map(String::from)).or_else(|| g.logged.iter().find(|(_, l)| l.contains(id)).map(|(c, _)| c.clone()));
+                    let Some(channel) = channel else { continue };
+                    let mut d = serde_json::json!({ "id": id, "channel_id": channel });
+                    if let Some(guild) = raw.as_ref().and_then(|m| m.get("guild_id")).filter(|g| g.is_string()) {
+                        d["guild_id"] = guild.clone();
+                    }
+                    events.push(serde_json::json!({ "t": "MESSAGE_DELETE", "d": d }));
+                    continue;
+                }
+                let Some(m) = raw else { continue };
+                if edited && (rewritten || !mine || self.evi.has(Feature::Hide)) {
+                    events.push(serde_json::json!({ "t": "MESSAGE_UPDATE", "d": m }));
+                }
+            }
+            for list in g.logged.values_mut() {
+                list.retain(|i| !ids.contains(i));
+            }
+        }
+        for e in events {
+            self.evi.dispatch(&e.to_string());
+        }
+        for f in files {
+            self.forget_file(&f);
+        }
+    }
+
+    /// A message was logged in a channel: past the limit, the channel's oldest go for real
+    fn logged(&self, channel: &str, id: &str) {
+        if channel.is_empty() {
+            return;
+        }
+        let limit = self.o.limit.load(Ordering::Relaxed);
+        let over: Vec<String> = {
+            let mut g = self.state.lock().unwrap();
+            let list = g.logged.entry(channel.to_string()).or_default();
+            if !list.iter().any(|i| i == id) {
+                list.push_back(id.to_string());
+            }
+            let n = list.len().saturating_sub(limit);
+            list.drain(..n).collect()
+        };
+        if !over.is_empty() {
+            self.purge(&over);
+            self.evi.refresh();
+        }
+    }
+
+    /// The channels a menu's target covers: its channel, or a server's channels with logged messages
+    fn menu_channels(&self, target: &MenuTarget) -> Vec<String> {
+        match target.kind {
+            MenuKind::Channel | MenuKind::User => target.channel.iter().cloned().collect(),
+            MenuKind::Guild => {
+                let Some(guild) = target.guild.as_deref() else { return Vec::new() };
+                let g = self.state.lock().unwrap();
+                g.logged
+                    .iter()
+                    .filter(|(_, ids)| ids.iter().any(|i| g.raw.get(i).and_then(|r| serde_json::from_str::<Value>(r).ok()).is_some_and(|m| m.get("guild_id").and_then(Value::as_str) == Some(guild))))
+                    .map(|(c, _)| c.clone())
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Deleted or edited messages logged in these channels
+    fn logged_in(&self, channels: &[String]) -> Vec<String> {
+        let g = self.state.lock().unwrap();
+        channels
+            .iter()
+            .filter_map(|c| g.logged.get(c))
+            .flatten()
+            .filter(|i| g.deleted.contains_key(*i) || g.edits.contains_key(*i))
+            .cloned()
+            .collect()
+    }
+
+    /// The limit went down: every channel's oldest past it go
+    fn trim_all(&self) {
+        let limit = self.o.limit.load(Ordering::Relaxed);
+        let over: Vec<String> = {
+            let mut g = self.state.lock().unwrap();
+            g.logged
+                .values_mut()
+                .flat_map(|l| {
+                    let n = l.len().saturating_sub(limit);
+                    l.drain(..n).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        if !over.is_empty() {
+            self.purge(&over);
+            self.evi.refresh();
+        }
+    }
+
+    /// Keeps a copy of a new message's attachments, in the channel you're looking at (as desktop
+    /// does): pictures as a smaller copy, other files up to 5 MB
+    fn save_media(&self, channel: &str, d: &Value) {
+        if !self.o.save_media.load(Ordering::Relaxed) || !self.evi.has(Feature::Files) || !self.evi.has(Feature::Fetch) {
+            return;
+        }
+        let Some(list) = d.get("attachments").and_then(|a| a.as_array()).filter(|a| !a.is_empty()) else { return };
+        if self.evi.here().map(|h| h.channel).as_deref() != Some(channel) {
+            return;
+        }
+        for a in list {
+            let Some((name, url)) = download_of(a) else { continue };
+            let (evi, files) = (self.evi, self.files.clone());
+            self.evi.fetch(Request::get(url), move |r| {
+                let Ok(r) = r else { return };
+                if !r.ok() || r.body.is_empty() || !evi.keep_file(&name, &r.body) {
+                    return;
+                }
+                let mut f = files.lock().unwrap();
+                load_files(&evi, &mut f);
+                f.kept.retain(|k| k.0 != name);
+                f.kept.push_back((name, r.body.len() as u64));
+                let mut total: u64 = f.kept.iter().map(|k| k.1).sum();
+                while total > FILES_MAX {
+                    let Some((old, size)) = f.kept.pop_front() else { break };
+                    evi.forget_file(&old);
+                    total -= size;
+                }
+                save_files(&evi, &f);
+            });
+        }
+    }
+
+    /// A deleted message's attachments that have no copy (it came before Evi started, or in
+    /// another channel): kept now, while Discord's link still works, and the message, `d` as
+    /// Phoenix has it, is sent again pointing at the copies
+    fn rescue_media(&self, d: &Value) {
+        if !self.o.save_media.load(Ordering::Relaxed) || !self.evi.has(Feature::Files) || !self.evi.has(Feature::Fetch) {
+            return;
+        }
+        let Some(list) = d.get("attachments").and_then(|a| a.as_array()).filter(|l| !l.is_empty()) else { return };
+        let missing: Vec<(String, String)> = list.iter().filter_map(download_of).filter(|(name, _)| self.evi.file_url(name).is_none()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        for (name, url) in missing {
+            let (evi, files) = (self.evi, self.files.clone());
+            self.evi.fetch(Request::get(url), move |r| {
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => return evi.log(&format!("a deleted message's attachment wasn't downloaded: {e}")),
+                };
+                if !r.ok() || r.body.is_empty() || !evi.keep_file(&name, &r.body) {
+                    return evi.log(&format!("a deleted message's attachment wasn't kept: status {}, {} bytes", r.status, r.body.len()));
+                }
+                evi.log(&format!("a deleted message's attachment was kept ({} bytes)", r.body.len()));
+                {
+                    let mut f = files.lock().unwrap();
+                    load_files(&evi, &mut f);
+                    f.kept.retain(|k| k.0 != name);
+                    f.kept.push_back((name.clone(), r.body.len() as u64));
+                    save_files(&evi, &f);
+                }
+            });
+        }
+    }
+
+    fn forget_file(&self, name: &str) {
+        if !self.evi.forget_file(name) {
+            return;
+        }
+        let mut f = self.files.lock().unwrap();
+        load_files(&self.evi, &mut f);
+        f.kept.retain(|k| k.0 != name);
+        save_files(&self.evi, &f);
+    }
+
+    /// What goes under a message's text: its previous versions (in your own messages, until
+    /// they're deleted, only where Phoenix keeps them out of the edit box: see `hidden`; else
+    /// they're notes, see `notes`), and "Deleted" with the time it was deleted
     fn lines(&self, id: &str, deleted: Option<&str>) -> String {
         if !self.evi.has(Feature::Rewrite) {
             return String::new();
         }
         let g = self.state.lock().unwrap();
-        let mine = g.seen.get(id).is_some_and(|s| g.me.as_deref() == Some(s.author.as_str()));
-        let versions = if mine { &[][..] } else { g.edits.get(id).map_or(&[][..], |v| v.as_slice()) };
+        let versions = if g.mine(id) && deleted.is_none() && !self.evi.has(Feature::Hide) { &[][..] } else { g.edits.get(id).map_or(&[][..], |v| v.as_slice()) };
         subtext(versions, deleted)
     }
 
     /// The message `d` with its lines (`lines`) after its text; None when there are none
     fn with_lines(&self, id: &str, mut d: Value, deleted: Option<&str>) -> Option<Value> {
         let extra = self.lines(id, deleted);
+        // Your own message you can still edit: what's added goes after HIDE, out of the edit box
+        let hidden = deleted.is_none() && self.state.lock().unwrap().mine(id);
+
         let content = d.get("content")?.as_str()?.to_string();
         if extra.is_empty() {
             return None;
@@ -379,8 +736,60 @@ impl MessageLogger {
         if extra.contains(&format!("\n{EDITED_HEAD}")) {
             d["edited_timestamp"] = Value::Null;
         }
-        d["content"] = Value::String(format!("{body}{gap}{extra}").trim_start_matches('\n').to_string());
+        let hide = if hidden { HIDE } else { "" };
+        d["content"] = Value::String(format!("{body}{hide}{gap}{extra}").trim_start_matches('\n').to_string());
+        if deleted.is_some() {
+            // Copies are kept, but messages keep Discord's links: Phoenix drops attachment links
+            // that aren't Discord's without fetching them (live test 2026-12-17), so pointing at
+            // the copy hid the picture at once. The copies wait for a hook on Phoenix's media fetch
+            self.rescue_media(&d);
+        }
         Some(d)
+    }
+
+    /// A channel's history as Phoenix loaded it from Discord (`d`: its `channel_id` and `messages`,
+    /// newest first), with the kept deleted messages Discord left out back in it and edited ones'
+    /// previous versions under their text; None when nothing changes
+    fn loaded(&self, channel: &str, mut d: Value) -> Option<Value> {
+        let num = |m: &Value| m.get("id").and_then(|v| v.as_str()).and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        let list = d.get_mut("messages")?.as_array_mut()?;
+        let oldest = list.iter().map(num).filter(|&n| n > 0).min()?;
+        let mut changed = false;
+        if self.o.log_edits.load(Ordering::Relaxed) {
+            for m in list.iter_mut() {
+                let Some(id) = m.get("id").and_then(|v| v.as_str()).map(String::from) else { continue };
+                let deleted = self.state.lock().unwrap().deleted.contains_key(&id);
+                if deleted || !self.state.lock().unwrap().edits.contains_key(&id) {
+                    continue;
+                }
+                if let Some(n) = self.with_lines(&id, m.clone(), None) {
+                    *m = n;
+                    changed = true;
+                }
+            }
+        }
+        if self.o.keep_deleted.load(Ordering::Relaxed) {
+            let have: std::collections::HashSet<String> = list.iter().filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from)).collect();
+            let kept: Vec<(String, String)> = {
+                let g = self.state.lock().unwrap();
+                g.logged.get(channel).into_iter().flatten().filter_map(|id| g.deleted.get(id).map(|(at, _)| (id.clone(), at.clone()))).collect()
+            };
+            let mut back = 0;
+            for (id, at) in kept {
+                if have.contains(&id) || id.parse::<u64>().map_or(true, |n| n < oldest) {
+                    continue;
+                }
+                let Some(m) = self.learn(&id, channel).and_then(|m| self.with_lines(&id, m, Some(&at))) else { continue };
+                list.push(m);
+                back += 1;
+            }
+            if back > 0 {
+                list.sort_by_key(|m| std::cmp::Reverse(num(m)));
+                self.evi.log(&format!("{back} deleted messages kept in a channel's loaded history"));
+                changed = true;
+            }
+        }
+        changed.then_some(d)
     }
 
     /// Phoenix gets the message `d` as a MESSAGE_UPDATE in place of the gateway message in `buf`
@@ -499,6 +908,83 @@ impl MessageLogger {
 
 export!(MessageLogger);
 
+// ---- kept attachments ---------------------------------------------------------------------------
+
+/// "3 deleted, 1 edited", leaving out what's 0 (as on desktop)
+fn count_label(deleted: usize, edited: usize) -> String {
+    let mut parts = Vec::new();
+    if deleted > 0 {
+        parts.push(format!("{deleted} deleted"));
+    }
+    if edited > 0 {
+        parts.push(format!("{edited} edited"));
+    }
+    parts.join(", ")
+}
+
+/// An attachment's kept copy's name: its id and its extension
+fn file_name(a: &Value) -> Option<String> {
+    let id = a.get("id")?.as_str()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ext: String = a
+        .get("filename")
+        .and_then(|f| f.as_str())
+        .and_then(|f| f.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bin".into());
+    Some(format!("{id}.{ext}"))
+}
+
+fn is_picture(a: &Value) -> bool {
+    let kind = a.get("content_type").and_then(|c| c.as_str()).unwrap_or("");
+    kind.starts_with("image/") || kind.is_empty() && a.get("width").is_some_and(|w| w.is_u64()) && a.get("duration_secs").is_none()
+}
+
+/// What to download for an attachment: (kept name, URL). Pictures through Discord's media proxy at
+/// most PICTURE_MAX wide or tall; other files up to FILE_MAX, as they are
+fn download_of(a: &Value) -> Option<(String, String)> {
+    let name = file_name(a)?;
+    if is_picture(a) {
+        let proxy = a.get("proxy_url")?.as_str()?;
+        let (w, h) = (a.get("width").and_then(|v| v.as_u64()).unwrap_or(0), a.get("height").and_then(|v| v.as_u64()).unwrap_or(0));
+        let url = if w > PICTURE_MAX || h > PICTURE_MAX {
+            let k = PICTURE_MAX as f64 / w.max(h) as f64;
+            let sep = if proxy.contains('?') { '&' } else { '?' };
+            format!("{proxy}{sep}width={}&height={}", ((w as f64 * k).round() as u64).max(1), ((h as f64 * k).round() as u64).max(1))
+        } else {
+            proxy.to_string()
+        };
+        return Some((name, url));
+    }
+    if a.get("size").and_then(|s| s.as_u64()).is_none_or(|s| s > FILE_MAX) {
+        return None;
+    }
+    Some((name, a.get("url")?.as_str()?.to_string()))
+}
+
+/// Every kept copy's name a message could have
+fn attachment_files(m: &Value) -> Vec<String> {
+    m.get("attachments").and_then(|a| a.as_array()).map_or(Vec::new(), |l| l.iter().filter_map(file_name).collect())
+}
+
+fn load_files(evi: &Evi, f: &mut Files) {
+    if f.loaded {
+        return;
+    }
+    f.loaded = true;
+    if let Some(s) = evi.load("files") {
+        f.kept = s.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, b)| Some((n.to_string(), b.parse().ok()?))).collect();
+    }
+}
+
+fn save_files(evi: &Evi, f: &Files) {
+    let s: String = f.kept.iter().map(|(n, b)| format!("{n} {b}\n")).collect();
+    evi.save("files", &s);
+}
+
 // ---- payloads -----------------------------------------------------------------------------------
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -581,6 +1067,141 @@ mod tests {
         assert!(!out.contains(RED));
     }
 
+    /// Opening the channel again: Discord's history leaves the deleted message out, and it goes
+    /// back in (newest first) with its "Deleted" line; an older one, before the oldest loaded, doesn't
+    #[test]
+    fn deleted_stays_when_history_loads() {
+        let p = plugin();
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"1005","channel_id":"95","author":{"id":"222"},"content":"gone soon"}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":3,"op":0,"d":{"id":"1001","channel_id":"95","author":{"id":"222"},"content":"old"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":4,"op":0,"d":{"id":"1005","channel_id":"95"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":5,"op":0,"d":{"id":"1001","channel_id":"95"}}"#);
+        let load = r#"{"t":"LOAD_MESSAGES_SUCCESS","s":null,"op":0,"d":{"channel_id":"95","messages":[{"id":"1006","channel_id":"95","author":{"id":"222"},"content":"new"},{"id":"1003","channel_id":"95","author":{"id":"222"},"content":"mid"}]}}"#;
+        let out: Value = serde_json::from_str(&sent(&p, load)).unwrap();
+        let ids: Vec<&str> = out["d"]["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["1006", "1005", "1003"]);
+        assert!(out["d"]["messages"][1]["content"].as_str().unwrap().contains("Deleted"));
+        // Nothing of ours in it: as Discord sent it
+        let other = r#"{"t":"LOAD_MESSAGES_SUCCESS","s":null,"op":0,"d":{"channel_id":"96","messages":[{"id":"2","channel_id":"96","author":{"id":"222"},"content":"x"}]}}"#;
+        assert_eq!(sent(&p, other), other);
+    }
+
+    /// Your own edits: the history under the message (notes), its text left as it is so the edit
+    /// box gets only what you wrote; once deleted, in the text with the "Deleted" line
+    #[test]
+    fn own_edits_are_notes_until_deleted() {
+        let p = plugin();
+        p.settings("{}");
+        run(&p, r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"},"guilds":[]}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"701","channel_id":"70","author":{"id":"111"},"content":"see you at 8"}}"#);
+        let edit = r#"{"t":"MESSAGE_UPDATE","s":3,"op":0,"d":{"id":"701","channel_id":"70","author":{"id":"111"},"content":"see you at 9"}}"#;
+        assert_eq!(content(&sent(&p, edit)), "see you at 9");
+        let notes = p.notes();
+        assert_eq!(notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Edited from", "1:05 AM", "see you at 8"]);
+        assert!(notes.iter().all(|n| n.id == "701") && notes[2].formatted);
+        // Someone else's: in the text, no notes
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":4,"op":0,"d":{"id":"702","channel_id":"70","author":{"id":"222"},"content":"a"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_UPDATE","s":5,"op":0,"d":{"id":"702","channel_id":"70","author":{"id":"222"},"content":"b"}}"#);
+        assert!(p.notes().iter().all(|n| n.id == "701"));
+        // Your own, deleted (with ignoreOwnDeletes off): the history moves into the text
+        p.settings(r#"{"ignoreOwnDeletes":false}"#);
+        let out = sent(&p, r#"{"t":"MESSAGE_DELETE","s":6,"op":0,"d":{"id":"701","channel_id":"70"}}"#);
+        assert_eq!(content(&out), "see you at 9\n> -# Edited from\n> -# 1:05 AM \u{00b7} see you at 8\n-# Deleted 1:05 AM");
+        assert!(p.notes().is_empty());
+    }
+
+    /// Clear: Phoenix gets Discord's delete for a deleted message and the message as it is for an
+    /// edited one; the limit does the same to a channel's oldest
+    #[test]
+    fn clear_and_limit_go_for_real() {
+        let p = plugin();
+        p.settings(r#"{"limit":10}"#);
+        run(&p, r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"},"guilds":[]}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"851","channel_id":"85","guild_id":"9","author":{"id":"222"},"content":"a"}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":3,"op":0,"d":{"id":"852","channel_id":"85","guild_id":"9","author":{"id":"222"},"content":"b"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_UPDATE","s":4,"op":0,"d":{"id":"851","channel_id":"85","guild_id":"9","author":{"id":"222"},"content":"a2"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":5,"op":0,"d":{"id":"852","channel_id":"85","guild_id":"9"}}"#);
+        let _ = Evi::dispatched_for_tests();
+        p.pressed("clear");
+        let out = Evi::dispatched_for_tests();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.contains(&r#"{"d":{"channel_id":"85","guild_id":"9","id":"852"},"t":"MESSAGE_DELETE"}"#.to_string()), "{out:?}");
+        let upd: Value = serde_json::from_str(out.iter().find(|e| e.contains("MESSAGE_UPDATE")).unwrap()).unwrap();
+        assert_eq!((upd["t"].as_str(), upd["d"]["id"].as_str(), upd["d"]["content"].as_str()), (Some("MESSAGE_UPDATE"), Some("851"), Some("a2")));
+        // 11 deletes in one channel with a limit of 10: the first goes for real
+        for i in 0..11 {
+            run(&p, &format!(r#"{{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{{"id":"86{i:02}","channel_id":"86","author":{{"id":"222"}},"content":"x"}}}}"#));
+            sent(&p, &format!(r#"{{"t":"MESSAGE_DELETE","s":3,"op":0,"d":{{"id":"86{i:02}","channel_id":"86"}}}}"#));
+        }
+        assert_eq!(Evi::dispatched_for_tests(), vec![r#"{"d":{"channel_id":"86","id":"8600"},"t":"MESSAGE_DELETE"}"#.to_string()]);
+        assert_eq!(p.tinted().len(), 10);
+    }
+
+    /// A deleted message's attachments point at their kept copies; pictures are downloaded smaller
+    #[test]
+    fn kept_media() {
+        let big = serde_json::json!({"id":"5551","filename":"cat.PNG","content_type":"image/png","width":4000,"height":2000,"proxy_url":"https://media.discordapp.net/attachments/1/5551/cat.PNG?ex=1&is=2&hm=3&","url":"https://cdn.discordapp.com/attachments/1/5551/cat.PNG?ex=1"});
+        assert_eq!(download_of(&big), Some(("5551.png".into(), "https://media.discordapp.net/attachments/1/5551/cat.PNG?ex=1&is=2&hm=3&&width=1600&height=800".into())));
+        let zip = serde_json::json!({"id":"5552","filename":"a.zip","size":9_000_000,"url":"https://cdn.discordapp.com/x"});
+        assert_eq!(download_of(&zip), None);
+        let p = plugin();
+        p.settings("{}");
+        assert!(p.evi.keep_file("5553.mp4", b"video"));
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"871","channel_id":"87","author":{"id":"222"},"content":"look","attachments":[{"id":"5553","filename":"clip.mp4","content_type":"video/mp4","url":"https://cdn.discordapp.com/attachments/87/5553/clip.mp4","proxy_url":"https://media.discordapp.net/attachments/87/5553/clip.mp4"}]}}"#);
+        let out = sent(&p, r#"{"t":"MESSAGE_DELETE","s":3,"op":0,"d":{"id":"871","channel_id":"87"}}"#);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        // Discord's links stay: Phoenix won't load others for attachments
+        assert_eq!(v["d"]["attachments"][0]["url"], "https://cdn.discordapp.com/attachments/87/5553/clip.mp4");
+        assert_eq!(v["d"]["attachments"][0]["id"], "5553");
+        // Cleared: the copy goes too
+        p.pressed("clear");
+        assert_eq!(p.evi.file_url("5553.mp4"), None);
+    }
+
+    /// "Clear Logged Messages" shows on channels with logged messages and clears only those
+    #[test]
+    fn menu_clears_a_channel() {
+        let p = plugin();
+        p.settings("{}");
+        run(&p, r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"},"guilds":[]}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"901","channel_id":"90","author":{"id":"222"},"content":"a"}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":3,"op":0,"d":{"id":"911","channel_id":"91","author":{"id":"222"},"content":"b"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":4,"op":0,"d":{"id":"901","channel_id":"90"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":5,"op":0,"d":{"id":"911","channel_id":"91"}}"#);
+        let on = |c: &str| MenuTarget { kind: MenuKind::Channel, channel: Some(c.into()), ..Default::default() };
+        assert_eq!(p.menu(&on("92")), Vec::new());
+        let items = p.menu(&on("90"));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].danger);
+        assert_eq!(items[0].subtext.as_deref(), Some("1 deleted"));
+        assert_eq!(count_label(3, 1), "3 deleted, 1 edited");
+        assert_eq!(count_label(0, 2), "2 edited");
+        p.menu_pressed(&items[0].id, &on("90"));
+        assert!(p.menu(&on("90")).is_empty());
+        assert_eq!(p.menu(&on("91")).len(), 1);
+        assert!(p.tinted().contains(&"911".to_string()) && !p.tinted().contains(&"901".to_string()));
+    }
+
+    /// Its settings and the "Logged right now" row; Clear forgets what's logged
+    #[test]
+    fn settings_and_clear() {
+        let p = plugin();
+        p.settings("{}");
+        let keys: Vec<String> = p.options().into_iter().map(|o| o.key).collect();
+        assert_eq!(keys, ["keepDeleted", "logEdits", "ignoreOwnDeletes", "ignoreSelf", "ignoreBots", "saveMedia", "limit"]);
+        assert!(!p.panel()[0].enabled);
+        run(&p, r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"},"guilds":[]}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"751","channel_id":"75","author":{"id":"222"},"content":"a"}}"#);
+        run(&p, r#"{"t":"MESSAGE_CREATE","s":3,"op":0,"d":{"id":"752","channel_id":"75","author":{"id":"222"},"content":"b"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_UPDATE","s":4,"op":0,"d":{"id":"751","channel_id":"75","content":"a2"}}"#);
+        sent(&p, r#"{"t":"MESSAGE_DELETE","s":5,"op":0,"d":{"id":"752","channel_id":"75"}}"#);
+        let row = &p.panel()[0];
+        assert_eq!((row.text.as_str(), row.enabled, row.danger), ("1 deleted, 1 edited since Discord started.", true, true));
+        p.pressed("clear");
+        assert_eq!(p.panel()[0].text, "0 deleted, 0 edited since Discord started.");
+        assert!(p.tinted().is_empty() && p.labels().is_empty() && p.notes().is_empty());
+    }
+
     #[test]
     fn keeps_deletes_and_edits() {
         let p = plugin();
@@ -614,14 +1235,14 @@ mod tests {
         // Your own edits aren't written into your message
         let out = sent(&p, r#"{"t":"MESSAGE_UPDATE","s":12,"op":0,"d":{"id":"900","channel_id":"5","content":"mine2"}}"#);
         assert_eq!(content(&out), "mine2");
-        // Shown in the text, so no labels or notes for them
+        // Shown in the text, so no labels for them; your own edit is a note (see own_edits_are_notes_until_deleted)
         assert!(p.watched().is_empty());
         let t = p.tinted();
         assert!(t.contains(&"901".into()) && t.contains(&"333".into()) && !t.contains(&"900".into()));
         let l = p.labels();
         assert!(!l.iter().any(|l| l.id == "901" || l.id == "950"), "{l:?}");
         assert!(l.iter().any(|l| l.id == "333" && l.text == "Deleted 1:05 AM" && l.tooltip.starts_with("Deleted ") && l.tooltip.contains(", 20")), "{l:?}");
-        assert!(p.notes().is_empty());
+        assert!(p.notes().iter().all(|n| n.id == "900"));
         assert_eq!(p.state.lock().unwrap().edits["950"].iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), ["see you at 8"]);
         // Off: nothing kept
         p.settings(r#"{"keepDeleted":false}"#);

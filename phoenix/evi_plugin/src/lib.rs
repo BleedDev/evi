@@ -225,6 +225,13 @@ pub struct Host {
     /// A message Phoenix has (channel id, message id): Discord's JSON for it, one string; false
     /// when Phoenix doesn't have it, or it isn't one the event being handled is about
     pub message: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink) -> bool,
+    /// Phoenix gets this gateway event (`{"t":...,"d":{...}}`) as if Discord had sent it, any
+    /// time; false when this Phoenix can't take it
+    pub dispatch: unsafe extern "C" fn(*mut c_void, Str) -> bool,
+    /// Keeps a file under a name (null `ptr` forgets it); false when it couldn't
+    pub keep_file: unsafe extern "C" fn(*mut c_void, Str, Bytes) -> bool,
+    /// A kept file's address for Phoenix (one string); false when it isn't kept
+    pub file_url: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink) -> bool,
     // New entries go here, at the end
 }
 
@@ -270,6 +277,17 @@ pub struct Vtable {
     pub stop: unsafe extern "C" fn(*mut c_void),
     /// Sites `fetch` may reach, comma-separated hosts ("api.example.com,*.example.org")
     pub hosts: Str,
+    /// Its settings and panel rows, one string each through the sink (`ui_line`)
+    pub ui: unsafe extern "C" fn(*mut c_void, *mut c_void, Sink),
+    /// A panel row's button was pressed (its id)
+    pub pressed: unsafe extern "C" fn(*mut c_void, Str),
+    /// Its items for a right-click menu (the target's line, `MenuTarget::line`), one line each
+    /// through the sink (`MenuItem::line`)
+    pub menu: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink),
+    /// One of its menu items was clicked: (its id, the target's line)
+    pub menu_pressed: unsafe extern "C" fn(*mut c_void, Str, Str),
+    /// The line under someone's name (their user id), through the sink; nothing for none
+    pub under_name: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink),
     // New entries go here, at the end
 }
 
@@ -307,10 +325,38 @@ pub enum Feature {
     Messages,
     /// Text marked with `RED` is drawn red (by GPUI, Phoenix's UI library, whatever Phoenix draws)
     Colour,
+    /// Sending Phoenix gateway events of the plugin's own, any time (`Evi::dispatch`)
+    Dispatch,
+    /// Keeping files that Phoenix can show, a picture or a video (`Evi::keep_file`, `Evi::file_url`)
+    Files,
+    /// Items in Phoenix's right-click menus (`Plugin::menu`, `Plugin::menu_pressed`)
+    Menus,
+    /// Text after `HIDE` in a message is shown but never put in the edit box
+    Hide,
+    /// A line under people's names in Phoenix's lists (`Plugin::under_name`)
+    UnderNames,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 12] = [Feature::Gateway, Feature::Chat, Feature::Tint, Feature::Labels, Feature::Notes, Feature::Me, Feature::Here, Feature::Storage, Feature::Fetch, Feature::Rewrite, Feature::Messages, Feature::Colour];
+    pub const ALL: [Feature; 17] = [
+        Feature::Gateway,
+        Feature::Chat,
+        Feature::Tint,
+        Feature::Labels,
+        Feature::Notes,
+        Feature::Me,
+        Feature::Here,
+        Feature::Storage,
+        Feature::Fetch,
+        Feature::Rewrite,
+        Feature::Messages,
+        Feature::Colour,
+        Feature::Dispatch,
+        Feature::Files,
+        Feature::Menus,
+        Feature::Hide,
+        Feature::UnderNames,
+    ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
         match self {
@@ -326,6 +372,11 @@ impl Feature {
             Feature::Rewrite => "rewrite",
             Feature::Messages => "messages",
             Feature::Colour => "colour",
+            Feature::Dispatch => "dispatch",
+            Feature::Files => "files",
+            Feature::Menus => "menus",
+            Feature::Hide => "hide",
+            Feature::UnderNames => "under_names",
         }
     }
 }
@@ -526,6 +577,39 @@ impl Evi {
             None
         }
     }
+    /// Phoenix gets a gateway event of the plugin's own, any time, as if Discord had sent it: the
+    /// whole message, `{"t":"MESSAGE_DELETE","d":{...}}` (`s` and `op` aren't needed). Message
+    /// events only (`MESSAGE_CREATE`, `MESSAGE_UPDATE`, `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK`),
+    /// for the account Evi last heard from. Plugins don't see their own events in `gateway`.
+    /// False when this Phoenix can't take it (`Feature::Dispatch`).
+    pub fn dispatch(&self, json: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, dispatch)) && unsafe { ((*self.host).dispatch)((*self.host).ctx, Str::new(json)) }
+    }
+    /// Keeps a file (letters, digits, '.', '_' and '-' in its name; 100 MB each, 2 GB in all), for
+    /// Phoenix to show through `file_url`. False when it couldn't.
+    pub fn keep_file(&self, name: &str, data: &[u8]) -> bool {
+        self.host_has(std::mem::offset_of!(Host, keep_file)) && unsafe { ((*self.host).keep_file)((*self.host).ctx, Str::new(name), Bytes::new(data)) }
+    }
+    /// Forgets a kept file
+    pub fn forget_file(&self, name: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, keep_file)) && unsafe { ((*self.host).keep_file)((*self.host).ctx, Str::new(name), Bytes { ptr: std::ptr::null(), len: 0 }) }
+    }
+    /// A kept file's address, for a message Phoenix shows (an attachment's `url` and `proxy_url`):
+    /// Phoenix loads it from this PC. None when it isn't kept (`Feature::Files`).
+    pub fn file_url(&self, name: &str) -> Option<String> {
+        let mut found = false;
+        let v = self.strings(std::mem::offset_of!(Host, file_url), |sink, push| found = unsafe { ((*self.host).file_url)((*self.host).ctx, Str::new(name), sink, push) });
+        if found {
+            v.into_iter().next()
+        } else {
+            None
+        }
+    }
+    /// What `dispatch` was given on this thread, under `for_tests`
+    #[doc(hidden)]
+    pub fn dispatched_for_tests() -> Vec<String> {
+        TEST_DISPATCHED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
     /// Under `for_tests`: `message` finds this one
     #[doc(hidden)]
     pub fn put_message_for_tests(channel: &str, id: &str, json: &str) {
@@ -594,7 +678,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -637,6 +721,29 @@ impl Evi {
                 None => false,
             }
         }
+        unsafe extern "C" fn dispatch(_: *mut c_void, json: Str) -> bool {
+            TEST_DISPATCHED.with(|r| r.borrow_mut().push(json.get().to_string()));
+            true
+        }
+        unsafe extern "C" fn keep_file(_: *mut c_void, name: Str, data: Bytes) -> bool {
+            let mut g = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(HashMap::new);
+            if data.ptr.is_null() {
+                m.remove(name.get());
+            } else {
+                m.insert(name.get().to_string(), data.get().to_vec());
+            }
+            true
+        }
+        unsafe extern "C" fn file_url(_: *mut c_void, name: Str, sink: *mut c_void, push: Sink) -> bool {
+            let g = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|m| m.contains_key(name.get())) {
+                push(sink, Str::new(&format!("http://127.0.0.1:9/evi/test/{}", name.get())));
+                true
+            } else {
+                false
+            }
+        }
         let host: &'static Host = Box::leak(Box::new(Host {
             abi: ABI,
             size: std::mem::size_of::<Host>() as u32,
@@ -653,15 +760,20 @@ impl Evi {
             fetch,
             replace,
             message,
+            dispatch,
+            keep_file,
+            file_url,
         }));
         Evi { host }
     }
 }
 
 static TEST_MESSAGES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+static TEST_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<u8>>>> = std::sync::Mutex::new(None);
 
 std::thread_local! {
     static TEST_REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TEST_DISPATCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
@@ -670,6 +782,13 @@ std::thread_local! {
 /// strips invisible characters like U+2063 before drawing, so the marker is spaces. Message Logger marks
 /// a deleted message's lines with it, in the text it sends Phoenix (`Evi::replace_event`).
 pub const RED: &str = "\u{2005}\u{200A}\u{2005}";
+
+/// Put right after a message's own text, before text a plugin adds to it (Message Logger's
+/// previous versions under your own message), it keeps that text out of the edit box when you
+/// edit the message: Phoenix shows all of it, and your edit starts from the text before the marker
+/// (`Feature::Hide`). Three rare spaces (U+2005 U+2005 U+200A), so it draws as nothing at the end
+/// of a line. Only for text at the end of a message: everything after it is left out.
+pub const HIDE: &str = "\u{2005}\u{2005}\u{200A}";
 
 /// A label Phoenix shows after a message's text (see `Plugin::labels`)
 #[derive(Clone, Debug, PartialEq)]
@@ -682,6 +801,174 @@ pub struct Label {
     pub text: String,
     /// Shown on hover, line breaks kept: "Deleted Saturday, December 13, 2026 1:05 AM"
     pub tooltip: String,
+}
+
+/// A setting a plugin has (`Plugin::options`). Evi shows it in the plugin's settings and keeps its
+/// value in `plugins.<id>.settings` (shared with the plugin's desktop copy, so give it the same key);
+/// the plugin gets every change through `Plugin::settings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opt {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub kind: OptKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OptKind {
+    /// On or off, and which it is until changed
+    Switch(bool),
+    /// A whole number from `min` to `max` in steps of `step`
+    Number { default: i64, min: i64, max: i64, step: i64 },
+}
+
+impl Opt {
+    pub fn switch(key: &str, label: &str, description: &str, default: bool) -> Opt {
+        Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Switch(default) }
+    }
+    pub fn number(key: &str, label: &str, description: &str, default: i64, min: i64, max: i64, step: i64) -> Opt {
+        Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Number { default, min, max, step: step.max(1) } }
+    }
+}
+
+/// A row under a plugin's settings (`Plugin::panel`): a title, a line saying how things are, and
+/// a button (Message Logger's "Logged right now: 3 deleted, 1 edited" with "Clear logged messages").
+/// Evi asks again while the settings are open, so the text can change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// What `Plugin::pressed` gets
+    pub id: String,
+    pub title: String,
+    pub text: String,
+    /// The button's label; None for no button
+    pub button: Option<String>,
+    /// A red button (for something that can't be undone)
+    pub danger: bool,
+    /// The button can be pressed
+    pub enabled: bool,
+}
+
+/// One setting or row as a line for Evi: fields after a kind, each after a `LABEL_SEP`
+#[doc(hidden)]
+pub fn ui_line(fields: &[&str]) -> String {
+    fields.iter().map(|f| f.replace(LABEL_SEP, " ")).collect::<Vec<_>>().join(&LABEL_SEP.to_string())
+}
+
+/// What a right-click menu is about
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuKind {
+    /// A menu Evi can't tell (plugins get no target ids for it)
+    #[default]
+    Other,
+    /// A chat message (`channel`, `message`)
+    Message,
+    /// A channel, thread or group DM in the list (`channel`)
+    Channel,
+    /// A person (`user`; `channel` too when it's a DM in the list)
+    User,
+    /// A server (`guild`)
+    Guild,
+}
+
+/// The thing a right-click menu was opened on; ids Evi could tell
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuTarget {
+    pub kind: MenuKind,
+    pub channel: Option<String>,
+    pub message: Option<String>,
+    pub user: Option<String>,
+    pub guild: Option<String>,
+}
+
+impl MenuTarget {
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        let kind = match self.kind {
+            MenuKind::Other => "other",
+            MenuKind::Message => "message",
+            MenuKind::Channel => "channel",
+            MenuKind::User => "user",
+            MenuKind::Guild => "guild",
+        };
+        let f = |o: &Option<String>| o.clone().unwrap_or_default();
+        ui_line(&[kind, &f(&self.channel), &f(&self.message), &f(&self.user), &f(&self.guild)])
+    }
+
+    #[doc(hidden)]
+    pub fn parse(line: &str) -> MenuTarget {
+        let mut p = line.split(LABEL_SEP);
+        let kind = match p.next().unwrap_or("") {
+            "message" => MenuKind::Message,
+            "channel" => MenuKind::Channel,
+            "user" => MenuKind::User,
+            "guild" => MenuKind::Guild,
+            _ => MenuKind::Other,
+        };
+        let mut id = || p.next().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).map(String::from);
+        let (channel, message, user, guild) = (id(), id(), id(), id());
+        MenuTarget { kind, channel, message, user, guild }
+    }
+}
+
+/// An item a plugin adds to a right-click menu, after Discord's own
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuItem {
+    /// Its id within the plugin (`Plugin::menu_pressed` gets it back)
+    pub id: String,
+    pub label: String,
+    /// A smaller line under the label ("3 deleted, 1 edited")
+    pub subtext: Option<String>,
+    /// Red, as Discord's own destructive items
+    pub danger: bool,
+}
+
+impl MenuItem {
+    pub fn new(id: &str, label: &str) -> MenuItem {
+        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false }
+    }
+
+    pub fn subtext(mut self, text: &str) -> MenuItem {
+        self.subtext = (!text.is_empty()).then(|| text.to_string());
+        self
+    }
+
+    pub fn danger(mut self) -> MenuItem {
+        self.danger = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        ui_line(&[&self.id, &self.label, if self.danger { "1" } else { "0" }, self.subtext.as_deref().unwrap_or("")])
+    }
+
+    #[doc(hidden)]
+    pub fn parse(line: &str) -> Option<MenuItem> {
+        let mut p = line.split(LABEL_SEP);
+        let (id, label) = (p.next()?, p.next()?);
+        let danger = p.next() == Some("1");
+        let subtext = p.next().filter(|s| !s.is_empty()).map(String::from);
+        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger })
+    }
+}
+
+impl Opt {
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        match &self.kind {
+            OptKind::Switch(on) => ui_line(&["opt", &self.key, "switch", &self.label, &self.description, if *on { "1" } else { "0" }]),
+            OptKind::Number { default, min, max, step } => {
+                ui_line(&["opt", &self.key, "number", &self.label, &self.description, &default.to_string(), &min.to_string(), &max.to_string(), &step.to_string()])
+            }
+        }
+    }
+}
+
+impl Row {
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        ui_line(&["row", &self.id, &self.title, &self.text, self.button.as_deref().unwrap_or(""), if self.danger { "1" } else { "0" }, if self.enabled { "1" } else { "0" }])
+    }
 }
 
 /// A line Phoenix shows under a message's text, small and in the muted text colour (see
@@ -804,6 +1091,29 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     }
     /// Draw over the chat: the watched messages on screen, the chat list's rect, the mouse
     fn draw_chat(&self, _canvas: &mut Canvas, _messages: &[Message], _clip: Rect, _mouse: Option<(f32, f32)>) {}
+    /// Its settings, shown in Evi in this order. Evis older than this show none.
+    fn options(&self) -> Vec<Opt> {
+        Vec::new()
+    }
+    /// Rows under its settings, each with a button (see `Row`). Evis older than this show none.
+    fn panel(&self) -> Vec<Row> {
+        Vec::new()
+    }
+    /// A row's button was pressed
+    fn pressed(&self, _id: &str) {}
+    /// Its items for a right-click menu on `target` (none by default); called each time Phoenix
+    /// builds the menu, so keep it quick
+    fn menu(&self, _target: &MenuTarget) -> Vec<MenuItem> {
+        Vec::new()
+    }
+    /// One of its menu items (`MenuItem::id`) was clicked, on `target`
+    fn menu_pressed(&self, _id: &str, _target: &MenuTarget) {}
+    /// A line under someone's name (`user`, their id) where Phoenix shows none of its own: in the
+    /// DM list, small and muted, as a group DM's "2 Members" (Last Seen's "Last seen 3h ago").
+    /// Called as Phoenix draws the row, so keep it quick; the first plugin with one wins.
+    fn under_name(&self, _user: &str) -> Option<String> {
+        None
+    }
 }
 
 struct Boxed<P> {
@@ -869,6 +1179,46 @@ unsafe extern "C" fn draw_chat<P: Plugin>(s: *mut c_void, canvas: *const RawCanv
     });
 }
 
+unsafe extern "C" fn ui<P: Plugin>(s: *mut c_void, sink: *mut c_void, push: Sink) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("ui", || {
+        for o in b.plugin.options() {
+            push(sink, Str::new(&o.line()));
+        }
+        for r in b.plugin.panel() {
+            push(sink, Str::new(&r.line()));
+        }
+    });
+}
+
+unsafe extern "C" fn pressed<P: Plugin>(s: *mut c_void, id: Str) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("pressed", || b.plugin.pressed(id.get()));
+}
+
+unsafe extern "C" fn menu<P: Plugin>(s: *mut c_void, target: Str, sink: *mut c_void, push: Sink) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("menu", || {
+        for i in b.plugin.menu(&MenuTarget::parse(target.get())) {
+            push(sink, Str::new(&i.line()));
+        }
+    });
+}
+
+unsafe extern "C" fn menu_pressed<P: Plugin>(s: *mut c_void, id: Str, target: Str) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("menu_pressed", || b.plugin.menu_pressed(id.get(), &MenuTarget::parse(target.get())));
+}
+
+unsafe extern "C" fn under_name<P: Plugin>(s: *mut c_void, user: Str, sink: *mut c_void, push: Sink) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("under_name", || {
+        if let Some(line) = b.plugin.under_name(user.get()) {
+            push(sink, Str::new(&line));
+        }
+    });
+}
+
 unsafe extern "C" fn stop<P: Plugin>(s: *mut c_void) {
     drop(Box::from_raw(s as *mut Boxed<P>));
 }
@@ -898,6 +1248,11 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         draw_chat: draw_chat::<P>,
         stop: stop::<P>,
         hosts: Str::new(P::HOSTS),
+        ui: ui::<P>,
+        pressed: pressed::<P>,
+        menu: menu::<P>,
+        menu_pressed: menu_pressed::<P>,
+        under_name: under_name::<P>,
     }))
 }
 
@@ -990,6 +1345,29 @@ mod tests {
         assert_eq!(parse_headers(&h), vec![("A".to_string(), "1".to_string()), ("BadName".to_string(), "x  y".to_string())]);
     }
 
+    /// Settings and rows reach Evi as lines it can split back up, whatever their text holds
+    #[test]
+    fn settings_and_rows_as_lines() {
+        let sep = LABEL_SEP.to_string();
+        let o = Opt::switch("keepDeleted", "Keep deleted messages", &format!("a{sep}b"), true);
+        assert_eq!(o.line().split(LABEL_SEP).collect::<Vec<_>>(), ["opt", "keepDeleted", "switch", "Keep deleted messages", "a b", "1"]);
+        let n = Opt::number("limit", "Per channel", "", 50, 10, 200, 0);
+        assert_eq!(n.line().split(LABEL_SEP).collect::<Vec<_>>(), ["opt", "limit", "number", "Per channel", "", "50", "10", "200", "1"]);
+        let r = Row { id: "clear".into(), title: "Logged right now".into(), text: "3 deleted".into(), button: Some("Clear".into()), danger: true, enabled: false };
+        assert_eq!(r.line().split(LABEL_SEP).collect::<Vec<_>>(), ["row", "clear", "Logged right now", "3 deleted", "Clear", "1", "0"]);
+    }
+
+    #[test]
+    fn menu_lines_round_trip() {
+        let t = MenuTarget { kind: MenuKind::Channel, channel: Some("12".into()), ..Default::default() };
+        assert_eq!(MenuTarget::parse(&t.line()), t);
+        assert_eq!(MenuTarget::parse("nonsense").kind, MenuKind::Other);
+        let i = MenuItem::new("clear", "Clear Logged Messages").danger();
+        assert_eq!(MenuItem::parse(&i.line()), Some(i.clone()));
+        let i = i.subtext("3 deleted, 1 edited");
+        assert_eq!(MenuItem::parse(&i.line()), Some(i));
+    }
+
     #[test]
     fn tables_only_grow() {
         // The first entries keep their places for good
@@ -997,8 +1375,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 12);
+        assert_eq!(Feature::ALL.len(), 17);
+        assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
         assert_eq!(std::mem::offset_of!(Host, message), std::mem::offset_of!(Host, replace) + 8);
+        assert_eq!(std::mem::offset_of!(Host, dispatch), std::mem::offset_of!(Host, message) + 8);
+        assert_eq!(std::mem::offset_of!(Host, file_url), std::mem::offset_of!(Host, keep_file) + 8);
     }
 }

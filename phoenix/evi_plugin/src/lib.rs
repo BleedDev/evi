@@ -41,8 +41,9 @@
 //!
 //! And from Evi, through `Evi`: who you are and which channel is open (`me`, `here`), storage that
 //! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), a call back
-//! later (`timer`), and which of these work on the Phoenix build running (`has`). Store builds can't
-//! touch files, the network or threads themselves: these are how they do.
+//! later (`timer`), what Phoenix knows of servers, channels and people (`lookup`), toasts,
+//! notifications and sounds (`notice`), and which of these work on the Phoenix build running
+//! (`has`). Store builds can't touch files, the network or threads themselves: these are how they do.
 //!
 //! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
 //! end, and each side reads an entry only if the other's table is big enough to have it. A plugin
@@ -828,7 +829,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "sounds")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -1875,6 +1876,7 @@ mod tests {
         assert_eq!(evi.channel("20"), None, "not one Phoenix has");
         assert_eq!(evi.lookup("messages", "20"), None, "not a kind there is");
 
+        assert!([Feature::Toasts, Feature::SystemNotices, Feature::Sounds].into_iter().all(|f| evi.has(f)));
         assert!(evi.notice(Notice::toast(&format!("Saved{LABEL_SEP}twice"), Tone::Success).icon(Icon::CHECK)));
         assert!(evi.notice(Notice::system("Removed", "Five left Evi").icon(Icon::CHECK)));
         assert!(evi.notice(Notice::Sound(Sound::MENTION)));

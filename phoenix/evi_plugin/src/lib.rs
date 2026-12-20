@@ -17,6 +17,8 @@
 //! - `person`: what it adds to someone's row in the DM, member or voice list, a line under the
 //!   name or Discord's own icons after it (`Decoration`), on Phoenix builds where Evi finds that
 //!   list (`Place::feature`). `under_name` is the DM list's line, answered here too.
+//! - `dialog` + `input`: what's in a dialog of its own that it opened (`Evi::show`), and what you
+//!   typed, ticked or pressed in it.
 //!
 //! `EVENTS` may also name what you do in Phoenix, sent to `gateway` in gateway form as Evi sends
 //! `LOAD_MESSAGES_SUCCESS`, on Phoenix builds where Evi finds them. Changing one changes nothing,
@@ -50,7 +52,8 @@
 //! later (`timer`), what Phoenix knows of servers, channels and people (`lookup`), toasts,
 //! notifications and sounds (`notice`), requests to Discord as you (`discord`, to the routes in
 //! `API`), joining, leaving and muting in voice (`voice`), text into the message box
-//! (`insert_text`, `set_draft`), and which of these work on the Phoenix build running (`has`). Store builds can't touch files, the network or threads themselves: these
+//! (`insert_text`, `set_draft`), dialogs of its own (`show`, `hide`), and which of these work on
+//! the Phoenix build running (`has`). Store builds can't touch files, the network or threads themselves: these
 //! are how they do.
 //!
 //! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
@@ -271,6 +274,9 @@ pub struct Host {
     /// Text into the open chat's message box: at the caret (false), or in place of all of it
     /// (true); false when no chat is open or it couldn't
     pub compose: unsafe extern "C" fn(*mut c_void, Str, bool) -> bool,
+    /// Opens (true) or closes (false) the plugin's dialog with this id (`Vtable::dialog`); false
+    /// when it couldn't
+    pub show: unsafe extern "C" fn(*mut c_void, Str, bool) -> bool,
     // New entries go here, at the end
 }
 
@@ -335,6 +341,12 @@ pub struct Vtable {
     pub person: unsafe extern "C" fn(*mut c_void, Str, Str, *mut c_void, Sink),
     /// Requests `Host::discord` may make, comma-separated ("GET /users/*/profile")
     pub api: Str,
+    /// What's in a dialog (its id), one line through the sink per part (`Dialog::lines`); nothing
+    /// closes it
+    pub dialog: unsafe extern "C" fn(*mut c_void, Str, *mut c_void, Sink),
+    /// Something changed in a dialog: (its id, the part's id, the value now); a part id of ""
+    /// means you closed it
+    pub input: unsafe extern "C" fn(*mut c_void, Str, Str, Str),
     // New entries go here, at the end
 }
 
@@ -422,10 +434,12 @@ pub enum Feature {
     AttachMenu,
     /// `MESSAGE_SEND` in `EVENTS`: a message you send, before it leaves, and changing it
     Sending,
+    /// Dialogs of the plugin's own (`Plugin::dialog`, `Evi::show`)
+    Dialogs,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 37] = [
+    pub const ALL: [Feature; 38] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -463,6 +477,7 @@ impl Feature {
         Feature::Compose,
         Feature::AttachMenu,
         Feature::Sending,
+        Feature::Dialogs,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -504,6 +519,7 @@ impl Feature {
             Feature::Compose => "compose",
             Feature::AttachMenu => "attach_menu",
             Feature::Sending => "sending",
+            Feature::Dialogs => "dialogs",
         }
     }
 }
@@ -824,6 +840,21 @@ impl Evi {
     pub fn set_draft(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), true) }
     }
+    /// Opens the plugin's dialog `id` in Phoenix, drawn with Phoenix's own modal and the same
+    /// components as settings, or brings it to the front; `Plugin::dialog` says what's in it.
+    /// False when this Evi can't (`Feature::Dialogs`).
+    pub fn show(&self, id: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, show)) && unsafe { ((*self.host).show)((*self.host).ctx, Str::new(id), true) }
+    }
+    /// Closes the plugin's dialog `id`
+    pub fn hide(&self, id: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, show)) && unsafe { ((*self.host).show)((*self.host).ctx, Str::new(id), false) }
+    }
+    /// What `show` ("show") and `hide` ("hide") were given on this thread, under `for_tests`
+    #[doc(hidden)]
+    pub fn shown_for_tests() -> Vec<(&'static str, String)> {
+        TEST_SHOWN.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
     /// What `insert_text` ("insert") and `set_draft` ("draft") were given on this thread, under
     /// `for_tests`
     #[doc(hidden)]
@@ -946,7 +977,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute" | "compose")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute" | "compose" | "dialogs")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -1045,6 +1076,10 @@ impl Evi {
             TEST_VOICE.with(|r| r.borrow_mut().push(line.get().to_string()));
             true
         }
+        unsafe extern "C" fn show(_: *mut c_void, id: Str, open: bool) -> bool {
+            TEST_SHOWN.with(|r| r.borrow_mut().push((if open { "show" } else { "hide" }, id.get().to_string())));
+            true
+        }
         unsafe extern "C" fn compose(_: *mut c_void, text: Str, all: bool) -> bool {
             TEST_COMPOSED.with(|r| r.borrow_mut().push((if all { "draft" } else { "insert" }, text.get().to_string())));
             true
@@ -1074,6 +1109,7 @@ impl Evi {
             discord,
             voice,
             compose,
+            show,
         }));
         Evi { host }
     }
@@ -1090,6 +1126,7 @@ std::thread_local! {
     static TEST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_DISCORD: std::cell::RefCell<Vec<TestRequest>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_VOICE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_SHOWN: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_COMPOSED: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1218,6 +1255,106 @@ pub struct Row {
     pub danger: bool,
     /// The button can be pressed
     pub enabled: bool,
+}
+
+/// A dialog of the plugin's own (`Plugin::dialog`): a title, its parts top to bottom, and buttons
+/// along its foot. Evi asks again after each `input`, so it can change as you use it: a search
+/// field that narrows a list of ticks, say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dialog {
+    pub title: String,
+    pub items: Vec<Item>,
+    pub buttons: Vec<Button>,
+}
+
+/// A part of a dialog. Its id comes back to `Plugin::input` with its value as text: "1" or "0" for
+/// a switch or a tick, the number, the text, or the choice's id; "" for a button.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// A paragraph
+    Text(String),
+    /// A field, as in settings: a switch, a number, text or a choice (`Opt`)
+    Field(Opt),
+    /// A row with a tick box, for picking from a list
+    Check { id: String, title: String, text: String, on: bool },
+    /// A row with a button, as in settings
+    Row(Row),
+}
+
+impl Item {
+    pub fn text(s: &str) -> Item {
+        Item::Text(s.into())
+    }
+    pub fn check(id: &str, title: &str, text: &str, on: bool) -> Item {
+        Item::Check { id: id.into(), title: title.into(), text: text.into(), on }
+    }
+    fn line(&self) -> String {
+        match self {
+            Item::Text(text) => ui_line(&["text", text]),
+            Item::Field(o) => o.line(),
+            Item::Check { id, title, text, on } => ui_line(&["check", id, title, text, if *on { "1" } else { "0" }]),
+            Item::Row(r) => r.line(),
+        }
+    }
+}
+
+impl From<Opt> for Item {
+    fn from(o: Opt) -> Item {
+        Item::Field(o)
+    }
+}
+
+impl From<Row> for Item {
+    fn from(r: Row) -> Item {
+        Item::Row(r)
+    }
+}
+
+/// A button along a dialog's foot. Pressing one doesn't close the dialog: `Evi::hide` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Button {
+    pub id: String,
+    pub label: String,
+    /// Red, for something that can't be undone
+    pub danger: bool,
+    /// Pressing Enter presses it
+    pub primary: bool,
+}
+
+impl Button {
+    pub fn new(id: &str, label: &str) -> Button {
+        Button { id: id.into(), label: label.into(), danger: false, primary: false }
+    }
+    pub fn danger(mut self) -> Button {
+        self.danger = true;
+        self
+    }
+    pub fn primary(mut self) -> Button {
+        self.primary = true;
+        self
+    }
+}
+
+impl Dialog {
+    pub fn new(title: &str) -> Dialog {
+        Dialog { title: title.into(), ..Default::default() }
+    }
+    pub fn item(mut self, i: impl Into<Item>) -> Dialog {
+        self.items.push(i.into());
+        self
+    }
+    pub fn button(mut self, b: Button) -> Dialog {
+        self.buttons.push(b);
+        self
+    }
+    #[doc(hidden)]
+    pub fn lines(&self) -> Vec<String> {
+        let flag = |b: bool| if b { "1" } else { "0" };
+        std::iter::once(ui_line(&["dialog", &self.title]))
+            .chain(self.items.iter().map(Item::line))
+            .chain(self.buttons.iter().map(|b| ui_line(&["button", &b.id, &b.label, flag(b.danger), flag(b.primary)])))
+            .collect()
+    }
 }
 
 /// One setting or row as a line for Evi: fields after a kind, each after a `LABEL_SEP`
@@ -1764,6 +1901,14 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     }
     /// A row's button was pressed
     fn pressed(&self, _id: &str) {}
+    /// What's in its dialog `id`, which it opened with `Evi::show`; None closes it. Evi asks
+    /// while it's open, again after each `input`. Evis older than this never ask.
+    fn dialog(&self, _id: &str) -> Option<Dialog> {
+        None
+    }
+    /// Something changed in its dialog `dialog`: the part `id` now has `value` (see `Item`). An
+    /// `id` of "" means you closed it.
+    fn input(&self, _dialog: &str, _id: &str, _value: &str) {}
     /// Its items for a right-click menu on `target` (none by default); called each time Phoenix
     /// builds the menu, so keep it quick
     fn menu(&self, _target: &MenuTarget) -> Vec<MenuItem> {
@@ -1870,6 +2015,20 @@ unsafe extern "C" fn ui<P: Plugin>(s: *mut c_void, sink: *mut c_void, push: Sink
     });
 }
 
+unsafe extern "C" fn dialog<P: Plugin>(s: *mut c_void, id: Str, sink: *mut c_void, push: Sink) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("dialog", || {
+        for line in b.plugin.dialog(id.get()).iter().flat_map(Dialog::lines) {
+            push(sink, Str::new(&line));
+        }
+    });
+}
+
+unsafe extern "C" fn input<P: Plugin>(s: *mut c_void, dialog: Str, id: Str, value: Str) {
+    let b = &*(s as *const Boxed<P>);
+    b.guard("input", || b.plugin.input(dialog.get(), id.get(), value.get()));
+}
+
 unsafe extern "C" fn pressed<P: Plugin>(s: *mut c_void, id: Str) {
     let b = &*(s as *const Boxed<P>);
     b.guard("pressed", || b.plugin.pressed(id.get()));
@@ -1965,6 +2124,8 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         timer: timer::<P>,
         person: person::<P>,
         api: Str::new(P::API),
+        dialog: dialog::<P>,
+        input: input::<P>,
     }))
 }
 
@@ -2054,6 +2215,72 @@ mod tests {
         assert!(!evi.discord(Request::get("/users/@me"), |_| panic!("not called")));
         assert!(!evi.voice(Voice::Leave));
         assert!(!evi.insert_text("x"));
+        assert!(!evi.show("x"));
+    }
+
+    #[test]
+    fn dialogs_of_its_own() {
+        struct Picker {
+            evi: Evi,
+            query: std::sync::Mutex<String>,
+            picked: std::sync::Mutex<Vec<String>>,
+        }
+        impl Plugin for Picker {
+            fn new(evi: Evi) -> Self {
+                Picker { evi, query: Default::default(), picked: Default::default() }
+            }
+            fn dialog(&self, id: &str) -> Option<Dialog> {
+                (id == "pick").then(|| {
+                    let q = self.query.lock().unwrap().to_lowercase();
+                    let picked = self.picked.lock().unwrap();
+                    [("5", "Ada"), ("6", "Grace")]
+                        .into_iter()
+                        .filter(|(_, n)| n.to_lowercase().contains(&q))
+                        .fold(Dialog::new("Remove Friends").item(Item::text("Tick the friends to remove.")).item(Opt::text("q", "Search", "", "", "A name")), |d, (u, n)| d.item(Item::check(u, n, "", picked.iter().any(|p| p == u))))
+                        .button(Button::new("cancel", "Cancel"))
+                        .button(Button::new("go", "Remove").danger().primary())
+                })
+            }
+            fn input(&self, dialog: &str, id: &str, value: &str) {
+                match (dialog, id) {
+                    ("pick", "q") => *self.query.lock().unwrap() = value.into(),
+                    ("pick", "go" | "cancel" | "") => {
+                        self.evi.hide("pick");
+                    }
+                    ("pick", user) if value == "1" => self.picked.lock().unwrap().push(user.into()),
+                    _ => {}
+                }
+            }
+        }
+        let evi = Evi::for_tests();
+        assert!(evi.has(Feature::Dialogs));
+        assert!(evi.show("pick"));
+        let t: &'static Vtable = unsafe { &*__export::<Picker>(evi.host) };
+        let ask = |id: &str| {
+            let mut out: Vec<String> = Vec::new();
+            unsafe { (t.dialog)(t.state, Str::new(id), &mut out as *mut Vec<String> as *mut c_void, push_string) };
+            out.into_iter().map(|l| l.replace(LABEL_SEP, "|")).collect::<Vec<_>>()
+        };
+        let input = |id: &str, v: &str| unsafe { (t.input)(t.state, Str::new("pick"), Str::new(id), Str::new(v)) };
+        assert_eq!(
+            ask("pick"),
+            [
+                "dialog|Remove Friends",
+                "text|Tick the friends to remove.",
+                "opt|q|text|Search|||A name|2000|0",
+                "check|5|Ada||0",
+                "check|6|Grace||0",
+                "button|cancel|Cancel|0|0",
+                "button|go|Remove|1|1"
+            ]
+        );
+        input("q", "gra");
+        input("6", "1");
+        assert_eq!(&ask("pick")[3..], ["check|6|Grace||1", "button|cancel|Cancel|0|0", "button|go|Remove|1|1"]);
+        assert!(ask("other").is_empty(), "None closes it");
+        input("", "");
+        assert_eq!(Evi::shown_for_tests(), [("show", "pick".to_string()), ("hide", "pick".to_string())]);
+        unsafe { (t.stop)(t.state) };
     }
 
     #[test]
@@ -2183,7 +2410,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 37);
+        assert_eq!(Feature::ALL.len(), 38);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
@@ -2199,6 +2426,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, voice), std::mem::offset_of!(Host, discord) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, api), std::mem::offset_of!(Vtable, person) + 8);
         assert_eq!(std::mem::offset_of!(Host, compose), std::mem::offset_of!(Host, voice) + 8);
+        assert_eq!(std::mem::offset_of!(Host, show), std::mem::offset_of!(Host, compose) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, dialog), std::mem::offset_of!(Vtable, api) + 16);
+        assert_eq!(std::mem::offset_of!(Vtable, input), std::mem::offset_of!(Vtable, dialog) + 8);
     }
 
     #[test]

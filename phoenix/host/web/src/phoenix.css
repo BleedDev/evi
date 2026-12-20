@@ -1,0 +1,58 @@
+/* What Discord's web app defines and Phoenix's tokens don't: fonts, radii, shadows, older names. */
+:root {
+    --font-primary: "gg sans", "Noto Sans", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --font-display: "gg sans", "Noto Sans", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --font-headline: "ABC Ginto Nord", "gg sans", "Noto Sans", "Segoe UI", sans-serif;
+    --font-code: "gg mono", "Cascadia Mono", Consolas, "Andale Mono WT", "Lucida Console", monospace;
+    --radius-xs: 4px;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-round: 2147483647px;
+    --brand-500: #5865f2;
+    --shadow-high: 0 12px 32px 0 hsl(none 0% 0% / 0.24), 0 0 0 1px var(--border-subtle, transparent);
+    --focus-primary: var(--text-link, #00a8fc);
+    --background-primary: var(--background-base-lower);
+    --background-secondary: var(--background-base-lowest);
+    --background-tertiary: var(--background-base-lowest);
+    --background-floating: var(--background-surface-highest, var(--background-surface-high));
+    --background-modifier-hover: var(--background-mod-subtle);
+    --background-modifier-selected: var(--background-mod-normal);
+    --header-primary: var(--text-strong, var(--text-default));
+    --header-secondary: var(--text-muted);
+    --text-normal: var(--text-default);
+    --text-danger: var(--text-feedback-critical);
+    --text-positive: var(--text-feedback-positive);
+    --text-warning: var(--text-feedback-warning);
+    --interactive-normal: var(--interactive-text-default, var(--text-muted));
+    --interactive-hover: var(--interactive-text-hover, var(--text-default));
+    --interactive-active: var(--interactive-text-active, var(--text-strong));
+    --input-background: var(--input-background-default, var(--background-surface-higher));
+    --badge-background-default: var(--status-danger, #f23f43);
+    --badge-text-default: #fff;
+}
+html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--background-base-lower);
+    color: var(--text-default);
+    font-family: var(--font-primary);
+    font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+}
+#app {
+    height: 100%;
+    overflow-y: auto;
+    box-sizing: border-box;
+    scrollbar-gutter: stable;
+}
+/* Discord's settings content column: centred, as wide as Phoenix's own pages */
+.evi-phoenix {
+    width: min(696px, 100% - 80px);
+    margin: 0 auto;
+    padding: 64px 0 80px;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar-thin-thumb, rgba(255,255,255,.12)); border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }

@@ -1,0 +1,605 @@
+//! What Evi gives each plugin beyond Phoenix's hooks (evi_plugin's `Host`): its log, which features
+//! work on this Phoenix build, who and where you are, storage, web requests, rewriting gateway
+//! events, and messages Phoenix has.
+//!
+//! Store builds can't touch files, the network or threads themselves, so these are how they do,
+//! within limits Evi keeps: storage only in the plugin's own folder, requests only over https to
+//! the sites the plugin lists (`HOSTS`), on Evi's threads, with answers that stop once it's stopped.
+
+use std::ffi::c_void;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+
+use evi_plugin::{Bytes, FetchDone, Host, RawRequest, RawResponse, Sink, Str, ABI};
+
+use crate::log;
+
+/// A running plugin, as its host functions see it (their `ctx`)
+pub struct HostCtx {
+    pub id: String,
+    /// False once the plugin is stopping: late web answers aren't passed on. A callback in progress
+    /// holds it read, so stopping waits for that callback to return.
+    pub alive: RwLock<bool>,
+    /// Sites its web requests may reach (from its table, once it's loaded)
+    pub hosts: OnceLock<Vec<String>>,
+    inflight: AtomicUsize,
+}
+
+impl HostCtx {
+    pub fn new(id: &str) -> Arc<HostCtx> {
+        Arc::new(HostCtx { id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), inflight: AtomicUsize::new(0) })
+    }
+}
+
+/// The table handed to a plugin; `ctx` must outlive it (the plugin's `Loaded` keeps both)
+pub fn table(ctx: &Arc<HostCtx>) -> Box<Host> {
+    Box::new(Host {
+        abi: ABI,
+        size: std::mem::size_of::<Host>() as u32,
+        ctx: Arc::as_ptr(ctx) as *mut c_void,
+        log: h_log,
+        refresh: h_refresh,
+        local_minutes: h_local_minutes,
+        utc_offset: h_utc_offset,
+        has: h_has,
+        me: h_me,
+        here: h_here,
+        load: h_load,
+        save: h_save,
+        fetch: h_fetch,
+        replace: h_replace,
+        message: h_message,
+        dispatch: h_dispatch,
+        keep_file: h_keep_file,
+        file_url: h_file_url,
+        timer: h_timer,
+        lookup: h_lookup,
+        notice: h_notice,
+    })
+}
+
+unsafe fn ctx<'a>(c: *mut c_void) -> &'a HostCtx {
+    &*(c as *const HostCtx)
+}
+
+// ---- features -----------------------------------------------------------------------------------
+
+/// Features that work on the Phoenix build running, as Evi sets up its hooks
+static ABLE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes whether a feature (evi_plugin's `Feature::name`) works here
+pub fn able(name: &'static str, ok: bool) {
+    let mut g = ABLE.lock().unwrap();
+    g.retain(|n| *n != name);
+    if ok {
+        g.push(name);
+    }
+}
+
+pub fn has(name: &str) -> bool {
+    // Evi's own: these don't depend on Phoenix
+    matches!(name, "storage" | "fetch" | "timers" | "text_options")
+        || (name == "messages" && crate::messages::works())
+        || (name == "files" && crate::media::port().is_some())
+        || ABLE.lock().unwrap().iter().any(|n| *n == name)
+}
+
+/// Every feature and whether it works (for the log and the build check)
+pub fn features() -> Vec<(&'static str, bool)> {
+    evi_plugin::Feature::ALL.iter().map(|f| (f.name(), has(f.name()))).collect()
+}
+
+// ---- the basics ---------------------------------------------------------------------------------
+
+unsafe extern "C" fn h_log(c: *mut c_void, line: Str) {
+    log(&format!("{}: {}", ctx(c).id, line.get()));
+}
+
+unsafe extern "C" fn h_refresh(_: *mut c_void) {
+    crate::render::wake();
+}
+
+fn minutes(t: windows::Win32::Foundation::SYSTEMTIME) -> i32 {
+    t.wHour as i32 * 60 + t.wMinute as i32
+}
+
+unsafe extern "C" fn h_local_minutes(_: *mut c_void) -> i32 {
+    minutes(windows::Win32::System::SystemInformation::GetLocalTime())
+}
+
+unsafe extern "C" fn h_utc_offset(_: *mut c_void) -> i32 {
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let d = minutes(GetLocalTime()) - minutes(GetSystemTime());
+    // Within a day either way (only clock times are shown, so ±24 h is the same)
+    if d > 14 * 60 {
+        d - 1440
+    } else if d < -14 * 60 {
+        d + 1440
+    } else {
+        d
+    }
+}
+
+/// A timer (timers.rs): `u64::MAX` forgets it
+unsafe extern "C" fn h_timer(c: *mut c_void, id: Str, after_ms: u64) -> bool {
+    let id = id.get();
+    !id.is_empty() && crate::timers::set(&ctx(c).id, id, after_ms)
+}
+
+/// `Evi::lookup` and `Evi::notice` (SDK #10): not built yet, so their features read false
+unsafe extern "C" fn h_lookup(_: *mut c_void, _kind: Str, _id: Str, _sink: *mut c_void, _push: Sink) -> bool {
+    false
+}
+unsafe extern "C" fn h_notice(_: *mut c_void, _line: Str) -> bool {
+    false
+}
+
+unsafe extern "C" fn h_has(_: *mut c_void, name: Str) -> bool {
+    has(name.get())
+}
+
+unsafe extern "C" fn h_me(_: *mut c_void, sink: *mut c_void, push: Sink) {
+    if let Some(me) = crate::discord::me() {
+        push(sink, Str::new(&me));
+    }
+}
+
+unsafe extern "C" fn h_here(_: *mut c_void, sink: *mut c_void, push: Sink) {
+    if let Some((channel, home)) = crate::uia::here() {
+        let guild = crate::discord::guild_of(&channel);
+        // A server's channel when the gateway named its server; a DM when Home is selected
+        let kind = match (&guild, home) {
+            (Some(_), _) => "server",
+            (None, Some(true)) => "dm",
+            (None, Some(false)) => "server",
+            (None, None) => "",
+        };
+        push(sink, Str::new(&channel));
+        push(sink, Str::new(guild.as_deref().unwrap_or("")));
+        push(sink, Str::new(kind));
+    }
+}
+
+// ---- events of a plugin's own, and kept files ----------------------------------------------------
+
+/// Events plugins may send Phoenix
+const DISPATCHABLE: [&str; 4] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK"];
+
+/// A plugin's event (`{"t":...,"d":{...}}`) to Phoenix: (name, data)
+pub fn dispatch_parts(json: &str) -> Result<(String, String), String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    let t = v.get("t").and_then(|t| t.as_str()).ok_or("no \"t\"")?;
+    if !DISPATCHABLE.contains(&t) {
+        return Err(format!("plugins can't send {t}"));
+    }
+    let d = v.get("d").filter(|d| d.is_object()).ok_or("no \"d\" object")?;
+    Ok((t.to_string(), d.to_string()))
+}
+
+unsafe extern "C" fn h_dispatch(c: *mut c_void, json: Str) -> bool {
+    let c = ctx(c);
+    let r = dispatch_parts(json.get()).and_then(|(t, d)| crate::inject::dispatch(crate::discord::me().as_deref(), &t, &d).map(|()| t));
+    match r {
+        Ok(t) => {
+            log(&format!("{}: sent Phoenix {t}", c.id));
+            true
+        }
+        Err(e) => {
+            log(&format!("{}: couldn't send Phoenix an event: {e}", c.id));
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn h_keep_file(c: *mut c_void, name: Str, data: Bytes) -> bool {
+    let c = ctx(c);
+    let data = if data.ptr.is_null() { None } else { Some(data.get()) };
+    match crate::media::keep(&c.id, name.get(), data) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("{}: couldn't keep {:?}: {e}", c.id, name.get()));
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn h_file_url(c: *mut c_void, name: Str, sink: *mut c_void, push: Sink) -> bool {
+    match crate::media::url(&ctx(c).id, name.get()) {
+        Some(u) => {
+            push(sink, Str::new(&u));
+            true
+        }
+        None => false,
+    }
+}
+
+// ---- storage ------------------------------------------------------------------------------------
+
+/// Largest value, and most one plugin keeps in all
+const MAX_VALUE: usize = 8 << 20;
+const MAX_TOTAL: u64 = 64 << 20;
+
+/// A plugin's storage folder: `%APPDATA%\Evi\phoenix-data\<id>`
+pub fn data_dir(id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains(['/', '\\', '.', ':']) {
+        return None;
+    }
+    Some(crate::data::dir().join("phoenix-data").join(id))
+}
+
+/// A key's file: its bytes in hex, so any key is a safe file name (no reserved names, no two keys
+/// differing only in case landing in one file)
+fn key_file(key: &str) -> Option<String> {
+    if key.is_empty() || key.len() > 64 {
+        return None;
+    }
+    Some(key.bytes().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn load(id: &str, key: &str) -> Option<String> {
+    let path = data_dir(id)?.join(key_file(key)?);
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Saves a value (None forgets it). The file is written whole and then swapped in, so a crash
+/// leaves the old value or the new one, never half of one.
+pub fn save(id: &str, key: &str, value: Option<&str>) -> Result<(), String> {
+    let dir = data_dir(id).ok_or("no storage for that plugin")?;
+    let name = key_file(key).ok_or("keys are 1 to 64 bytes")?;
+    let path = dir.join(&name);
+    let Some(value) = value else {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    };
+    if value.len() > MAX_VALUE {
+        return Err("values are 8 MB at most".into());
+    }
+    let others: u64 = std::fs::read_dir(&dir).map_or(0, |d| d.flatten().filter(|e| e.file_name() != *name).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum());
+    if others + value.len() as u64 > MAX_TOTAL {
+        return Err("a plugin keeps 64 MB at most".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, value).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+unsafe extern "C" fn h_load(c: *mut c_void, key: Str, sink: *mut c_void, push: Sink) -> bool {
+    match load(&ctx(c).id, key.get()) {
+        Some(v) => {
+            push(sink, Str::new(&v));
+            true
+        }
+        None => false,
+    }
+}
+
+unsafe extern "C" fn h_save(c: *mut c_void, key: Str, value: Str) -> bool {
+    let c = ctx(c);
+    let value = if value.ptr.is_null() { None } else { Some(value.get()) };
+    match save(&c.id, key.get(), value) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("{}: couldn't save {:?}: {e}", c.id, key.get()));
+            false
+        }
+    }
+}
+
+// ---- web requests -------------------------------------------------------------------------------
+
+const MAX_BODY: u64 = 16 << 20;
+const MAX_INFLIGHT: usize = 8;
+
+/// The host of an https URL, lowercased, or why there isn't one Evi will reach
+pub fn url_host(url: &str) -> Result<String, String> {
+    let rest = url.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &url[8..]).ok_or("only https:// addresses")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("no user names in addresses".into());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+        return Err("that isn't a site's name".into());
+    }
+    Ok(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Whether a site is in a plugin's list: "api.example.com" itself, "*.example.com" that and every
+/// site under it
+pub fn allowed(hosts: &[String], host: &str) -> bool {
+    hosts.iter().any(|h| match h.strip_prefix("*.") {
+        Some(base) => host == base || host.ends_with(&format!(".{base}")),
+        None => host == h,
+    })
+}
+
+/// A plugin's `HOSTS`, as Evi reads it
+pub fn parse_hosts(s: &str) -> Vec<String> {
+    s.split(',').map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+}
+
+struct Owned {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct Answer {
+    status: u32,
+    headers: String,
+    body: Vec<u8>,
+}
+
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    // No redirects: a plugin sees the 3xx and its Location, and follows it with another request
+    // (which is checked against its sites like the first)
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).redirects(0).user_agent("Evi").build())
+}
+
+fn run(r: &Owned) -> Result<Answer, String> {
+    let mut req = agent().request(&r.method, &r.url);
+    for (k, v) in &r.headers {
+        req = req.set(k, v);
+    }
+    let resp = match if r.body.is_empty() { req.call() } else { req.send_bytes(&r.body) } {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(e) => return Err(e.to_string()),
+    };
+    let status = resp.status() as u32;
+    let mut headers = Vec::new();
+    for name in resp.headers_names() {
+        for v in resp.all(&name) {
+            headers.push(format!("{name}: {v}"));
+        }
+    }
+    let mut body = Vec::new();
+    resp.into_reader().take(MAX_BODY + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    if body.len() as u64 > MAX_BODY {
+        return Err("the answer is over 16 MB".into());
+    }
+    Ok(Answer { status, headers: headers.join("\n"), body })
+}
+
+/// Checks a request against the plugin's limits; Some(why not) when Evi won't make it
+fn refuse(c: &HostCtx, r: &Owned) -> Option<String> {
+    if !matches!(r.method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
+        return Some(format!("{:?} isn't a method Evi sends", r.method));
+    }
+    let host = match url_host(&r.url) {
+        Ok(h) => h,
+        Err(e) => return Some(e),
+    };
+    if !allowed(c.hosts.get().map_or(&[][..], |h| h.as_slice()), &host) {
+        return Some(format!("{host} isn't one of its sites (HOSTS)"));
+    }
+    None
+}
+
+// ---- rewriting gateway events -------------------------------------------------------------------
+
+std::thread_local! {
+    /// While plugins get a gateway event on this thread: Some, and a plugin's replacement goes in it
+    static REPLACE: std::cell::RefCell<Option<Option<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (one plugin's gateway callback) with `replace` allowed: what it replaced the event with
+pub fn replacing(f: impl FnOnce()) -> Option<Vec<u8>> {
+    REPLACE.with(|r| *r.borrow_mut() = Some(None));
+    f();
+    REPLACE.with(|r| r.borrow_mut().take().flatten())
+}
+
+unsafe extern "C" fn h_replace(_: *mut c_void, json: Str) -> bool {
+    if !has("rewrite") {
+        return false;
+    }
+    let v = json.get().as_bytes().to_vec();
+    // A whole gateway message: an object naming its event
+    if v.first() != Some(&b'{') || !v.windows(5).take(96).any(|w| w == b"\"t\":\"") {
+        return false;
+    }
+    REPLACE.with(|r| match r.borrow_mut().as_mut() {
+        Some(slot) => {
+            *slot = Some(v);
+            true
+        }
+        None => false,
+    })
+}
+
+// ---- messages Phoenix has ----------------------------------------------------------------------
+
+std::thread_local! {
+    /// While plugins get a delete or an edit from Discord: the messages it's about, (channel, id).
+    /// `message` looks up these and nothing else, so a plugin can't read your chats through it.
+    static ABOUT: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The messages a gateway event from Discord is about, for `message`: a delete's, a bulk delete's
+/// or an edit's (read before any plugin replaces the event, so a made-up one opens nothing)
+pub fn messages_about(event: &str, buf: &[u8]) -> Vec<(String, String)> {
+    if !matches!(event, "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "MESSAGE_UPDATE") {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(buf) else { return Vec::new() };
+    let d = &v["d"];
+    let Some(channel) = d["channel_id"].as_str() else { return Vec::new() };
+    let ids: Vec<&str> = match d["ids"].as_array() {
+        Some(a) if event == "MESSAGE_DELETE_BULK" => a.iter().filter_map(|x| x.as_str()).collect(),
+        _ => d["id"].as_str().into_iter().collect(),
+    };
+    ids.into_iter().map(|id| (channel.to_string(), id.to_string())).collect()
+}
+
+/// Runs `f` (plugins getting one gateway event) with `message` open to the messages it's about
+pub fn with_messages<R>(about: Vec<(String, String)>, f: impl FnOnce() -> R) -> R {
+    ABOUT.with(|a| *a.borrow_mut() = about);
+    let r = f();
+    ABOUT.with(|a| a.borrow_mut().clear());
+    r
+}
+
+unsafe extern "C" fn h_message(c: *mut c_void, channel: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+    let (channel, id) = (channel.get(), id.get());
+    if !ABOUT.with(|a| a.borrow().iter().any(|(c, i)| c == channel && i == id)) {
+        log(&format!("{}: didn't get a message: only the one a delete or edit is about, while it handles it", ctx(c).id));
+        return false;
+    }
+    match crate::messages::message(channel, id) {
+        Some(v) => {
+            push(sink, Str::new(&v));
+            true
+        }
+        None => false,
+    }
+}
+
+unsafe extern "C" fn h_fetch(c: *mut c_void, req: *const RawRequest, user: *mut c_void, done: FetchDone) -> bool {
+    let ptr = c as *const HostCtx;
+    let hc = ctx(c);
+    if req.is_null() {
+        return false;
+    }
+    let r = &*req;
+    let owned = Owned {
+        method: r.method.get().to_ascii_uppercase(),
+        url: r.url.get().to_string(),
+        headers: r.headers.get().lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, _)| !k.is_empty()).collect(),
+        body: r.body.get().to_vec(),
+    };
+    if let Some(why) = refuse(hc, &owned) {
+        log(&format!("{}: didn't fetch {}: {why}", hc.id, owned.url));
+        return false;
+    }
+    if hc.inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
+        hc.inflight.fetch_sub(1, Ordering::SeqCst);
+        log(&format!("{}: didn't fetch {}: {MAX_INFLIGHT} requests are already on their way", hc.id, owned.url));
+        return false;
+    }
+    // The plugin's `Loaded` holds the Arc while it runs; this thread holds one more
+    Arc::increment_strong_count(ptr);
+    let hc: Arc<HostCtx> = Arc::from_raw(ptr);
+    let user = user as usize;
+    let spawned = std::thread::Builder::new().name(format!("evi fetch {}", hc.id)).spawn({
+        let hc = hc.clone();
+        move || {
+            let answer = run(&owned);
+            let error = answer.as_ref().err().cloned().unwrap_or_default();
+            let raw = match &answer {
+                Ok(a) => RawResponse { status: a.status, error: Str::new(""), headers: Str::new(&a.headers), body: Bytes::new(&a.body) },
+                Err(_) => RawResponse { status: 0, error: Str::new(&error), headers: Str::new(""), body: Bytes::new(&[]) },
+            };
+            let alive = hc.alive.read().unwrap_or_else(|e| e.into_inner());
+            if *alive {
+                done(user as *mut c_void, &raw);
+            }
+            drop(alive);
+            hc.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    if spawned.is_err() {
+        hc.inflight.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts() {
+        assert_eq!(url_host("https://API.Example.com:8443/x?y#z").as_deref(), Ok("api.example.com"));
+        assert!(url_host("http://example.com").is_err());
+        assert!(url_host("https://user@example.com/").is_err());
+        assert!(url_host("https://exa mple.com/").is_err());
+        assert!(url_host("https:///x").is_err());
+        let list = parse_hosts(" api.example.com, *.cdn.example.org ,");
+        assert!(allowed(&list, "api.example.com"));
+        assert!(!allowed(&list, "example.com"));
+        assert!(!allowed(&list, "evilapi.example.com"));
+        assert!(allowed(&list, "cdn.example.org"));
+        assert!(allowed(&list, "a.b.cdn.example.org"));
+        assert!(!allowed(&list, "xcdn.example.org"));
+        assert!(!allowed(&[], "api.example.com"));
+    }
+
+    unsafe extern "C" fn push(sink: *mut c_void, s: Str) {
+        (*(sink as *mut Vec<String>)).push(s.get().to_string());
+    }
+    unsafe extern "C" fn never(_: *mut c_void, _: *const RawResponse) {
+        panic!("a refused request was answered");
+    }
+
+    #[test]
+    fn through_the_table() {
+        // A scratch APPDATA (the store test moves it too, so they take turns)
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("evi-host-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("APPDATA", &tmp);
+        let id = "evi-host-test";
+        let ctx = HostCtx::new(id);
+        let _ = ctx.hosts.set(parse_hosts("api.example.com"));
+        let t = table(&ctx);
+        unsafe {
+            let mut out: Vec<String> = Vec::new();
+            let sink = &mut out as *mut Vec<String> as *mut c_void;
+            assert!(!(t.load)(t.ctx, Str::new("k"), sink, push));
+            assert!((t.save)(t.ctx, Str::new("k"), Str::new("one")));
+            assert!((t.save)(t.ctx, Str::new("k"), Str::new("two")));
+            assert!((t.load)(t.ctx, Str::new("k"), sink, push));
+            assert_eq!(out, ["two"]);
+            assert!(!(t.save)(t.ctx, Str::new(""), Str::new("x")));
+            assert!((t.save)(t.ctx, Str::new("k"), Str { ptr: std::ptr::null(), len: 0 }));
+            assert!(!(t.load)(t.ctx, Str::new("k"), sink, push));
+            // Refused before anything is sent: not https, not its site
+            for url in ["http://api.example.com/", "https://example.org/", "https://api.example.com.evil.net/"] {
+                let req = RawRequest { method: Str::new("GET"), url: Str::new(url), headers: Str::new(""), body: Bytes::new(&[]) };
+                assert!(!(t.fetch)(t.ctx, &req, std::ptr::null_mut(), never), "{url}");
+            }
+            assert!((t.has)(t.ctx, Str::new("storage")));
+            // Messages: only the one the event being handled is about
+            assert!(!(t.message)(t.ctx, Str::new("5"), Str::new("901"), sink, push));
+            let about = messages_about("MESSAGE_DELETE_BULK", br#"{"t":"MESSAGE_DELETE_BULK","d":{"ids":["901","902"],"channel_id":"5"}}"#);
+            assert_eq!(about, [("5".to_string(), "901".to_string()), ("5".into(), "902".into())]);
+            assert_eq!(messages_about("MESSAGE_UPDATE", br#"{"t":"MESSAGE_UPDATE","d":{"id":"9","channel_id":"5","message_reference":{"message_id":"8","channel_id":"6"}}}"#), [("5".to_string(), "9".to_string())]);
+            assert!(messages_about("MESSAGE_CREATE", br#"{"t":"MESSAGE_CREATE","d":{"id":"9","channel_id":"5"}}"#).is_empty());
+            with_messages(about, || {
+                ABOUT.with(|a| assert!(a.borrow().iter().any(|(c, i)| c == "5" && i == "902")));
+                assert!(!(t.message)(t.ctx, Str::new("5"), Str::new("903"), sink, push));
+                assert!(!(t.message)(t.ctx, Str::new("6"), Str::new("901"), sink, push));
+            });
+            ABOUT.with(|a| assert!(a.borrow().is_empty()));
+            assert!(!(t.has)(t.ctx, Str::new("teleport")));
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(key_file("Ab").as_deref(), Some("4162"));
+        assert_ne!(key_file("a"), key_file("A"));
+        assert_eq!(key_file("con").as_deref(), Some("636f6e"));
+        assert!(key_file("").is_none());
+        assert!(key_file(&"x".repeat(65)).is_none());
+        assert!(data_dir("../x").is_none());
+        assert!(data_dir("message-logger").is_some());
+    }
+}

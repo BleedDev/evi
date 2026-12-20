@@ -1,0 +1,16 @@
+[package]
+name = "phx"
+version = "0.1.0"
+edition = "2021"
+description = "Search Phoenix's code by instruction patterns, strings and references"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+regex = "1"
+rayon = "1"
+
+[profile.release]
+debug = false
+opt-level = 3
+
+[workspace]

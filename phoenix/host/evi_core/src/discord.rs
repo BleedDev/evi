@@ -1,0 +1,353 @@
+//! Who you are and which server each channel is in, from the gateway, for plugins' `me` and `here`.
+//!
+//! Phoenix can be signed in to several accounts at once: each has its own gateway session and READY.
+//! `me` is the account Phoenix is showing (its user panel's name, read by uia.rs, matched against each
+//! READY's user), or None while that's unclear.
+//!
+//! Phoenix's READY sends servers "lazy", without their channels (it keeps those in its own cache), so
+//! the server of a channel is learned from what does name both: READY's `channel_updates` (channels
+//! with news since Phoenix's cache) and every message, typing, reaction, voice and channel event.
+//!
+//! The gateway thread only copies the events this reads and hands them over; they're parsed on a
+//! thread of their own, so Phoenix never waits on a READY being read.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use serde::Deserialize;
+
+use crate::log;
+
+struct User {
+    id: String,
+    /// Which READY named it (READY_SEQ), to find its gateway session's channel (inject.rs)
+    seq: u64,
+    /// Its username and display name, to tell which account Phoenix shows (never logged)
+    names: Vec<String>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Every signed-in account, in the order their READYs came
+    users: Vec<User>,
+    /// Channel (and thread) id -> its server's id
+    guild_of: HashMap<u64, u64>,
+    /// A 1:1 DM's channel id -> the person it's with
+    dm_user: HashMap<u64, u64>,
+}
+
+static STATE: RwLock<Option<State>> = RwLock::new(None);
+static QUEUE: OnceLock<Mutex<Sender<(String, Vec<u8>, u64)>>> = OnceLock::new();
+/// READYs so far, counted as each arrives (before Phoenix gets it)
+pub static READY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of the READY that last named this account
+pub fn ready_seq_of(user: &str) -> Option<u64> {
+    STATE.read().ok()?.as_ref()?.users.iter().find(|u| u.id == user).map(|u| u.seq)
+}
+
+/// Events naming a channel by `id` (with its `guild_id`)
+const CHANNELS: [&str; 4] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE", "THREAD_UPDATE"];
+/// Events naming a channel by `channel_id` (with its `guild_id`)
+const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "TYPING_START", "MESSAGE_REACTION_ADD", "VOICE_STATE_UPDATE"];
+
+/// Your user id: the account Phoenix shows, once Discord has said
+pub fn me() -> Option<String> {
+    let g = STATE.read().ok()?;
+    let users = &g.as_ref()?.users;
+    match users.len() {
+        0 => None,
+        1 => Some(users[0].id.clone()),
+        _ => {
+            // Several accounts: the one whose username is on the user panel (usernames are unique;
+            // two of your accounts can share a display name), else the one whose display name is
+            let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
+            let one = |names: &dyn Fn(&User) -> &[String]| {
+                let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
+                match (hits.next(), hits.next()) {
+                    (Some(u), None) => Some(u.id.clone()),
+                    _ => None,
+                }
+            };
+            let found = one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]));
+            let mut last = LAST_ME.lock().unwrap();
+            if let Some(id) = &found {
+                *last = Some(id.clone());
+            }
+            // The panel is covered (settings, a profile page): the account it showed last. Your own
+            // badge lists are asked for from there (2026-12-20: none of Evi's badges in them)
+            found
+                .or_else(|| last.clone().filter(|id| users.iter().any(|u| &u.id == id)))
+                .or_else(|| crash_reporter_user().filter(|id| users.iter().any(|u| &u.id == id)))
+        }
+    }
+}
+
+/// The account Phoenix started on, from its crash reporter's note (crashes/sentry-user: "<pid>
+/// <user id> <n>", written for this run): before Evi has read the user panel, Phoenix already asks
+/// for your badge list (2026-12-20)
+fn crash_reporter_user() -> Option<String> {
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    let text = std::fs::read_to_string(std::path::Path::new(&dir).join("Discord").join("phoenix").join("crashes").join("sentry-user")).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let id = parts.next()?;
+    (pid == std::process::id() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// The account `me` last saw on the user panel
+static LAST_ME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A channel's server, None for a DM or a channel not heard of
+pub fn is_guild(id: &str) -> bool {
+    let Ok(id) = id.parse::<u64>() else { return false };
+    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.guild_of.values().any(|g| *g == id))).unwrap_or(false)
+}
+
+/// Who a 1:1 DM is with, by its channel id
+pub fn dm_user(channel: u64) -> Option<u64> {
+    STATE.read().ok()?.as_ref()?.dm_user.get(&channel).copied()
+}
+
+/// Whether `user` is someone you have a 1:1 DM with
+pub fn is_dm_user(user: u64) -> bool {
+    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.dm_user.values().any(|u| *u == user))).unwrap_or(false)
+}
+
+pub fn guild_of(channel: &str) -> Option<String> {
+    let id: u64 = channel.parse().ok()?;
+    STATE.read().ok()?.as_ref()?.guild_of.get(&id).map(|g| g.to_string())
+}
+
+/// A gateway message on its way to Phoenix (gateway.rs), with its event name
+pub fn seen(event: &str, buf: &[u8]) {
+    if !(event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
+        return;
+    }
+    let seq = if event == "READY" { READY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
+    let q = QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<(String, Vec<u8>, u64)>();
+        std::thread::Builder::new()
+            .name("evi discord".into())
+            .spawn(move || {
+                for (event, buf, seq) in rx {
+                    if let Err(e) = read(&event, &buf, seq) {
+                        log(&format!("plugins: couldn't read {event}: {e}"));
+                    }
+                }
+            })
+            .expect("thread");
+        Mutex::new(tx)
+    });
+    let _ = q.lock().unwrap().send((event.to_string(), buf.to_vec(), seq));
+}
+
+#[derive(Deserialize)]
+struct Msg<T> {
+    d: T,
+}
+
+#[derive(Deserialize)]
+struct Obj {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ReadyUser {
+    id: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    global_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    user: ReadyUser,
+    #[serde(default)]
+    guilds: Vec<Guild>,
+    #[serde(default)]
+    private_channels: Vec<Channel>,
+}
+
+#[derive(Deserialize)]
+struct Guild {
+    id: String,
+    #[serde(default)]
+    channels: Vec<Obj>,
+    #[serde(default)]
+    threads: Vec<Obj>,
+    /// Lazy servers (Phoenix's READY): channels with news since the client's cache
+    #[serde(default)]
+    channel_updates: Vec<Obj>,
+}
+
+#[derive(Deserialize)]
+struct Channel {
+    id: String,
+    #[serde(default)]
+    guild_id: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<u64>,
+    /// Who a DM is with: ids (Phoenix's READY) or users (channel events)
+    #[serde(default)]
+    recipient_ids: Option<Vec<String>>,
+    #[serde(default)]
+    recipients: Option<Vec<Obj>>,
+}
+
+impl Channel {
+    /// (channel, the person) for a 1:1 DM
+    fn dm(&self) -> Option<(u64, u64)> {
+        if self.kind != Some(1) {
+            return None;
+        }
+        let user = match (&self.recipient_ids, &self.recipients) {
+            (Some(ids), _) if ids.len() == 1 => id(&ids[0]),
+            (_, Some(us)) if us.len() == 1 => id(&us[0].id),
+            _ => None,
+        };
+        Some((id(&self.id)?, user?))
+    }
+}
+
+#[derive(Deserialize)]
+struct InChannel {
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
+    guild_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ThreadSync {
+    guild_id: String,
+    #[serde(default)]
+    threads: Vec<Obj>,
+}
+
+fn id(s: &str) -> Option<u64> {
+    s.parse().ok()
+}
+
+fn add_guild(map: &mut HashMap<u64, u64>, g: &Guild) -> usize {
+    let Some(gid) = id(&g.id) else { return 0 };
+    let mut n = 0;
+    for c in g.channels.iter().chain(&g.threads).chain(&g.channel_updates) {
+        if let Some(cid) = id(&c.id) {
+            map.insert(cid, gid);
+            n += 1;
+        }
+    }
+    n
+}
+
+fn with(f: impl FnOnce(&mut State)) {
+    let mut g = STATE.write().unwrap();
+    f(g.get_or_insert_with(State::default))
+}
+
+fn pair(channel: Option<&str>, guild: Option<&str>) {
+    if let (Some(cid), Some(gid)) = (channel.and_then(id), guild.and_then(id)) {
+        with(|s| {
+            s.guild_of.insert(cid, gid);
+        });
+    }
+}
+
+fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
+    let e = |e: serde_json::Error| e.to_string();
+    match event {
+        "READY" => {
+            let r: Msg<Ready> = serde_json::from_slice(buf).map_err(e)?;
+            let u = r.d.user;
+            let names = [u.username, u.global_name].into_iter().flatten().collect();
+            let mut channels = 0;
+            let mut accounts = 0;
+            with(|s| {
+                for g in &r.d.guilds {
+                    channels += add_guild(&mut s.guild_of, g);
+                }
+                for (c, u) in r.d.private_channels.iter().filter_map(Channel::dm) {
+                    s.dm_user.insert(c, u);
+                }
+                // A reconnect's READY replaces its own account's; another account's is added
+                s.users.retain(|x| x.id != u.id);
+                s.users.push(User { id: u.id, seq, names });
+                accounts = s.users.len();
+            });
+            let dms = r.d.private_channels.iter().filter_map(Channel::dm).count();
+            log(&format!("plugins: READY for account {accounts}: {channels} channels in {} servers, {dms} of {} DMs with one person", r.d.guilds.len(), r.d.private_channels.len()));
+        }
+        "GUILD_CREATE" => {
+            let g: Msg<Guild> = serde_json::from_slice(buf).map_err(e)?;
+            with(|s| {
+                add_guild(&mut s.guild_of, &g.d);
+            });
+        }
+        "THREAD_LIST_SYNC" => {
+            let t: Msg<ThreadSync> = serde_json::from_slice(buf).map_err(e)?;
+            if let Some(gid) = id(&t.d.guild_id) {
+                with(|s| {
+                    for th in &t.d.threads {
+                        if let Some(cid) = id(&th.id) {
+                            s.guild_of.insert(cid, gid);
+                        }
+                    }
+                });
+            }
+        }
+        _ if CHANNELS.contains(&event) => {
+            let c: Msg<Channel> = serde_json::from_slice(buf).map_err(e)?;
+            pair(Some(&c.d.id), c.d.guild_id.as_deref());
+            if let Some((ch, u)) = c.d.dm() {
+                with(|s| {
+                    s.dm_user.insert(ch, u);
+                });
+            }
+        }
+        _ if IN_CHANNEL.contains(&event) => {
+            let c: Msg<InChannel> = serde_json::from_slice(buf).map_err(e)?;
+            pair(c.d.channel_id.as_deref(), c.d.guild_id.as_deref());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_and_after() {
+        let ready = br#"{"t":"READY","s":1,"op":0,"d":{"v":9,"user":{"id":"42","username":"x"},"guilds":[{"id":"7","channels":[{"id":"70","type":0},{"id":"71"}],"threads":[{"id":"72"}]},{"id":"8","lazy":true,"channel_updates":[{"id":"82","last_message_id":"1"}]}],"private_channels":[{"id":"99"},{"id":"97","type":1,"recipient_ids":["501"]},{"id":"96","type":3,"recipient_ids":["1","2"]}]}}"#;
+        read("READY", ready, 1).unwrap();
+        assert_eq!(me().as_deref(), Some("42"));
+        assert_eq!(guild_of("71").as_deref(), Some("7"));
+        assert_eq!(guild_of("72").as_deref(), Some("7"));
+        assert_eq!(guild_of("82").as_deref(), Some("8"));
+        assert_eq!(guild_of("99"), None);
+        assert_eq!(dm_user(97), Some(501));
+        assert_eq!(dm_user(96), None);
+        read("GUILD_CREATE", br#"{"t":"GUILD_CREATE","d":{"id":"8","channels":[{"id":"80"}]}}"#, 0).unwrap();
+        assert_eq!(guild_of("80").as_deref(), Some("8"));
+        read("THREAD_CREATE", br#"{"t":"THREAD_CREATE","d":{"id":"81","guild_id":"8","parent_id":"80"}}"#, 0).unwrap();
+        assert_eq!(guild_of("81").as_deref(), Some("8"));
+        read("CHANNEL_CREATE", br#"{"t":"CHANNEL_CREATE","d":{"id":"98","type":1,"recipients":[{"id":"500"}]}}"#, 0).unwrap();
+        assert_eq!(guild_of("98"), None);
+        assert_eq!(dm_user(98), Some(500));
+        assert!(is_dm_user(500));
+        read("THREAD_LIST_SYNC", br#"{"t":"THREAD_LIST_SYNC","d":{"guild_id":"7","threads":[{"id":"73"}]}}"#, 0).unwrap();
+        assert_eq!(guild_of("73").as_deref(), Some("7"));
+        // A message names its channel and server; a forward's reference to another channel doesn't count
+        read("MESSAGE_CREATE", br#"{"t":"MESSAGE_CREATE","d":{"id":"5","channel_id":"90","guild_id":"9","message_reference":{"channel_id":"91","guild_id":"6"},"content":"\"guild_id\":\"1\""}}"#, 0).unwrap();
+        assert_eq!(guild_of("90").as_deref(), Some("9"));
+        assert_eq!(guild_of("91"), None);
+        // A second account: both kept, so `me` asks which one Phoenix shows
+        read("READY", br#"{"t":"READY","d":{"user":{"id":"43","username":"y"},"guilds":[]}}"#, 2).unwrap();
+        assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 2);
+        assert_eq!(guild_of("71").as_deref(), Some("7"));
+    }
+}

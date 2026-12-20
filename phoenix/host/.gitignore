@@ -1,0 +1,20 @@
+# Build output
+/target/
+/target-*/
+/tgt/
+/tgt-*/
+**/target/
+**/tgt/
+/Evi for Phoenix/
+node_modules/
+/web/dist/
+
+# Reverse-engineering work, dumps and captures (stay local)
+/re/
+/work/
+/out/
+
+# Debugging captures and logs of a real Discord session
+/*.png
+/*.log
+/uia.txt

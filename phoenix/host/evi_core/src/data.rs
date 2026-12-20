@@ -1,0 +1,289 @@
+//! Evi's data folder (%APPDATA%\Evi), shared with Evi on Discord's desktop app: the plugins and
+//! themes installed there, and settings.json, which both read and write.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+/// Held by tests that point APPDATA somewhere else, so they don't move each other's files
+#[cfg(test)]
+pub static TEST_APPDATA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Evi")
+}
+
+fn read(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok()
+}
+
+fn write_atomic(p: &Path, text: &str) -> Result<(), String> {
+    let tmp = p.with_extension("tmp-phoenix");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug)]
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub authors: Vec<String>,
+    pub native: bool,
+    pub enabled_by_default: bool,
+    /// It has settings Evi can show without running it
+    pub has_settings: bool,
+    pub store: bool,
+    /// (version, notes), newest first
+    pub changelog: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Theme {
+    pub file: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub description: String,
+}
+
+pub struct Data {
+    pub settings: Value,
+    pub plugins: Vec<Plugin>,
+    pub themes: Vec<Theme>,
+    /// The last save that failed, said where it happened
+    pub error: Option<String>,
+    /// Never written (previews)
+    pub read_only: bool,
+}
+
+/// A plugin defines settings when its definition has a `settings` key (a settings panel alone needs
+/// the plugin running, which it isn't on Phoenix).
+fn defines_settings(code: &str) -> bool {
+    let b = code.as_bytes();
+    let mut i = 0;
+    while let Some(p) = code[i..].find("settings") {
+        let at = i + p;
+        let before = if at > 0 { b[at - 1] } else { b' ' };
+        let mut j = at + 8;
+        while j < b.len() && b[j] == b' ' {
+            j += 1;
+        }
+        if !(before.is_ascii_alphanumeric() || before == b'_' || before == b'.' || before == b'$') && j < b.len() && matches!(b[j], b':' | b',' | b'}') {
+            return true;
+        }
+        i = at + 8;
+    }
+    false
+}
+
+/// `/** @name Midnight @author ... */` headers, as BetterDiscord themes write them
+fn theme_meta(file: &str, css: &str) -> Theme {
+    let head = css.find("*/").map_or("", |e| &css[..e]);
+    let tag = |t: &str| {
+        head.lines()
+            .find_map(|l| l.trim().trim_start_matches(['*', '/', ' ']).strip_prefix(t).map(|v| v.trim().to_string()))
+            .unwrap_or_default()
+    };
+    let name = tag("@name");
+    Theme {
+        file: file.to_string(),
+        name: if name.is_empty() { file.trim_end_matches(".css").to_string() } else { name },
+        author: tag("@author"),
+        version: tag("@version"),
+        description: tag("@description"),
+    }
+}
+
+impl Data {
+    pub fn load() -> Data {
+        let dir = dir();
+        let settings: Value = read(&dir.join("settings.json")).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+        let mut plugins = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join("plugins")) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(m) = read(&p.join("manifest.json")).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+                let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let main = m.get("main").and_then(|v| v.as_str()).unwrap_or("index.js");
+                let code = read(&p.join(main)).unwrap_or_default();
+                plugins.push(Plugin {
+                    id: s("id"),
+                    name: s("name"),
+                    description: s("description"),
+                    version: s("version"),
+                    authors: m.get("authors").and_then(|a| a.as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()),
+                    // A native module file (or `true`)
+                    native: m.get("native").is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_str().is_some_and(|s| !s.is_empty())),
+                    enabled_by_default: m.get("enabledByDefault").and_then(|v| v.as_bool()).unwrap_or(false),
+                    has_settings: defines_settings(&code),
+                    store: p.join(".evi-store.json").exists() || p.join(".store").exists(),
+                    changelog: m.get("changelog").and_then(|c| c.as_array()).map_or(Vec::new(), |c| {
+                        c.iter()
+                            .filter_map(|e| {
+                                let v = e.get("version")?.as_str()?.to_string();
+                                let notes = e.get("notes")?.as_array()?.iter().filter_map(|n| n.as_str().map(String::from)).collect();
+                                Some((v, notes))
+                            })
+                            .collect()
+                    }),
+                });
+            }
+        }
+        plugins.retain(|p| !p.id.is_empty());
+        // Only what runs in Phoenix: the plugins installed for it (phoenix-plugins), with the settings
+        // of the desktop copy when there is one (they share settings)
+        let desktop = std::mem::take(&mut plugins);
+        for p in crate::plugins::installed() {
+            let d = desktop.iter().find(|d| d.id == p.id);
+            let own_settings = !crate::plugins::ui(&p.id).is_empty();
+            plugins.push(Plugin {
+                id: p.id,
+                name: p.name,
+                description: p.description,
+                version: p.version,
+                authors: p.authors,
+                native: false,
+                enabled_by_default: p.enabled_by_default,
+                // Its own settings (`Plugin::options`), or the desktop copy's
+                has_settings: own_settings || d.is_some_and(|d| d.has_settings),
+                store: false,
+                changelog: p.changelog,
+            });
+        }
+        plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let mut themes = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join("themes")) {
+            for e in entries.flatten() {
+                let f = e.file_name().to_string_lossy().into_owned();
+                if f.ends_with(".css") {
+                    themes.push(theme_meta(&f, &read(&e.path()).unwrap_or_default()));
+                }
+            }
+        }
+        themes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let data = Data { settings, plugins, themes, error: None, read_only: false };
+        data.sync_plugins();
+        data
+    }
+
+    pub fn enabled(&self, p: &Plugin) -> bool {
+        self.settings.pointer(&format!("/plugins/{}/enabled", p.id)).and_then(|v| v.as_bool()).unwrap_or(p.enabled_by_default)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, on: bool) {
+        if !self.settings.get("plugins").is_some_and(|v| v.is_object()) {
+            self.settings["plugins"] = json!({});
+        }
+        let entry = &mut self.settings["plugins"][id];
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry["enabled"] = json!(on);
+    }
+
+    /// A plugin's setting (`plugins.<id>.settings.<key>`), shared with its desktop copy
+    pub fn plugin_setting(&self, id: &str, key: &str) -> Option<&Value> {
+        self.settings.get("plugins")?.get(id)?.get("settings")?.get(key)
+    }
+
+    pub fn set_plugin_setting(&mut self, id: &str, key: &str, value: Value) {
+        if !self.settings.get("plugins").is_some_and(|v| v.is_object()) {
+            self.settings["plugins"] = json!({});
+        }
+        let entry = &mut self.settings["plugins"][id];
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        if !entry.get("settings").is_some_and(|v| v.is_object()) {
+            entry["settings"] = json!({});
+        }
+        entry["settings"][key] = value;
+    }
+
+    /// Back to each plugin's own default (its saved settings stay)
+    pub fn reset_enabled(&mut self) {
+        if let Some(map) = self.settings.get_mut("plugins").and_then(|v| v.as_object_mut()) {
+            for v in map.values_mut() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("enabled");
+                }
+            }
+        }
+    }
+
+    pub fn theme_enabled(&self, file: &str) -> bool {
+        self.settings.get("enabledThemes").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(file)))
+    }
+
+    pub fn set_theme(&mut self, file: &str, on: bool) {
+        let mut list: Vec<Value> = self.settings.get("enabledThemes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        list.retain(|v| v.as_str() != Some(file));
+        if on {
+            list.push(json!(file));
+        }
+        self.settings["enabledThemes"] = Value::Array(list);
+    }
+
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        self.settings.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
+    pub fn set_flag(&mut self, key: &str, on: bool) {
+        self.settings[key] = json!(on);
+    }
+
+    /// Starts plugins switched on and stops ones switched off, right away (plugins.rs)
+    pub fn sync_plugins(&self) {
+        if self.read_only {
+            return;
+        }
+        crate::plugins::sync(&self.settings);
+    }
+
+    /// Sets one top-level key here and in settings.json on disk, leaving the rest of the file as it
+    /// is there (the pop-ups' memory, notices.rs: written while a page may have its own changes)
+    pub fn save_key(&mut self, key: &str, value: Value) {
+        self.settings[key] = value.clone();
+        if self.read_only {
+            return;
+        }
+        let path = dir().join("settings.json");
+        let mut on_disk = read(&path).and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        on_disk[key] = value;
+        let text = serde_json::to_string_pretty(&on_disk).unwrap_or_default();
+        if let Err(e) = write_atomic(&path, &text) {
+            self.error = Some(format!("Couldn't save settings: {e}"));
+        }
+    }
+
+    pub fn save(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.sync_plugins();
+        let text = serde_json::to_string_pretty(&self.settings).unwrap_or_default();
+        self.error = write_atomic(&dir().join("settings.json"), &text).err().map(|e| format!("Couldn't save settings: {e}"));
+        // Themes and Quick CSS switched on or off: Phoenix's colours follow
+        crate::colours::refresh();
+    }
+}
+
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        open_path(Path::new(url));
+    }
+}
+
+pub fn open_path(p: &Path) {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}

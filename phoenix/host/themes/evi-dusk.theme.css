@@ -1,0 +1,21 @@
+/**
+ * @name Evi Dusk
+ * @description Test theme for Evi on Phoenix: deep blue-violet backgrounds, warm accent.
+ */
+:root {
+  --dusk-accent: #c792ea;
+}
+.theme-dark {
+  --background-base-low: #1b1d2b;
+  --background-base-lower: #171926;
+  --background-base-lowest: #121420;
+  --background-surface-high: #23263a;
+  --background-surface-higher: #282b41;
+  --background-surface-highest: #2e3249;
+  --app-frame-background: #121420;
+  --background-brand: var(--dusk-accent);
+  --text-brand: var(--dusk-accent);
+  --background-mod-subtle: rgba(199, 146, 234, 0.08);
+  --background-mod-normal: rgba(199, 146, 234, 0.14);
+  --background-mod-strong: rgba(199, 146, 234, 0.2);
+}

@@ -20,7 +20,7 @@
 //!
 //! `EVENTS` may also name what you do in Phoenix, sent to `gateway` in gateway form as Evi sends
 //! `LOAD_MESSAGES_SUCCESS`, on Phoenix builds where Evi finds them. Changing one changes nothing,
-//! and `replace_event` answers false for it:
+//! and `replace_event` answers false for it, except `MESSAGE_SEND`:
 //! - `VOICE_CHANNEL_SELECT` (`Feature::VoiceSelect`): `{guild_id, channel_id}` for a voice channel
 //!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`.
 //! - `CHANNEL_SELECT` (`Feature::ChannelSelect`): `{guild_id, channel_id}` for a chat you opened,
@@ -29,6 +29,9 @@
 //! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself made to
 //!   Discord's API ("DELETE", "/users/@me/relationships/5"), the path without its query. Never a
 //!   body, never a route Evi refuses plugins (`Evi::discord`), and never a plugin's own requests.
+//! - `MESSAGE_SEND` (`Feature::Sending`): `{channel_id, content}` of a message you're sending,
+//!   before it leaves. Discord gets the `content` that comes out of `gateway`, changed in place or
+//!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -46,8 +49,8 @@
 //! survives restarts (`load`, `save`), web requests (`fetch`, to the sites in `HOSTS`), a call back
 //! later (`timer`), what Phoenix knows of servers, channels and people (`lookup`), toasts,
 //! notifications and sounds (`notice`), requests to Discord as you (`discord`, to the routes in
-//! `API`), joining, leaving and muting in voice (`voice`), and which of these work on the Phoenix
-//! build running (`has`). Store builds can't touch files, the network or threads themselves: these
+//! `API`), joining, leaving and muting in voice (`voice`), text into the message box
+//! (`insert_text`, `set_draft`), and which of these work on the Phoenix build running (`has`). Store builds can't touch files, the network or threads themselves: these
 //! are how they do.
 //!
 //! The interface only grows. `Host` and `Vtable` carry their size, new entries only ever go at the
@@ -265,6 +268,9 @@ pub struct Host {
     pub discord: unsafe extern "C" fn(*mut c_void, *const RawRequest, *mut c_void, FetchDone) -> bool,
     /// Changes where you are in voice (`Voice::line`); false when it couldn't
     pub voice: unsafe extern "C" fn(*mut c_void, Str) -> bool,
+    /// Text into the open chat's message box: at the caret (false), or in place of all of it
+    /// (true); false when no chat is open or it couldn't
+    pub compose: unsafe extern "C" fn(*mut c_void, Str, bool) -> bool,
     // New entries go here, at the end
 }
 
@@ -410,10 +416,16 @@ pub enum Feature {
     Voice,
     /// Muting yourself (`Voice::Mute`)
     Mute,
+    /// Text into the message box (`Evi::insert_text`, `Evi::set_draft`)
+    Compose,
+    /// Items in the plus button's menu by the message box (`MenuKind::Attach`)
+    AttachMenu,
+    /// `MESSAGE_SEND` in `EVENTS`: a message you send, before it leaves, and changing it
+    Sending,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 34] = [
+    pub const ALL: [Feature; 37] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -448,6 +460,9 @@ impl Feature {
         Feature::Requests,
         Feature::Voice,
         Feature::Mute,
+        Feature::Compose,
+        Feature::AttachMenu,
+        Feature::Sending,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -486,6 +501,9 @@ impl Feature {
             Feature::Requests => "requests",
             Feature::Voice => "voice",
             Feature::Mute => "mute",
+            Feature::Compose => "compose",
+            Feature::AttachMenu => "attach_menu",
+            Feature::Sending => "sending",
         }
     }
 }
@@ -687,6 +705,7 @@ impl Evi {
     /// (the whole gateway message: `{"t":...,"s":...,"op":0,"d":{...}}`). Plugins after this one
     /// see the new one. Changing a message's text this way makes Phoenix draw it as part of the
     /// message, with its own markdown. False when this Phoenix can't (`Feature::Rewrite`).
+    /// On `MESSAGE_SEND`, Discord gets this message's `content` instead (and only that).
     pub fn replace_event(&self, json: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, replace)) && unsafe { ((*self.host).replace)((*self.host).ctx, Str::new(json)) }
     }
@@ -793,6 +812,23 @@ impl Evi {
     /// (`Feature::Voice`, `Feature::Mute`).
     pub fn voice(&self, v: Voice) -> bool {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
+    }
+    /// Puts text into the open chat's message box at the caret, in place of what's selected, as
+    /// typing it would. Nothing is sent: it waits for you to press Enter. False when no chat is
+    /// open or this Phoenix can't (`Feature::Compose`).
+    pub fn insert_text(&self, text: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), false) }
+    }
+    /// Puts `text` in place of everything in the open chat's message box ("" empties it).
+    /// Nothing is sent. False as for `insert_text`.
+    pub fn set_draft(&self, text: &str) -> bool {
+        self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), true) }
+    }
+    /// What `insert_text` ("insert") and `set_draft` ("draft") were given on this thread, under
+    /// `for_tests`
+    #[doc(hidden)]
+    pub fn composed_for_tests() -> Vec<(&'static str, String)> {
+        TEST_COMPOSED.with(|r| std::mem::take(&mut *r.borrow_mut()))
     }
     /// The `discord` requests waiting on this thread under `for_tests`, as (method, path, body),
     /// oldest first
@@ -910,7 +946,7 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute")
+            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute" | "compose")
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -1009,6 +1045,10 @@ impl Evi {
             TEST_VOICE.with(|r| r.borrow_mut().push(line.get().to_string()));
             true
         }
+        unsafe extern "C" fn compose(_: *mut c_void, text: Str, all: bool) -> bool {
+            TEST_COMPOSED.with(|r| r.borrow_mut().push((if all { "draft" } else { "insert" }, text.get().to_string())));
+            true
+        }
         let host: &'static Host = Box::leak(Box::new(Host {
             abi: ABI,
             size: std::mem::size_of::<Host>() as u32,
@@ -1033,6 +1073,7 @@ impl Evi {
             notice,
             discord,
             voice,
+            compose,
         }));
         Evi { host }
     }
@@ -1049,6 +1090,7 @@ std::thread_local! {
     static TEST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_DISCORD: std::cell::RefCell<Vec<TestRequest>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_VOICE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_COMPOSED: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct TestRequest {
@@ -1198,6 +1240,9 @@ pub enum MenuKind {
     User,
     /// A server (`guild`)
     Guild,
+    /// The plus button's menu by the message box (`channel`, the chat it's in), on Phoenix
+    /// builds where Evi finds it (`Feature::AttachMenu`)
+    Attach,
 }
 
 /// The thing a right-click menu was opened on; ids Evi could tell
@@ -1219,6 +1264,7 @@ impl MenuTarget {
             MenuKind::Channel => "channel",
             MenuKind::User => "user",
             MenuKind::Guild => "guild",
+            MenuKind::Attach => "attach",
         };
         let f = |o: &Option<String>| o.clone().unwrap_or_default();
         ui_line(&[kind, &f(&self.channel), &f(&self.message), &f(&self.user), &f(&self.guild)])
@@ -1232,6 +1278,7 @@ impl MenuTarget {
             "channel" => MenuKind::Channel,
             "user" => MenuKind::User,
             "guild" => MenuKind::Guild,
+            "attach" => MenuKind::Attach,
             _ => MenuKind::Other,
         };
         let mut id = || p.next().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).map(String::from);
@@ -2006,6 +2053,37 @@ mod tests {
         assert!(!evi.notice(Notice::toast("x", Tone::Info)));
         assert!(!evi.discord(Request::get("/users/@me"), |_| panic!("not called")));
         assert!(!evi.voice(Voice::Leave));
+        assert!(!evi.insert_text("x"));
+    }
+
+    #[test]
+    fn the_message_box() {
+        let evi = Evi::for_tests();
+        assert!(evi.has(Feature::Compose));
+        assert!(evi.insert_text("<t:1798761600:R>"));
+        assert!(evi.set_draft(""));
+        assert_eq!(Evi::composed_for_tests(), [("insert", "<t:1798761600:R>".to_string()), ("draft", String::new())]);
+
+        let plus = MenuTarget { kind: MenuKind::Attach, channel: Some("20".into()), ..Default::default() };
+        assert_eq!(MenuTarget::parse(&plus.line()), plus);
+
+        struct Stamps(Evi);
+        impl Plugin for Stamps {
+            const EVENTS: &'static str = "MESSAGE_SEND";
+            fn new(evi: Evi) -> Self {
+                Stamps(evi)
+            }
+            fn gateway(&self, event: &str, payload: &mut [u8]) {
+                let text = String::from_utf8_lossy(payload);
+                if event == "MESSAGE_SEND" && text.contains("at noon") {
+                    self.0.replace_event(&text.replace("at noon", "at <t:1798804800:t>"));
+                }
+            }
+        }
+        let p = Stamps::new(evi);
+        let mut sent = br#"{"t":"MESSAGE_SEND","d":{"channel_id":"20","content":"lunch at noon"}}"#.to_vec();
+        p.gateway("MESSAGE_SEND", &mut sent);
+        assert_eq!(Evi::replaced_for_tests().as_deref(), Some(r#"{"t":"MESSAGE_SEND","d":{"channel_id":"20","content":"lunch at <t:1798804800:t>"}}"#));
     }
 
     #[test]
@@ -2105,7 +2183,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 34);
+        assert_eq!(Feature::ALL.len(), 37);
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);
@@ -2120,6 +2198,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, discord), std::mem::offset_of!(Host, notice) + 8);
         assert_eq!(std::mem::offset_of!(Host, voice), std::mem::offset_of!(Host, discord) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, api), std::mem::offset_of!(Vtable, person) + 8);
+        assert_eq!(std::mem::offset_of!(Host, compose), std::mem::offset_of!(Host, voice) + 8);
     }
 
     #[test]

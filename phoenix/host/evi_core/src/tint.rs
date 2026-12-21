@@ -530,7 +530,7 @@ fn assemble_row(cave: usize, r: &Row, s: &Slots) -> Result<(Vec<u8>, usize, usiz
 }
 
 /// Points the `call rel32` at `at` to `to`
-unsafe fn recall(at: usize, to: usize) -> Result<(), String> {
+pub(crate) unsafe fn recall(at: usize, to: usize) -> Result<(), String> {
     if *(at as *const u8) != 0xe8 {
         return Err("not a call".into());
     }

@@ -23,6 +23,11 @@ struct Lookup<'a> {
     avatar: fn(&str) -> Option<u64>,
     author: &'a dyn Fn((u64, u64)) -> Option<u64>,
 }
+// Friends and DMs are native-only. They still have anchors in measured previews.
+fn overlay(place: Place) -> bool {
+    !matches!(place, Place::DmList | Place::FriendsList) && !crate::native_rows::owns(place)
+}
+
 const SURFACES: &[Place] = &[
     Place::MemberList,
     Place::DmList,
@@ -36,6 +41,7 @@ struct Node {
     id: String,
     rect: RECT,
     avatar: Option<u64>,
+    list: Option<IUIAutomationElement>,
     children: Vec<Node>,
 }
 
@@ -122,7 +128,30 @@ impl Node {
             rect,
             children,
             avatar,
+            list: (kind == UIA_ListControlTypeId).then(|| e.clone()),
         })
+    }
+
+    fn list_at(&mut self, p: POINT) -> Option<&mut Node> {
+        if self.children.iter().any(|n| {
+            [
+                UIA_WindowControlTypeId,
+                UIA_ToolTipControlTypeId,
+                UIA_MenuControlTypeId,
+            ]
+            .contains(&n.kind)
+        }) {
+            return None;
+        }
+        if self.list.is_some()
+            && self.rect.left <= p.x
+            && p.x < self.rect.right
+            && self.rect.top <= p.y
+            && p.y < self.rect.bottom
+        {
+            return Some(self);
+        }
+        self.children.iter_mut().find_map(|kid| kid.list_at(p))
     }
 
     fn line(&self, name: &Node, clip: RECT) -> Option<RECT> {
@@ -273,12 +302,7 @@ impl Node {
     ) {
         // The root is a Window too. Only a nested window covers the rows below it.
         if let Some(popup) = self.children.iter().rev().find(|n| {
-            [
-                UIA_WindowControlTypeId,
-                UIA_MenuControlTypeId,
-                UIA_ToolTipControlTypeId,
-            ]
-            .contains(&n.kind)
+            [UIA_WindowControlTypeId, UIA_MenuControlTypeId].contains(&n.kind)
                 && overlaps(n.rect, area)
         }) {
             if popup.kind == UIA_WindowControlTypeId {
@@ -311,7 +335,16 @@ impl Node {
             }
         }
         for kid in &self.children {
-            kid.collect(area, clip, out, lookup, view);
+            if kid.kind != UIA_ToolTipControlTypeId {
+                kid.collect(area, clip, out, lookup, view);
+            }
+        }
+        for tip in self
+            .children
+            .iter()
+            .filter(|n| n.kind == UIA_ToolTipControlTypeId)
+        {
+            out.retain(|a| !overlaps(a.space, tip.rect));
         }
     }
 }
@@ -333,10 +366,25 @@ static READER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::n
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static FOLLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-// A wheel turn keeps moving the list for about 150 ms after the input.
+static WHEEL: Mutex<Option<POINT>> = Mutex::new(None);
+
+pub(crate) fn wheel(at: POINT) {
+    follow(Some(at));
+}
+
 pub(crate) fn follow_layout() {
+    follow(None);
+}
+
+// A wheel turn keeps moving the list after the input. It's not a reason to
+// clear every row while the next frame is being measured.
+fn follow(at: Option<POINT>) {
     if WATCHING.load(Ordering::Relaxed) {
+        if let Ok(mut wheel) = WHEEL.try_lock() {
+            *wheel = at;
+        }
         FOLLOW_UNTIL.store(unsafe { GetTickCount64() } + 250, Ordering::Release);
+        laid_out();
     }
 }
 
@@ -437,7 +485,49 @@ fn layout(anchor: &Anchor, scale: f32, row: &evi_plugin::InlineRow<Mark>, out: &
     }
 }
 
-unsafe fn anchors(u: &Uia, hwnd: HWND, lookup: &Lookup) -> windows::core::Result<Vec<Anchor>> {
+// During a wheel gesture refresh the list under the pointer, not the sidebar,
+// chat and guild rail too. Only the reader thread holds UI Automation objects.
+struct Snapshot {
+    tree: Node,
+    hwnd: HWND,
+    epoch: u64,
+    at: Instant,
+}
+
+impl Snapshot {
+    unsafe fn refresh_list(
+        &mut self,
+        request: &IUIAutomationCacheRequest,
+        origin: POINT,
+        at: POINT,
+        lookup: &Lookup,
+    ) -> Option<()> {
+        let list = self.tree.list_at(at)?;
+        let updated = list.list.as_ref()?.BuildUpdatedCache(request).ok()?;
+        let next = Node::read(
+            &updated,
+            origin,
+            UIA_CONTROLTYPE_ID(0),
+            &mut 4096,
+            0,
+            lookup,
+        )
+        .ok()?;
+        if next.list.is_none() || next.rect != list.rect || next.id != list.id {
+            return None;
+        }
+        *list = next;
+        Some(())
+    }
+}
+
+unsafe fn anchors(
+    u: &Uia,
+    hwnd: HWND,
+    lookup: &Lookup,
+    snapshot: &mut Option<Snapshot>,
+    epoch: u64,
+) -> windows::core::Result<Vec<Anchor>> {
     let request = u.a.CreateCacheRequest()?;
     request.SetTreeScope(TreeScope_Subtree)?;
     for p in [
@@ -449,15 +539,31 @@ unsafe fn anchors(u: &Uia, hwnd: HWND, lookup: &Lookup) -> windows::core::Result
     }
     let mut origin = POINT::default();
     windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).ok()?;
-    let root = u.a.ElementFromHandleBuildCache(hwnd, &request)?;
-    let tree = Node::read(&root, origin, UIA_CONTROLTYPE_ID(0), &mut 4096, 0, lookup)?;
+    let point = tracking().then(|| *WHEEL.lock().unwrap()).flatten();
+    let refreshed = snapshot.as_mut().is_some_and(|s| {
+        s.hwnd == hwnd
+            && s.epoch == epoch
+            && s.at.elapsed() < Duration::from_millis(150)
+            && point.is_some_and(|p| s.refresh_list(&request, origin, p, lookup).is_some())
+    });
+    if !refreshed {
+        let at = Instant::now();
+        let root = u.a.ElementFromHandleBuildCache(hwnd, &request)?;
+        let tree = Node::read(&root, origin, UIA_CONTROLTYPE_ID(0), &mut 4096, 0, lookup)?;
+        *snapshot = Some(Snapshot {
+            tree,
+            hwnd,
+            epoch,
+            at,
+        });
+    }
     let (right, bottom) = client_size(hwnd);
     let area = RECT {
         right,
         bottom,
         ..Default::default()
     };
-    Ok(tree.visible(area, lookup))
+    Ok(snapshot.as_ref().unwrap().tree.visible(area, lookup))
 }
 
 // The preview process has no gateway session. Use a single sample identity for geometry tests.
@@ -469,7 +575,7 @@ pub(crate) unsafe fn measured_icons(hwnd: HWND, scale: f32) -> Result<Vec<Icon>,
     };
     let mut icons = Vec::new();
     let u = Uia::new().map_err(|e| e.to_string())?;
-    for a in anchors(&u, hwnd, &sample).map_err(|e| e.to_string())? {
+    for a in anchors(&u, hwnd, &sample, &mut None, 0).map_err(|e| e.to_string())? {
         let old = icons.len();
         layout(&a, scale, &people::row(42, a.place), &mut icons);
         eprintln!(
@@ -493,18 +599,28 @@ pub(super) fn start() {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(u) = Uia::new() else { return };
         let mut history = ids::history::History::default();
+        let mut snapshot = None;
         let _ = READER.set(std::thread::current());
-        for place in SURFACES {
+        for place in SURFACES.iter().copied().filter(|p| overlay(*p)) {
             crate::host::able(place.feature().name(), true);
         }
         let zoom = crate::paint::appearance().1;
         loop {
             let at = Instant::now();
             let epoch = EPOCH.load(Ordering::Acquire);
-            let watched = people::watched_rows();
+            let Some(watched) = people::watched_rows() else {
+                // A plugin is updating its registrations. That's not an empty list.
+                std::thread::park_timeout(Duration::from_millis(8));
+                continue;
+            };
+            // Native row builders already own these marks. The offscreen preview
+            // still measures them through measured_icons, not this reader.
+            let watched: Vec<_> = watched.into_iter().filter(|p| overlay(*p)).collect();
             let watching = SURFACES.iter().any(|p| watched.contains(p));
             WATCHING.store(watching, Ordering::Relaxed);
-            let next = main_hwnd().filter(|_| watching).and_then(|hwnd| {
+            let mut retry = false;
+            let window = *MAIN.lock().unwrap();
+            let next = window.filter(|_| watching).and_then(|hwnd| {
                 let h = HWND(hwnd as _);
                 if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || open().is_some() {
                     return None;
@@ -523,14 +639,17 @@ pub(super) fn start() {
                         ids::author(key).or_else(|| reader.borrow_mut()(key))
                     },
                 };
-                for a in anchors(&u, h, &lookup)
+                retry = true;
+                for a in anchors(&u, h, &lookup, &mut snapshot, epoch)
                     .ok()?
                     .iter()
                     .filter(|a| watched.contains(&a.place))
                     .take(96)
                 {
-                    layout(a, scale, &people::row(a.user, a.place), &mut icons);
+                    let row = people::try_row(a.user, a.place)?;
+                    layout(a, scale, &row, &mut icons);
                 }
+                retry = false;
                 (!icons.is_empty()
                     && at.elapsed() < LIFETIME
                     && epoch == EPOCH.load(Ordering::Acquire)
@@ -542,11 +661,20 @@ pub(super) fn start() {
                     at,
                 })
             });
+            if retry {
+                // A stale element can fail mid-read. The last good frame still has
+                // its original deadline; only a successful read can extend it.
+                snapshot = None;
+                std::thread::park_timeout(Duration::from_millis(8));
+                continue;
+            }
+            if next.is_none() {
+                snapshot = None;
+            }
             publish(next);
             if tracking() {
-                // Coalesce presents on high-refresh monitors. The last frame may be idle.
-                std::thread::sleep(Duration::from_millis(16).saturating_sub(at.elapsed()));
-                std::thread::park_timeout(Duration::from_millis(32));
+                // Present wakes this early. A second sleep here delayed every update.
+                std::thread::park_timeout(Duration::from_millis(16));
             } else {
                 std::thread::park_timeout(
                     Duration::from_millis(120)
@@ -573,8 +701,16 @@ mod tests {
                 bottom: top + height,
             },
             avatar: None,
+            list: None,
             children: vec![],
         }
+    }
+
+    #[test]
+    fn unsupported_lists_never_fall_back_to_overlays() {
+        assert!(!overlay(Place::FriendsList));
+        assert!(!overlay(Place::DmList));
+        assert!(overlay(Place::ProfilePopout));
     }
 
     #[test]
@@ -599,6 +735,13 @@ mod tests {
         let rows = pane.visible(area, &lookup);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].user, rows[0].space.left), (7, 180));
+        pane.children
+            .push(node(UIA_ToolTipControlTypeId, 20, 200, 80, 24));
+        assert_eq!(pane.visible(area, &lookup), rows);
+        pane.children.last_mut().unwrap().rect.top = 100;
+        pane.children.last_mut().unwrap().rect.right = 210;
+        assert!(pane.visible(area, &lookup).is_empty());
+        pane.children.pop();
         let mut popup = node(UIA_WindowControlTypeId, 0, 0, 300, 300);
         let mut name = node(UIA_ButtonControlTypeId, 12, 70, 50, 30);
         name.children
@@ -677,14 +820,23 @@ mod tests {
             epoch: EPOCH.load(Ordering::Acquire),
             at: Instant::now(),
         }));
+        WATCHING.store(true, Ordering::Relaxed);
+        for _ in 0..10 {
+            wheel(POINT { x: 700, y: 450 });
+            assert!(tracking());
+            assert!(frame().is_some());
+        }
+        follow_layout();
         assert!(frame().is_some());
         invalidate();
         assert!(frame().is_none());
+        WATCHING.store(false, Ordering::Relaxed);
+        FOLLOW_UNTIL.store(0, Ordering::Release);
         publish(None);
     }
 
     #[test]
-    fn scroll_and_timeout_retire_a_painted_frame() {
+    fn invalidation_and_timeout_retire_a_painted_frame() {
         let f = Frame {
             hwnd: 1,
             icons: vec![],
@@ -821,7 +973,7 @@ mod tests {
         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.;
         crate::plugins::load("people-example", std::path::Path::new(&dll)).unwrap();
         people::sample_presence();
-        assert!(people::watched_rows().contains(&Place::ChatHeader));
+        assert!(people::watched_rows().unwrap().contains(&Place::ChatHeader));
         let icons = unsafe { measured_icons(hwnd, scale) }.unwrap();
         let f = Frame {
             hwnd: hwnd.0 as isize,

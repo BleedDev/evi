@@ -461,6 +461,10 @@ pub enum Feature {
     DecorateProfilePopouts,
     /// Explicit icon positions in rows that also accept plain marks (`Mark::at`)
     MarkSlots,
+    /// Phoenix lays out SDK person icons in Friends, DMs, member lists and chat
+    /// headers. Use the normal `person` callback or `Decorate::Person`; no second
+    /// drawing callback is needed. This does not imply support for voice rows.
+    NativePersonRows,
     /// Versioned JSON calls. Check the individual service with `Evi::supports` as well.
     Extensions,
     /// Additional settings controls in `Plugin::fields`.
@@ -468,7 +472,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 46] = [
+    pub const ALL: [Feature; 47] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -513,6 +517,7 @@ impl Feature {
         Feature::DecorateProfiles,
         Feature::DecorateProfilePopouts,
         Feature::MarkSlots,
+        Feature::NativePersonRows,
         Feature::Extensions,
         Feature::RichSettings,
     ];
@@ -563,6 +568,7 @@ impl Feature {
             Feature::DecorateProfiles => "decorate_profiles",
             Feature::DecorateProfilePopouts => "decorate_profile_popouts",
             Feature::MarkSlots => "mark_slots",
+            Feature::NativePersonRows => "native_person_rows",
             Feature::Extensions => "extensions_v1",
             Feature::RichSettings => "fields_v1",
         }
@@ -2570,7 +2576,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 46);
+        assert_eq!(Feature::ALL.len(), 47);
         let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
         assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);

@@ -3,7 +3,105 @@ use super::Message;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    RwLock,
+};
 use std::time::{Duration, Instant};
+
+// The retained chat header carries a globally unique message ID but no channel.
+// Warm recent IDs off the layout thread. Newly loaded pages are indexed by history.rs.
+struct Recent {
+    account: u64,
+    authors: HashMap<u64, u64>,
+}
+static RECENT: RwLock<Option<Recent>> = RwLock::new(None);
+static MISS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn header(id: u64) -> Option<u64> {
+    let account = crate::discord::panel_account()?;
+    let cache = RECENT.read().ok()?;
+    let found = cache
+        .as_ref()
+        .filter(|s| s.account == account)
+        .and_then(|s| s.authors.get(&id))
+        .copied();
+    if found.is_none() {
+        MISS.store(true, Ordering::Relaxed);
+    }
+    found
+}
+
+fn recent(store: &Path, account: u64, after: i64) -> Option<(i64, Vec<(u64, u64)>)> {
+    let db = Connection::open_with_flags(
+        store.join(account.to_string()).join("cache.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::ZERO).ok()?;
+    let mut query=db.prepare("SELECT rowid, k, CASE WHEN json_valid(CAST(v AS TEXT)) THEN json_extract(CAST(v AS TEXT), '$.author.id') END FROM messages WHERE rowid > ?1 ORDER BY rowid DESC LIMIT 16384").ok()?;
+    let mut rows = query.query([after]).ok()?;
+    let mut newest = after;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        newest = newest.max(row.get(0).ok()?);
+        let (Ok(key), Ok(author)) = (row.get::<_, String>(1), row.get::<_, String>(2)) else {
+            continue;
+        };
+        let Some((_, message)) = key.split_once(':') else {
+            continue;
+        };
+        if let (Ok(m), Ok(a)) = (message.parse::<u64>(), author.parse::<u64>()) {
+            if m != 0 && a != 0 {
+                ids.push((m, a));
+            }
+        }
+    }
+    Some((newest, ids))
+}
+
+pub(crate) fn start() {
+    std::thread::spawn(|| {
+        let mut account = None;
+        let mut cursor = 0;
+        let mut authors = std::collections::VecDeque::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(350));
+            let shown = crate::discord::panel_account();
+            if account != shown {
+                account = shown;
+                cursor = 0;
+                authors.clear();
+                *RECENT.write().unwrap() = None;
+            }
+            let Some(user) = shown else { continue };
+            if cursor != 0 && !MISS.swap(false, Ordering::Relaxed) {
+                continue;
+            }
+            let Some(path) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| store_for(exe.parent()?.parent()?))
+            else {
+                continue;
+            };
+            let Some((next, ids)) = recent(&path, user, cursor) else {
+                MISS.store(true, Ordering::Relaxed);
+                continue;
+            };
+            cursor = next;
+            if ids.is_empty() {
+                continue;
+            }
+            authors.extend(ids.into_iter().rev());
+            authors.drain(..authors.len().saturating_sub(16384));
+            let updated = Recent {
+                account: user,
+                authors: authors.iter().copied().collect(),
+            };
+            *RECENT.write().unwrap() = Some(updated);
+        }
+    });
+}
 
 #[derive(Default)]
 pub(crate) struct History {
@@ -99,6 +197,10 @@ mod tests {
         assert_eq!(lookup(&store, 10, (20, 30)), Some(40));
         assert_eq!(lookup(&store, 10, (21, 30)), None);
         assert_eq!(lookup(&store, 50, (20, 30)), None);
+        let (cursor, ids) = recent(&store, 10, 0).unwrap();
+        assert!(ids.contains(&(30, 40)));
+        assert!(recent(&store, 10, cursor).unwrap().1.is_empty());
+        assert!(recent(&store, 50, 0).is_none());
         let mut history = History {
             account: Some(10),
             authors: HashMap::from([((20, 30), (Instant::now(), Some(40)))]),

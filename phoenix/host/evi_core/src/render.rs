@@ -153,9 +153,18 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
     use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_TAB, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT};
-    if matches!(msg, WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_SIZE | WM_VSCROLL | WM_DPICHANGED | WM_MOUSEHWHEEL)
-        || msg == WM_KEYDOWN && matches!(VIRTUAL_KEY(wp.0 as u16), VK_TAB | VK_RETURN | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_HOME | VK_END | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+    if matches!(msg, WM_SIZE | WM_DPICHANGED) {
         uia::people::invalidate();
+    } else if msg == WM_MOUSEWHEEL && wp.0 & 0x000c == 0 {
+        let (x, y) = lparam_point(lp);
+        let mut point = POINT { x, y };
+        if ScreenToClient(hwnd, &mut point).as_bool() {
+            uia::people::wheel(point);
+        }
+    } else if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_VSCROLL | WM_MOUSEHWHEEL)
+        || msg == WM_MOUSEMOVE && wp.0 & 1 != 0
+        || msg == WM_KEYDOWN && matches!(VIRTUAL_KEY(wp.0 as u16), VK_TAB | VK_RETURN | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_HOME | VK_END | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+        uia::people::follow_layout();
     }
     if matches!(msg, WM_KILLFOCUS | WM_SETFOCUS) { wake(); }
     // Evi's pop-ups are above everything, Evi's page included

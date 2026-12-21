@@ -44,6 +44,46 @@ impl People {
         self.registry.clear_rendered();
     }
 
+    fn decorators(&self, place: Place, native_badges: bool) -> Vec<(i32, NonZeroU64, Slot)> {
+        let mut jobs = Vec::new();
+        for (id, tag, resource) in self.registry.entries() {
+            let Resource::Decorator {
+                target: Decorate::Person { place: at, slot },
+                priority,
+            } = resource
+            else {
+                continue;
+            };
+            if *at != place {
+                continue;
+            }
+            // Phoenix uses the profile's badge strip in the popout too. A render tag
+            // gets the same user either way, so let the strip own that copy.
+            if native_badges
+                && place == Place::ProfilePopout
+                && *slot == Slot::ProfileBadges
+                && self.registry.entries().any(|(_, other, r)| {
+                    tag == other
+                        && matches!(
+                            r,
+                            Resource::Decorator {
+                                target: Decorate::Person {
+                                    place: Place::Profile,
+                                    slot: Slot::ProfileBadges
+                                },
+                                ..
+                            }
+                        )
+                })
+            {
+                continue;
+            }
+            jobs.push((*priority, id, *slot));
+        }
+        jobs.sort_by_key(|(priority, ..)| std::cmp::Reverse(*priority));
+        jobs
+    }
+
     pub(super) fn apply(&mut self, call: Call) -> Answer {
         if let Call::Register { resource, .. } | Call::Update { resource, .. } = &call {
             let supported = match resource {
@@ -237,23 +277,12 @@ unsafe fn append(
     for line in lines(vt, &user.to_string(), place) {
         row.push(&line, Mark::named);
     }
-    let mut jobs = {
-        let Ok(state) = ctx.people.lock() else {
-            return;
-        };
-        state
-            .registry
-            .entries()
-            .filter_map(|(id, _, resource)| match resource {
-                Resource::Decorator {
-                    target: Decorate::Person { place: at, slot },
-                    priority,
-                } if *at == place => Some((*priority, id, *slot)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+    let native_badges =
+        place == Place::ProfilePopout && !ctx.preview_rows && crate::host::has("decorate_profiles");
+    let jobs = {
+        let Ok(state) = ctx.people.lock() else { return };
+        state.decorators(place, native_badges)
     };
-    jobs.sort_by_key(|(priority, ..)| std::cmp::Reverse(*priority));
     for (_, id, slot) in jobs {
         if let Some(value) = render(ctx, vt, id, user) {
             value.add_to(row, slot, Mark::glyph);
@@ -300,27 +329,28 @@ fn collect_row(
     Ok(row)
 }
 
-pub(crate) fn watched_rows() -> Vec<Place> {
+pub(crate) fn watched_rows() -> Option<Vec<Place>> {
     let mut places = Vec::new();
-    if let Ok(loaded) = LOADED.try_read() {
-        for l in loaded.iter() {
-            let Ok(state) = l.ctx.people.try_lock() else {
-                continue;
-            };
-            for (_, _, r) in state.registry.entries() {
-                if let Resource::Decorator {
-                    target: Decorate::Person { place, .. },
-                    ..
-                } = r
-                {
-                    if !places.contains(place) {
-                        places.push(*place);
-                    }
+    let loaded = LOADED.try_read().ok()?;
+    for l in loaded.iter() {
+        let state = l.ctx.people.try_lock().ok()?;
+        for (_, _, r) in state.registry.entries() {
+            if let Resource::Decorator {
+                target: Decorate::Person { place, .. },
+                ..
+            } = r
+            {
+                if !places.contains(place) {
+                    places.push(*place);
                 }
             }
         }
     }
-    places
+    Some(places)
+}
+
+pub(crate) fn try_row(user: u64, place: Place) -> Option<InlineRow<Mark>> {
+    collect_row(user, place, None).ok()
 }
 
 pub(crate) fn row(user: u64, place: Place) -> InlineRow<Mark> {
@@ -420,6 +450,24 @@ mod tests {
             state.apply(registration(Place::FriendsList, Slot::BeforeTimestamp)),
             Answer::Error(_)
         ));
+    }
+
+    #[test]
+    fn shared_profile_badge_is_not_overlaid_on_the_popout_name() {
+        let mut state = People::default();
+        state.apply(registration(Place::ProfilePopout, Slot::ProfileBadges));
+        assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 1);
+        state.apply(registration(Place::Profile, Slot::ProfileBadges));
+        assert_eq!(state.decorators(Place::Profile, true).len(), 1);
+        assert!(state.decorators(Place::ProfilePopout, true).is_empty());
+        assert_eq!(state.decorators(Place::ProfilePopout, false).len(), 1);
+        state.apply(registration(Place::ProfilePopout, Slot::AfterName));
+        let mut other = registration(Place::ProfilePopout, Slot::ProfileBadges);
+        if let Call::Register { tag, .. } = &mut other {
+            *tag = 2;
+        }
+        state.apply(other);
+        assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 2);
     }
 
     #[test]

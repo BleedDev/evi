@@ -49,6 +49,9 @@ fn as_event(json: &[u8]) -> Option<Vec<u8>> {
     let first = list.as_array()?.first()?;
     let channel = first.get("channel_id")?.as_str()?.to_string();
     first.get("id")?;
+    if crate::native_rows::owns(evi_plugin::Place::ChatHeader) {
+        crate::discord::people::loaded(list.as_array()?);
+    }
     let mut out = format!(r#"{{"t":"{EVENT}","s":null,"op":0,"d":{{"channel_id":{},"messages":"#, Value::String(channel)).into_bytes();
     out.extend_from_slice(&json[start..]);
     out.extend_from_slice(b"}}");

@@ -90,6 +90,12 @@ impl Index {
         }
         self.users.insert(id, name);
     }
+    fn author(&mut self, key: Message, author: u64) {
+        if self.authors.len() >= 2048 {
+            self.authors.pop_front();
+        }
+        self.authors.push_back((key, author));
+    }
     fn apply(&mut self, event: &str, b: Batch) {
         if event == "USER_UPDATE" {
             self.remember(User {
@@ -106,10 +112,7 @@ impl Index {
                     b.id.and_then(|s| s.parse().ok()),
                     author.id(),
                 ) {
-                    if self.authors.len() >= 2048 {
-                        self.authors.pop_front();
-                    }
-                    self.authors.push_back(((c, m), a));
+                    self.author((c, m), a);
                 }
             }
             self.remember(author);
@@ -173,6 +176,32 @@ pub(crate) fn avatar(label: &str) -> Option<u64> {
         .copied()
         .filter(|id| *id != 0)
 }
+pub(crate) fn header_author(message: u64) -> Option<u64> {
+    let live = INDEX
+        .read()
+        .ok()?
+        .authors
+        .iter()
+        .rev()
+        .find(|((_, id), _)| *id == message)
+        .map(|(_, author)| *author);
+    live.or_else(|| history::header(message))
+}
+
+pub(crate) fn loaded(messages: &[serde_json::Value]) {
+    let mut index = INDEX.write().unwrap();
+    for m in messages.iter().take(2048) {
+        let parse = |v: &serde_json::Value| v.as_str()?.parse::<u64>().ok().filter(|id| *id != 0);
+        if let (Some(c), Some(id), Some(a)) = (
+            parse(&m["channel_id"]),
+            parse(&m["id"]),
+            parse(&m["author"]["id"]),
+        ) {
+            index.author((c, id), a);
+        }
+    }
+}
+
 pub(crate) fn author(key: Message) -> Option<u64> {
     INDEX
         .read()

@@ -19,7 +19,11 @@ pub(crate) struct Mark {
 
 impl Mark {
     pub(crate) fn data_url(&self) -> Option<String> {
-        let bytes = self.pixels.encode_png().ok()?;
+        Self::png(&self.pixels)
+    }
+
+    pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
+        let bytes = pixels.encode_png().ok()?;
         Some(format!(
             "data:image/png;base64,{}",
             crate::badges::base64(&bytes)

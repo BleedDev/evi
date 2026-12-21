@@ -52,7 +52,7 @@ pub fn ready_seq_of(user: &str) -> Option<u64> {
 }
 
 /// Events naming a channel by `id` (with its `guild_id`)
-const CHANNELS: [&str; 4] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE", "THREAD_UPDATE"];
+const CHANNELS: [&str; 5] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "THREAD_CREATE", "THREAD_UPDATE"];
 /// Events naming a channel by `channel_id` (with its `guild_id`)
 const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "TYPING_START", "MESSAGE_REACTION_ADD", "VOICE_STATE_UPDATE"];
 
@@ -218,8 +218,9 @@ impl Channel {
             return None;
         }
         let user = match (&self.recipient_ids, &self.recipients) {
-            (Some(ids), _) if ids.len() == 1 => id(&ids[0]),
-            (_, Some(us)) if us.len() == 1 => id(&us[0].id),
+            (Some(ids), Some(us)) if ids.len() == 1 && us.len() == 1 && ids[0] == us[0].id => id(&ids[0]),
+            (Some(ids), None) if ids.len() == 1 => id(&ids[0]),
+            (None, Some(us)) if us.len() == 1 => id(&us[0].id),
             _ => None,
         };
         Some((id(&self.id)?, user?))
@@ -317,9 +318,15 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
         _ if CHANNELS.contains(&event) => {
             let c: Msg<Channel> = serde_json::from_slice(buf).map_err(e)?;
             pair(Some(&c.d.id), c.d.guild_id.as_deref());
-            if let Some((ch, u)) = c.d.dm() {
+            if let Some(ch) = id(&c.d.id) {
                 with(|s| {
-                    s.dm_user.insert(ch, u);
+                    if event == "CHANNEL_DELETE" {
+                        s.dm_user.remove(&ch);
+                    } else if let Some((_, user)) = c.d.dm() {
+                        s.dm_user.insert(ch, user);
+                    } else if c.d.kind.is_some_and(|kind| kind != 1) || c.d.recipient_ids.is_some() || c.d.recipients.is_some() {
+                        s.dm_user.remove(&ch);
+                    }
                 });
             }
         }
@@ -355,6 +362,12 @@ mod tests {
         assert_eq!(guild_of("98"), None);
         assert_eq!(dm_user(98), Some(500));
         assert!(is_dm_user(500));
+        read("CHANNEL_UPDATE", br#"{"d":{"id":"98","type":1}}"#, 0).unwrap();
+        assert_eq!(dm_user(98), Some(500));
+        read("CHANNEL_UPDATE", br#"{"d":{"id":"98","type":1,"recipient_ids":["500","501"]}}"#, 0).unwrap();
+        assert_eq!(dm_user(98), None);
+        read("CHANNEL_DELETE", br#"{"d":{"id":"97"}}"#, 0).unwrap();
+        assert_eq!(dm_user(97), None);
         read("THREAD_LIST_SYNC", br#"{"t":"THREAD_LIST_SYNC","d":{"guild_id":"7","threads":[{"id":"73"}]}}"#, 0).unwrap();
         assert_eq!(guild_of("73").as_deref(), Some("7"));
         // A message names its channel and server; a forward's reference to another channel doesn't count

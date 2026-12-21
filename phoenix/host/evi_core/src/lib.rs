@@ -44,6 +44,7 @@ pub mod colours;
 pub mod backdrop;
 mod stream;
 mod pulls;
+mod native_rows;
 mod notices;
 mod badges;
 mod history;
@@ -811,6 +812,13 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             log(&format!("evi_core {} loaded", env!("CARGO_PKG_VERSION")));
             // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
             // settings starts the ones switched on, then the gateway reaches them
+            // Install before loading plugins so Feature::NativePersonRows is accurate in new().
+            if let Ok(img) = unsafe { Image::current() } {
+                match unsafe { native_rows::install(&img) } {
+                    Ok(()) => log("native person rows: chat, members, Friends and DMs ready"),
+                    Err(e) => log(&format!("native person rows unavailable: {e}")),
+                }
+            }
             data::Data::load();
             // evi.rest counts Evi for Phoenix as online while this is open (and says when badges change)
             cost::start();

@@ -1,8 +1,0 @@
-{
-    "id": "profile-tools",
-    "name": "Profile Tools",
-    "description": "Right-click a user to see account creation time and copy profile links and timestamps.",
-    "version": "0.1.0",
-    "dll": "profile_tools.dll",
-    "enabledByDefault": false
-}

@@ -1,8 +1,0 @@
-{
-    "id": "platform-indicators",
-    "name": "Platform Indicators",
-    "description": "Show desktop, mobile, web and console status alongside people where Phoenix provides presence data.",
-    "version": "0.1.0",
-    "dll": "platform_indicators.dll",
-    "enabledByDefault": false
-}

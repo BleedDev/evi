@@ -1,8 +1,0 @@
-{
-    "id": "server-card",
-    "name": "Server Card",
-    "description": "Open Server info in a server menu for creation time, a public widget link and an optional online count.",
-    "version": "0.1.0",
-    "dll": "server_card.dll",
-    "enabledByDefault": false
-}

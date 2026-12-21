@@ -553,7 +553,7 @@ fn wave4_identify_properties_and_quest_ops_probes() {
     );
     assert_eq!(ask(Call::Release(key)), Answer::Ok);
 
-    // Supported native quest ops probe Ok; EnrollQuest / ClaimQuestReward stay Unsupported.
+    // All five native quest ops probe Ok cleanly.
     assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::RefreshQuests))), Answer::Ok);
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestVideoProgress {
@@ -563,7 +563,13 @@ fn wave4_identify_properties_and_quest_ops_probes() {
         Answer::Ok
     );
     assert_eq!(
-        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestHeartbeat { quest_id: nz(77) }))),
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestHeartbeat {
+            quest_id: nz(77),
+            application_id: Some(nz(88)),
+            stream_key: None,
+            terminal: false,
+            executable_path: None,
+        }))),
         Answer::Ok
     );
     assert!(matches!(
@@ -576,12 +582,16 @@ fn wave4_identify_properties_and_quest_ops_probes() {
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::EnrollQuest {
             quest_id: nz(77),
-            location: 11,
+            location: Some(11),
         }))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
-        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClaimQuestReward { quest_id: nz(77) }))),
-        Answer::Error(Error::Unsupported)
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClaimQuestReward {
+            quest_id: nz(77),
+            platform: Some(0),
+            location: Some(11),
+        }))),
+        Answer::Ok
     );
 }

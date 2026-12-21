@@ -629,9 +629,30 @@ fn identify_properties_and_quest_discord_ops_round_trip_and_validate() {
         (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 0.0 }, false),
         (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 42.5 }, false),
         (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 86_400.0 }, false),
-        (DiscordOp::QuestHeartbeat { quest_id: nz(101) }, false),
-        (DiscordOp::EnrollQuest { quest_id: nz(102), location: 11 }, true),
-        (DiscordOp::ClaimQuestReward { quest_id: nz(103) }, true),
+        (
+            DiscordOp::QuestHeartbeat {
+                quest_id: nz(101),
+                application_id: Some(nz(202)),
+                stream_key: None,
+                terminal: false,
+                executable_path: Some("game.exe".into()),
+            },
+            false,
+        ),
+        (
+            DiscordOp::QuestHeartbeat {
+                quest_id: nz(101),
+                application_id: None,
+                stream_key: None,
+                terminal: true,
+                executable_path: None,
+            },
+            false,
+        ),
+        (DiscordOp::EnrollQuest { quest_id: nz(102), location: Some(11) }, false),
+        (DiscordOp::EnrollQuest { quest_id: nz(102), location: None }, false),
+        (DiscordOp::ClaimQuestReward { quest_id: nz(103), platform: Some(0), location: Some(11) }, false),
+        (DiscordOp::ClaimQuestReward { quest_id: nz(103), platform: None, location: None }, false),
     ];
     for (op, confirm) in &quest_ops {
         op.validate().unwrap();
@@ -639,6 +660,23 @@ fn identify_properties_and_quest_discord_ops_round_trip_and_validate() {
         let rt: DiscordOp = serde_json::from_str(&serde_json::to_string(op).unwrap()).unwrap();
         assert_eq!(&rt, op);
     }
+
+    // Integer JSON timestamp accepted by QuestVideoProgress; optional fields default cleanly.
+    let vp_int: DiscordOp =
+        serde_json::from_str(r#"{"quest_video_progress":{"quest_id":100,"timestamp_secs":15}}"#).unwrap();
+    assert_eq!(vp_int, DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 15.0 });
+    let hb_min: DiscordOp =
+        serde_json::from_str(r#"{"quest_heartbeat":{"quest_id":101}}"#).unwrap();
+    assert_eq!(
+        hb_min,
+        DiscordOp::QuestHeartbeat {
+            quest_id: nz(101),
+            application_id: None,
+            stream_key: None,
+            terminal: false,
+            executable_path: None,
+        }
+    );
 
     for bad_ts in [-0.01, -1.0, 86_400.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let op = DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: bad_ts };

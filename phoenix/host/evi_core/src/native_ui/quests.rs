@@ -1,14 +1,26 @@
-//! Native Phoenix 2.0.101989 Quest operations & live in-memory `Quests` store reader.
+//! Native Phoenix 2.0.101989 Quest REST execution & live in-memory `Quests` store reader.
 //!
 //! Pure `.text` verification group (0 patched sites) gated on `native_quests` + `native_history_ops`:
 //! - `refresh_quests()`: sync `&Client` force-refresh (`0x10bdcf22`, `GET /quests/@me`)
-//! - `video_progress(quest_id, timestamp_secs)`: sync spawner (`0x112f26b9`, `POST /quests/{id}/video-progress`)
-//! - `heartbeat(quest_id)`: sync `&Client` heartbeat (`0x10c03630`, `POST /quests/{id}/heartbeat`)
+//! - `enroll_quest(...)`: native `POST /quests/{id}/enroll` (`0x0d666f1a`) via `Client::spawn` (`0x0c2925e0`)
+//! - `claim_quest_reward(...)`: native `POST /quests/{id}/claim-reward` (`0x0d667f1a`) via `Client::spawn`
+//! - `heartbeat_quest(...)`: native `POST /quests/{id}/heartbeat` (`0x0d667bb9`) via `Client::spawn`
+//! - `video_progress_quest(...)`: native `POST /quests/{id}/video-progress` (`0x0d669059`) via `Client::spawn`
 //! - `read_live_quests()`: non-blocking `CacheLock::try_read` snapshot of `Cache + 0x3120`
+//!
+//! All HTTP routes run on Phoenix's own `HttpClient` (`ClientInner + 0x7e0`) and Tokio runtime, so
+//! zero credentials or tokens are ever read or exposed. Our spawned future wrapper sets vtable
+//! `size = 0` so Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place`
+//! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
 use super::*;
 use crate::gpui_abi::PhxString;
-use evi_plugin::extensions::stores::QuestSummary;
-use std::mem::transmute;
+use evi_plugin::extensions::stores::{QuestRewardSummary, QuestSummary, QuestTaskSummary};
+use std::{
+    mem::transmute,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::mpsc::{self, SyncSender},
+    time::Duration,
+};
 
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -18,24 +30,365 @@ const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
 const VIDEO_PROGRESS_FN: usize = 0x112f_26b9;
 const QUESTS_GET_FN: usize = 0x10fd_09e0;
 
+const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
+const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
+const ENROLL_ROUTE_FN: usize = 0x0d66_6f1a;
+const CLAIM_REWARD_ROUTE_FN: usize = 0x0d66_7f1a;
+const HEARTBEAT_ROUTE_FN: usize = 0x0d66_7bb9;
+const VIDEO_PROGRESS_ROUTE_FN: usize = 0x0d66_9059;
+const HEARTBEAT_SER_FN: usize = 0x0d55_4728;
+const AD_DECISION_SER_FN: usize = 0x0d54_61ad;
+const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
+
+// Verified `ArcInner<ClientInner>` offset for `HttpClient`.
+const CLIENT_HTTP_OFF: usize = 0x7e0;
+
 // Verified `Cache` + `Quests` + `Quest` (`0x428` bytes) offsets.
 const CACHE_QUESTS_OFF: usize = 0x3120;
 const QUESTS_VEC_PTR_OFF: usize = 0x18;
 const QUESTS_VEC_LEN_OFF: usize = 0x20;
 const QUEST_STRIDE: usize = 0x428;
 const QUEST_STATUS_TAG_OFF: usize = 0x000;
+const QUEST_PROGRESS_VEC_PTR_OFF: usize = 0x018;
+const QUEST_PROGRESS_VEC_LEN_OFF: usize = 0x020;
 const QUEST_ENROLLED_AT_OFF: usize = 0x028;
 const QUEST_COMPLETED_AT_OFF: usize = 0x040;
 const QUEST_CLAIMED_AT_OFF: usize = 0x058;
+const QUEST_STREAM_PROGRESS_OFF: usize = 0x0a0;
+const QUEST_STARTS_AT_OFF: usize = 0x0b0;
 const QUEST_EXPIRES_AT_OFF: usize = 0x0c8;
+const QUEST_NAME_OFF: usize = 0x0f8;
+const QUEST_GAME_TITLE_OFF: usize = 0x110;
+const QUEST_TASKS_VEC_PTR_OFF: usize = 0x280;
+const QUEST_TASKS_VEC_LEN_OFF: usize = 0x288;
+const QUEST_JOIN_OP_OFF: usize = 0x290;
+const QUEST_REWARDS_VEC_PTR_OFF: usize = 0x2b8;
+const QUEST_REWARDS_VEC_LEN_OFF: usize = 0x2c0;
 const QUEST_ID_OFF: usize = 0x418;
+
+// Verified nested entry strides & offsets inside `Quest` (`0x428` bytes).
+const PROGRESS_STRIDE: usize = 0x98;
+const PROGRESS_VALUE_OFF: usize = 0x90; // entry + 0x18 (TaskProgress) + 0x78
+const TASK_STRIDE: usize = 0x290;
+const TASK_APPS_PTR_OFF: usize = 0x20; // entry + 0x18 (Vec<u64>) + 0x08
+const TASK_APPS_LEN_OFF: usize = 0x28; // entry + 0x18 (Vec<u64>) + 0x10
+const TASK_TARGET_OFF: usize = 0x288; // entry + 0x18 (Task) + 0x270
+const REWARD_STRIDE: usize = 0x110;
+const REWARD_ORB_TAG_OFF: usize = 0x10;
+const REWARD_ORB_QTY_OFF: usize = 0x18;
+const REWARD_NAME_OFF: usize = 0x40;
+const REWARD_NAME_WITH_ARTICLE_OFF: usize = 0x58;
+const REWARD_KIND_OFF: usize = 0x10a;
+const REWARD_KIND_ORBS: u8 = 3;
+
+const TASKS_GET_FN: usize = 0x0d9d_694d;
+const PROGRESS_GET_FN: usize = 0x0d9d_68da;
+const QUEST_MSG_FN: usize = 0x0d9c_f1cf;
+const QUEST_PROGRESS_FN: usize = 0x0d9d_00c1;
+
+const MAX_QUEST_TASKS: usize = 16;
+const MAX_QUEST_REWARDS: usize = 16;
+
+const DEFAULT_QUEST_LOCATION: u16 = 11; // QUEST_HOME_DESKTOP
+const DEFAULT_CLAIM_PLATFORM: u8 = 0; // Desktop / cross-platform
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_LIVE_QUESTS: usize = 256;
 
 const VIDEO_STUB_LEN: usize = 34;
 const VIDEO_STUB_CLIENT_IDX: usize = 31; // 31 * 8 = 0xf8
 const VIDEO_STUB_QUEST_ID_IDX: usize = 32; // 32 * 8 = 0x100
 const VIDEO_STUB_GUARD_IDX: usize = 33; // 33 * 8 = 0x108
 
-const MAX_LIVE_QUESTS: usize = 256;
+// `#[repr(C)]` `Option<String>` niche layout verified in Phoenix 2.0.101989 (`cap == usize::MAX` => `None`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhxOptString {
+    cap: usize,
+    ptr: *const u8,
+    len: usize,
+}
+
+impl PhxOptString {
+    const fn none() -> Self {
+        Self { cap: usize::MAX, ptr: std::ptr::null(), len: 0 }
+    }
+
+    fn from_opt(s: Option<&str>) -> Self {
+        match s {
+            Some(v) => Self { cap: v.len(), ptr: v.as_ptr(), len: v.len() },
+            None => Self::none(),
+        }
+    }
+}
+
+// Verified 96-byte (`0x60`) `HeartbeatBody` (`0x0d55_4728`).
+#[repr(C)]
+struct HeartbeatBody {
+    application_id_tag: u64, // 0 = None, 1 = Some
+    application_id: u64,
+    stream_key: PhxOptString,
+    executable_path: PhxOptString,
+    executable_fingerprint: PhxOptString,
+    terminal: u8,
+    _pad: [u8; 7],
+}
+
+// Verified empty `AdDecisionData` (`0x0d54_61ad`): 7 optional `PhxOptString`/Option slots at
+// `+0x00, +0x18, +0x30, +0x48, +0x60, +0x78, +0x90` set to `usize::MAX`, `is_targeted` (`+0xd8`) = 0.
+#[repr(C, align(8))]
+struct AdDecisionData([u64; 32]);
+
+impl AdDecisionData {
+    const fn empty() -> Self {
+        let mut raw = [0u64; 32];
+        raw[0] = u64::MAX; // +0x00 ad_id
+        raw[3] = u64::MAX; // +0x18 adset_id
+        raw[6] = u64::MAX; // +0x30 ad_set_id
+        raw[9] = u64::MAX; // +0x48 campaign_id
+        raw[12] = u64::MAX; // +0x60 creative_id
+        raw[15] = u64::MAX; // +0x78 decision_id
+        raw[18] = u64::MAX; // +0x90 creative_type
+        Self(raw)
+    }
+}
+
+// Verified `core::panic::Location` layout passed as `arg6` to `Client::spawn` (`0x0c29_25e0`).
+#[repr(C)]
+struct PhxLocation {
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+}
+unsafe impl Sync for PhxLocation {}
+
+const EVI_LOC_FILE: &[u8] = b"evi/quests.rs";
+static EVI_LOCATION: PhxLocation = PhxLocation {
+    file_ptr: EVI_LOC_FILE.as_ptr(),
+    file_len: EVI_LOC_FILE.len(),
+    line: 1,
+    col: 1,
+};
+
+#[repr(C)]
+struct PhxRouteVtable {
+    drop_in_place: Option<unsafe extern "C" fn(*mut u8)>,
+    size: usize,
+    align: usize,
+    poll: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhxBoxFuture {
+    ptr: *mut u8,
+    vtable: *const PhxRouteVtable,
+}
+unsafe impl Send for PhxBoxFuture {}
+
+#[repr(C)]
+struct TaskFutVtable {
+    drop_in_place: Option<unsafe extern "C" fn(*mut u8)>,
+    size: usize,
+    align: usize,
+    poll: unsafe extern "C" fn(*mut u8, *mut u8) -> u8, // 0 = Ready(()), 1 = Pending
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutePollLayout {
+    /// `enroll` (`0xd666f1a`) & `heartbeat` (`0xd667bb9`): `-1` Pending, `0|1` Ok, `2` Err @ `+0x08`.
+    EnrollOrHeartbeat,
+    /// `claim_reward` (`0xd667f1a`) & `video_progress` (`0xd669059`): `-2` Pending, `-1` Ok, else Err @ `+0x00`.
+    ClaimOrVideo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuestOpError {
+    pub(crate) status: Option<u16>,
+    pub(crate) code: Option<u64>,
+    pub(crate) retry_after_ms: Option<u64>,
+    pub(crate) message: String,
+}
+
+impl QuestOpError {
+    fn unavailable(msg: &str) -> Self {
+        Self { status: None, code: None, retry_after_ms: None, message: msg.to_string() }
+    }
+}
+
+struct QuestOpFuture {
+    img_base: usize,
+    inner: Option<PhxBoxFuture>,
+    layout: RoutePollLayout,
+    tx: Option<SyncSender<Result<(), QuestOpError>>>,
+}
+
+impl Drop for QuestOpFuture {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            unsafe {
+                let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
+                    transmute(self.img_base + BOX_FUTURE_DROP_FN);
+                drop_fn(&mut inner);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(Err(QuestOpError::unavailable("native quest request cancelled")));
+        }
+    }
+}
+
+unsafe fn parse_http_error(err_ptr: *const u8) -> QuestOpError {
+    if !crate::frame::readable(err_ptr as usize, 0x78) {
+        return QuestOpError::unavailable("native quest HTTP request failed");
+    }
+    let tag = std::ptr::read_unaligned(err_ptr as *const u64);
+    match tag {
+        // RateLimited (HTTP 429): retry_after at +0x08, optional message PhxOptString at +0x18.
+        7 => {
+            let raw_secs = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
+            let raw_nanos = std::ptr::read_unaligned(err_ptr.add(0x10) as *const u32);
+            let retry_after_ms = if raw_secs <= 86_400 && raw_nanos < 1_000_000_000 {
+                Some(raw_secs.saturating_mul(1_000).saturating_add((raw_nanos / 1_000_000) as u64))
+            } else {
+                let f = f64::from_bits(raw_secs);
+                (f.is_finite() && (0.0..=86_400.0).contains(&f)).then_some((f * 1_000.0).ceil() as u64)
+            };
+            let message = read_opt_phx_string(err_ptr.add(0x18) as usize)
+                .unwrap_or_else(|| "rate limited".into());
+            QuestOpError { status: Some(429), code: None, retry_after_ms, message }
+        }
+        // HTTP Status Error: code at +0x08, message PhxString at +0x10, status u16 at +0x70.
+        3 => {
+            let code = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
+            let status = std::ptr::read_unaligned(err_ptr.add(0x70) as *const u16);
+            let message = read_phx_string(err_ptr.add(0x10) as usize)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            QuestOpError {
+                status: (status != 0).then_some(status),
+                code: (code != 0).then_some(code),
+                retry_after_ms: None,
+                message,
+            }
+        }
+        _ => QuestOpError::unavailable("native quest HTTP request failed"),
+    }
+}
+
+unsafe extern "C" fn quest_op_drop_in_place(ptr: *mut u8) {
+    if !ptr.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(ptr as *mut QuestOpFuture));
+        }));
+    }
+}
+
+unsafe extern "C" fn quest_op_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let fut = &mut *(ptr as *mut QuestOpFuture);
+        let Some(inner) = fut.inner else {
+            return 0u8;
+        };
+        let mut out = [0u8; 0xc0];
+        let vtable = &*inner.vtable;
+        (vtable.poll)(out.as_mut_ptr(), inner.ptr, cx);
+        let tag = std::ptr::read_unaligned(out.as_ptr() as *const i64);
+        let outcome = match fut.layout {
+            RoutePollLayout::EnrollOrHeartbeat => {
+                if tag == -1 {
+                    return 1u8; // Poll::Pending
+                }
+                if tag == 2 {
+                    Err(parse_http_error(out.as_ptr().add(0x08)))
+                } else {
+                    Ok(())
+                }
+            }
+            RoutePollLayout::ClaimOrVideo => {
+                if tag == -2 {
+                    return 1u8; // Poll::Pending
+                }
+                if tag == -1 {
+                    Ok(())
+                } else {
+                    Err(parse_http_error(out.as_ptr()))
+                }
+            }
+        };
+        if let Some(mut done) = fut.inner.take() {
+            let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
+                transmute(fut.img_base + BOX_FUTURE_DROP_FN);
+            drop_fn(&mut done);
+        }
+        if let Some(tx) = fut.tx.take() {
+            let _ = tx.try_send(outcome);
+        }
+        0u8 // Poll::Ready(())
+    }));
+    res.unwrap_or(0u8)
+}
+
+// `size: 0` guarantees Tokio's `Box::drop` skips Phoenix's `__rust_dealloc` (`0x6990220`) and
+// delegates all deallocation exclusively to `quest_op_drop_in_place` (Rust's allocator).
+static QUEST_OP_VTABLE: TaskFutVtable = TaskFutVtable {
+    drop_in_place: Some(quest_op_drop_in_place),
+    size: 0,
+    align: std::mem::align_of::<QuestOpFuture>(),
+    poll: quest_op_poll,
+};
+
+type ClientSpawnFn = unsafe extern "C" fn(
+    *const *const u8,
+    u64,
+    *mut u8,
+    *const TaskFutVtable,
+    u64,
+    *const PhxLocation,
+) -> *mut u8;
+
+fn spawn_route(
+    layout: RoutePollLayout,
+    build: impl FnOnce(usize, *const u8) -> PhxBoxFuture,
+) -> Result<(), QuestOpError> {
+    if cfg!(test) || !available() {
+        return Err(QuestOpError::unavailable("native quest ops unavailable"));
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<(), QuestOpError>>(1);
+    let spawned = super::history_ops::with_pinned_client(|img_base, client| unsafe {
+        let arc_inner = client.read() as usize;
+        if arc_inner == 0 || !crate::frame::readable(arc_inner + CLIENT_HTTP_OFF, 8) {
+            return false;
+        }
+        let http = (arc_inner + CLIENT_HTTP_OFF) as *const u8;
+        let inner = build(img_base, http);
+        if inner.ptr.is_null() || inner.vtable.is_null() {
+            return false;
+        }
+        let wrapper = Box::new(QuestOpFuture {
+            img_base,
+            inner: Some(inner),
+            layout,
+            tx: Some(tx),
+        });
+        let raw = Box::into_raw(wrapper) as *mut u8;
+        let spawn: ClientSpawnFn = transmute(img_base + CLIENT_SPAWN_FN);
+        let _task = spawn(client, 0, raw, &QUEST_OP_VTABLE, 0, &EVI_LOCATION);
+        true
+    })
+    .unwrap_or(false);
+    if !spawned {
+        return Err(QuestOpError::unavailable("no active Phoenix client observed for confirmed account"));
+    }
+    match rx.recv_timeout(HTTP_TIMEOUT) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(QuestOpError::unavailable("native quest request timed out"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(QuestOpError::unavailable("native quest request channel closed"))
+        }
+    }
+}
 
 pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && super::history_ops::available()
@@ -81,6 +434,110 @@ pub(super) fn group() -> Group {
                     0x49, 0x69, 0xc8, 0x28, 0x04, 0x00, 0x00,
                 ],
             ),
+            // `Client::spawn` (`0x0c29_25e0`)
+            (
+                CLIENT_SPAWN_FN,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01,
+                    0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48,
+                ],
+            ),
+            // `Box<dyn Future>::drop` (`0x0000_4a90`)
+            (
+                BOX_FUTURE_DROP_FN,
+                &[
+                    0x55, 0x56, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7,
+                    0x45, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0x48, 0x8b,
+                ],
+            ),
+            // `POST /quests/{id}/enroll` (`0x0d66_6f1a`)
+            (
+                ENROLL_ROUTE_FN,
+                &[
+                    0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x80, 0x04, 0x00, 0x00,
+                    0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85,
+                ],
+            ),
+            // `POST /quests/{id}/claim-reward` (`0x0d66_7f1a`)
+            (
+                CLAIM_REWARD_ROUTE_FN,
+                &[
+                    0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x80, 0x04, 0x00, 0x00,
+                    0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85,
+                ],
+            ),
+            // `POST /quests/{id}/heartbeat` (`0x0d66_7bb9`)
+            (
+                HEARTBEAT_ROUTE_FN,
+                &[
+                    0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x03, 0x00, 0x00, 0x48, 0x8d,
+                    0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x03,
+                ],
+            ),
+            // `POST /quests/{id}/video-progress` (`0x0d66_9059`)
+            (
+                VIDEO_PROGRESS_ROUTE_FN,
+                &[
+                    0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x04, 0x00, 0x00, 0x48, 0x8d,
+                    0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x20, 0x04,
+                ],
+            ),
+            // `HeartbeatBody` serde serializer layout anchor (`0x0d55_4728`)
+            (
+                HEARTBEAT_SER_FN,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+                    0x81, 0xec, 0xf8, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80,
+                ],
+            ),
+            // `AdDecisionData` serde serializer layout anchor (`0x0d54_61ad`)
+            (
+                AD_DECISION_SER_FN,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+                    0x81, 0xec, 0x18, 0x01, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80,
+                ],
+            ),
+            // `HttpError` matcher layout anchor (`0x0f00_b0f0`)
+            (
+                HTTP_ERR_MATCH_FN,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x58, 0x0f, 0x29, 0x74, 0x24,
+                    0x40, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x3a, 0x48, 0x89, 0xf9, 0x48,
+                ],
+            ),
+            // `TaskConfig::get` (`+0x10 len`, `+0x08 ptr`, stride `0x290`)
+            (
+                TASKS_GET_FN,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x41, 0x10,
+                    0x48, 0x85, 0xc0, 0x74, 0x3a, 0x4c, 0x89,
+                ],
+            ),
+            // `Progress::get` (`+0x10 len`, `+0x08 ptr`, stride `0x98`)
+            (
+                PROGRESS_GET_FN,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x41, 0x10,
+                    0x48, 0x85, 0xc0, 0x74, 0x3a, 0x4c, 0x89,
+                ],
+            ),
+            // `Quest` messages/rewards resolver (`+0xf8/+0x110/+0x2b0/+0x10a`)
+            (
+                QUEST_MSG_FN,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+                    0x81, 0xec, 0xe8, 0x00, 0x00, 0x00, 0x48,
+                ],
+            ),
+            // `Quest` progress calculation (`+0xa0 stream_progress`, `+0x278 tasks`, `+0x288 target f64`)
+            (
+                QUEST_PROGRESS_FN,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+                    0x81, 0xec, 0x88, 0x01, 0x00, 0x00, 0x48,
+                ],
+            ),
         ],
     }
 }
@@ -98,7 +555,108 @@ pub(crate) fn refresh_quests() -> bool {
     .unwrap_or(false)
 }
 
-/// Reports video playback progress (`POST /quests/{id}/video-progress`) for an enrolled quest.
+/// Enrolls in `quest_id` via `POST /quests/{id}/enroll` and triggers a native refresh on success.
+pub(crate) fn enroll_quest(quest_id: u64, location: Option<u16>) -> Result<(), QuestOpError> {
+    if quest_id == 0 {
+        return Err(QuestOpError::unavailable("invalid quest id"));
+    }
+    let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
+    let ad = AdDecisionData::empty();
+    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
+        let route: unsafe extern "C" fn(
+            *const u8,
+            u64,
+            u16,
+            u16,
+            *const AdDecisionData,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+        ) -> PhxBoxFuture = transmute(img_base + ENROLL_ROUTE_FN);
+        route(http, quest_id, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    });
+    if res.is_ok() {
+        let _ = refresh_quests();
+    }
+    res
+}
+
+/// Claims `quest_id`'s reward via `POST /quests/{id}/claim-reward` and triggers a native refresh on success.
+pub(crate) fn claim_quest_reward(
+    quest_id: u64,
+    platform: Option<u8>,
+    location: Option<u16>,
+) -> Result<(), QuestOpError> {
+    if quest_id == 0 {
+        return Err(QuestOpError::unavailable("invalid quest id"));
+    }
+    let plat = platform.unwrap_or(DEFAULT_CLAIM_PLATFORM);
+    let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
+    let ad = AdDecisionData::empty();
+    let res = spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
+        let route: unsafe extern "C" fn(
+            *const u8,
+            u64,
+            u8,
+            u8,
+            u16,
+            u16,
+            *const AdDecisionData,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+        ) -> PhxBoxFuture = transmute(img_base + CLAIM_REWARD_ROUTE_FN);
+        route(http, quest_id, plat, plat, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    });
+    if res.is_ok() {
+        let _ = refresh_quests();
+    }
+    res
+}
+
+/// Reports video playback progress via `POST /quests/{id}/video-progress` (`0x0d66_9059`).
+pub(crate) fn video_progress_quest(quest_id: u64, timestamp_secs: f64) -> Result<(), QuestOpError> {
+    if quest_id == 0 || !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(&timestamp_secs) {
+        return Err(QuestOpError::unavailable("invalid quest video progress arguments"));
+    }
+    spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
+        let route: unsafe extern "C" fn(*const u8, u64, f64) -> PhxBoxFuture =
+            transmute(img_base + VIDEO_PROGRESS_ROUTE_FN);
+        route(http, quest_id, timestamp_secs)
+    })
+}
+
+/// Sends a quest heartbeat via `POST /quests/{id}/heartbeat` (`0x0d66_7bb9`).
+pub(crate) fn heartbeat_quest(
+    quest_id: u64,
+    application_id: Option<u64>,
+    stream_key: Option<&str>,
+    terminal: bool,
+    executable_path: Option<&str>,
+) -> Result<(), QuestOpError> {
+    if quest_id == 0 {
+        return Err(QuestOpError::unavailable("invalid quest id"));
+    }
+    let body = HeartbeatBody {
+        application_id_tag: u64::from(application_id.is_some()),
+        application_id: application_id.unwrap_or(0),
+        stream_key: PhxOptString::from_opt(stream_key),
+        executable_path: PhxOptString::from_opt(executable_path),
+        executable_fingerprint: PhxOptString::none(),
+        terminal: u8::from(terminal),
+        _pad: [0; 7],
+    };
+    spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
+        let route: unsafe extern "C" fn(*const u8, u64, *const HeartbeatBody) -> PhxBoxFuture =
+            transmute(img_base + HEARTBEAT_ROUTE_FN);
+        route(http, quest_id, &body)
+    })
+}
+
+/// Legacy fire-and-forget spawner (`0x112f_26b9`); kept for reference/direct callers.
+#[allow(dead_code)]
 pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
     if cfg!(test)
         || !available()
@@ -121,7 +679,8 @@ pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
     .unwrap_or(false)
 }
 
-/// Triggers Phoenix's native `POST /quests/{id}/heartbeat` wrapper for an enrolled quest.
+/// Legacy fire-and-forget heartbeat wrapper (`0x10c0_3630`); kept for reference/direct callers.
+#[allow(dead_code)]
 pub(crate) fn heartbeat(quest_id: u64) -> bool {
     if cfg!(test) || !available() || quest_id == 0 {
         return false;
@@ -140,7 +699,7 @@ unsafe fn read_phx_string(addr: usize) -> Option<String> {
         return None;
     }
     let s = std::ptr::read_unaligned(addr as *const PhxString);
-    s.as_str(1, 128).map(str::to_owned)
+    s.as_str(1, 256).map(str::to_owned)
 }
 
 unsafe fn read_opt_phx_string(addr: usize) -> Option<String> {
@@ -151,7 +710,117 @@ unsafe fn read_opt_phx_string(addr: usize) -> Option<String> {
     if s.cap == usize::MAX {
         return None;
     }
-    s.as_str(1, 128).map(str::to_owned)
+    s.as_str(1, 256).map(str::to_owned)
+}
+
+fn f64_to_secs(v: f64) -> u64 {
+    if v.is_finite() && v > 0.0 {
+        v.min(86_400_000.0).round() as u64
+    } else {
+        0
+    }
+}
+
+unsafe fn read_progress_map(quest_addr: usize) -> Vec<(String, u64)> {
+    let ptr = std::ptr::read_unaligned((quest_addr + QUEST_PROGRESS_VEC_PTR_OFF) as *const usize);
+    let len = std::ptr::read_unaligned((quest_addr + QUEST_PROGRESS_VEC_LEN_OFF) as *const usize);
+    if len == 0 || ptr == 0 || !ptr.is_multiple_of(8) {
+        return Vec::new();
+    }
+    let count = len.min(MAX_QUEST_TASKS);
+    let Some(total) = count.checked_mul(PROGRESS_STRIDE) else {
+        return Vec::new();
+    };
+    if !crate::frame::readable(ptr, total) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = ptr + i * PROGRESS_STRIDE;
+        if let Some(name) = read_phx_string(entry) {
+            let val = f64_to_secs(std::ptr::read_unaligned((entry + PROGRESS_VALUE_OFF) as *const f64));
+            out.push((name, val));
+        }
+    }
+    out
+}
+
+unsafe fn read_quest_tasks(
+    quest_addr: usize,
+    progress: &[(String, u64)],
+) -> (Vec<QuestTaskSummary>, Option<u64>) {
+    let ptr = std::ptr::read_unaligned((quest_addr + QUEST_TASKS_VEC_PTR_OFF) as *const usize);
+    let len = std::ptr::read_unaligned((quest_addr + QUEST_TASKS_VEC_LEN_OFF) as *const usize);
+    if len == 0 || ptr == 0 || !ptr.is_multiple_of(8) {
+        return (Vec::new(), None);
+    }
+    let count = len.min(MAX_QUEST_TASKS);
+    let Some(total) = count.checked_mul(TASK_STRIDE) else {
+        return (Vec::new(), None);
+    };
+    if !crate::frame::readable(ptr, total) {
+        return (Vec::new(), None);
+    }
+    let mut tasks = Vec::with_capacity(count);
+    let mut app_id = None;
+    for i in 0..count {
+        let entry = ptr + i * TASK_STRIDE;
+        let Some(event_name) = read_phx_string(entry) else {
+            continue;
+        };
+        let target_seconds = f64_to_secs(std::ptr::read_unaligned((entry + TASK_TARGET_OFF) as *const f64));
+        let progress_seconds = progress
+            .iter()
+            .find(|(k, _)| k == &event_name)
+            .map_or(0, |(_, v)| *v);
+        if app_id.is_none() {
+            let apps_ptr = std::ptr::read_unaligned((entry + TASK_APPS_PTR_OFF) as *const usize);
+            let apps_len = std::ptr::read_unaligned((entry + TASK_APPS_LEN_OFF) as *const usize);
+            if apps_len > 0 && apps_ptr != 0 && apps_ptr.is_multiple_of(8) && crate::frame::readable(apps_ptr, 8) {
+                let first = std::ptr::read_unaligned(apps_ptr as *const u64);
+                if first != 0 {
+                    app_id = Some(first);
+                }
+            }
+        }
+        tasks.push(QuestTaskSummary {
+            event_name,
+            target_seconds,
+            progress_seconds,
+            completed_at: None,
+        });
+    }
+    (tasks, app_id)
+}
+
+unsafe fn read_quest_rewards(quest_addr: usize) -> Vec<QuestRewardSummary> {
+    let ptr = std::ptr::read_unaligned((quest_addr + QUEST_REWARDS_VEC_PTR_OFF) as *const usize);
+    let len = std::ptr::read_unaligned((quest_addr + QUEST_REWARDS_VEC_LEN_OFF) as *const usize);
+    if len == 0 || ptr == 0 || !ptr.is_multiple_of(8) {
+        return Vec::new();
+    }
+    let count = len.min(MAX_QUEST_REWARDS);
+    let Some(total) = count.checked_mul(REWARD_STRIDE) else {
+        return Vec::new();
+    };
+    if !crate::frame::readable(ptr, total) {
+        return Vec::new();
+    }
+    let mut rewards = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = ptr + i * REWARD_STRIDE;
+        let kind = std::ptr::read_unaligned((entry + REWARD_KIND_OFF) as *const u8);
+        let orb_quantity = if kind == REWARD_KIND_ORBS {
+            let tag = std::ptr::read_unaligned((entry + REWARD_ORB_TAG_OFF) as *const u32);
+            (tag == 1).then(|| std::ptr::read_unaligned((entry + REWARD_ORB_QTY_OFF) as *const u64))
+        } else {
+            None
+        };
+        let name = read_phx_string(entry + REWARD_NAME_OFF).unwrap_or_default();
+        let name_with_article = read_opt_phx_string(entry + REWARD_NAME_WITH_ARTICLE_OFF);
+        rewards.push(QuestRewardSummary { kind, orb_quantity, name, name_with_article });
+    }
+    rewards
 }
 
 unsafe fn parse_quest_entry(quest_addr: usize) -> Option<QuestSummary> {
@@ -163,14 +832,51 @@ unsafe fn parse_quest_entry(quest_addr: usize) -> Option<QuestSummary> {
     let enrolled_at = has_status.then(|| read_opt_phx_string(quest_addr + QUEST_ENROLLED_AT_OFF)).flatten();
     let completed_at = has_status.then(|| read_opt_phx_string(quest_addr + QUEST_COMPLETED_AT_OFF)).flatten();
     let claimed_at = has_status.then(|| read_opt_phx_string(quest_addr + QUEST_CLAIMED_AT_OFF)).flatten();
+    let stream_progress_seconds = if has_status {
+        f64_to_secs(std::ptr::read_unaligned((quest_addr + QUEST_STREAM_PROGRESS_OFF) as *const f64))
+    } else {
+        0
+    };
+    let progress_map = if has_status { read_progress_map(quest_addr) } else { Vec::new() };
+    let (tasks, application_id) = read_quest_tasks(quest_addr, &progress_map);
+    let rewards = read_quest_rewards(quest_addr);
+    let starts_at = read_phx_string(quest_addr + QUEST_STARTS_AT_OFF)
+        .and_then(|s| crate::stores::parse_iso_secs(&s));
     let expires_at = read_phx_string(quest_addr + QUEST_EXPIRES_AT_OFF);
+    let game_title = read_phx_string(quest_addr + QUEST_GAME_TITLE_OFF);
+    let name = read_phx_string(quest_addr + QUEST_NAME_OFF)
+        .or_else(|| game_title.clone())
+        .unwrap_or_default();
+    let task_name = tasks.first().map(|t| t.event_name.clone());
+    let target_seconds = tasks.first().map_or(0, |t| t.target_seconds);
+    let progress_seconds = tasks
+        .first()
+        .map_or(0, |t| t.progress_seconds)
+        .max(stream_progress_seconds);
+    let join_operator = match std::ptr::read_unaligned((quest_addr + QUEST_JOIN_OP_OFF) as *const u8) {
+        0 => Some("and".into()),
+        1 => Some("or".into()),
+        _ => None,
+    };
     Some(QuestSummary {
         id: id.to_string(),
+        name,
+        application_id,
+        application_name: game_title,
+        task_name,
+        target_seconds,
+        progress_seconds,
+        starts_at,
         enrolled_at,
         completed_at,
         claimed_at,
         expires_at,
-        ..Default::default()
+        tasks,
+        rewards,
+        stream_progress_seconds,
+        excluded: false,
+        join_operator,
+        cta_link: None,
     })
 }
 
@@ -223,69 +929,156 @@ mod tests {
         assert_eq!(g.name, "native_quests");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
-        assert_eq!(g.evidence.len(), 4);
+        assert_eq!(g.evidence.len(), 17);
         assert!(g.verify_text(0, 0, &[]).is_err());
         assert!(g.verify_text(BUILD, 0, &[]).is_err());
 
-        // Exact byte offsets expected by 0x112f26b9.
+        // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
+        assert_eq!(std::mem::size_of::<HeartbeatBody>(), 0x60);
+        assert_eq!(std::mem::size_of::<PhxOptString>(), 0x18);
+        assert_eq!(std::mem::size_of::<AdDecisionData>(), 0x100);
+        assert_eq!(std::mem::size_of::<PhxBoxFuture>(), 0x10);
+        assert_eq!(QUEST_OP_VTABLE.size, 0, "must stay 0 for cross-allocator safety");
         assert_eq!(VIDEO_STUB_CLIENT_IDX * std::mem::size_of::<u64>(), 0xf8);
         assert_eq!(VIDEO_STUB_QUEST_ID_IDX * std::mem::size_of::<u64>(), 0x100);
         assert_eq!(VIDEO_STUB_GUARD_IDX * std::mem::size_of::<u64>(), 0x108);
 
         assert!(!available());
         assert!(!refresh_quests());
-        assert!(!video_progress(123, 10.0));
-        assert!(!video_progress(0, 10.0));
-        assert!(!video_progress(123, -1.0));
-        assert!(!video_progress(123, f64::NAN));
-        assert!(!heartbeat(123));
-        assert!(!heartbeat(0));
+        assert!(enroll_quest(0, None).is_err());
+        assert!(enroll_quest(123, Some(11)).is_err());
+        assert!(claim_quest_reward(0, None, None).is_err());
+        assert!(claim_quest_reward(123, Some(0), Some(11)).is_err());
+        assert!(video_progress_quest(0, 10.0).is_err());
+        assert!(video_progress_quest(123, -1.0).is_err());
+        assert!(video_progress_quest(123, f64::NAN).is_err());
+        assert!(heartbeat_quest(0, None, None, false, None).is_err());
+        assert!(heartbeat_quest(123, Some(456), None, false, None).is_err());
         assert!(read_live_quests().is_none());
     }
 
     #[test]
     fn parse_quest_entry_reads_verified_offsets() {
         let enrolled = "2026-12-01T00:00:00Z";
+        let starts = "2026-11-30T00:00:00Z";
         let expires = "2026-12-31T23:59:59Z";
+        let qname = "Play Test Quest";
+        let gtitle = "Cool Game";
+        let tname = "PLAY_ON_DESKTOP";
+        let rname = "700 Orbs";
+        let rart = "700 Discord Orbs";
+        let apps: [u64; 1] = [1_234_567_890];
+
+        let mut progress_buf = vec![0u8; PROGRESS_STRIDE];
+        let mut task_buf = vec![0u8; TASK_STRIDE];
+        let mut reward_buf = vec![0u8; REWARD_STRIDE];
         let mut buf = vec![0u8; QUEST_STRIDE];
         let base = buf.as_mut_ptr() as usize;
+        let pbase = progress_buf.as_mut_ptr() as usize;
+        let tbase = task_buf.as_mut_ptr() as usize;
+        let rbase = reward_buf.as_mut_ptr() as usize;
+
         unsafe {
-            // user_status = Some (tag 0 != 2)
+            // TaskProgress entry: key = "PLAY_ON_DESKTOP", value = 120.0
+            std::ptr::write_unaligned(
+                pbase as *mut PhxString,
+                PhxString { cap: tname.len(), ptr: tname.as_ptr(), len: tname.len() },
+            );
+            std::ptr::write_unaligned((pbase + PROGRESS_VALUE_OFF) as *mut f64, 120.0);
+
+            // Task entry: key = "PLAY_ON_DESKTOP", apps = [1234567890], target = 900.0
+            std::ptr::write_unaligned(
+                tbase as *mut PhxString,
+                PhxString { cap: tname.len(), ptr: tname.as_ptr(), len: tname.len() },
+            );
+            std::ptr::write_unaligned((tbase + TASK_APPS_PTR_OFF) as *mut usize, apps.as_ptr() as usize);
+            std::ptr::write_unaligned((tbase + TASK_APPS_LEN_OFF) as *mut usize, apps.len());
+            std::ptr::write_unaligned((tbase + TASK_TARGET_OFF) as *mut f64, 900.0);
+
+            // Reward entry: kind = 3 (Orbs), orb_quantity = Some(700), name/name_with_article
+            std::ptr::write_unaligned((rbase + REWARD_ORB_TAG_OFF) as *mut u32, 1);
+            std::ptr::write_unaligned((rbase + REWARD_ORB_QTY_OFF) as *mut u64, 700);
+            std::ptr::write_unaligned(
+                (rbase + REWARD_NAME_OFF) as *mut PhxString,
+                PhxString { cap: rname.len(), ptr: rname.as_ptr(), len: rname.len() },
+            );
+            std::ptr::write_unaligned(
+                (rbase + REWARD_NAME_WITH_ARTICLE_OFF) as *mut PhxString,
+                PhxString { cap: rart.len(), ptr: rart.as_ptr(), len: rart.len() },
+            );
+            std::ptr::write_unaligned((rbase + REWARD_KIND_OFF) as *mut u8, REWARD_KIND_ORBS);
+
+            // Quest entry
             std::ptr::write_unaligned((base + QUEST_STATUS_TAG_OFF) as *mut u32, 0);
-            // enrolled_at = Some(enrolled)
+            std::ptr::write_unaligned((base + QUEST_PROGRESS_VEC_PTR_OFF) as *mut usize, pbase);
+            std::ptr::write_unaligned((base + QUEST_PROGRESS_VEC_LEN_OFF) as *mut usize, 1);
             std::ptr::write_unaligned(
                 (base + QUEST_ENROLLED_AT_OFF) as *mut PhxString,
                 PhxString { cap: enrolled.len(), ptr: enrolled.as_ptr(), len: enrolled.len() },
             );
-            // completed_at = None (niche cap == usize::MAX)
             std::ptr::write_unaligned(
                 (base + QUEST_COMPLETED_AT_OFF) as *mut PhxString,
                 PhxString { cap: usize::MAX, ptr: std::ptr::null(), len: 0 },
             );
-            // claimed_at = None
             std::ptr::write_unaligned(
                 (base + QUEST_CLAIMED_AT_OFF) as *mut PhxString,
                 PhxString { cap: usize::MAX, ptr: std::ptr::null(), len: 0 },
             );
-            // expires_at = expires
+            std::ptr::write_unaligned((base + QUEST_STREAM_PROGRESS_OFF) as *mut f64, 42.0);
+            std::ptr::write_unaligned(
+                (base + QUEST_STARTS_AT_OFF) as *mut PhxString,
+                PhxString { cap: starts.len(), ptr: starts.as_ptr(), len: starts.len() },
+            );
             std::ptr::write_unaligned(
                 (base + QUEST_EXPIRES_AT_OFF) as *mut PhxString,
                 PhxString { cap: expires.len(), ptr: expires.as_ptr(), len: expires.len() },
             );
-            // id = 987654321
+            std::ptr::write_unaligned(
+                (base + QUEST_NAME_OFF) as *mut PhxString,
+                PhxString { cap: qname.len(), ptr: qname.as_ptr(), len: qname.len() },
+            );
+            std::ptr::write_unaligned(
+                (base + QUEST_GAME_TITLE_OFF) as *mut PhxString,
+                PhxString { cap: gtitle.len(), ptr: gtitle.as_ptr(), len: gtitle.len() },
+            );
+            std::ptr::write_unaligned((base + QUEST_TASKS_VEC_PTR_OFF) as *mut usize, tbase);
+            std::ptr::write_unaligned((base + QUEST_TASKS_VEC_LEN_OFF) as *mut usize, 1);
+            std::ptr::write_unaligned((base + QUEST_JOIN_OP_OFF) as *mut u8, 1);
+            std::ptr::write_unaligned((base + QUEST_REWARDS_VEC_PTR_OFF) as *mut usize, rbase);
+            std::ptr::write_unaligned((base + QUEST_REWARDS_VEC_LEN_OFF) as *mut usize, 1);
             std::ptr::write_unaligned((base + QUEST_ID_OFF) as *mut u64, 987_654_321);
 
             let q = parse_quest_entry(base).expect("parsed quest");
             assert_eq!(q.id, "987654321");
+            assert_eq!(q.name, qname);
+            assert_eq!(q.application_id, Some(1_234_567_890));
+            assert_eq!(q.application_name.as_deref(), Some(gtitle));
+            assert_eq!(q.task_name.as_deref(), Some(tname));
+            assert_eq!(q.target_seconds, 900);
+            assert_eq!(q.progress_seconds, 120);
+            assert_eq!(q.stream_progress_seconds, 42);
+            assert_eq!(q.join_operator.as_deref(), Some("or"));
             assert_eq!(q.enrolled_at.as_deref(), Some(enrolled));
             assert_eq!(q.completed_at, None);
             assert_eq!(q.claimed_at, None);
             assert_eq!(q.expires_at.as_deref(), Some(expires));
+            assert!(q.starts_at.is_some());
+            assert_eq!(q.tasks.len(), 1);
+            assert_eq!(q.tasks[0].event_name, tname);
+            assert_eq!(q.tasks[0].target_seconds, 900);
+            assert_eq!(q.tasks[0].progress_seconds, 120);
+            assert_eq!(q.rewards.len(), 1);
+            assert_eq!(q.rewards[0].kind, 3);
+            assert_eq!(q.rewards[0].orb_quantity, Some(700));
+            assert_eq!(q.rewards[0].name, rname);
+            assert_eq!(q.rewards[0].name_with_article.as_deref(), Some(rart));
 
-            // When user_status tag == 2 (None), status timestamps are ignored.
             std::ptr::write_unaligned((base + QUEST_STATUS_TAG_OFF) as *mut u32, 2);
             let unenrolled = parse_quest_entry(base).expect("parsed unenrolled quest");
             assert_eq!(unenrolled.enrolled_at, None);
+            assert_eq!(unenrolled.progress_seconds, 0);
+            assert_eq!(unenrolled.stream_progress_seconds, 0);
+            assert_eq!(unenrolled.target_seconds, 900);
             assert_eq!(unenrolled.expires_at.as_deref(), Some(expires));
         }
     }

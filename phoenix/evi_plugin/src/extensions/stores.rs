@@ -398,6 +398,26 @@ pub struct UserGuildSetting {
     pub channel_overrides: Vec<ChannelOverride>,
 }
 
+/// Summary of a single task requirement and progress entry inside a [`QuestSummary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestTaskSummary {
+    pub event_name: String,
+    pub target_seconds: u64,
+    pub progress_seconds: u64,
+    pub completed_at: Option<u64>,
+}
+
+/// Summary of a single reward granted by a [`QuestSummary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestRewardSummary {
+    pub kind: u8,
+    pub orb_quantity: Option<u64>,
+    pub name: String,
+    pub name_with_article: Option<String>,
+}
+
 /// Discord Quest snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -405,13 +425,29 @@ pub struct QuestSummary {
     pub id: String,
     pub name: String,
     pub application_id: Option<u64>,
+    #[serde(default)]
+    pub application_name: Option<String>,
     pub task_name: Option<String>,
     pub target_seconds: u64,
     pub progress_seconds: u64,
+    #[serde(default)]
+    pub starts_at: Option<u64>,
     pub enrolled_at: Option<String>,
     pub completed_at: Option<String>,
     pub claimed_at: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<QuestTaskSummary>,
+    #[serde(default)]
+    pub rewards: Vec<QuestRewardSummary>,
+    #[serde(default)]
+    pub stream_progress_seconds: u64,
+    #[serde(default)]
+    pub excluded: bool,
+    #[serde(default)]
+    pub join_operator: Option<String>,
+    #[serde(default)]
+    pub cta_link: Option<String>,
 }
 
 impl QuestSummary {

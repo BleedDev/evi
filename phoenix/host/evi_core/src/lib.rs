@@ -15,6 +15,7 @@
 pub mod scan;
 pub mod scans;
 mod a11y;
+mod chain;
 mod comp;
 mod data;
 mod discord;
@@ -819,6 +820,9 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         }
         std::thread::spawn(|| {
             log(&format!("evi_core {} loaded", env!("CARGO_PKG_VERSION")));
+            if let Err(e) = unsafe { chain::install() } {
+                log(&format!("starter: can't follow restarts: {e}"));
+            }
             // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
             // settings starts the ones switched on, then the gateway reaches them
             // Complete deferred native detours and publish capabilities before loading plugins

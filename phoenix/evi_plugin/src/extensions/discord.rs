@@ -105,15 +105,28 @@ pub enum DiscordOp {
     /// Send a native quest progress heartbeat for an enrolled quest.
     QuestHeartbeat {
         quest_id: NonZeroU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        application_id: Option<NonZeroU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_key: Option<String>,
+        #[serde(default)]
+        terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable_path: Option<String>,
     },
-    /// Enroll in a quest (`location` is Discord's `QuestTargetedContent` discriminant).
+    /// Enroll in a quest (`location` is Discord's `QuestTargetedContent` discriminant; defaults to `11`).
     EnrollQuest {
         quest_id: NonZeroU64,
-        location: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<u16>,
     },
-    /// Claim a completed quest's reward.
+    /// Claim a completed quest's reward (`platform` defaults to `0`, `location` defaults to `11`).
     ClaimQuestReward {
         quest_id: NonZeroU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<u16>,
     },
 }
 
@@ -146,6 +159,18 @@ impl DiscordOp {
                     return Err("quest video progress timestamp must be finite and within 0..=86400 seconds".into());
                 }
             }
+            Self::QuestHeartbeat { stream_key, executable_path, .. } => {
+                if let Some(key) = stream_key {
+                    if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+                        return Err("invalid quest heartbeat stream key".into());
+                    }
+                }
+                if let Some(path) = executable_path {
+                    if path.is_empty() || path.len() > 512 || path.chars().any(char::is_control) {
+                        return Err("invalid quest heartbeat executable path".into());
+                    }
+                }
+            }
             Self::DeleteMessage { .. }
             | Self::PinMessage { .. }
             | Self::UnpinMessage { .. }
@@ -153,7 +178,6 @@ impl DiscordOp {
             | Self::ClearCustomStatus
             | Self::RestoreCustomStatus
             | Self::RefreshQuests
-            | Self::QuestHeartbeat { .. }
             | Self::EnrollQuest { .. }
             | Self::ClaimQuestReward { .. } => {}
         }
@@ -169,8 +193,6 @@ impl DiscordOp {
                 | Self::DeleteMessage { .. }
                 | Self::PinMessage { .. }
                 | Self::UnpinMessage { .. }
-                | Self::EnrollQuest { .. }
-                | Self::ClaimQuestReward { .. }
         )
     }
 }

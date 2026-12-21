@@ -11,9 +11,10 @@ use std::num::NonZeroU64;
 use evi_plugin::extensions::{
     stores::{
         Activity, BatchEntityLookup, ChannelOverride, ChannelSummary, ClientStatus, CustomStatus,
-        DraftState, EntityKind, EntityLookup, GuildSummary, MemberSummary, Presence, QuestSummary,
-        ReadState, Relationship, Session, StoreDomain, StoreKind, UserGuildSetting, UserSettings,
-        UserSummary, VoiceState, MAX_PRESENCE_IDS,
+        DraftState, EntityKind, EntityLookup, GuildSummary, MemberSummary, Presence,
+        QuestRewardSummary, QuestSummary, QuestTaskSummary, ReadState, Relationship, Session,
+        StoreDomain, StoreKind, UserGuildSetting, UserSettings, UserSummary, VoiceState,
+        MAX_PRESENCE_IDS,
     },
     Error,
 };
@@ -1352,6 +1353,34 @@ pub(super) fn parse_voice_state(v: &Value, fallback_guild: Option<u64>) -> Optio
     })
 }
 
+/// Minimal ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS...`) parser returning Unix seconds.
+pub(crate) fn parse_iso_secs(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |start: usize, len: usize| std::str::from_utf8(b.get(start..start + len)?).ok()?.parse::<i64>().ok();
+    let y = num(0, 4)?;
+    let m = num(5, 2)?;
+    let d = num(8, 2)?;
+    let hh = num(11, 2)?;
+    let mm = num(14, 2)?;
+    let ss = num(17, 2)?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days.checked_mul(86_400)?.checked_add(hh * 3_600 + mm * 60 + ss)?;
+    u64::try_from(secs).ok()
+}
+
 pub(super) fn parse_quest(v: &Value) -> Option<QuestSummary> {
     let obj = v.as_object()?;
     let us = obj.get("user_status").and_then(Value::as_object);
@@ -1369,59 +1398,126 @@ pub(super) fn parse_quest(v: &Value) -> Option<QuestSummary> {
         .pointer("/config/application/id")
         .or_else(|| obj.get("application_id"))
         .and_then(parse_snowflake);
+    let application_name = opt_str(
+        v.pointer("/config/application/name")
+            .or_else(|| obj.get("application_name")),
+    );
 
     let mut task_name = opt_str(obj.get("task_name"));
     let mut target_seconds = obj
         .get("target_seconds")
         .and_then(parse_u64_lenient)
         .unwrap_or(0);
-    let mut progress_seconds = obj
-        .get("progress_seconds")
+    let stream_progress_seconds = obj
+        .get("stream_progress_seconds")
         .or_else(|| us.and_then(|u| u.get("stream_progress_seconds")))
         .and_then(parse_u64_lenient)
         .unwrap_or(0);
+    let mut progress_seconds = obj
+        .get("progress_seconds")
+        .and_then(parse_u64_lenient)
+        .unwrap_or(stream_progress_seconds);
 
+    let mut tasks_by_name: BTreeMap<String, QuestTaskSummary> = BTreeMap::new();
+    let task_cfg = v
+        .pointer("/config/task_config_v2")
+        .or_else(|| v.pointer("/config/task_config"));
+    let join_operator = task_cfg
+        .and_then(|tc| opt_str(tc.get("join_operator")))
+        .or_else(|| opt_str(obj.get("join_operator")));
+    if let Some(cfg_tasks) = task_cfg.and_then(|tc| tc.get("tasks")).and_then(Value::as_object) {
+        for (k, entry) in cfg_tasks {
+            let event_name = opt_str(entry.get("event_name")).unwrap_or_else(|| k.clone());
+            let target = entry.get("target").and_then(parse_u64_lenient).unwrap_or(0);
+            if task_name.is_none() {
+                task_name = Some(event_name.clone());
+            }
+            if target_seconds == 0 && target > 0 {
+                target_seconds = target;
+            }
+            tasks_by_name.insert(
+                event_name.clone(),
+                QuestTaskSummary { event_name, target_seconds: target, progress_seconds: 0, completed_at: None },
+            );
+        }
+    }
     if let Some(progress_map) = us
         .and_then(|u| u.get("progress"))
         .or_else(|| obj.get("progress"))
         .and_then(Value::as_object)
     {
-        if let Some((k, entry)) = progress_map.iter().next() {
+        for (k, entry) in progress_map {
+            let event_name = opt_str(entry.get("event_name")).unwrap_or_else(|| k.clone());
+            let val = entry.get("value").and_then(parse_u64_lenient).unwrap_or(0);
+            let target = entry.get("target").and_then(parse_u64_lenient).unwrap_or(0);
+            let completed_at = entry.get("completed_at").and_then(|cv| {
+                cv.as_u64().or_else(|| cv.as_str().and_then(parse_iso_secs))
+            });
             if task_name.is_none() {
-                task_name = opt_str(entry.get("event_name")).or_else(|| Some(k.clone()));
+                task_name = Some(event_name.clone());
             }
-            if let Some(val) = entry.get("value").and_then(parse_u64_lenient) {
-                progress_seconds = progress_seconds.max(val);
-            }
-            if let Some(target) = entry.get("target").and_then(parse_u64_lenient) {
+            progress_seconds = progress_seconds.max(val);
+            if target > 0 {
                 target_seconds = target_seconds.max(target);
             }
-        }
-    }
-    if target_seconds == 0 {
-        if let Some(tasks) = v
-            .pointer("/config/task_config_v2/tasks")
-            .or_else(|| v.pointer("/config/task_config/tasks"))
-            .and_then(Value::as_object)
-        {
-            if let Some((k, entry)) = tasks.iter().next() {
-                if task_name.is_none() {
-                    task_name = Some(k.clone());
-                }
-                if let Some(target) = entry.get("target").and_then(parse_u64_lenient) {
-                    target_seconds = target;
-                }
+            let slot = tasks_by_name.entry(event_name.clone()).or_insert_with(|| QuestTaskSummary {
+                event_name,
+                target_seconds: target,
+                progress_seconds: val,
+                completed_at,
+            });
+            slot.progress_seconds = slot.progress_seconds.max(val);
+            if target > 0 {
+                slot.target_seconds = slot.target_seconds.max(target);
             }
+            slot.completed_at = completed_at.or(slot.completed_at);
         }
     }
+    let mut rewards = Vec::new();
+    if let Some(arr) = v
+        .pointer("/config/rewards_config/rewards")
+        .or_else(|| obj.get("rewards"))
+        .and_then(Value::as_array)
+    {
+        for r in arr {
+            let kind = r
+                .get("type")
+                .or_else(|| r.get("kind"))
+                .and_then(parse_u64_lenient)
+                .unwrap_or(0)
+                .min(u8::MAX as u64) as u8;
+            let orb_quantity = r.get("orb_quantity").and_then(parse_u64_lenient);
+            let rname = opt_str(
+                r.pointer("/messages/name")
+                    .or_else(|| r.get("name")),
+            )
+            .unwrap_or_default();
+            let name_with_article = opt_str(
+                r.pointer("/messages/name_with_article")
+                    .or_else(|| r.get("name_with_article")),
+            );
+            rewards.push(QuestRewardSummary { kind, orb_quantity, name: rname, name_with_article });
+        }
+    }
+    let starts_at = v
+        .pointer("/config/starts_at")
+        .or_else(|| obj.get("starts_at"))
+        .and_then(|sv| sv.as_u64().or_else(|| sv.as_str().and_then(parse_iso_secs)));
+    let excluded = obj.get("excluded").and_then(Value::as_bool).unwrap_or(false);
+    let cta_link = opt_str(
+        v.pointer("/config/cta_config/link")
+            .or_else(|| obj.get("cta_link")),
+    );
 
     Some(QuestSummary {
         id,
         name,
         application_id,
+        application_name,
         task_name,
         target_seconds,
         progress_seconds,
+        starts_at,
         enrolled_at: opt_str(
             us.and_then(|u| u.get("enrolled_at"))
                 .or_else(|| obj.get("enrolled_at")),
@@ -1438,14 +1534,23 @@ pub(super) fn parse_quest(v: &Value) -> Option<QuestSummary> {
             v.pointer("/config/expires_at")
                 .or_else(|| obj.get("expires_at")),
         ),
+        tasks: tasks_by_name.into_values().collect(),
+        rewards,
+        stream_progress_seconds,
+        excluded,
+        join_operator,
+        cta_link,
     })
 }
 
 pub(super) fn merge_quest(base: QuestSummary, overlay: QuestSummary) -> QuestSummary {
+    let tasks = if overlay.tasks.is_empty() { base.tasks } else { overlay.tasks };
+    let rewards = if overlay.rewards.is_empty() { base.rewards } else { overlay.rewards };
     QuestSummary {
         id: overlay.id,
         name: if overlay.name.is_empty() { base.name } else { overlay.name },
         application_id: overlay.application_id.or(base.application_id),
+        application_name: overlay.application_name.or(base.application_name),
         task_name: overlay.task_name.or(base.task_name),
         target_seconds: if overlay.target_seconds != 0 {
             overlay.target_seconds
@@ -1453,10 +1558,17 @@ pub(super) fn merge_quest(base: QuestSummary, overlay: QuestSummary) -> QuestSum
             base.target_seconds
         },
         progress_seconds: overlay.progress_seconds.max(base.progress_seconds),
+        starts_at: overlay.starts_at.or(base.starts_at),
         enrolled_at: overlay.enrolled_at.or(base.enrolled_at),
         completed_at: overlay.completed_at.or(base.completed_at),
         claimed_at: overlay.claimed_at.or(base.claimed_at),
         expires_at: overlay.expires_at.or(base.expires_at),
+        tasks,
+        rewards,
+        stream_progress_seconds: overlay.stream_progress_seconds.max(base.stream_progress_seconds),
+        excluded: overlay.excluded || base.excluded,
+        join_operator: overlay.join_operator.or(base.join_operator),
+        cta_link: overlay.cta_link.or(base.cta_link),
     }
 }
 

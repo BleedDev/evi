@@ -18,7 +18,11 @@ static READY: AtomicBool = AtomicBool::new(false);
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const ENSURE_SITE_1: usize = 0x05f9_63e1;
 const ENSURE_SITE_2: usize = 0x0615_4270;
+const QUEST_BAR_SITE: usize = 0x10bd_2c08;
+const REFRESH_QUESTS_SITE: usize = 0x1130_65fb;
 const ENSURE_WINDOW_FN: usize = 0x0c8d_f570;
+const QUEST_BAR_STATE_FN: usize = 0x10c0_2713;
+const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
 const PRELOAD_CHANNEL_FN: usize = 0x0c8e_2330;
 const FETCH_CHANNEL_MESSAGES_FN: usize = 0x0c8d_ee70;
 const UNLOCK_SHARED_SLOW_FN: usize = 0x13f4_cace;
@@ -80,6 +84,9 @@ pub(super) fn group() -> Group {
         sites: vec![
             Site::new(ENSURE_SITE_1, ENSURE_WINDOW_FN, detour_ensure as *const ()),
             Site::new(ENSURE_SITE_2, ENSURE_WINDOW_FN, detour_ensure as *const ()),
+            // Early post-login `&Client` capture sites so `with_pinned_client` works before any text channel opens.
+            Site::new(QUEST_BAR_SITE, QUEST_BAR_STATE_FN, detour_quest_bar_state as *const ()),
+            Site::new(REFRESH_QUESTS_SITE, REFRESH_QUESTS_FN, detour_refresh_quests as *const ()),
         ],
         hook: None,
         data: &[],
@@ -90,6 +97,12 @@ pub(super) fn group() -> Group {
             // Call site 2 context around `call ops::history::ensure_window`
             (0x0615_4260, &[0x48, 0x8d, 0x8d, 0xc8, 0x04, 0x00, 0x00, 0x48, 0x89, 0x01, 0x48, 0x89, 0xf2, 0x45, 0x89, 0xe0]),
             (0x0615_4275, &[0x90, 0x89, 0xc3]),
+            // Early post-login quest bar call site (`rcx = &Client`) & target prologue (`(&Client) -> bool`)
+            (0x10bd_2c05, &[0x48, 0x89, 0xf1, 0xe8, 0x06, 0xfb, 0x02, 0x00, 0x48, 0x8d, 0x54, 0x24, 0x28, 0x48, 0x89, 0x3a]),
+            (QUEST_BAR_STATE_FN, &[0x56, 0x48, 0x81, 0xec, 0x40, 0x07, 0x00, 0x00, 0x48, 0x89, 0xca, 0x48, 0x8d, 0xb4, 0x24, 0xb0, 0x03, 0x00, 0x00, 0x48, 0x89, 0xf1, 0xe8, 0x82]),
+            // Early post-login quest refresh call site (`rcx = &Client`) & target prologue (`(&Client)`)
+            (0x1130_65f5, &[0x48, 0x89, 0xd6, 0x48, 0x89, 0xd1, 0xe8, 0x22, 0x69, 0x8d, 0xff, 0x48, 0x89, 0xf1, 0x48, 0x83]),
+            (REFRESH_QUESTS_FN, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x15, 0xb6, 0xc7, 0x9d, 0x0f, 0xe8, 0xd1, 0x50, 0xfa, 0xff, 0x48, 0x89, 0xc7]),
             // `ops::history::ensure_window(&Client, channel_id: u64, flag: u8) -> u8`
             (ENSURE_WINDOW_FN, &[0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0x54, 0x24, 0x30, 0x44, 0x88, 0x44, 0x24, 0x2f, 0x4c, 0x8d, 0x0d, 0x23, 0x62, 0x66, 0x0b, 0x48, 0x8d, 0x54, 0x24, 0x30]),
             // `ops::history::preload_channel(&Client, channel_id: u64, guild_hint_tag: u64, guild_hint_id: u64) -> u8`
@@ -181,9 +194,10 @@ pub(crate) fn observe_client(arc_inner: usize) {
 }
 
 type EnsureWindowFn = unsafe extern "C" fn(*const *const u8, u64, u8) -> u8;
+type QuestBarStateFn = unsafe extern "C" fn(*const *const u8) -> u8;
+type RefreshQuestsFn = unsafe extern "C" fn(*const *const u8);
 
-unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
-    let img_base = base();
+unsafe fn observe_client_slot(client: *const *const u8) {
     if available() && !client.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if crate::frame::readable(client as usize, std::mem::size_of::<usize>()) {
@@ -192,8 +206,27 @@ unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, fl
             }
         }));
     }
+}
+
+unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
+    let img_base = base();
+    observe_client_slot(client);
     let orig: EnsureWindowFn = transmute(img_base + ENSURE_WINDOW_FN);
     orig(client, channel_id, flag)
+}
+
+unsafe extern "C" fn detour_quest_bar_state(client: *const *const u8) -> u8 {
+    let img_base = base();
+    observe_client_slot(client);
+    let orig: QuestBarStateFn = transmute(img_base + QUEST_BAR_STATE_FN);
+    orig(client)
+}
+
+unsafe extern "C" fn detour_refresh_quests(client: *const *const u8) {
+    let img_base = base();
+    observe_client_slot(client);
+    let orig: RefreshQuestsFn = transmute(img_base + REFRESH_QUESTS_FN);
+    orig(client);
 }
 
 /// Runs `f(img_base, &client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
@@ -299,7 +332,7 @@ mod tests {
     fn group_structure_and_version_gate() {
         let g = group();
         assert_eq!(g.name, "native_history_ops");
-        assert_eq!(g.sites.len(), 2);
+        assert_eq!(g.sites.len(), 4);
         assert!(g.hook.is_none());
         assert!(!g.evidence.is_empty());
         assert!(g.verify_text(0, 0, &[]).is_err());

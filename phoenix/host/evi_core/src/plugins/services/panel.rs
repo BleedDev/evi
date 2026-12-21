@@ -143,7 +143,7 @@ pub(crate) fn input(id: &str, key: NonZeroU64, node: u32, input: Input) {
     }
 }
 
-// Commands live in their plugin's panel. Nothing typed here goes to Discord.
+// Both entry points validate arguments against the plugin's registered schema.
 fn parse(cmd: &Command, text: &str, partial: bool) -> Result<Invocation, String> {
     if cmd.shape == Shape::Raw {
         return Ok(Invocation {
@@ -290,19 +290,57 @@ pub(crate) fn suggest(id: &str, cmd: &Command, text: &str) -> Vec<(String, Strin
         .collect()
 }
 
+pub(crate) fn valid_arguments(cmd: &Command, text: &str) -> bool {
+    parse(cmd, text, false).is_ok()
+}
+
+pub(crate) fn run_local(
+    selected: &LocalCommand,
+    text: &str,
+    channel: &str,
+    account: &str,
+) -> Result<Outcome, String> {
+    let here = here()
+        .filter(|h| h.channel == channel && crate::discord::me().as_deref() == Some(account))
+        .ok_or("Conversation changed")?;
+    invoke(
+        &selected.plugin,
+        &selected.command,
+        text,
+        Some(here),
+        Some(selected),
+    )
+}
+
 pub(crate) fn run(id: &str, cmd: &Command, text: &str) -> Result<Outcome, String> {
+    invoke(id, cmd, text, here(), None)
+}
+
+pub(super) fn invoke(
+    id: &str,
+    cmd: &Command,
+    text: &str,
+    here: Option<Here>,
+    selected: Option<&LocalCommand>,
+) -> Result<Outcome, String> {
     let call = parse(cmd, text, false)?;
-    let here = here();
     let g = LOADED.try_read().map_err(|_| "Plugin is busy")?;
     let l = g.iter().find(|l| l.id == id).ok_or("Plugin stopped")?;
-    let event = l
-        .ctx
-        .people
-        .lock()
-        .map_err(|_| "Plugin stopped")?
+    let state = l.ctx.people.lock().map_err(|_| "Plugin stopped")?;
+    if let Some(selected) = selected {
+        if !selected.owner.ptr_eq(&Arc::downgrade(&l.ctx))
+            || !state.registry.entries().any(|(key, _, r)| {
+                key == selected.key && matches!(r,Resource::Command(current) if current==cmd)
+            })
+        {
+            return Err("Command changed. Try again.".into());
+        }
+    }
+    let event = state
         .registry
         .invoke(&cmd.name, call, here)
         .map_err(|_| "Command changed. Try again.")?;
+    drop(state);
     match unsafe { send(l.vt, &event) } {
         Reply::Command(outcome) => Ok(outcome),
         _ => Err("No reply".into()),

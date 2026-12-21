@@ -128,6 +128,13 @@ fn counter_through_sample_dll() {
             _ => None,
         })
         .unwrap();
+    let selected = local_commands()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.plugin == id && item.command == *cmd)
+        .unwrap();
+    assert!(valid_arguments(cmd, "Count: "));
+    assert!(run_local(&selected, "Count: ", "42", "1").is_err());
     let count = || run(id, cmd, "Count: ").unwrap();
     let post = |channel: u64| {
         let mut msg = serde_json::to_vec(
@@ -197,6 +204,11 @@ fn counter_through_sample_dll() {
     gestures::dispatch(Some(7), |_, _| unreachable!());
     assert!(run(id, cmd, "").is_err());
     assert!(plugins::menu_items(&channel("42")).is_empty());
+    assert!(local_commands().unwrap().is_empty());
+    plugins::load(id, Path::new(&dll)).unwrap();
+    assert!(!local_commands().unwrap().contains(&selected));
+    assert!(panel::invoke(id, cmd, "Count: ", None, Some(&selected)).is_err());
+    plugins::unload(id);
 }
 
 #[test]

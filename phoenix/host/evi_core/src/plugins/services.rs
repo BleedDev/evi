@@ -15,7 +15,7 @@ mod panel;
 pub(crate) mod review;
 pub(crate) mod viewer;
 pub(super) use panel::items;
-pub(crate) use panel::{flush, header_pressed, input, run, suggest};
+pub(crate) use panel::{flush, header_pressed, input, run, run_local, suggest, valid_arguments};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -89,6 +89,39 @@ pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
         }
     }
     Some(icons)
+}
+
+/// Snapshot the registrations, not plugin pointers. A picker can outlive its DLL.
+#[derive(Clone)]
+pub(crate) struct LocalCommand {
+    pub plugin: String,
+    pub command: evi_plugin::extensions::commands::Command,
+    key: NonZeroU64,
+    owner: std::sync::Weak<HostCtx>,
+}
+impl PartialEq for LocalCommand {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner) && self.key == other.key && self.command == other.command
+    }
+}
+
+pub(crate) fn local_commands() -> Option<Vec<LocalCommand>> {
+    let loaded = LOADED.try_read().ok()?;
+    let mut out = Vec::new();
+    for l in loaded.iter() {
+        let state = l.ctx.people.try_lock().ok()?;
+        for (key, _, r) in state.registry.entries() {
+            if let Resource::Command(command) = r {
+                out.push(LocalCommand {
+                    plugin: l.id.clone(),
+                    command: command.clone(),
+                    key,
+                    owner: Arc::downgrade(&l.ctx),
+                });
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {

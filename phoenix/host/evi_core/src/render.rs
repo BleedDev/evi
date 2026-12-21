@@ -169,6 +169,7 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
     use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_TAB, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT};
+    if msg == uia::slash::EDIT { return uia::slash::edit(hwnd); }
     if matches!(msg, WM_SIZE | WM_DPICHANGED) {
         uia::people::invalidate();
     } else if msg == WM_MOUSEWHEEL && wp.0 & 0x000c == 0 {
@@ -189,6 +190,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
+        uia::slash::observe(hwnd, msg, wp.0);
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
     }
     // A press on one of Evi's sidebar rows: its page shows now, not when the tree catches up
@@ -454,7 +456,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             ui.dialog = None;
             chat_dialog = false;
         }
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(people.as_ref().map(|f| f.hwnd)).or(header.as_ref().map(|f| f.hwnd)).or(shown_on).or(notices_on);
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(people.as_ref().map(|f| f.hwnd)).or(header.as_ref().map(|f| f.hwnd)).or_else(uia::slash::window).or(shown_on).or(notices_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -695,6 +697,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
             *PANE.lock().unwrap() = None;
             TYPING.store(false, Ordering::Relaxed);
+        }
+        if front && !chat_dialog && open.is_none() && closing.is_none() {
+            header_hand |= uia::slash::draw(&ui, layer.hwnd, scale, &notice_in, &mut rects);
         }
         if chat_dialog || !rects.is_empty() { shown_on = Some(layer.hwnd); }
         rects.extend(ui.notices(window, &notice_in, front));

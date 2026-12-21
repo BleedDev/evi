@@ -146,10 +146,127 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-/// Rewrites `d.properties.{browser, os, device}` on an outbound `op: 2` (`IDENTIFY`) JSON payload,
-/// preserving every other field verbatim and keeping Phoenix's top-level envelope key order
-/// (`{"op":2,...,"d":{...}}`) so `build_identify_action`'s `,"d":` scan + trailing `}` strip match.
-/// Returns `None` when nothing should change.
+fn skip_ws(raw: &[u8], mut i: usize) -> usize {
+    while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_string(raw: &[u8], start: usize) -> Option<usize> {
+    if raw.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                i += 2;
+                if i > raw.len() {
+                    return None;
+                }
+            }
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_value(raw: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    let i = skip_ws(raw, start);
+    let b = *raw.get(i)?;
+    match b {
+        b'"' => scan_string(raw, i),
+        b'{' => {
+            let mut pos = skip_ws(raw, i + 1);
+            if raw.get(pos).copied() == Some(b'}') {
+                return Some(pos + 1);
+            }
+            loop {
+                pos = scan_string(raw, pos)?;
+                pos = skip_ws(raw, pos);
+                if raw.get(pos).copied() != Some(b':') {
+                    return None;
+                }
+                pos = scan_value(raw, pos + 1, depth + 1)?;
+                pos = skip_ws(raw, pos);
+                match raw.get(pos).copied() {
+                    Some(b',') => pos = skip_ws(raw, pos + 1),
+                    Some(b'}') => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut pos = skip_ws(raw, i + 1);
+            if raw.get(pos).copied() == Some(b']') {
+                return Some(pos + 1);
+            }
+            loop {
+                pos = scan_value(raw, pos, depth + 1)?;
+                pos = skip_ws(raw, pos);
+                match raw.get(pos).copied() {
+                    Some(b',') => pos = skip_ws(raw, pos + 1),
+                    Some(b']') => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b't' if raw[i..].starts_with(b"true") => Some(i + 4),
+        b'f' if raw[i..].starts_with(b"false") => Some(i + 5),
+        b'n' if raw[i..].starts_with(b"null") => Some(i + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut pos = i;
+            while pos < raw.len()
+                && matches!(raw[pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                pos += 1;
+            }
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+/// Scans direct key/value byte spans of a JSON object starting at `obj_start` (`{`).
+/// Returns `((key_decoded, val_start, val_end), ...)` and the object's closing `}` index.
+fn scan_object_fields(raw: &[u8], obj_start: usize) -> Option<(Vec<(String, usize, usize)>, usize)> {
+    let start = skip_ws(raw, obj_start);
+    if raw.get(start).copied() != Some(b'{') {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut pos = skip_ws(raw, start + 1);
+    if raw.get(pos).copied() == Some(b'}') {
+        return Some((fields, pos));
+    }
+    loop {
+        let key_end = scan_string(raw, pos)?;
+        let key: String = serde_json::from_slice(&raw[pos..key_end]).ok()?;
+        pos = skip_ws(raw, key_end);
+        if raw.get(pos).copied() != Some(b':') {
+            return None;
+        }
+        let val_start = skip_ws(raw, pos + 1);
+        let val_end = scan_value(raw, val_start, 0)?;
+        fields.push((key, val_start, val_end));
+        pos = skip_ws(raw, val_end);
+        match raw.get(pos).copied() {
+            Some(b',') => pos = skip_ws(raw, pos + 1),
+            Some(b'}') => return Some((fields, pos)),
+            _ => return None,
+        }
+    }
+}
+
+/// Surgically rewrites `d.properties.{browser, os, device}` on an outbound `op: 2` (`IDENTIFY`)
+/// JSON payload in-place without re-serializing or reordering any other keys or bytes.
+/// Returns `None` when nothing should change or the payload is not a valid `IDENTIFY` object.
 pub(crate) fn rewrite_identify_json(
     raw: &[u8],
     browser: Option<&str>,
@@ -159,42 +276,66 @@ pub(crate) fn rewrite_identify_json(
     if browser.is_none() && os.is_none() && device.is_none() {
         return None;
     }
-    let mut root: Value = serde_json::from_slice(raw).ok()?;
-    let obj = root.as_object_mut()?;
-    if obj.get("op").and_then(Value::as_u64) != Some(2) {
+    let (top_fields, _) = scan_object_fields(raw, 0)?;
+    let (_, op_start, op_end) = top_fields.iter().find(|(k, _, _)| k == "op")?;
+    if raw[*op_start..*op_end].trim_ascii() != b"2" {
         return None;
     }
-    let d_val = obj.get_mut("d")?;
-    let props = d_val.get_mut("properties")?.as_object_mut()?;
-    let mut changed = false;
+    let (_, d_start, _) = top_fields.iter().find(|(k, _, _)| k == "d")?;
+    let (d_fields, _) = scan_object_fields(raw, *d_start)?;
+    let (_, props_start, _) = d_fields.iter().find(|(k, _, _)| k == "properties")?;
+    let (props_fields, props_close) = scan_object_fields(raw, *props_start)?;
+
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut inserts: Vec<(&str, Vec<u8>)> = Vec::new();
     for (key, replacement) in [("browser", browser), ("os", os), ("device", device)] {
         let Some(val) = replacement else { continue };
-        if props.get(key).and_then(Value::as_str) != Some(val) {
-            props.insert(key.into(), Value::String(val.into()));
-            changed = true;
+        let encoded = serde_json::to_vec(val).ok()?;
+        if let Some((_, v_start, v_end)) = props_fields.iter().find(|(k, _, _)| k == key) {
+            let existing: Option<String> = serde_json::from_slice(&raw[*v_start..*v_end]).ok();
+            if existing.as_deref() != Some(val) {
+                edits.push((*v_start, *v_end, encoded));
+            }
+        } else {
+            inserts.push((key, encoded));
         }
     }
-    if !changed {
+    if edits.is_empty() && inserts.is_empty() {
         return None;
     }
-    let d_obj = obj.remove("d")?;
-    if !d_obj.is_object() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(raw.len() + 32);
-    out.extend_from_slice(br#"{"op":2"#);
-    for (k, v) in obj.iter() {
-        if k == "op" {
-            continue;
+    if !inserts.is_empty() {
+        let mut suffix = Vec::new();
+        let mut need_comma = !props_fields.is_empty();
+        for (key, encoded) in inserts {
+            if need_comma {
+                suffix.push(b',');
+            }
+            serde_json::to_writer(&mut suffix, key).ok()?;
+            suffix.push(b':');
+            suffix.extend_from_slice(&encoded);
+            need_comma = true;
         }
-        out.push(b',');
-        serde_json::to_writer(&mut out, k).ok()?;
-        out.push(b':');
-        serde_json::to_writer(&mut out, v).ok()?;
+        edits.push((props_close, props_close, suffix));
     }
-    out.extend_from_slice(br#","d":"#);
-    serde_json::to_writer(&mut out, &d_obj).ok()?;
-    out.push(b'}');
+    edits.sort_by_key(|(start, _, _)| *start);
+
+    let mut out = Vec::with_capacity(raw.len() + 48);
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        if start < cursor || end < start || end > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[cursor..start]);
+        out.extend_from_slice(&replacement);
+        cursor = end;
+    }
+    out.extend_from_slice(&raw[cursor..]);
+
+    // Sanity-check that the spliced frame is valid JSON with op == 2.
+    let parsed: Value = serde_json::from_slice(&out).ok()?;
+    if parsed.get("op").and_then(Value::as_u64) != Some(2) {
+        return None;
+    }
     Some(out)
 }
 
@@ -219,7 +360,13 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
     };
     if rewritten.len() <= frame.cap {
         ptr::copy_nonoverlapping(rewritten.as_ptr(), frame.ptr, rewritten.len());
+        let old_len = frame.len;
         frame.len = rewritten.len();
+        crate::log(&format!(
+            "identify: rewrote IDENTIFY browser={:?} ({old_len} -> {} bytes, in_place=true)",
+            browser,
+            rewritten.len()
+        ));
         return;
     }
     // Only grow when both Phoenix's allocator and verified __rust_dealloc are available.
@@ -234,11 +381,16 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
         return;
     }
     ptr::copy_nonoverlapping(rewritten.as_ptr(), new_ptr, rewritten.len());
-    let (old_ptr, old_cap) = (frame.ptr, frame.cap);
+    let (old_ptr, old_cap, old_len) = (frame.ptr, frame.cap, frame.len);
     frame.cap = rewritten.len();
     frame.ptr = new_ptr;
     frame.len = rewritten.len();
     dealloc(old_ptr, old_cap, 1);
+    crate::log(&format!(
+        "identify: rewrote IDENTIFY browser={:?} ({old_len} -> {} bytes, in_place=false)",
+        browser,
+        rewritten.len()
+    ));
 }
 
 unsafe extern "C" fn serialize_identify_hook(
@@ -260,27 +412,9 @@ mod tests {
 
     #[test]
     fn rewrites_selected_identify_properties_and_preserves_other_fields() {
-        let sample = json!({
-            "op": 2,
-            "d": {
-                "token": "secret-token",
-                "capabilities": 30717,
-                "properties": {
-                    "os": "Windows",
-                    "browser": "Discord Client",
-                    "device": "",
-                    "release_channel": "stable",
-                    "client_build_number": 101989
-                },
-                "presence": { "status": "online", "since": 0, "activities": [], "afk": false },
-                "compress": false,
-                "client_state": { "guild_versions": {} },
-                "qos_token": "qt"
-            }
-        });
-        let raw = serde_json::to_vec(&sample).unwrap();
+        let raw = br#"{"op":2,"d":{"token":"secret-token","capabilities":30717,"properties":{"os":"Windows","browser":"Discord Client","device":"","release_channel":"stable","client_build_number":101989},"presence":{"status":"online","since":0,"activities":[],"afk":false},"compress":false,"client_state":{"guild_versions":{}},"qos_token":"qt"}}"#;
 
-        let out = rewrite_identify_json(&raw, Some("Discord iOS"), None, None).unwrap();
+        let out = rewrite_identify_json(raw, Some("Discord iOS"), None, None).unwrap();
         assert!(out.starts_with(br#"{"op":2,"d":{"#), "envelope must keep op before d: {}", String::from_utf8_lossy(&out));
         assert!(out.ends_with(b"}}"), "envelope must end with d object + closing brace: {}", String::from_utf8_lossy(&out));
         let parsed: Value = serde_json::from_slice(&out).unwrap();
@@ -297,7 +431,7 @@ mod tests {
         assert_eq!(parsed["d"]["properties"]["client_build_number"], 101989);
 
         let all = rewrite_identify_json(
-            &raw,
+            raw,
             Some("Discord Embedded"),
             Some("PlayStation"),
             Some("PS5"),
@@ -320,8 +454,30 @@ mod tests {
         );
 
         // No-op when values already match or all overrides are None.
-        assert!(rewrite_identify_json(&raw, Some("Discord Client"), None, None).is_none());
-        assert!(rewrite_identify_json(&raw, None, None, None).is_none());
+        assert!(rewrite_identify_json(raw, Some("Discord Client"), None, None).is_none());
+        assert!(rewrite_identify_json(raw, None, None, None).is_none());
+    }
+
+    #[test]
+    fn preserves_exact_phoenix_key_order_and_bytes() {
+        // Non-alphabetical Phoenix IdentifyPayload struct order:
+        // token -> capabilities -> properties (os, browser, device, release_channel) -> presence -> compress -> client_state -> qos_token.
+        let phoenix_raw = br#"{"op":2,"d":{"token":"tok\"123","capabilities":30717,"properties":{"os":"Windows","browser":"Discord Client","device":"","release_channel":"stable"},"presence":{"status":"online","since":0,"activities":[],"afk":false},"compress":false,"client_state":{"guild_versions":{}},"qos_token":"qt"}}"#;
+        let out = rewrite_identify_json(phoenix_raw, Some("Discord iOS"), None, None).unwrap();
+        let expected = br#"{"op":2,"d":{"token":"tok\"123","capabilities":30717,"properties":{"os":"Windows","browser":"Discord iOS","device":"","release_channel":"stable"},"presence":{"status":"online","since":0,"activities":[],"afk":false},"compress":false,"client_state":{"guild_versions":{}},"qos_token":"qt"}}"#;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(expected),
+            "only the browser string literal bytes should change"
+        );
+
+        // Missing keys are appended inside properties without reordering existing keys.
+        let minimal = br#"{"op":2,"d":{"token":"t","properties":{"os":"Windows"}}}"#;
+        let inserted = rewrite_identify_json(minimal, Some("Discord Android"), None, None).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&inserted),
+            r#"{"op":2,"d":{"token":"t","properties":{"os":"Windows","browser":"Discord Android"}}}"#
+        );
     }
 
     #[test]

@@ -29,7 +29,8 @@ use crate::scan::Image;
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
 static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
-/// JSON handed to Phoenix in place of Discord's, kept: anything Phoenix borrows from it stays valid
+/// JSON handed to Phoenix in place of Discord's, kept for good: nothing tells Evi when Phoenix is
+/// done with what it borrows from it
 static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 static CHANGED: AtomicUsize = AtomicUsize::new(0);
@@ -46,9 +47,18 @@ fn as_event(json: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let list: Value = serde_json::from_slice(json).ok()?;
-    let first = list.as_array()?.first()?;
+    let msgs = list.as_array()?;
+    let first = msgs.first()?;
     let channel = first.get("channel_id")?.as_str()?.to_string();
     first.get("id")?;
+    if let Ok(cid) = channel.parse::<u64>() {
+        if cid != 0 {
+            crate::plugins::services::history::on_loaded_page(cid, msgs);
+        }
+    }
+    if crate::native_rows::owns(evi_plugin::Place::ChatHeader) {
+        crate::discord::people::loaded(msgs);
+    }
     let mut out = format!(r#"{{"t":"{EVENT}","s":null,"op":0,"d":{{"channel_id":{},"messages":"#, Value::String(channel)).into_bytes();
     out.extend_from_slice(&json[start..]);
     out.extend_from_slice(b"}}");
@@ -151,8 +161,8 @@ pub unsafe fn install(img: &Image, profile: usize) -> Result<(), String> {
     let readers = find(img, profile)?;
     for (i, &r) in readers.iter().enumerate() {
         let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), HOOKS[i]).map_err(|e| format!("hook: {e}"))?;
-        d.enable().map_err(|e| e.to_string())?;
         let _ = READERS[i].set(d);
+        READERS[i].get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     }
     let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
     log(&format!("history: Phoenix's loaded messages read at {}", at.join(", ")));

@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -23,10 +23,25 @@ use crate::uia;
 
 static WAKE: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: Condvar = Condvar::new();
+static PENDING_DIALOG: Mutex<Option<String>> = Mutex::new(None);
+static CLOSE_DIALOG: AtomicBool = AtomicBool::new(false);
 
 pub fn wake() {
     *WAKE.lock().unwrap() = true;
     WAKE_CV.notify_one();
+}
+
+pub(crate) fn open_plugin_dialog(id: String) {
+    CLOSE_DIALOG.store(false, Ordering::Release);
+    if let Ok(mut pending) = PENDING_DIALOG.lock() {
+        *pending = Some(id);
+    }
+    wake();
+}
+
+pub(crate) fn close_chat_dialog() {
+    CLOSE_DIALOG.store(true, Ordering::Release);
+    wake();
 }
 
 pub static INPUT: Mutex<Input> = Mutex::new(Input::new());
@@ -36,9 +51,31 @@ static PANE: Mutex<Option<(isize, windows::Win32::Foundation::RECT, f32)>> = Mut
 const MOUSE_LEFT: u32 = 0x02A3;
 static ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 static HAND: AtomicBool = AtomicBool::new(false);
-/// Messages plugins mark on screen (client px), and which one the mouse is over (-1 for none)
-static HOVER_ROWS: Mutex<Vec<windows::Win32::Foundation::RECT>> = Mutex::new(Vec::new());
-static HOVER_LAST: AtomicIsize = AtomicIsize::new(-1);
+
+/// Client pixels, in hit-test order.
+struct HoverRows {
+    rows: Vec<RECT>,
+    over: Option<usize>,
+}
+
+impl HoverRows {
+    fn moved(&mut self, mouse: Option<(i32, i32)>) -> bool {
+        let hit = mouse.and_then(|(x, y)| {
+            self.rows.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        });
+        std::mem::replace(&mut self.over, hit) != hit
+    }
+
+    fn painted(rows: Vec<RECT>, mouse: Option<(i32, i32)>) -> Self {
+        // Scrolling can put a tooltip under a stationary pointer.
+        let mut hover = Self { rows, over: None };
+        hover.moved(mouse);
+        hover
+    }
+}
+
+static HOVER_ROWS: Mutex<HoverRows> = Mutex::new(HoverRows { rows: Vec::new(), over: None });
+
 /// A dialog is open: Evi takes the mouse over the whole window
 static MODAL: AtomicBool = AtomicBool::new(false);
 /// Evi's text field has the keyboard
@@ -124,17 +161,30 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
+fn take_input(source: &Mutex<Input>) -> Input {
+    let mut g = source.lock().unwrap();
+    let input = std::mem::take(&mut *g);
+    g.mouse = input.mouse;
+    g.down = input.down;
+    g.press_at = input.press_at;
+    input
+}
+
 fn lparam_point(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32)
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
+    if matches!(msg, WM_KILLFOCUS | WM_SETFOCUS) { wake(); }
     // Evi's pop-ups are above everything, Evi's page included
     if let Some(r) = notice_msg(hwnd, msg, lp) {
         return r;
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
+    if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
+        crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
+    }
     // A press on one of Evi's sidebar rows: its page shows now, not when the tree catches up
     if msg == WM_LBUTTONDOWN && !MODAL.load(Ordering::Relaxed) {
         let (x, y) = lparam_point(lp);
@@ -157,15 +207,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     if pane.is_none() && (msg == WM_MOUSEMOVE || msg == MOUSE_LEFT) {
         // Over the chat: redraw when the mouse moves onto or off a message a plugin marks (hover cards)
-        if let Ok(rows) = HOVER_ROWS.try_lock() {
-            if !rows.is_empty() || HOVER_LAST.load(Ordering::Relaxed) >= 0 {
-                let over = if msg == WM_MOUSEMOVE {
-                    let (x, y) = lparam_point(lp);
-                    rows.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map_or(-1, |i| i as isize)
-                } else {
-                    -1
-                };
-                if msg == WM_MOUSEMOVE && !rows.is_empty() {
+        if let Ok(mut hover) = HOVER_ROWS.try_lock() {
+            if !hover.rows.is_empty() {
+                let mouse = (msg == WM_MOUSEMOVE).then(|| lparam_point(lp));
+                if mouse.is_some() {
                     let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
                         dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
@@ -174,7 +219,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     };
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
                 }
-                if HOVER_LAST.swap(over, Ordering::Relaxed) != over {
+                if hover.moved(mouse) {
                     wake();
                 }
             }
@@ -310,13 +355,16 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let painter = Painter::new(&img, &dxgi)?;
     let (theme, zoom) = crate::paint::appearance();
     let tokens = crate::paint::tokens(&img, &theme);
+    crate::plugins::people::set_theme(&tokens);
     log(&format!("pages: drawing natively, theme {theme}, zoom {zoom}"));
     let mut ui = Ui::new(painter, tokens);
+    crate::plugins::services::appearance::changed();
     // Advanced's first frame read Phoenix's colour themes (80 ms): done now, before any page shows
     let t = Instant::now();
     ui.warm_advanced();
     crate::log(&format!("pages: Advanced's colours read in {} ms", t.elapsed().as_millis()));
     let mut shown_on: Option<isize> = None;
+    let mut chat_dialog = false;
     let mut logged: Option<&'static str> = None;
     // The settings pane at rest (and the window size it was seen at)
     let mut steady: Option<(Rect, (u32, u32))> = None;
@@ -345,6 +393,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             // Phoenix doesn't draw one (comp.rs)
             if comp::waiting() {
                 wait = wait.min(Duration::from_millis(90));
+            }
+            if let Some(d) = ui.image_wait() {
+                wait = wait.min(d);
             }
             // A pop-up's clock running out (notices.rs)
             if let Some(d) = ui.notices_wait() {
@@ -380,10 +431,55 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // Message Logger's marks in the chat, while no Evi page is open
         let (marks, marks_frame) = if open.is_none() { uia::marks_at() } else { (None, 0) };
         // Pop-ups over Discord: on its main window, settings open or not
+        crate::plugins::services::appearance::flush(&mut ui.p);
+        crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
         let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *uia::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(shown_on).or(notices_on);
+        let plugin_dialog_open = crate::ui::dialogs::is_open();
+        if open.is_some() {
+            let _ = PENDING_DIALOG.lock().unwrap().take();
+            CLOSE_DIALOG.store(false, Ordering::Release);
+            if chat_dialog {
+                if !plugin_dialog_open {
+                    ui.dialog = None;
+                }
+                chat_dialog = false;
+                crate::plugins::services::review::cancel_confirms();
+            }
+            if plugin_dialog_open && ui.dialog != Some(crate::ui::Dialog::Plugin) {
+                ui.open_dialog(crate::ui::Dialog::Plugin);
+            } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
+                ui.dialog = None;
+                ui.dialog_open = false;
+            }
+        } else if closing.is_none() {
+            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog {
+                ui.close_dialog();
+            }
+            if let Some(id) = PENDING_DIALOG.lock().unwrap().take() {
+                if plugin_dialog_open {
+                    crate::ui::dialogs::close_from_ui();
+                }
+                ui.open_dialog(crate::ui::Dialog::Settings(id));
+                chat_dialog = true;
+                *INPUT.lock().unwrap() = Input::new();
+            } else if plugin_dialog_open && (!chat_dialog || ui.dialog != Some(crate::ui::Dialog::Plugin)) {
+                if ui.dialog != Some(crate::ui::Dialog::Plugin) {
+                    ui.open_dialog(crate::ui::Dialog::Plugin);
+                }
+                chat_dialog = true;
+                *INPUT.lock().unwrap() = Input::new();
+            } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
+                ui.dialog = None;
+                ui.dialog_open = false;
+                ui.focus = None;
+                ui.menu = None;
+                chat_dialog = false;
+            }
+        }
+        let dialog_on = chat_dialog.then(|| *uia::MAIN.lock().unwrap()).flatten();
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(dialog_on).or(shown_on).or(notices_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -464,15 +560,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     (o.pane.right - o.pane.left) as f32 / scale,
                     (o.pane.bottom - o.pane.top) as f32 / scale,
                 );
-                let input = std::mem::take(&mut *INPUT.lock().unwrap());
-                {
-                    // Keep what persists between frames (where the mouse is, whether it's held)
-                    let mut g = INPUT.lock().unwrap();
-                    g.mouse = input.mouse;
-                    g.down = input.down;
-                    // Where the button went down: a click is judged on release, a frame or more later
-                    g.press_at = input.press_at;
-                }
+                let input = take_input(&INPUT);
                 // Phoenix scales and fades its settings in and out. The pane's settled size is the
                 // largest seen in this window size; a smaller pane is mid-animation, so the page is
                 // laid out at the settled size and scaled and faded with it.
@@ -557,11 +645,16 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 *SHOWN.lock().unwrap() = None;
                 // Settings closed or another page: the chat's marks if there are any, else one
                 // transparent frame, then nothing. Marks never take the mouse.
-                *PANE.lock().unwrap() = None;
-                TYPING.store(false, Ordering::Relaxed);
-                MODAL.store(false, Ordering::Relaxed);
+                if !chat_dialog {
+                    *PANE.lock().unwrap() = None;
+                    TYPING.store(false, Ordering::Relaxed);
+                    MODAL.store(false, Ordering::Relaxed);
+                }
                 shown_on = None;
                 let mut hover_rows = Vec::new();
+                let mut p = POINT::default();
+                let cursor = (marks.is_some() && GetForegroundWindow().0 as isize == layer.hwnd
+                    && GetCursorPos(&mut p).is_ok() && ScreenToClient(HWND(layer.hwnd as _), &mut p).as_bool()).then_some((p.x, p.y));
                 ui.dt = dt;
                 ui.animating = false;
                 if let Some((h, rows, clip)) = &marks {
@@ -576,28 +669,41 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                         })
                         .collect();
                     // The mouse, for plugins' hover cards (they never take it: Phoenix keeps it)
-                    let mut p = POINT::default();
-                    let mouse = (GetCursorPos(&mut p).is_ok() && ScreenToClient(HWND(*h as _), &mut p).as_bool()).then(|| (p.x as f32 / scale, p.y as f32 / scale));
+                    let mouse = cursor.map(|(x, y)| (x as f32 / scale, y as f32 / scale));
                     let clip = Rect::new(clip.left as f32 / scale, clip.top as f32 / scale, (clip.right - clip.left) as f32 / scale, (clip.bottom - clip.top) as f32 / scale);
                     crate::plugins::draw_chat(&mut ui, &list, clip, mouse);
                     shown_on = Some(*h);
                 }
-                *HOVER_ROWS.lock().unwrap() = hover_rows;
+                let hover = HoverRows::painted(hover_rows, cursor);
+                *HOVER_ROWS.lock().unwrap() = hover;
             }
         }
         // The pop-ups, over whatever was drawn
-        let notice_in = {
-            let mut g = NOTICE_INPUT.lock().unwrap();
-            let i = std::mem::take(&mut *g);
-            g.mouse = i.mouse;
-            g.down = i.down;
-            g.press_at = i.press_at;
-            i
-        };
+        let notice_in = take_input(&NOTICE_INPUT);
         let front = GetForegroundWindow().0 as isize == layer.hwnd;
-        let rects = ui.notices(window, &notice_in, front);
+        let mut rects = Vec::new();
+        if chat_dialog {
+            ui.chat_dialog(window, &take_input(&INPUT), dt);
+            chat_dialog = ui.modal();
+            if !chat_dialog {
+                ui.focus = None;
+                ui.menu = None;
+                crate::plugins::services::review::cancel_confirms();
+            }
+        }
+        if chat_dialog {
+            *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
+            MODAL.store(true, Ordering::Relaxed);
+            TYPING.store(true, Ordering::Relaxed);
+            HAND.store(ui.hand(), Ordering::Relaxed);
+        } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
+            *PANE.lock().unwrap() = None;
+            TYPING.store(false, Ordering::Relaxed);
+        }
+        if chat_dialog { shown_on = Some(layer.hwnd); }
+        rects.extend(ui.notices(window, &notice_in, front));
         let noticed = ui.notices_visible();
-        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.hand(), Ordering::Relaxed);
+        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.notices_busy() && ui.hand(), Ordering::Relaxed);
         let px = |v: f32| (v * scale).round() as i32;
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
         ui.painter().end()?;
@@ -698,4 +804,19 @@ unsafe fn draw_closing(ui: &mut Ui, closing: &mut Option<Closing>, window: Rect,
     ui.p.ctx.PopLayer();
     ui.p.base.set(Matrix3x2::identity());
     ui.p.set_transform(&Matrix3x2::identity());
+}
+
+#[test]
+fn hover_follows_repainted_rows_without_a_mouse_move() {
+    let icon = RECT { left: 20, top: 10, right: 40, bottom: 30 };
+    let chat = RECT { left: 0, top: 0, right: 600, bottom: 50 };
+    let mut hover = HoverRows::painted(vec![icon, chat], Some((20, 10)));
+    assert_eq!(hover.over, Some(0));
+    assert!(!hover.moved(Some((39, 29))));
+    assert!(hover.moved(Some((40, 29))));
+    assert_eq!(hover.over, Some(1));
+    assert!(hover.moved(None));
+    let mut hover = HoverRows::painted(vec![icon], Some((20, 30)));
+    assert!(hover.moved(Some((20, 29))));
+    assert!(hover.moved(None));
 }

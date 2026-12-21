@@ -493,7 +493,26 @@ pub fn apply_css(names: &[String], original: &[Vec<u32>], sheets: &[String]) -> 
 
 // ---- Phoenix ---------------------------------------------------------------------------------
 
-/// The stylesheets switched on: themes in Evi's order, then Quick CSS
+// Only flat colour rules in plugin sheets. No nested rules or recursive variables.
+pub(crate) fn plugin_sheet(css: &str) -> bool {
+    if css.len() > 65536 || css.contains('\0') { return false; }
+    let clean = strip_comments(css);
+    let mut rest = clean.trim();
+    let mut count = 0;
+    while !rest.is_empty() {
+        let Some((selector, body)) = rest.split_once('{') else { return false };
+        let Some((body, tail)) = body.split_once('}') else { return false };
+        if selector.contains(['@', '}']) || targets(selector.trim()).is_none() || body.contains('{') { return false; }
+        for (_, v) in declarations(body) {
+            count += 1;
+            if count > 512 || v.len() > 128 || v.contains("var(") || colour(&v).is_none() { return false; }
+        }
+        rest = tail.trim();
+    }
+    count > 0
+}
+
+/// The stylesheets switched on: installed themes, plugin colours, then Quick CSS
 pub fn sheets(dir: &Path) -> Vec<String> {
     let settings: Value = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let mut out = Vec::new();
@@ -505,6 +524,7 @@ pub fn sheets(dir: &Path) -> Vec<String> {
             out.push(css);
         }
     }
+    crate::plugins::services::appearance::append(&mut out);
     if settings.get("quickCss").and_then(|v| v.as_bool()) != Some(false) {
         if let Ok(css) = std::fs::read_to_string(dir.join("quick.css")) {
             out.push(css);

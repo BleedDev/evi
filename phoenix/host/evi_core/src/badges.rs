@@ -33,7 +33,7 @@
 //! own, and the whole save with them, so Evi takes its numbers out there and saves them to evi.rest
 //! (PUT /v1/me/badges, as the desktop app does). Which list a call is: its return address.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -49,8 +49,19 @@ use crate::scan::Image;
 static BY_USER: RwLock<Option<HashMap<String, Vec<Value>>>> = RwLock::new(None);
 /// Profiles Evi added badges to, for the log
 static ADDED: AtomicUsize = AtomicUsize::new(0);
-/// The JSON Phoenix read with Evi's badges in it, kept: anything Phoenix borrows from it stays valid
-static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+/// The JSON Phoenix read with Evi's badges in it, kept in a bounded ring:
+/// anything Phoenix borrows during deserialization stays valid without leaking unbounded memory.
+static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
+const MAX_KEPT: usize = 64;
+
+fn keep(buf: Box<[u8]>) {
+    if let Ok(mut k) = KEPT.lock() {
+        while k.len() >= MAX_KEPT {
+            k.pop_front();
+        }
+        k.push_back(buf);
+    }
+}
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
@@ -84,7 +95,7 @@ fn key(id: &str) -> &str {
     }
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -233,21 +244,49 @@ pub fn start() {
 fn with_badges(json: &[u8]) -> Option<Vec<u8>> {
     // A profile always says whose it is near the start: a quick look before reading it all
     let head = &json[..json.len().min(4096)];
-    let g = BY_USER.read().ok()?;
-    let by = g.as_ref()?;
-    if by.is_empty() || !head.windows(4).any(|w| w == b"\"id\"") {
+    if !head.windows(4).any(|w| w == b"\"id\"") {
+        return None;
+    }
+    let plugins = crate::plugins::any();
+    if !plugins && BY_USER.read().ok()?.as_ref().is_none_or(HashMap::is_empty) {
         return None;
     }
     let mut v: Value = serde_json::from_slice(json).ok()?;
     let id = v.pointer("/user/id").and_then(Value::as_str)?;
-    let ours = by.get(id)?;
-    let obj = v.as_object_mut()?;
-    let list = obj.entry("badges").or_insert_with(|| Value::Array(Vec::new())).as_array_mut()?;
-    list.retain(|b| !b.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("evi-")));
-    for (i, b) in ours.iter().enumerate() {
-        list.insert(i, b.clone());
+    // Don't hold the badge list across plugin calls.
+    let ours = BY_USER.read().ok()?.as_ref().and_then(|by| by.get(id)).cloned().unwrap_or_default();
+    let mut extra = Vec::new();
+    if let Some(user) = id.parse::<u64>().ok().filter(|u| *u != 0 && plugins) {
+        let row = crate::plugins::people::row(user, evi_plugin::Place::Profile);
+        extra = profile_marks(&row);
     }
+    merge_badges(&mut v, ours, extra)?;
     serde_json::to_vec(&v).ok()
+}
+
+fn profile_marks(row: &evi_plugin::InlineRow<crate::plugins::people::Mark>) -> Vec<Value> {
+    let mut badges = Vec::new();
+    // Phoenix lays out the strip. Limit the plugin share to four whole badges.
+    let mut slots = 4.0;
+    row.insert(evi_plugin::Slot::ProfileBadges, &mut slots, 1.0, 0.0, |mark| {
+        let Some(src) = mark.data_url() else { return };
+        badges.push(json!({
+            "id": format!("evi-plugin-{}", badges.len()), "description": mark.tip,
+            "icon": "", "icon_src": src,
+        }));
+    });
+    badges
+}
+
+fn merge_badges(v: &mut Value, ours: Vec<Value>, extra: Vec<Value>) -> Option<()> {
+    if ours.is_empty() && extra.is_empty() {
+        return None;
+    }
+    let list = v.as_object_mut()?.entry("badges").or_insert_with(|| Value::Array(Vec::new())).as_array_mut()?;
+    list.retain(|b| !b.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("evi-")));
+    list.splice(0..0, ours);
+    list.extend(extra);
+    Some(())
 }
 
 unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
@@ -256,9 +295,7 @@ unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) ->
         if let Some(new) = with_badges(std::slice::from_raw_parts(json, len)) {
             let new = new.into_boxed_slice();
             let (p, n) = (new.as_ptr(), new.len());
-            if let Ok(mut k) = KEPT.lock() {
-                k.push(new);
-            }
+            keep(new);
             if ADDED.fetch_add(1, Ordering::Relaxed) < 3 {
                 log("badges: Evi's badges added to a profile");
             }
@@ -299,8 +336,8 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     let _ = PROFILE_HEAD.set((f, std::ptr::read(f as *const [u8; 0x20])));
     let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(f), read_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = HOOK.set(d);
+    HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     log(&format!("badges: reading profiles at {:#x}", f - img.base));
     if let Err(e) = install_directory(img, f) {
         log(&format!("badges: Evi's badges aren't in Phoenix's badge list: {e}"));
@@ -428,8 +465,8 @@ unsafe fn install_save(img: &Image) -> Result<(), String> {
     ORDER_RET.store(order + 5, Ordering::SeqCst);
     HIDDEN_RET.store(hidden + 5, Ordering::SeqCst);
     let d = GenericDetour::<ListFn>::new(std::mem::transmute::<usize, ListFn>(f), list_entry).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = LIST_HOOK.set(d);
+    LIST_HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     log(&format!("badges: Phoenix's badge settings lists made at {:#x} (order {:#x}, hidden {:#x})", f - img.base, order - img.base, hidden - img.base));
     Ok(())
 }
@@ -687,9 +724,7 @@ unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -
         if let Some(new) = with_directory(std::slice::from_raw_parts(json, len), asked, crate::discord::me(), now_ms()) {
             let new = new.into_boxed_slice();
             let (p, n) = (new.as_ptr(), new.len());
-            if let Ok(mut k) = KEPT.lock() {
-                k.push(new);
-            }
+            keep(new);
             return orig.call(out, p, n);
         }
     }
@@ -802,12 +837,12 @@ unsafe fn install_directory(img: &Image, profile: usize) -> Result<(), String> {
     let readers = find_readers(img, profile)?;
     let path = find_path(img)?;
     let d = GenericDetour::<PathFn>::new(std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = PATH_HOOK.set(d);
+    PATH_HOOK.get().ok_or("path hook: not kept")?.enable().map_err(|e| e.to_string())?;
     for (i, &r) in readers.iter().enumerate() {
         let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader hook: {e}"))?;
-        d.enable().map_err(|e| e.to_string())?;
         let _ = READERS[i].set(d);
+        READERS[i].get().ok_or("reader hook: not kept")?.enable().map_err(|e| e.to_string())?;
     }
     let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
     log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", at.join(", "), path - img.base));
@@ -923,6 +958,46 @@ mod tests {
         let (pa, sup) = (badge_number("plugin-author"), badge_number("supporter"));
         assert_eq!(to_prefs(&[pa, 3, sup, 4_200_000_000], false, &keys), vec![json!("plugin-author"), json!(3), json!("supporter")]);
         assert_eq!(to_prefs(&[7, sup], true, &keys), vec![json!("supporter")], "hidden: ours only");
+    }
+
+    #[test]
+    fn profile_marks_follow_native_badges_once() {
+        let mut row = evi_plugin::InlineRow::new(evi_plugin::Place::Profile);
+        for name in ["Missing", "Clock", "Heart", "Star", "Bell", "Clock"] {
+            row.push(&evi_plugin::ui_line(&["at", "profile_badges", name, "icon-muted", name]), crate::plugins::people::Mark::named);
+        }
+        let mut v = json!({"badges": [{"id": "premium"}], "other": 5});
+        for _ in 0..2 {
+            merge_badges(&mut v, vec![json!({"id": "evi-developer"})], profile_marks(&row)).unwrap();
+            let list = v["badges"].as_array().unwrap();
+            assert_eq!(list.len(), 6);
+            assert_eq!(list[0]["id"], "evi-developer");
+            assert_eq!(list[1]["id"], "premium");
+            assert_eq!(list[2]["description"], "Clock");
+            assert_eq!(list[5]["description"], "Bell");
+            assert!(list[2]["icon_src"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+            assert_eq!(v["other"], 5);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs EVI_PLUGIN pointing at the people example"]
+    fn profile_through_sample_dll() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap();
+        let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+        let input = br#"{"user":{"id":"42"},"badges":[{"id":"premium"}]}"#;
+        crate::plugins::load("people-example", std::path::Path::new(&dll)).unwrap();
+        assert!(with_badges(input).is_none());
+        crate::plugins::people::sample_presence();
+        let result = with_badges(input);
+        let other = with_badges(br#"{"user":{"id":"43"}}"#);
+        crate::plugins::unload("people-example");
+        let v: Value = serde_json::from_slice(&result.unwrap()).unwrap();
+        assert_eq!(v["badges"][0]["id"], "premium");
+        assert_eq!(v["badges"][1]["description"], "Desktop");
+        assert_eq!(v["badges"][2]["description"], "Mobile");
+        assert!(other.is_none());
+        assert!(with_badges(input).is_none());
     }
 
     #[test]

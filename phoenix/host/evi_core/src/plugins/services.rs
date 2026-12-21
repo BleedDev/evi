@@ -1,0 +1,761 @@
+//! Shared services use the same lifetime and callback table as a person's decorations.
+use super::{people::send, Loaded, LOADED};
+use crate::host::HostCtx;
+use evi_plugin::{
+    data::Payload,
+    extensions::{ui::*, Action, Answer, Call, Error, Event, MenuEvent, Query, Reply, Resource},
+    MenuItem, MenuKind, MenuTarget, Str, Vtable,
+};
+use serde_json::{json, Value};
+use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicU64, Ordering}, sync::Arc};
+
+pub(crate) mod appearance;
+pub(crate) mod chats;
+pub(super) mod choices;
+pub(crate) mod discord_ops;
+mod dms;
+pub(crate) mod files;
+pub(in crate::plugins) mod native_menu;
+pub(crate) mod gifs;
+pub(crate) mod gestures;
+pub(crate) mod history;
+pub(crate) mod hotkeys;
+mod panel;
+pub(crate) mod review;
+pub(crate) mod sounds;
+pub(crate) mod viewer;
+pub(super) use panel::items;
+#[cfg(test)]
+pub(crate) use panel::header_pressed;
+pub(crate) use panel::{flush, input, mount_icon_pressed, run, run_local, suggest, valid_arguments};
+
+pub(super) fn supported(resource: &Resource) -> bool {
+    match resource {
+        Resource::Sound { name, mode } => sounds::accepts(name, mode),
+        Resource::Look(evi_plugin::extensions::Look::PhoenixFonts { .. }) => crate::native_ui::fonts::available(),
+        Resource::Look(_) => true,
+        Resource::Subscribe { event, .. } => {
+            event.len() <= 96 && event.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+        }
+        Resource::IdentifyProperties { .. } => crate::native_ui::identify::available() || cfg!(test),
+        Resource::Menu(m) if m.menu == Menu::Gif => {
+            crate::native_ui::gifs::available()
+                && !m.conditional && m.children.is_empty() && valid_choice(&m.row)
+                && !m.row.danger && review::plain(&m.row.label)
+        }
+        Resource::Menu(m) => {
+            matches!(m.menu, Menu::Message | Menu::User | Menu::Channel | Menu::Guild | Menu::Attach)
+                && m.children.len() <= 8 && valid_choice(&m.row) && m.children.iter().all(valid_choice)
+        }
+        Resource::View { at: Mount::HeaderActions, root } => {
+            (crate::native_ui::header::available() || cfg!(test))
+                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
+                && panel::supported(root)
+        }
+        Resource::View { at: Mount::ComposerActions, root } => {
+            (crate::native_ui::composer_actions::available() || cfg!(test))
+                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
+                && panel::supported(root)
+        }
+        Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
+        Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
+        Resource::StoreSubscribe { .. } => true,
+        Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
+        Resource::ChannelPins(_) => crate::native_ui::channels::available(),
+        Resource::ViewerZoom(_) => crate::native_ui::viewer::available(),
+        Resource::VoiceJoin | Resource::MessageClick | Resource::DoubleTap(_) => true,
+        Resource::Shortcut { keys, global: false } => gestures::supported(keys),
+        Resource::Shortcut { keys, global: true } => hotkeys::supported(keys),
+        Resource::Command(c) => c.icon.is_none(),
+        _ => false,
+    }
+}
+
+/// Visit every loaded plugin whose state is unlocked and matches the active account.
+pub(super) fn for_current_plugins(mut visit: impl FnMut(&Loaded, &super::people::People)) -> Option<()> {
+    let loaded = LOADED.try_read().ok()?;
+    for plugin in loaded.iter() {
+        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        if state.current() { visit(plugin, &state); }
+    }
+    Some(())
+}
+
+/// One launcher per plugin, even if it registers more than one view.
+#[derive(Clone, PartialEq)]
+pub(crate) struct HeaderIcon {
+    pub id: String,
+    pub image: Image,
+    scope: super::people::Scope,
+    key: NonZeroU64,
+}
+
+fn mount_icons(target: Mount) -> Option<Vec<HeaderIcon>> {
+    let mut icons = Vec::new();
+    for_current_plugins(|plugin, state| {
+        for (key, _, resource) in state.registry.entries() {
+            if let Resource::View { at, root: Node { widget: Widget::Icon(image), .. } } = resource {
+                if *at == target {
+                    icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
+                    break;
+                }
+            }
+        }
+    })?;
+    Some(icons)
+}
+
+pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
+    mount_icons(Mount::HeaderActions)
+}
+
+pub(crate) fn composer_icons() -> Option<Vec<HeaderIcon>> {
+    mount_icons(Mount::ComposerActions)
+}
+
+/// Snapshot the registrations, not plugin pointers. A picker can outlive its DLL.
+#[derive(Clone)]
+pub(crate) struct LocalCommand {
+    pub plugin: String,
+    pub command: evi_plugin::extensions::commands::Command,
+    scope: super::people::Scope,
+    key: NonZeroU64,
+    owner: std::sync::Weak<HostCtx>,
+}
+impl PartialEq for LocalCommand {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner) && self.scope == other.scope && self.key == other.key && self.command == other.command
+    }
+}
+impl LocalCommand {
+    pub(crate) fn current(&self) -> bool {
+        self.owner.upgrade().is_some_and(|ctx| Ticket(self.scope).valid(&ctx))
+    }
+
+    pub(crate) fn ctx(&self) -> Option<Arc<HostCtx>> {
+        self.owner.upgrade()
+    }
+}
+
+pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, NonZeroU64, Node)> {
+    let g = LOADED.try_read().ok()?;
+    let l = g.iter().find(|l| l.id == plugin_id)?;
+    let s = l.ctx.people.try_lock().ok()?;
+    if !s.current() {
+        return None;
+    }
+    let found = s.registry.entries().find_map(|(key, _, r)| match r {
+        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id => Some((s.scope.0, key, root.clone())),
+        _ => None,
+    });
+    found
+}
+
+#[cfg(test)]
+pub(crate) fn test_command(command: evi_plugin::extensions::commands::Command) -> LocalCommand {
+    LocalCommand {
+        plugin: "test".into(), command, key: NonZeroU64::MIN,
+        scope: Default::default(), owner: std::sync::Weak::new(),
+    }
+}
+
+pub(crate) fn local_commands() -> Option<Vec<LocalCommand>> {
+    let mut out = Vec::new();
+    for_current_plugins(|l, state| {
+        for (key, _, r) in state.registry.entries() {
+            if let Resource::Command(command) = r {
+                out.push(LocalCommand {
+                    plugin: l.id.clone(), command: command.clone(), scope: state.scope,
+                    key, owner: Arc::downgrade(&l.ctx),
+                });
+            }
+        }
+    })?;
+    Some(out)
+}
+
+fn operation(available: bool) -> Answer {
+    if available { Answer::Ok } else { Answer::Error(Error::Unsupported) }
+}
+
+const MAX_EXCHANGE_BYTES: usize = 64 * 1024;
+const MAX_SAVE_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn parse_call(request: &str) -> Option<Call> {
+    if request.len() <= MAX_EXCHANGE_BYTES {
+        return serde_json::from_str(request).ok();
+    }
+    if request.len() > MAX_SAVE_EXCHANGE_BYTES {
+        return None;
+    }
+    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON).
+    let head = &request.as_bytes()[..request.len().min(256)];
+    if !head.windows(9).any(|w| w == b"\"perform\"") || !head.windows(11).any(|w| w == b"\"save_file\"") {
+        return None;
+    }
+    let call: Call = serde_json::from_str(request).ok()?;
+    matches!(call, Call::Perform { action: Action::SaveFile { .. }, .. }).then_some(call)
+}
+
+fn supports_action(action: &Action) -> bool {
+    match action {
+        Action::ImportSound(name) => choices::enabled() && sounds::supported(name),
+        Action::RecordShortcut => choices::enabled(),
+        Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
+        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } => true,
+        // Navigation requires a live GPUI &mut App pointer on Phoenix's UI thread (available in menu handlers only).
+        Action::Navigate(_) => false,
+        Action::DiscordOp(op) => discord_ops::supports(op),
+        Action::Voice(_) | Action::OpenSharePicker | Action::InsertComposer(_) | Action::Choose { .. }
+        | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
+        | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
+        _ => false,
+    }
+}
+
+fn uses_stores(call: &Call) -> bool {
+    use evi_plugin::extensions::Capability::Stores;
+    match call {
+        Call::Read(q) | Call::ProbeQuery(q) => q.capability() == Stores,
+        Call::Probe(r) | Call::Register { resource: r, .. } => r.capability() == Stores,
+        _ => false,
+    }
+}
+
+pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
+    let call = parse_call(request);
+    if let Some(ref call) = call {
+        if !matches!(call, Call::Release(_)) && !ctx.alive.try_read().is_ok_and(|alive| *alive) {
+            return serde_json::to_string(&Answer::Error(Error::Refused)).expect("extension answer");
+        }
+    }
+    if call.as_ref().is_some_and(uses_stores) {
+        ctx.uses.stores();
+    }
+    let mut dropped_hotkey = None;
+    let answer = match call {
+        Some(Call::ProbeAction(action)) => {
+            if !supports_action(&action) {
+                Answer::Error(Error::Unsupported)
+            } else if let Err(e) = action.validate() {
+                Answer::Error(e)
+            } else {
+                Answer::Ok
+            }
+        }
+        Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
+        Some(Call::ProbeQuery(query)) => {
+            if let Err(e) = query.validate() {
+                Answer::Error(e)
+            } else {
+                operation(matches!(
+                    query,
+                    Query::Version | Query::LocalOffset(_) | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
+                    | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
+                    | Query::InlineMarks { .. } | Query::Entity(_) | Query::Entities(_) | Query::StoreSnapshot(_)
+                    | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_)
+                ))
+            }
+        }
+        Some(Call::Read(query)) => read(ctx, query).map_or_else(Answer::Error, Answer::Data),
+        Some(Call::Perform { tag, action }) => perform(ctx, tag, action).map_or_else(Answer::Error, |_| Answer::Ok),
+        Some(mut call) => match appearance::prepare(&mut call) {
+            Err(e) => Answer::Error(e),
+            Ok(()) => {
+                let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
+                let mut dialog_release: Option<NonZeroU64> = None;
+                let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                    match &call {
+                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id }, root } } => {
+                            dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
+                        }
+                        Call::Release(key) => {
+                            dropped_hotkey = state.hotkeys.take_release(*key);
+                            if state.registry.entries().any(|(k, _, r)| {
+                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. }, .. })
+                            }) {
+                                dialog_release = Some(*key);
+                            }
+                        }
+                        _ => {}
+                    }
+                    hotkeys::apply(ctx, &mut state, call)
+                });
+                if !matches!(ans, Answer::Error(_)) {
+                    if let Some((dialog_id, scope, key, root)) = dialog_update {
+                        crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);
+                    }
+                    if let Some(key) = dialog_release {
+                        crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                }
+                ans
+            }
+        },
+        None => Answer::Error(Error::Protocol),
+    };
+    drop(dropped_hotkey);
+    serde_json::to_string(&answer).expect("extension answer")
+}
+
+fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
+    if chats::reads(&query) {
+        query.validate()?;
+        chats::check(ctx)?;
+    }
+    Ok(match query {
+        Query::SoundNames => json!(sounds::names()),
+        Query::FavoriteGifs if crate::native_ui::gifs::available() => json!(gifs::favorites(ctx)?),
+        Query::KeysHeld => gestures::modifiers()?,
+        Query::OnlineFriends => json!(crate::discord::friends::online()),
+        Query::Version => json!(env!("CARGO_PKG_VERSION")),
+        Query::LocalOffset(ms) => json!(offset(ms).ok_or_else(|| Error::Invalid("timestamp outside Windows range".into()))?),
+        Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
+        Query::Fonts => json!(appearance::fonts()?),
+        Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
+        Query::Setting(key) => ctx.people.lock().map_err(|_| Error::Refused)?.settings.get(&key).cloned().unwrap_or(Value::Null),
+        Query::InlineMarks { user, place } => json!(super::people::icons(ctx, user, place)?),
+        Query::DrawnMessage(id) => {
+            let id = id.to_string();
+            let marks = crate::uia::MARKS.lock().map_err(|_| Error::Refused)?;
+            let Some((_, rows, clip)) = marks.as_ref() else { return Ok(Value::Null) };
+            let Some(row) = rows.iter().find(|row| row.id == id) else { return Ok(Value::Null) };
+            let r = row.row;
+            let (left, top, right, bottom) = (r.left.max(clip.left), r.top.max(clip.top), r.right.min(clip.right), r.bottom.min(clip.bottom));
+            if left >= right || top >= bottom { Value::Null } else { json!({ "left": left, "top": top, "right": right, "bottom": bottom }) }
+        }
+        Query::Entity(lookup) => crate::stores::entity(&lookup)?,
+        Query::Entities(batch) => crate::stores::entities(&batch)?,
+        Query::StoreSnapshot(kind) => crate::stores::snapshot(&kind)?,
+        Query::History(req) => json!(history::query(&req)?),
+        Query::HistorySearch(q) => json!(history::search(&q)?),
+        Query::PluginEnabled(id) => {
+            Query::PluginEnabled(id.clone()).validate()?;
+            json!(crate::plugins::any_running(&id))
+        }
+        _ => return Err(Error::Unsupported),
+    })
+}
+
+fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
+    match action {
+        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => {
+            crate::uia::controls::request(ctx, Some(tag), crate::uia::controls::Control::extension(action)?)
+        }
+        Action::Notify { title, body, sticky } => {
+            crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
+        }
+        Action::ImportSound(_) | Action::RecordShortcut => choices::queue(ctx, tag, action),
+        Action::Choose { .. } | Action::Copy(_) | Action::OpenUrl(_) | Action::OpenImage(_) | Action::OpenThemesFolder => {
+            review::queue(ctx, tag, action)
+        }
+        Action::Fetch { request, hosts } => crate::host::fetch_extension(ctx, tag, request, hosts),
+        Action::SetSetting { key, value } => panel::queue(ctx, tag, key, value),
+        Action::SaveFile { default_name, extension, content, reveal } => {
+            files::save(ctx, tag, default_name, extension, content, reveal)
+        }
+        Action::HistoryFetch(_) | Action::HistorySearch(_) => chats::start(ctx, tag, action),
+        Action::HistoryCancel { tag: target } => history::cancel(ctx, target),
+        Action::DiscordOp(op) => discord_ops::perform(ctx, tag, op),
+        Action::Navigate(_) => Err(Error::Unsupported),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+// No response is delivered to a replacement DLL or to another account,
+// including when the same account returns while a worker is in flight.
+#[derive(Clone, Copy)]
+pub(crate) struct Ticket(super::people::Scope);
+impl Ticket {
+    pub(crate) fn capture(ctx: &HostCtx) -> Result<Self, Error> {
+        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        state.current().then_some(Self(state.scope)).ok_or(Error::Refused)
+    }
+    pub(crate) fn valid(self, ctx: &HostCtx) -> bool {
+        ctx.people.lock().is_ok_and(|s| s.current() && self.0 == s.scope)
+    }
+}
+
+pub(crate) fn complete(ctx: &HostCtx, ticket: Ticket, tag: u32, result: Result<Value, Error>) {
+    let Ok(g) = LOADED.read() else { return };
+    if let Some(l) = g.iter().find(|l| std::ptr::eq(ctx, &*l.ctx)) {
+        if ticket.valid(ctx) { unsafe { send(l.vt, &Event::Completed { tag, result }) }; }
+    }
+}
+
+fn files(dir: &Path, decode: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(Error::Failed("can't list files".into())),
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+        if let Some(name) = entry.file_name().to_str().and_then(&decode) {
+            if names.len() >= 8192 { return Err(Error::Failed("too many keys".into())); }
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn key(s: &str) -> Option<String> {
+    if !(2..=128).contains(&s.len()) || !s.len().is_multiple_of(2) || !s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        return None;
+    }
+    let bytes = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)).collect::<Result<Vec<_>, _>>().ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn offset(ms: u64) -> Option<i64> {
+    use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::*};
+    let ticks = ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?;
+    let mut file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&file, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut file).ok()?;
+    }
+    let here = ((file.dwHighDateTime as i64) << 32) | file.dwLowDateTime as i64;
+    Some(here.checked_sub(i64::try_from(ticks).ok()?)? / 600_000_000)
+}
+
+pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
+    let settings = serde_json::from_str::<Value>(json).unwrap_or(Value::Null);
+    let previous = {
+        let Ok(mut state) = ctx.people.lock() else { return };
+        state.clear_cache();
+        state.menu_rev = state.menu_rev.wrapping_add(1);
+        std::mem::replace(&mut state.settings, settings.clone())
+    };
+    unsafe { ((*vt).settings)((*vt).state, Str::new(json)) };
+    // First delivery is a snapshot, not a change to every single setting.
+    if let (Some(old), Some(new)) = (previous.as_object(), settings.as_object()) {
+        for key in old.keys().chain(new.keys().filter(|k| !old.contains_key(*k))) {
+            if old.get(key) != new.get(key) {
+                unsafe { send(vt, &Event::Setting { key: key.clone(), value: new.get(key).cloned().unwrap_or(Value::Null) }) };
+            }
+        }
+    }
+}
+
+pub(crate) fn panel_changed() {
+    crate::under::refresh();
+    crate::native_ui::voice::reset();
+    crate::native_ui::history_ops::reset();
+    discord_ops::reset();
+    crate::stores::on_account_changed();
+    history::cancel_all();
+    crate::ui::dialogs::clear_all();
+    invalidate_layout();
+    native_menu::clear_all();
+    review::cancel_confirms();
+    crate::notices::clear_plugin_toasts();
+    appearance::changed();
+    let mut dropped_hotkeys = Vec::new();
+    if let Ok(loaded) = LOADED.read() {
+        for plugin in loaded.iter() {
+            if let Some(binding) = account(plugin) { dropped_hotkeys.push(binding); }
+        }
+        notify_store_reset(&loaded);
+    }
+    drop(dropped_hotkeys);
+}
+
+fn notify_store_reset(loaded: &[Loaded]) {
+    for l in loaded {
+        let subs: Vec<(u32, evi_plugin::extensions::stores::StoreDomain)> = {
+            let Ok(s) = l.ctx.people.lock() else { continue };
+            s.registry
+                .entries()
+                .filter_map(|(_, tag, r)| match r {
+                    Resource::StoreSubscribe { store, .. } => Some((tag, *store)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (tag, store) in subs {
+            unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+        }
+    }
+}
+
+pub(super) fn notify_stores(
+    loaded: &[Loaded],
+    deltas: &[(evi_plugin::extensions::stores::StoreDomain, Vec<u64>, bool)],
+    bytes: &[u8],
+) {
+    use evi_plugin::extensions::stores::{StoreDomain, StoreFilter};
+    if deltas.is_empty() || loaded.is_empty() {
+        return;
+    }
+    let mut parsed_ctx: Option<(Option<u64>, Option<u64>)> = None;
+    let mut get_event_ctx = || -> (Option<u64>, Option<u64>) {
+        *parsed_ctx.get_or_insert_with(|| {
+            let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return (None, None) };
+            let d = &v["d"];
+            let parse_id = |k: &str| {
+                d.get(k)
+                    .and_then(|x| x.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| x.as_u64()))
+            };
+            (parse_id("guild_id"), parse_id("channel_id"))
+        })
+    };
+    for l in loaded {
+        let subs: Vec<(u32, StoreDomain, StoreFilter)> = {
+            let Ok(s) = l.ctx.people.lock() else { continue };
+            if !s.current() {
+                continue;
+            }
+            s.registry
+                .entries()
+                .filter_map(|(_, tag, r)| match r {
+                    Resource::StoreSubscribe { store, filter } => Some((tag, *store, *filter)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if subs.is_empty() {
+            continue;
+        }
+        for (tag, store, filter) in subs {
+            for (domain, ids, reset) in deltas {
+                if *domain != store {
+                    continue;
+                }
+                if *reset {
+                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+                    continue;
+                }
+                let matched_ids = if filter == StoreFilter::default() {
+                    ids.clone()
+                } else {
+                    match domain {
+                        StoreDomain::Guilds | StoreDomain::UserGuildSettings => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(Some(id), None, None))
+                            .collect(),
+                        StoreDomain::Channels | StoreDomain::ReadStates | StoreDomain::Drafts => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(crate::discord::known_guild(id), Some(id), None))
+                            .collect(),
+                        StoreDomain::Users
+                        | StoreDomain::Relationships
+                        | StoreDomain::Presences
+                        | StoreDomain::Activities => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(None, None, Some(id)))
+                            .collect(),
+                        StoreDomain::Members | StoreDomain::VoiceStates => {
+                            let (eg, ec) = if filter.guild.is_some() || filter.channel.is_some() {
+                                get_event_ctx()
+                            } else {
+                                (None, None)
+                            };
+                            ids.iter().copied().filter(|&id| filter.matches(eg, ec, Some(id))).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                };
+                if !matched_ids.is_empty() || (filter == StoreFilter::default() && ids.is_empty()) {
+                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: matched_ids, reset: false }) };
+                }
+            }
+        }
+    }
+}
+
+static LAYOUT: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn layout_generation() -> u64 { LAYOUT.load(Ordering::Acquire) }
+pub(crate) fn invalidate_layout() { LAYOUT.fetch_add(1, Ordering::AcqRel); }
+
+/// Snapshot the first active provider in stable plugin/key order.
+pub(crate) fn sidebar() -> Option<DmList> {
+    let account = crate::discord::confirmed()?;
+    let loaded = LOADED.try_read().ok()?;
+    let mut providers: Vec<_> = loaded.iter().collect();
+    providers.sort_unstable_by_key(|p| &p.id);
+    for plugin in providers {
+        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        if !state.current() || state.current_user != Some(account) { continue; }
+        let candidate = state.registry.entries().filter_map(|(k, _, r)| match r {
+            Resource::DmList(list) if !list.sections.is_empty() => Some((k, list)),
+            _ => None,
+        }).min_by_key(|(k, _)| *k);
+        if let Some((_, list)) = candidate { return Some(list.clone()); }
+    }
+    None
+}
+
+pub(crate) fn channel_pins() -> Option<Vec<evi_plugin::links::Destination>> {
+    let account = crate::discord::confirmed()?;
+    let mut pins = Vec::new();
+    for_current_plugins(|_, state| {
+        if state.current_user != Some(account) { return; }
+        for (_, _, r) in state.registry.entries() {
+            if let Resource::ChannelPins(list) = r { pins.extend_from_slice(list); }
+        }
+    })?;
+    Some(pins)
+}
+
+/// First active plugin's outbound `IDENTIFY` property overrides (`browser`, `os`, `device`).
+/// Allows registrations before `READY` confirms an account (since initial `IDENTIFY` precedes `READY`),
+/// and restricts to the confirmed account once one is active.
+pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let confirmed = crate::discord::confirmed();
+    let loaded = LOADED.try_read().ok()?;
+    let mut providers: Vec<_> = loaded.iter().collect();
+    providers.sort_unstable_by_key(|p| &p.id);
+    for plugin in providers {
+        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        if let Some(account) = confirmed {
+            if !state.current() || state.current_user != Some(account) {
+                continue;
+            }
+        } else if state.changing_account {
+            continue;
+        }
+        let candidate = state
+            .registry
+            .entries()
+            .filter_map(|(k, _, r)| match r {
+                Resource::IdentifyProperties { browser, os, device } => {
+                    Some((k, browser, os, device))
+                }
+                _ => None,
+            })
+            .min_by_key(|(k, _, _, _)| *k);
+        if let Some((_, browser, os, device)) = candidate {
+            return Some((browser.clone(), os.clone(), device.clone()));
+        }
+    }
+    None
+}
+
+// Delivered by panel readers or on load. Returned hotkey binding must drop outside LOADED.
+pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
+    let Ok(mut state) = l.ctx.people.lock() else { return None };
+    if state.changing_account || state.current() { return None; }
+    state.changing_account = true;
+    let mut released_hotkey = None;
+    let mut had_appearance = false;
+    loop {
+        let (revision, current) = crate::discord::panel_snapshot();
+        state.scope = Default::default();
+        state.menu_rev = state.menu_rev.wrapping_add(1);
+        state.review = None;
+        state.request = None;
+        state.viewer = None;
+        had_appearance |= appearance::has_sheet(&state);
+        if let Some(binding) = state.hotkeys.active.take() {
+            state.apply(Call::Release(binding.key));
+            released_hotkey = Some(binding);
+        }
+        state.hotkeys.approval = None;
+        state.sound_picker = None;
+        state.voice_channel = None;
+        state.tiles = Default::default();
+        state.sound = None;
+        state.clear_cache();
+        drop(state);
+        unsafe { send(l.vt, &Event::AccountChanged(current.unwrap_or_default())) };
+        state = match l.ctx.people.lock() { Ok(s) => s, Err(_) => return released_hotkey };
+        if revision == crate::discord::revision() {
+            state.current_user = current;
+            state.revision = revision;
+            state.changing_account = false;
+            invalidate_layout();
+            break;
+        }
+    }
+    drop(state);
+    if had_appearance { appearance::changed(); }
+    crate::render::wake();
+    released_hotkey
+}
+
+pub(super) fn listens(ctx: &HostCtx, name: &str) -> bool {
+    ctx.people.lock().is_ok_and(|s| {
+        s.registry.entries().any(|(_, _, r)| match r {
+            Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
+            Resource::Subscribe { event, .. } => event == name,
+            _ => false,
+        })
+    })
+}
+
+fn voice_join(s: &mut super::people::People, payload: &Payload) -> Option<(u64, Vec<u32>)> {
+    use evi_plugin::data::JsonExt;
+    if payload.event == "LOGOUT" { s.voice_channel = None; return None; }
+    if payload.event != "VOICE_STATE_UPDATE" || s.changing_account || payload.data["user_id"].snowflake()? != s.current_user? {
+        return None;
+    }
+    let channel = payload.data.get("channel_id")?;
+    if channel.is_null() { s.voice_channel = None; return None; }
+    let channel = channel.snowflake()?;
+    if s.voice_channel == Some(channel) { return None; }
+    let tags: Vec<_> = s.registry.entries().filter_map(|(_, tag, r)| matches!(r, Resource::VoiceJoin).then_some(tag)).collect();
+    if tags.is_empty() { return None; }
+    s.voice_channel = Some(channel);
+    Some((channel, tags))
+}
+
+pub(super) fn deliver(ctx: &HostCtx, vt: *const Vtable, name: &str, bytes: &[u8]) {
+    if !listens(ctx, name) { return; }
+    let Some(payload) = Payload::parse(bytes).filter(|p| p.event == name) else { return };
+    let (tags, join) = {
+        let Ok(mut s) = ctx.people.lock() else { return };
+        if !s.current() { return; }
+        let join = voice_join(&mut s, &payload);
+        (s.registry.subscriptions(&payload).collect::<Vec<_>>(), join)
+    };
+    if let Some((channel, listeners)) = join {
+        for tag in listeners { unsafe { send(vt, &Event::VoiceJoin { tag, channel }) }; }
+    }
+    for tag in tags {
+        unsafe { send(vt, &Event::Gateway { tag, payload: payload.clone() }) };
+    }
+}
+
+fn target(line: &str) -> Option<(Menu, u64)> {
+    let t = MenuTarget::parse(line);
+    let (kind, id) = match t.kind {
+        MenuKind::User => (Menu::User, t.user),
+        MenuKind::Message => (Menu::Message, t.message),
+        MenuKind::Guild => (Menu::Guild, t.guild),
+        MenuKind::Channel => (Menu::Channel, t.channel),
+        MenuKind::Attach => (Menu::Attach, t.channel),
+        _ => return None,
+    };
+    Some((kind, id?.parse::<NonZeroU64>().ok()?.get()))
+}
+
+fn valid_choice(choice: &Choice) -> bool {
+    choice.icon.is_none() && !choice.label.trim().is_empty() && choice.label.len() <= 128 && !choice.label.contains(char::is_control)
+}
+
+fn menu_event(vt: *const Vtable, tag: u32, target: &Menu, id: u64, event: MenuEvent, line: &str) -> Reply {
+    let message = (*target == Menu::Message).then(|| message_ids(id, line));
+    unsafe { send(vt, &Event::Menu { tag, target: target.clone(), id, event, message }) }
+}
+
+fn message_ids(id: u64, line: &str) -> Value {
+    let target = MenuTarget::parse(line);
+    let mut ids = json!({ "id": id.to_string() });
+    for (key, value) in [("channel_id", target.channel), ("guild_id", target.guild)] {
+        if let Some(n) = value.and_then(|s| s.parse::<NonZeroU64>().ok()) { ids[key] = json!(n.to_string()); }
+    }
+    ids
+}
+
+pub(super) use native_menu::{clicked, menu};
+pub(crate) use native_menu::write_clipboard;
+
+#[cfg(test)]
+mod tests;

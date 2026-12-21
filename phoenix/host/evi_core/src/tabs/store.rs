@@ -1202,12 +1202,24 @@ fn uninstall_theme(id: String) -> Result<String, String> {
 
 // ---- images (WIC) ------------------------------------------------------------------------------------
 
-/// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px wide
+/// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px on either side
 fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    wic_decode_bounded(bytes, 64 * 1024 * 1024, 1600)
+}
+
+pub(crate) fn wic_decode_bounded(bytes: &[u8], max_pixels: u64, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = f.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
@@ -1215,15 +1227,15 @@ fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
             return None;
         }
-        let source: IWICBitmapSource = if w > 1600 {
+        let source: IWICBitmapSource = if w.max(h) > edge {
             let scaler = f.CreateBitmapScaler().ok()?;
-            let nh = ((h as f32) * 1600.0 / w as f32).round().max(1.0) as u32;
-            scaler.Initialize(&frame, 1600, nh, WICBitmapInterpolationModeFant).ok()?;
-            w = 1600;
-            h = nh;
+            let scale = edge as f64 / w.max(h) as f64;
+            w = (w as f64 * scale).round().max(1.) as u32;
+            h = (h as f64 * scale).round().max(1.) as u32;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant).ok()?;
             windows::core::Interface::cast(&scaler).ok()?
         } else {
             windows::core::Interface::cast(&frame).ok()?
@@ -1325,27 +1337,7 @@ fn tag_label(tag: &str) -> String {
 }
 
 fn write_clipboard(text: &str) {
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(13, HANDLE(g.0));
-            } else {
-                let _: HGLOBAL = g;
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = crate::plugins::services::write_clipboard(text, false);
 }
 
 // ---- the page ---------------------------------------------------------------------------------------

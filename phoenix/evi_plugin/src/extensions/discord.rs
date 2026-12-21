@@ -1,0 +1,198 @@
+//! Narrow, typed Discord operations routed through the host's confirmation and rate-limit layer.
+//!
+//! Plugins never receive credentials or arbitrary REST access through this module; the host
+//! validates parameters, enforces account scoping and ownership invariants, prompts the user
+//! where required, and dispatches through Phoenix's native client.
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+
+/// Maximum message content length accepted by [`DiscordOp::SendMessage`] and [`DiscordOp::EditMessage`].
+pub const MAX_MESSAGE_CHARS: usize = 4_000;
+/// Maximum custom status text length.
+pub const MAX_STATUS_CHARS: usize = 128;
+/// Maximum reaction emoji identifier length in UTF-8 bytes.
+pub const MAX_EMOJI_BYTES: usize = 128;
+
+/// Payload for [`DiscordOp::SetCustomStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomStatusInput {
+    pub text: Option<String>,
+    pub emoji_name: Option<String>,
+    pub emoji_id: Option<NonZeroU64>,
+    /// Optional expiry timestamp in Unix milliseconds (`None` = does not auto-expire).
+    pub expires_at_ms: Option<u64>,
+}
+
+impl CustomStatusInput {
+    pub fn validate(&self) -> Result<(), String> {
+        let has_text = self.text.as_deref().is_some_and(|s| !s.is_empty());
+        let has_emoji = self.emoji_name.as_deref().is_some_and(|s| !s.is_empty()) || self.emoji_id.is_some();
+        if !has_text && !has_emoji {
+            return Err("custom status requires text or an emoji (use ClearCustomStatus to clear)".into());
+        }
+        if let Some(text) = &self.text {
+            if text.chars().count() > MAX_STATUS_CHARS || text.chars().any(char::is_control) {
+                return Err(format!("custom status text must be at most {MAX_STATUS_CHARS} chars without control characters"));
+            }
+        }
+        if let Some(name) = &self.emoji_name {
+            if name.len() > 64 || name.chars().any(char::is_control) {
+                return Err("invalid custom status emoji name".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Typed, policy-gated Discord actions executed as the confirmed account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiscordOp {
+    SendMessage {
+        channel: NonZeroU64,
+        content: String,
+        #[serde(default)]
+        reply_to: Option<NonZeroU64>,
+        #[serde(default)]
+        mention_replied_user: Option<bool>,
+    },
+    EditMessage {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+        content: String,
+    },
+    DeleteMessage {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+    },
+    AddReaction {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+        /// Unicode emoji (e.g. `"👍"`) or custom emoji (`"name:id"`).
+        emoji: String,
+    },
+    RemoveReaction {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+        emoji: String,
+    },
+    PinMessage {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+    },
+    UnpinMessage {
+        channel: NonZeroU64,
+        message: NonZeroU64,
+    },
+    MarkRead {
+        channel: NonZeroU64,
+        #[serde(default)]
+        message: Option<NonZeroU64>,
+    },
+    SetCustomStatus(CustomStatusInput),
+    ClearCustomStatus,
+    /// Restore the custom status snapshot the host captured before this plugin changed it.
+    RestoreCustomStatus,
+    /// Trigger Phoenix's native quest list refresh (`GET /quests/@me`).
+    RefreshQuests,
+    /// Report video playback progress in seconds (`0.0..=86_400.0`) for an enrolled quest.
+    QuestVideoProgress {
+        quest_id: NonZeroU64,
+        timestamp_secs: f64,
+    },
+    /// Send a native quest progress heartbeat for an enrolled quest.
+    QuestHeartbeat {
+        quest_id: NonZeroU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        application_id: Option<NonZeroU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_key: Option<String>,
+        #[serde(default)]
+        terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable_path: Option<String>,
+    },
+    /// Enroll in a quest (`location` is Discord's `QuestTargetedContent` discriminant; defaults to `11`).
+    EnrollQuest {
+        quest_id: NonZeroU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<u16>,
+    },
+    /// Claim a completed quest's reward (`platform` defaults to `0`, `location` defaults to `11`).
+    ClaimQuestReward {
+        quest_id: NonZeroU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<u16>,
+    },
+}
+
+fn valid_message_content(content: &str) -> bool {
+    !content.trim().is_empty() && content.chars().count() <= MAX_MESSAGE_CHARS && !content.contains('\0')
+}
+
+fn valid_emoji(emoji: &str) -> bool {
+    !emoji.is_empty()
+        && emoji.len() <= MAX_EMOJI_BYTES
+        && !emoji.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+}
+
+impl DiscordOp {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::SendMessage { content, .. } | Self::EditMessage { content, .. } => {
+                if !valid_message_content(content) {
+                    return Err(format!("message content must be non-empty and at most {MAX_MESSAGE_CHARS} characters"));
+                }
+            }
+            Self::AddReaction { emoji, .. } | Self::RemoveReaction { emoji, .. } => {
+                if !valid_emoji(emoji) {
+                    return Err("invalid reaction emoji".into());
+                }
+            }
+            Self::SetCustomStatus(status) => status.validate()?,
+            Self::QuestVideoProgress { timestamp_secs, .. } => {
+                if !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(timestamp_secs) {
+                    return Err("quest video progress timestamp must be finite and within 0..=86400 seconds".into());
+                }
+            }
+            Self::QuestHeartbeat { stream_key, executable_path, .. } => {
+                if let Some(key) = stream_key {
+                    if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+                        return Err("invalid quest heartbeat stream key".into());
+                    }
+                }
+                if let Some(path) = executable_path {
+                    if path.is_empty() || path.len() > 512 || path.chars().any(char::is_control) {
+                        return Err("invalid quest heartbeat executable path".into());
+                    }
+                }
+            }
+            Self::DeleteMessage { .. }
+            | Self::PinMessage { .. }
+            | Self::UnpinMessage { .. }
+            | Self::MarkRead { .. }
+            | Self::ClearCustomStatus
+            | Self::RestoreCustomStatus
+            | Self::RefreshQuests
+            | Self::EnrollQuest { .. }
+            | Self::ClaimQuestReward { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the host typically requires explicit user confirmation before executing this operation.
+    pub const fn requires_confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::SendMessage { .. }
+                | Self::EditMessage { .. }
+                | Self::DeleteMessage { .. }
+                | Self::PinMessage { .. }
+                | Self::UnpinMessage { .. }
+        )
+    }
+}

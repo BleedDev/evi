@@ -6,7 +6,7 @@
 //! the members line ("{members, plural, =0 {No Members} ...") and the system DM lines
 //! ("SYSTEM_DM_CHANGELOG_STATUS") in it, so it's found by Discord's own strings, on any build.
 //! Evi wraps it: when Phoenix has no line for a 1:1 DM, plugins may give one, handed back as a
-//! static str (tag 0x18, pointer, length), which Phoenix never frees.
+//! Phoenix-owned SmolStr on the verified build. Older clients get bounded static strings.
 //!
 //! Who the row is for: the row's own function (the line's one caller) is seen on entry (its third
 //! argument is the row's model, as Phoenix reads it there), and the model holds the DM's channel
@@ -81,7 +81,9 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
 
 /// The row function's arguments as the entry stub kept them: r9, r8, rdx, rcx
 unsafe extern "win64" fn row_entry(_: u32, _: usize, _: usize, regs: *const usize) {
-    ROW.with(|r| r.set(*regs.add(1)));
+    if !regs.is_null() {
+        ROW.with(|r| r.set(*regs.add(1)));
+    }
 }
 
 unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kind: usize) -> *mut u8 {
@@ -92,9 +94,9 @@ unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kin
         return r;
     }
     if let Ok(Some(text)) = std::panic::catch_unwind(|| line_for(model)) {
-        *out = 0x18;
-        *(out.add(8) as *mut usize) = text.as_ptr() as usize;
-        *(out.add(16) as *mut usize) = text.len();
+        if !crate::gpui_abi::write_smol(out, &text, true, |s| crate::gpui_abi::intern_capped(&INTERNED, 512, s, false)) {
+            return r;
+        }
         if !WORKS.swap(true, Ordering::Relaxed) {
             log("under names: Phoenix drew a plugin's line under a name");
         }
@@ -131,31 +133,37 @@ unsafe fn user_of(model: usize) -> Option<u64> {
 }
 
 /// Plugins' lines, asked at most every few seconds per person (Phoenix builds rows every frame)
-static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<&'static str>)>>> = Mutex::new(None);
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<String>)>>> = Mutex::new(None);
+static INTERNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-fn intern(s: &str) -> &'static str {
-    let mut g = INTERNED.lock().unwrap();
-    let set = g.get_or_insert_with(HashSet::new);
-    if let Some(&k) = set.get(s) {
-        return k;
+unsafe fn line_for(model: usize) -> Option<String> {
+    // 2.0.101989: DM row +0x15adb67 saves R8. At +0x15adc65
+    // Phoenix reads the channel from that model, independent of its user.
+    let mut fast_user = None;
+    if crate::native_ui::sidebar::available() && crate::frame::readable(model, 0x60) {
+        let channel = crate::gpui_abi::rd::<u64>(model as *const u8, 0x58);
+        if let Some(name) = crate::native_ui::sidebar::label(channel) {
+            return Some(name);
+        }
+        fast_user = crate::discord::dm_user(channel);
     }
-    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
-    set.insert(k);
-    k
-}
-
-unsafe fn line_for(model: usize) -> Option<&'static str> {
-    let user = user_of(model)?;
+    let user = match fast_user {
+        Some(u) => u,
+        None => user_of(model)?,
+    };
     let now = std::time::Instant::now();
     if let Some((at, v)) = CACHE.try_lock().ok()?.get_or_insert_with(HashMap::new).get(&user) {
         if now.duration_since(*at).as_secs() < 5 {
-            return *v;
+            return v.clone();
         }
     }
-    let v = crate::plugins::under_name(&user.to_string()).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| intern(s.trim()));
+    let revision=crate::discord::revision();
+    let v = crate::plugins::under_name(&user.to_string()).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| s.trim().to_owned());
     if let Ok(mut g) = CACHE.try_lock() {
-        g.get_or_insert_with(HashMap::new).insert(user, (now, v));
+        if revision != crate::discord::revision() { return None; }
+        let cache = g.get_or_insert_with(HashMap::new);
+        if cache.len() >= 1024 { cache.clear(); }
+        cache.insert(user, (now, v.clone()));
     }
     v
 }

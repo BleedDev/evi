@@ -75,6 +75,7 @@ impl Colour {
 }
 
 /// Phoenix's colour tokens (Discord's CSS variable names) for the theme in use.
+#[derive(Clone)]
 pub struct Tokens(HashMap<String, Colour>);
 
 impl Tokens {
@@ -170,6 +171,7 @@ pub struct Painter {
     dwrite: IDWriteFactory5,
     collection: Option<IDWriteFontCollection1>,
     brush: ID2D1SolidColorBrush,
+    families: Option<[String; 2]>,
     formats: RefCell<HashMap<(u32, u16, Font), IDWriteTextFormat>>,
     naturals: RefCell<HashMap<(u32, u16, Font), (f32, f32)>>,
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
@@ -186,7 +188,7 @@ impl Painter {
         let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
         let collection = Self::fonts(img, &dwrite).map_err(|e| crate::log(&format!("pages: fonts: {e}"))).ok();
-        Ok(Painter { ctx, d2d, dwrite, collection, brush, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
+        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
     }
 
     /// gg sans and gg mono, straight from Phoenix's image (no copy: the image stays mapped).
@@ -238,19 +240,28 @@ impl Painter {
         Ok(collection)
     }
 
+    pub(crate) fn set_families(&mut self, families: Option<[String; 2]>) {
+        if self.families != families {
+            self.families = families;
+            self.formats.get_mut().clear();
+            self.naturals.get_mut().clear();
+        }
+    }
+
     fn format(&self, s: &TextStyle) -> IDWriteTextFormat {
         let key = ((s.size * 100.0) as u32, s.weight, s.font);
         if let Some(f) = self.formats.borrow().get(&key) {
             return f.clone();
         }
-        let family = match (s.font, self.collection.is_some()) {
-            (Font::Sans, true) => HSTRING::from("gg sans"),
-            (Font::Mono, true) => HSTRING::from("gg sans mono"),
-            (Font::Sans, false) => HSTRING::from("Segoe UI"),
-            (Font::Mono, false) => HSTRING::from("Consolas"),
+        let (family, collection) = if let Some([main, mono]) = &self.families {
+            (if s.font == Font::Sans { main.as_str() } else { mono.as_str() }, None)
+        } else if let Some(fonts) = &self.collection {
+            (if s.font == Font::Sans { "gg sans" } else { "gg sans mono" }, fonts.cast::<IDWriteFontCollection>().ok())
+        } else {
+            (if s.font == Font::Sans { "Segoe UI" } else { "Consolas" }, None)
         };
+        let family = HSTRING::from(family);
         let f = unsafe {
-            let collection: Option<IDWriteFontCollection> = self.collection.as_ref().and_then(|c| c.cast().ok());
             self.dwrite
                 .CreateTextFormat(
                     &family,

@@ -11,15 +11,19 @@
 //!   call. Evi adds its items to a copy there, unless they're in already.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
 
+use crate::gpui_abi::{self, rd, read_smol, DynVt};
 use crate::log;
+use crate::native_ui::menu as native;
 use crate::scan::Image;
+mod tree;
+pub(crate) use tree::Entry;
 
 type ToLeylineFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> *mut u8;
-static mut HOOK: Option<GenericDetour<ToLeylineFn>> = None;
+static HOOK: OnceLock<GenericDetour<ToLeylineFn>> = OnceLock::new();
 /// A MenuItem's size, from the function's first `imul` by a constant
 static ITEM: AtomicUsize = AtomicUsize::new(0);
 
@@ -84,8 +88,8 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     let size = item_size(f).ok_or("a menu item's size wasn't found")?;
     ITEM.store(size, Ordering::Relaxed);
     let d = GenericDetour::<ToLeylineFn>::new(std::mem::transmute::<usize, ToLeylineFn>(f), hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| format!("hook: {e}"))?;
-    HOOK = Some(d);
+    let _ = HOOK.set(d);
+    HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| format!("hook: {e}"))?;
     log(&format!("menus: watching Phoenix's menus at {:#x} (items {size:#x} bytes)", f - img.base));
     match calibrate(img, size) {
         Ok(m) => {
@@ -94,6 +98,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
                 m.row_new - img.base, m.with_id - img.base, m.with_sub - img.base, m.tone - img.base, m.label, m.id, m.sub
             ));
             let _ = MAKE.set(m);
+            crate::host::able("attach_menu", native::available());
         }
         Err(e) => log(&format!("menus: plugins' menu items are off on this Phoenix: {e}")),
     }
@@ -101,23 +106,8 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn rd<T: Copy>(p: *const u8, o: usize) -> T {
-    std::ptr::read_unaligned(p.add(o) as *const T)
-}
-
-/// A SmolStr: inline (first byte its length, up to 23), static (0x18: ptr, len) or Arc (0x19)
 unsafe fn smol(p: *const u8) -> Option<String> {
-    let tag: u8 = rd(p, 0);
-    let (ptr, len) = match tag {
-        0..=23 => (p.add(1), tag as usize),
-        0x18 => (rd::<usize>(p, 8) as *const u8, rd::<usize>(p, 16)),
-        0x19 => ((rd::<usize>(p, 8) + 16) as *const u8, rd::<usize>(p, 16)),
-        _ => return None,
-    };
-    if ptr.is_null() || len > 200 {
-        return None;
-    }
-    Some(String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned())
+    read_smol(p, 200)
 }
 
 /// Snowflake-sized numbers in an action's closure (what it would act on)
@@ -126,19 +116,25 @@ unsafe fn snowflakes(item: *const u8) -> Vec<u64> {
         return Vec::new();
     }
     let (rc, vt): (usize, usize) = (rd(item, 0x10), rd(item, 0x18));
-    if rc == 0 || vt == 0 {
+    if !crate::frame::readable(rc, 0x10) || !crate::frame::readable(vt, 0x10) {
         return Vec::new();
     }
-    let size: usize = rd(vt as *const u8, 8);
-    let data = (rc + 16) as *const u8;
-    (0..size.min(0x200) / 8).map(|k| rd::<u64>(data, k * 8)).filter(|&v| (1u64 << 50..1u64 << 62).contains(&v)).take(4).collect()
+    let size = rd::<usize>(vt as *const u8, 8).min(0x200);
+    let data = rc.saturating_add(16);
+    if size == 0 || !crate::frame::readable(data, size) {
+        return Vec::new();
+    }
+    (0..size / 8)
+        .map(|k| rd::<u64>(data as *const u8, k * 8))
+        .filter(|&v| (1u64 << 50..1u64 << 62).contains(&v))
+        .take(4)
+        .collect()
 }
 
 static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
 
 unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *const u8, prefix_len: usize) -> *mut u8 {
-    #[allow(static_mut_refs)]
-    let orig = HOOK.as_ref().unwrap();
+    let orig = HOOK.get().unwrap();
     if prefix_len != 0 || items.is_null() || len == 0 || len >= 200 {
         return orig.call(out, items, len, prefix, prefix_len);
     }
@@ -166,6 +162,8 @@ unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *c
         std::ptr::copy_nonoverlapping(it.as_ptr() as *const u8, b.add((len + 1 + k) * size), size);
     }
     let r = orig.call(out, b, len + 1 + more.len(), prefix, prefix_len);
+    // Only the extra items belong to us. The original Vec is borrowed.
+    tree::release(&more);
     drop(buf);
     r
 }
@@ -195,7 +193,7 @@ fn find_reserve(img: &Image, size: usize) -> Option<usize> {
 /// to_leyline turns down. Phoenix calls a menu's builder, then hands its Vec to it as an iterator:
 /// `imul rdx,[rbx+0x10],<item size>` (the end) and the next call. Every such call has to agree.
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
-static mut COLLECT: Option<GenericDetour<CollectFn>> = None;
+static COLLECT: OnceLock<GenericDetour<CollectFn>> = OnceLock::new();
 
 fn find_collect(img: &Image, size: usize) -> Result<usize, String> {
     let mut pat = vec![0x48, 0x69, 0x53, 0x10];
@@ -252,18 +250,20 @@ unsafe fn install_collect(img: &Image) {
         log(&format!("menus: plugins' items only show in some menus: {err}"));
         return;
     };
-    match GenericDetour::<CollectFn>::new(std::mem::transmute::<usize, CollectFn>(f), collect).and_then(|d| d.enable().map(|_| d)) {
+    match GenericDetour::<CollectFn>::new(std::mem::transmute::<usize, CollectFn>(f), collect) {
         Ok(d) => {
-            COLLECT = Some(d);
-            log(&format!("menus: adding to menu views at {:#x} (reserve {:#x})", f - img.base, reserve - img.base));
+            let _ = COLLECT.set(d);
+            match COLLECT.get().unwrap().enable() {
+                Ok(()) => log(&format!("menus: adding to menu views at {:#x} (reserve {:#x})", f - img.base, reserve - img.base)),
+                Err(e) => log(&format!("menus: menu view hook: {e}")),
+            }
         }
         Err(e) => log(&format!("menus: menu view hook: {e}")),
     }
 }
 
 unsafe extern "C" fn collect(out: *mut u8, iter: *mut u8, c: usize, d: usize) -> *mut u8 {
-    #[allow(static_mut_refs)]
-    let orig = COLLECT.as_ref().unwrap();
+    let orig = COLLECT.get().unwrap();
     if !iter.is_null() {
         let _ = std::panic::catch_unwind(|| add_to_iter(iter));
     }
@@ -297,6 +297,7 @@ unsafe fn add_to_iter(iter: *mut u8) {
     if cap < len + extra {
         let r = std::mem::transmute::<usize, ReserveFn>(reserve)(raw.as_mut_ptr() as *mut u8, len, extra, 8, size);
         if r != usize::MAX || raw[0] < len + extra || raw[1] == 0 {
+            tree::release(&more);
             log(&format!("menus: Phoenix couldn't make room for plugins' items ({r:#x})"));
             return;
         }
@@ -592,30 +593,66 @@ pub fn find_make(img: &Image) -> Result<[usize; 4], String> {
 static ENTRIES: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 const MAX_ENTRIES: usize = 256;
 
-/// An Rc<dyn Fn> box that never frees: (strong, weak, its entry's number)
+/// An Rc<dyn Fn> box that never frees: (strong, weak, its entry's number).
+/// `AtomicUsize` provides interior mutability so the static lives in writable `.data`
+/// without `static mut`.
 #[repr(C)]
 struct RcBox {
-    strong: usize,
-    weak: usize,
+    strong: AtomicUsize,
+    weak: AtomicUsize,
     n: usize,
 }
 
-static mut BOXES: [RcBox; MAX_ENTRIES] = [const { RcBox { strong: 1 << 40, weak: 1 << 40, n: 0 } }; MAX_ENTRIES];
+const fn make_boxes() -> [RcBox; MAX_ENTRIES] {
+    let mut out = [const {
+        RcBox {
+            strong: AtomicUsize::new(1 << 40),
+            weak: AtomicUsize::new(1 << 40),
+            n: 0,
+        }
+    }; MAX_ENTRIES];
+    let mut i = 0;
+    while i < MAX_ENTRIES {
+        out[i].n = i;
+        i += 1;
+    }
+    out
+}
+
+static BOXES: [RcBox; MAX_ENTRIES] = make_boxes();
 
 unsafe extern "C" fn drop_noop(_: *mut u8) {}
 
 /// The closure's call: (its data, and Phoenix's context, window and app, unused)
 unsafe extern "C" fn clicked(data: *const usize, _: usize, _: usize, _: usize) {
-    let n = *data;
-    let Some((plugin, item, target)) = ENTRIES.lock().ok().and_then(|g| g.get(n).cloned()) else { return };
-    // Off Phoenix's UI thread: the plugin may take its time
-    std::thread::spawn(move || crate::plugins::menu_pressed(&plugin, &item, &target));
+    let _ = std::panic::catch_unwind(|| {
+        if data.is_null() {
+            return;
+        }
+        let revision = crate::discord::revision();
+        if revision % 2 != 0 {
+            return;
+        }
+        let Some(account) = crate::discord::confirmed() else {
+            return;
+        };
+        if crate::discord::revision() != revision {
+            return;
+        }
+        let n = *data;
+        let Some((plugin, item, target)) = ENTRIES.lock().ok().and_then(|g| g.get(n).cloned()) else {
+            return;
+        };
+        // Off Phoenix's UI thread: the plugin may take its time
+        let _ = std::thread::Builder::new().name("Phoenix menu".into()).spawn(move || {
+            if crate::discord::confirmed() == Some(account) && crate::discord::revision() == revision {
+                crate::plugins::menu_pressed(&plugin, &item, &target);
+            }
+        });
+    });
 }
 
-/// Rust's dyn vtable: drop, size, align, then call_once, call_mut, call
-#[repr(C)]
-struct DynVt([usize; 6]);
-static VT: std::sync::OnceLock<DynVt> = std::sync::OnceLock::new();
+static VT: OnceLock<DynVt> = OnceLock::new();
 
 fn vt() -> usize {
     let v = VT.get_or_init(|| DynVt([drop_noop as usize, 8, 8, clicked as usize, clicked as usize, clicked as usize]));
@@ -625,29 +662,13 @@ fn vt() -> usize {
 /// Labels as SmolStr's static form point at these (kept for good; a few per plugin)
 static LABELS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-fn label(s: &str) -> &'static str {
-    let mut g = LABELS.lock().unwrap();
-    if let Some(l) = g.iter().find(|l| **l == s) {
-        return l;
-    }
-    let l: &'static str = Box::leak(s.to_string().into_boxed_str());
-    if g.len() < 512 {
-        g.push(l);
-    }
-    l
-}
-
-/// Writes a SmolStr: inline up to 23 bytes, else static
+/// Writes a SmolStr: inline up to 23 bytes, native on verified builds, else static
 unsafe fn put_smol(p: *mut u8, s: &str) {
-    std::ptr::write_bytes(p, 0, 24);
-    if s.len() <= 23 {
-        *p = s.len() as u8;
-        std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(1), s.len());
-    } else {
-        let l = label(s);
-        *p = 0x18;
-        *(p.add(8) as *mut usize) = l.as_ptr() as usize;
-        *(p.add(16) as *mut usize) = l.len();
+    let native = MAKE.get().is_some_and(|m| tree::ready(m, ITEM.load(Ordering::Relaxed)));
+    if !gpui_abi::write_smol(p, s, native, |s| {
+        Some(gpui_abi::intern_capped(&LABELS, 512, s, true).unwrap_or("…"))
+    }) {
+        let _ = gpui_abi::write_smol(p, "…", false, |_| None);
     }
 }
 
@@ -670,16 +691,36 @@ unsafe fn ids_of(items: *const u8, len: usize, size: usize) -> Vec<(String, *con
 /// What the menu is about, from its items' ids and what their actions hold
 unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuTarget {
     use evi_plugin::{MenuKind, MenuTarget};
+    if let Some(target) = crate::native_ui::targets::identify(items, len, size) {
+        return target;
+    }
     let ids = ids_of(items, len, size);
     let has = |id: &str| ids.iter().any(|(i, _)| i == id);
     // With developer mode, "Copy ... ID" items carry their id
-    let dev: Vec<String> = ids.iter().filter_map(|(i, _)| i.strip_prefix("devmode-copy-id-")).filter(|v| v.bytes().all(|b| b.is_ascii_digit())).map(String::from).collect();
+    let dev: Vec<String> = ids.iter().filter_map(|(i, _)| i.strip_prefix("devmode-copy-id-")).filter(|v| crate::discord::id(v).is_some()).map(String::from).collect();
     let mut t = MenuTarget::default();
-    if has("copy-text") || has("reply") || has("quick-0") {
+    if native::available() && (has("upload-file") || has("upload-text") || has("record-voice-message") || has("use-apps")) {
+        // Phoenix chat/pane_attach_menu.rs:214-299. Only attach to the
+        // composer the user actually opened in a known conversation.
+        t.kind=MenuKind::Attach;
+        t.channel=crate::uia::here().map(|v|v.0);
+        t.guild=t.channel.as_deref().and_then(crate::discord::guild_of).filter(|g|g!="0");
+    } else if has("copy-text") || has("reply") || has("quick-0") {
         t.kind = MenuKind::Message;
-        if let Some(f) = ids.iter().map(|(_, it)| snowflakes(*it)).find(|f| f.len() >= 2) {
-            t.channel = Some(f[0].to_string());
-            t.message = Some(f[1].to_string());
+        // On this build disagreement or a missing current channel is final.
+        // Older menus need an unambiguous pair matching the active channel.
+        if !crate::native_ui::targets::available() {
+            if let Some(channel) = crate::uia::here().and_then(|(id,_)|crate::discord::id(&id)) {
+                let mut candidates=ids.iter().filter(|(_,it)|rd::<u64>(*it,0)==2).filter_map(|(_,it)|{
+                    let f=snowflakes(*it);
+                    match f[..] { [c,m] if c==channel && m!=c => Some(m), _=>None }
+                });
+                if let Some(msg)=candidates.next().filter(|m|candidates.all(|v|v==*m)) {
+                    t.channel=Some(channel.to_string());
+                    t.message=Some(msg.to_string());
+                    t.guild=crate::discord::known_guild(channel).map(|id|id.to_string());
+                }
+            }
         }
     } else if has("user-profile") || has("close-dm") {
         t.kind = MenuKind::User;
@@ -698,8 +739,11 @@ unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuT
                 log(&format!("menus: a user menu without developer mode: user {:?} from its profile item ({} snowflakes there)", t.user, found.len()));
             }
         }
+        if has("close-dm") && t.channel.is_none() {
+            t.channel = t.user.as_deref().and_then(|s| s.parse().ok()).and_then(crate::discord::unique_dm).map(|id| id.to_string());
+        }
     } else {
-        // Channel and server menus: no item ids; their actions hold the channel or the server,
+        // Channel and server menus: often no item ids; their actions hold the channel or the server,
         // told apart by what Discord sent (READY and channel events, discord.rs)
         let mut seen: Vec<u64> = Vec::new();
         for i in 0..len {
@@ -766,25 +810,28 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
     if wanted.is_empty() {
         return Vec::new();
     }
+    if tree::ready(m,size) {
+        return wanted.into_iter().filter_map(|(plugin,entry)|tree::build(m,plugin,entry,line.clone())).collect();
+    }
     let mut g = ENTRIES.lock().unwrap();
     let mut out = Vec::new();
     for (plugin, item) in wanted {
+        if !item.children.is_empty(){continue;}
         let key = (plugin.clone(), item.id.clone(), line.clone());
         let n = match g.iter().position(|e| *e == key) {
             Some(n) => n,
             None => {
                 if g.len() >= MAX_ENTRIES {
-                    g.clear();
+                    // Never retarget a callback Phoenix might still own.
+                    continue;
                 }
                 g.push(key);
                 g.len() - 1
             }
         };
-        #[allow(static_mut_refs)]
-        let rc = &mut BOXES[n];
-        rc.n = n;
+        let rc = &BOXES[n] as *const RcBox as usize;
         // An action (Rc<dyn Fn> in Evi's never-freed box), made as Discord makes its own
-        out.push(make(m, size, &item.label, &format!("evi:{n}"), item.subtext.as_deref(), item.danger, item.checked.filter(|_| crate::host::has("checks")), rc as *mut RcBox as usize, vt()));
+        out.push(make(m, size, &item.label, &format!("evi:{n}"), item.subtext.as_deref(), item.danger, item.checked.filter(|_| crate::host::has("checks")), rc, vt()));
     }
     out
 }

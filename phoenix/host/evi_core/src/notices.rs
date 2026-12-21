@@ -183,6 +183,45 @@ impl Toast {
     }
 }
 
+static PLUGIN_TOASTS: Mutex<VecDeque<Toast>> = Mutex::new(VecDeque::new());
+static PLUGIN_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
+static PLUGIN_CLEARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn clear_plugin(id: &str) {
+    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+        queue.retain(|t| t.from != id);
+    }
+    if let Ok(mut cleared) = PLUGIN_CLEARED.lock() {
+        if cleared.len() < 64 && !cleared.iter().any(|p| p == id) {
+            cleared.push(id.to_owned());
+        }
+    }
+    crate::render::wake();
+}
+
+pub(crate) fn clear_plugin_toasts() {
+    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+        queue.clear();
+    }
+    PLUGIN_CLEAR_GEN.fetch_add(1, Ordering::Release);
+    crate::render::wake();
+}
+
+pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if title.trim().is_empty() || title.len() > 512 || body.len() > 2048 { return false; }
+    let Ok(mut queue) = PLUGIN_TOASTS.lock() else { return false };
+    if queue.len() >= 16 || queue.iter().any(|t| t.from == id) { return false; }
+    let key = format!("plugin:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let kind = match tone { "success" => "fixed", "danger" | "error" | "failure" => "broken", _ => "update" };
+    let mut toast = Toast::new(key, kind, id.into(), title.into(), body.into(), Open::Plugins);
+    if sticky { toast.left = f32::INFINITY; }
+    queue.push_back(toast);
+    drop(queue);
+    crate::render::wake();
+    true
+}
+
 struct Current {
     a: Announcement,
     shown: Instant,
@@ -195,10 +234,12 @@ struct Current {
 pub struct Shown {
     feed_gen: u64,
     pulls_gen: u64,
+    plugin_clear_gen: u64,
     current: Option<Current>,
     queue: Vec<Announcement>,
     toasts: Vec<Toast>,
     waiting: VecDeque<Toast>,
+    last_chime: Option<Instant>,
     inbox_seen: HashSet<String>,
     primed: bool,
     since: Instant,
@@ -210,10 +251,12 @@ impl Default for Shown {
         Shown {
             feed_gen: 0,
             pulls_gen: u64::MAX,
+            plugin_clear_gen: 0,
             current: None,
             queue: Vec::new(),
             toasts: Vec::new(),
             waiting: VecDeque::new(),
+            last_chime: None,
             inbox_seen: HashSet::new(),
             primed: false,
             since: Instant::now(),
@@ -233,6 +276,58 @@ fn ease_in(x: f32) -> f32 {
 impl Ui {
     /// Reads what evi.rest and pulls.rs said since the last frame into the queues
     pub(crate) fn notices_sync(&mut self) {
+        let clear_gen = PLUGIN_CLEAR_GEN.load(Ordering::Acquire);
+        if clear_gen != self.notices.plugin_clear_gen {
+            self.notices.plugin_clear_gen = clear_gen;
+            self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
+            self.notices.toasts.retain(|t| {
+                let keep = !t.key.starts_with("plugin:");
+                if !keep {
+                    self.anim.remove(&format!("toast:{}:h", t.key));
+                    self.anim.remove(&format!("toast:{}:x:h", t.key));
+                }
+                keep
+            });
+        }
+        let cleared = PLUGIN_CLEARED
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        if !cleared.is_empty() {
+            self.notices
+                .waiting
+                .retain(|t| !(t.key.starts_with("plugin:") && cleared.iter().any(|id| id == &t.from)));
+            self.notices.toasts.retain(|t| {
+                let keep = !(t.key.starts_with("plugin:") && cleared.iter().any(|id| id == &t.from));
+                if !keep {
+                    self.anim.remove(&format!("toast:{}:h", t.key));
+                    self.anim.remove(&format!("toast:{}:x:h", t.key));
+                }
+                keep
+            });
+        }
+        if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+            let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
+            let sticky = self.data.flag("phoenixPluginSticky",true);
+            if !alerts {
+                self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
+                self.notices.toasts.retain(|t| !t.key.starts_with("plugin:"));
+            }
+            if !sticky {
+                for t in self.notices.toasts.iter_mut().chain(&mut self.notices.waiting) {
+                    if t.key.starts_with("plugin:") { t.left = t.left.min(TOAST_FOR); }
+                }
+            }
+            if alerts {
+                for mut t in queue.drain(..) {
+                    if !sticky { t.left = t.left.min(TOAST_FOR); }
+                    let n = &mut self.notices;
+                    if n.waiting.len() < 16 && !n.waiting.iter().chain(&n.toasts).any(|old| old.from == t.from) {
+                        n.waiting.push_back(t);
+                    }
+                }
+            } else { queue.clear(); }
+        }
         let gen = FEED_GEN.load(Ordering::SeqCst);
         if gen != self.notices.feed_gen {
             self.notices.feed_gen = gen;
@@ -275,7 +370,7 @@ impl Ui {
             // Waiting for Discord to come to the front
             return Some(Duration::from_millis(500));
         }
-        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| Duration::from_secs_f32(t.left.max(0.0) + 0.01).min(Duration::from_millis(500))).min()
+        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).min()
     }
 
     fn sync_announcements(&mut self, list: Vec<Announcement>) {
@@ -505,12 +600,24 @@ impl Ui {
         if front {
             while self.notices.toasts.len() < VISIBLE {
                 let Some(mut t) = self.notices.waiting.pop_front() else { break };
+                if t.key.starts_with("plugin:") && !self.data.read_only && self.data.flag("phoenixPluginChime", false)
+                    && self.notices.last_chime.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+                    && crate::plugins::services::sounds::play(&t.from) {
+                    self.notices.last_chime = Some(now);
+                }
                 t.shown = Some(now);
                 self.notices.toasts.push(t);
             }
         }
         // Gone once their exit has played
-        self.notices.toasts.retain(|t| t.closing.is_none_or(|c| now - c < Duration::from_millis(160)));
+        self.notices.toasts.retain(|t| {
+            let keep = t.closing.is_none_or(|c| now - c < Duration::from_millis(160));
+            if !keep {
+                self.anim.remove(&format!("toast:{}:h", t.key));
+                self.anim.remove(&format!("toast:{}:x:h", t.key));
+            }
+            keep
+        });
         let w = 360.0_f32.min(window.w - 32.0);
         let x = window.right() - 16.0 - w;
         let from_s = ts(12.0, 500, self.c.muted, 16.0);
@@ -662,4 +769,15 @@ impl Ui {
         self.notices.pulls_gen = crate::pulls::GEN.load(Ordering::SeqCst);
         self.notices.feed_gen = FEED_GEN.load(Ordering::SeqCst);
     }
+}
+
+fn toast_wait(left: f32) -> Duration {
+    // Sticky toasts live forever. Windows timers don't.
+    Duration::from_secs_f32((left.max(0.0) + 0.01).min(0.5))
+}
+
+#[test]
+fn sticky_toast_has_a_finite_wait() {
+    assert_eq!(toast_wait(f32::INFINITY), Duration::from_millis(500));
+    assert!(toast_wait(0.1) < Duration::from_millis(120));
 }

@@ -2,9 +2,10 @@
 //!
 //! - `evi_starter.exe --run <command>`: what Discord's shortcuts, autostart and discord:// links run
 //!   (entries.rs). It runs <command> (Discord's own launcher, with its own arguments) and, when
-//!   Discord is set to Phoenix and Phoenix isn't open yet, loads evi_chain.dll into that launcher
-//!   first, which loads Evi into the Phoenix it starts. Discord's launcher still picks the
-//!   version and installs updates. Set to the app, or with Phoenix already open, <command> just runs.
+//!   Discord isn't set to the classic app and evi_chain.dll is beside it, loads evi_chain.dll into
+//!   that launcher first, which loads Evi into any Phoenix it starts. Discord's launcher still picks
+//!   the version and installs updates; if Phoenix is already running, the launcher just focuses it
+//!   and exits. Set to the classic app, <command> just runs.
 //! - no arguments, from anywhere but the install folder: Setup. Puts Evi for Phoenix in
 //!   %LOCALAPPDATA%\Evi\phoenix, points Discord's entries at it, and lists it in Windows' apps (so it
 //!   can be removed there).
@@ -79,14 +80,22 @@ fn phoenix_open(root: &Path) -> bool {
     }
 }
 
+/// Whether to load evi_chain.dll into Discord's launcher. We always chain unless Discord is set
+/// to the classic app or evi_chain.dll is missing: if Phoenix is already running, the launcher just
+/// focuses it and exits; if Phoenix is still exiting, skipping the chain would start the new
+/// Phoenix without Evi.
+fn should_chain(dist: Option<&str>, chain_exists: bool) -> bool {
+    dist != Some("app") && chain_exists
+}
+
 /// Runs `cmd` (a command line: program and arguments), with evi_chain.dll (next to the starter)
-/// in it when Discord is set to Phoenix and Phoenix isn't open
+/// in it when Discord isn't set to the classic app and evi_chain.dll exists
 fn run(cmd: &str) -> Result<(), String> {
     let exe = PathBuf::from(entries::first_token(cmd));
     let root = exe.parent().map(Path::to_path_buf).unwrap_or_else(entries::discord_root);
     let chain = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("evi_chain.dll");
     let dist = distribution(&root);
-    let with_evi = dist.as_deref() != Some("app") && chain.is_file() && !phoenix_open(&root);
+    let with_evi = should_chain(dist.as_deref(), chain.is_file());
     if !with_evi {
         log(&format!("starter: runs {} as is (Discord set to {}, chain {})", exe.display(), dist.as_deref().unwrap_or("?"), if chain.is_file() { "here" } else { "missing" }));
     }
@@ -275,5 +284,20 @@ fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chains_unless_classic_app_or_missing_dll() {
+        assert!(should_chain(Some("phoenix"), true));
+        assert!(should_chain(None, true));
+        assert!(!should_chain(Some("app"), true));
+        assert!(!should_chain(Some("phoenix"), false));
+        assert!(!should_chain(None, false));
+        assert!(!should_chain(Some("app"), false));
     }
 }

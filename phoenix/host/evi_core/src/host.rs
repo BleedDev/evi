@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -25,12 +25,50 @@ pub struct HostCtx {
     pub alive: RwLock<bool>,
     /// Sites its web requests may reach (from its table, once it's loaded)
     pub hosts: OnceLock<Vec<String>>,
+    pub(crate) preview_rows: bool,
+    pub(crate) people: Mutex<crate::plugins::people::People>,
+    pub(crate) uses: Uses,
     inflight: AtomicUsize,
+}
+
+/// What Evi keeps only for plugins that use it. Each is counted once per plugin, until it stops.
+#[derive(Default)]
+pub(crate) struct Uses {
+    stores: AtomicBool,
+    friends: AtomicBool,
+}
+
+impl Uses {
+    pub(crate) fn stores(&self) {
+        if !self.stores.swap(true, Ordering::SeqCst) {
+            crate::stores::start_use();
+        }
+    }
+    fn friends(&self) {
+        if !self.friends.swap(true, Ordering::SeqCst) {
+            crate::discord::friends::start_use();
+        }
+    }
+}
+
+impl Drop for Uses {
+    fn drop(&mut self) {
+        if *self.stores.get_mut() {
+            crate::stores::end_use();
+        }
+        if *self.friends.get_mut() {
+            crate::discord::friends::end_use();
+        }
+    }
 }
 
 impl HostCtx {
     pub fn new(id: &str) -> Arc<HostCtx> {
-        Arc::new(HostCtx { id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), inflight: AtomicUsize::new(0) })
+        Self::with_rows(id, false)
+    }
+
+    pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0) })
     }
 }
 
@@ -62,6 +100,7 @@ pub fn table(ctx: &Arc<HostCtx>) -> Box<Host> {
         voice: h_voice,
         compose: h_compose,
         show: h_show,
+        extension: Some(h_extension),
     })
 }
 
@@ -76,19 +115,67 @@ static ABLE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Notes whether a feature (evi_plugin's `Feature::name`) works here
 pub fn able(name: &'static str, ok: bool) {
-    let mut g = ABLE.lock().unwrap();
+    let mut g = ABLE.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|n| *n != name);
     if ok {
         g.push(name);
     }
 }
 
+fn able_has(name: &str) -> bool {
+    ABLE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|n| *n == name)
+}
+
 pub fn has(name: &str) -> bool {
-    // Evi's own: these don't depend on Phoenix
-    matches!(name, "storage" | "fetch" | "timers" | "text_options")
-        || (name == "messages" && crate::messages::works())
-        || (name == "files" && crate::media::port().is_some())
-        || ABLE.lock().unwrap().iter().any(|n| *n == name)
+    // Evi's own host surfaces (or surfaces registered before post-first-frame scans complete)
+    if matches!(
+        name,
+        "storage"
+            | "fetch"
+            | "timers"
+            | "text_options"
+            | "extensions_v1"
+            | "ext.decorations"
+            | "mark_slots"
+            | "ext.storage"
+            | "ext.settings"
+            | "ext.gateway"
+            | "ext.menus"
+            | "ext.system"
+            | "ext.messages"
+            | "ext.shortcuts"
+            | "ext.global_shortcuts"
+            | "ext.sounds"
+            | "ext.voice"
+            | "ext.appearance"
+            | "ext.http"
+            | "ext.commands"
+            | "ext.media"
+            | "ext.views"
+            | "fields_v1"
+            | "toasts"
+            | "sounds"
+            | "dialogs"
+            | "stores"
+            | "ext.stores"
+            | "history"
+            | "ext.history"
+            | "inter_plugin"
+    ) {
+        return true;
+    }
+    match name {
+        "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "discord_ops" | "ext.discord_ops" => {
+            crate::native_ui::discord_ops::available()
+                || crate::native_ui::quests::available()
+                || able_has(name)
+        }
+        "identify_properties" => crate::native_ui::identify::available() || able_has(name),
+        "messages" => crate::messages::works() || able_has(name),
+        "files" => crate::media::port().is_some() || able_has(name),
+        _ => able_has(name),
+    }
 }
 
 /// Every feature and whether it works (for the log and the build check)
@@ -133,30 +220,62 @@ unsafe extern "C" fn h_timer(c: *mut c_void, id: Str, after_ms: u64) -> bool {
     !id.is_empty() && crate::timers::set(&ctx(c).id, id, after_ms)
 }
 
-/// `Evi::lookup` and `Evi::notice` (SDK #10): not built yet, so their features read false
-unsafe extern "C" fn h_lookup(_: *mut c_void, _kind: Str, _id: Str, _sink: *mut c_void, _push: Sink) -> bool {
-    false
+/// Account-scoped lookup backed by native stores (SQLite + live gateway) with row-label fallback.
+unsafe extern "C" fn h_lookup(c: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+    ctx(c).uses.stores();
+    let Some(value) = crate::stores::legacy_lookup(kind.get(), id.get()) else { return false };
+    push(sink, Str::new(&value));
+    true
 }
-unsafe extern "C" fn h_notice(_: *mut c_void, _line: Str) -> bool {
-    false
+unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
+    let mut parts = line.get().split(evi_plugin::LABEL_SEP);
+    match parts.next() {
+        Some("toast") => {
+            let (Some(tone), Some(_icon), Some(text)) = (parts.next(), parts.next(), parts.next()) else { return false };
+            crate::notices::plugin(&ctx(c).id, text, "", tone, false)
+        }
+        Some("sound") => {
+            let Some(name) = parts.next() else { return false };
+            !name.is_empty() && crate::plugins::services::sounds::play(&ctx(c).id)
+        }
+        _ => false,
+    }
 }
-/// SDK #15 (requests to Discord as you, voice, the message box, dialogs): not built yet, so their
-/// features read false and these refuse
+
+unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void, push: Sink) {
+    // Any extension call: the online count needs the presences Discord sends at sign-in
+    ctx(c).uses.friends();
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    let answer = crate::plugins::services::exchange(&Arc::from_raw(ptr), request.get());
+    push(sink, Str::new(&answer));
+}
+/// Direct Discord REST requests still have no backend.
 unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
     false
 }
-unsafe extern "C" fn h_voice(_: *mut c_void, _line: Str) -> bool {
-    false
+unsafe fn control(c: *mut c_void, action: crate::uia::controls::Control) -> bool {
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    crate::uia::controls::request(&Arc::from_raw(ptr), None, action).is_ok()
 }
-unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
-    false
+unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
+    crate::uia::controls::Control::voice(line.get()).is_some_and(|v| control(c, v))
 }
-unsafe extern "C" fn h_show(_: *mut c_void, _id: Str, _open: bool) -> bool {
-    false
+unsafe extern "C" fn h_compose(c: *mut c_void, text: Str, all: bool) -> bool {
+    control(c, crate::uia::controls::Control::Draft(text.get().into(), all))
+}
+unsafe extern "C" fn h_show(c: *mut c_void, id: Str, open: bool) -> bool {
+    crate::ui::dialogs::show(&ctx(c).id, id.get(), open)
 }
 
-unsafe extern "C" fn h_has(_: *mut c_void, name: Str) -> bool {
-    has(name.get())
+unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
+    let name = name.get();
+    // Asked while a plugin starts, so the store has what READY brings
+    if matches!(name, "stores" | "ext.stores" | "lookup") {
+        ctx(c).uses.stores();
+    }
+    has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }
 
 unsafe extern "C" fn h_me(_: *mut c_void, sink: *mut c_void, push: Sink) {
@@ -171,6 +290,7 @@ unsafe extern "C" fn h_here(_: *mut c_void, sink: *mut c_void, push: Sink) {
         // A server's channel when the gateway named its server; a DM when Home is selected
         let kind = match (&guild, home) {
             (Some(_), _) => "server",
+            (None, _) if channel.parse().is_ok_and(|id| crate::discord::private_channel(id,None)) => "dm",
             (None, Some(true)) => "dm",
             (None, Some(false)) => "server",
             (None, None) => "",
@@ -369,6 +489,13 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).redirects(0).user_agent("Evi").build())
 }
 
+pub(crate) fn image_bytes(ctx: &HostCtx, url: &str) -> Option<Vec<u8>> {
+    let request = Owned { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
+    if refuse(ctx, &request).is_some() || !*ctx.alive.read().ok()? { return None; }
+    let response = run(&request).ok()?;
+    (response.status == 200).then_some(response.body)
+}
+
 fn run(r: &Owned) -> Result<Answer, String> {
     let mut req = agent().request(&r.method, &r.url);
     for (k, v) in &r.headers {
@@ -485,6 +612,37 @@ unsafe extern "C" fn h_message(c: *mut c_void, channel: Str, id: Str, sink: *mut
         }
         None => false,
     }
+}
+
+pub(crate) fn fetch_extension(ctx: &Arc<HostCtx>, tag: u32, request: evi_plugin::Request, hosts: Vec<String>) -> Result<(), evi_plugin::extensions::Error> {
+    use evi_plugin::extensions::Error;
+    let ticket = crate::plugins::services::Ticket::capture(ctx)?;
+    let dest = url_host(&request.url).map_err(|_| Error::Refused)?;
+    if !allowed(&hosts, &dest) || request.headers.iter().any(|(k, v)| {
+        k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || v.contains(['\r','\n','\0'])
+            || matches!(k.to_ascii_lowercase().as_str(), "host" | "content-length" | "transfer-encoding" | "connection")
+    }) { return Err(Error::Refused); }
+    let owned = Owned { method: request.method, url: request.url, headers: request.headers, body: request.body };
+    if refuse(ctx, &owned).is_some() { return Err(Error::Refused); }
+    if ctx.inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
+        ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+        return Err(Error::Refused);
+    }
+    let hc = ctx.clone();
+    let job = std::thread::Builder::new().name(format!("evi fetch {}", hc.id)).spawn(move || {
+        // JSON encodes each byte separately. Leave larger files to the binary fetch callback.
+        let answer = run(&owned).map_err(Error::Failed).and_then(|a| {
+            if a.body.len() > 256 * 1024 { return Err(Error::Failed("use fetch for responses over 256 KiB".into())); }
+            let headers: Vec<_> = a.headers.lines().filter_map(|line| line.split_once(": ")).collect();
+            Ok(serde_json::json!({"status":a.status,"headers":headers,"body":a.body}))
+        });
+        hc.inflight.fetch_sub(1, Ordering::SeqCst);
+        crate::plugins::services::complete(&hc, ticket, tag, answer);
+    });
+    job.map(|_| ()).map_err(|e| {
+        ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+        Error::Failed(e.to_string())
+    })
 }
 
 unsafe extern "C" fn h_fetch(c: *mut c_void, req: *const RawRequest, user: *mut c_void, done: FetchDone) -> bool {

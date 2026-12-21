@@ -9,17 +9,19 @@
 //! ids for its rows: it makes them visible and names them. Phoenix then draws the heading
 //! and rows itself, so hover, selection, focus and scrolling are native.
 //!
-//! Nothing is hard-coded to one build: every address is found at startup from strings
-//! and instruction shapes. If any lookup fails, Evi leaves Phoenix untouched and logs why.
+//! Most addresses are discovered from strings and instruction shapes. Native row and UI
+//! adapters also require an exact build and their instruction/layout checks to match.
 
 pub mod scan;
 pub mod scans;
 mod a11y;
+mod chain;
 mod comp;
 mod data;
 mod discord;
 mod frame;
 mod gateway;
+mod gpui_abi;
 mod inject;
 mod media;
 mod menus;
@@ -44,12 +46,16 @@ pub mod colours;
 pub mod backdrop;
 mod stream;
 mod pulls;
+mod native_commands;
+mod native_rows;
+mod native_ui;
 mod notices;
 mod badges;
 mod history;
 mod trace;
 mod cost;
 mod secret;
+pub(crate) mod stores;
 mod timers;
 pub mod ui;
 mod uia;
@@ -718,7 +724,7 @@ unsafe fn install() -> Result<(), String> {
 /// (bin/probe.rs maps its exe without running it) to see what still works before anyone updates.
 /// (what it is, the plugin features it brings, the result)
 pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
-    vec![
+    let mut checks = vec![
         ("Evi's settings section", "", locate(img).and_then(|f| evi_sections(img, &f)).map(|_| ())),
         ("Phoenix saying which settings page it shows", "", locate(img).and_then(|f| find_header(img, f.label_fn)).map(|h| log(&format!("settings header: {:#x}", h - img.base)))),
         ("no sub-rows under Evi's rows", "", find_subnav(img).map(|h| log(&format!("sidebar sub-rows: {:#x}", h - img.base)))),
@@ -741,7 +747,7 @@ pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Resul
         ("lines under names in the DM list", "under_names", under::find(img).map(|(l, r)| log(&format!("under names: line {:#x}, row {:#x}", l - img.base, r - img.base)))),
         ("plugins' menu items", "", menus::find_views(img).map(|(c, r)| log(&format!("menus: views {:#x}, reserve {:#x}", c - img.base, r - img.base)))),
         ("kept attachments standing in", "", stand_in::find(img).map(|f| log(&format!("stand-in: Request::new {:#x}", f - img.base)))),
-        ("Evi's badges on profiles", "", badges::find(img).map(|f| log(&format!("badges: profile reader {:#x}", f - img.base)))),
+        ("Evi's badges on profiles", "decorate_profiles", badges::find(img).map(|f| log(&format!("badges: profile reader {:#x}", f - img.base)))),
         ("Evi's badges in Phoenix's badge list", "", badges::find(img).and_then(|p| badges::find_readers(img, p)).and_then(|r| badges::find_path(img).map(|p| (r, p))).map(|(r, p)| {
             let r: Vec<String> = r.iter().map(|r| format!("{:#x}", r - img.base)).collect();
             log(&format!("badges: list readers {}, path {:#x}", r.join(", "), p - img.base))
@@ -751,7 +757,9 @@ pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Resul
             log(&format!("history: readers {}", r.join(", ")))
         })),
         ("hiding and ordering Evi's badges", "", badges::find_save(img).map(|(f, o, h)| log(&format!("badges: settings lists {:#x} (order {:#x}, hidden {:#x})", f - img.base, o - img.base, h - img.base)))),
-    ]
+    ];
+    checks.extend(native_ui::check(img));
+    checks
 }
 
 /// Installed by Setup (this DLL in %LOCALAPPDATA%\Evi\phoenix, beside evi_starter.exe): points
@@ -796,6 +804,9 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         let base = unsafe { Image::current() }.map(|img| {
             // Themes first: Phoenix reads its colours early
             unsafe { colours::early(&img) };
+            // These small, versioned UI call sites include hot text layout paths.
+            // Verify and bind them before the launcher lets Phoenix draw a frame.
+            unsafe { native_ui::install(&img) };
             if let Err(e) = unsafe { comp::hook_imports(&img) } {
                 log(&format!("pages: can't draw in Phoenix's windows: {e}"));
             }
@@ -809,8 +820,21 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         }
         std::thread::spawn(|| {
             log(&format!("evi_core {} loaded", env!("CARGO_PKG_VERSION")));
+            if let Err(e) = unsafe { chain::install() } {
+                log(&format!("starter: can't follow restarts: {e}"));
+            }
             // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
             // settings starts the ones switched on, then the gateway reaches them
+            // Complete deferred native detours and publish capabilities before loading plugins
+            // so Feature::NativePersonRows and scanned native_ui::* are accurate in new().
+            let mut scanned_early = false;
+            if let Ok(img) = unsafe { Image::current() } {
+                unsafe { native_ui::finalize(&img) };
+                if img.known() {
+                    unsafe { native_ui::install_scanned(&img) };
+                    scanned_early = true;
+                }
+            }
             data::Data::load();
             // evi.rest counts Evi for Phoenix as online while this is open (and says when badges change)
             cost::start();
@@ -819,14 +843,14 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             notices::start();
             badges::start();
             if let Ok(img) = unsafe { Image::current() } {
-                let ok = unsafe { gateway::install(&img) }.map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
-                host::able("gateway", ok);
+                let gw_ok = unsafe { gateway::install(&img) }.map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
+                host::able("gateway", gw_ok);
                 let ok = unsafe { inject::install(&img) }.map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
                 host::able("dispatch", ok);
                 if let Err(e) = unsafe { stand_in::install(&img) } {
                     log(&format!("stand-in: kept attachments can't stand in: {e}"));
                 }
-                host::able("me", ok);
+                host::able("me", gw_ok);
                 // The rest reads all of Phoenix's code (hundreds of MB): after Phoenix's first
                 // frame, so it never holds up the window (on 2026-12-16, with the PC short on
                 // memory, it held the first frame 2.5 s and Phoenix kept its startup size, the rest
@@ -873,15 +897,17 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 }
                 let ok = unsafe { under::install(&img) }.map_err(|e| log(&format!("under names: off: {e}"))).is_ok();
                 host::able("under_names", ok);
-                if let Err(e) = unsafe { badges::install(&img) } {
-                    log(&format!("badges: Evi's badges aren't on profiles: {e}"));
-                }
+                let ok = unsafe { badges::install(&img) }.map_err(|e| log(&format!("badges: Evi's badges aren't on profiles: {e}"))).is_ok();
+                host::able("decorate_profiles", ok);
                 // Loaded history to plugins (Message Logger keeps deleted messages in it)
                 if let Err(e) = badges::find(&img).and_then(|p| unsafe { history::install(&img, p) }) {
                     log(&format!("history: plugins don't see loaded messages: {e}"));
                 }
                 let ok = unsafe { menus::install(&img) }.map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
                 host::able("menus", ok);
+                if !scanned_early {
+                    unsafe { native_ui::install_scanned(&img) };
+                }
                 if let Err(e) = unsafe { trace::install(&img) } {
                     log(&format!("trace: {e}"));
                 }

@@ -28,6 +28,10 @@ pub struct Input {
     pub keys: Vec<u32>,
 }
 
+pub(crate) mod dialogs;
+mod extensions;
+pub(crate) mod people;
+
 impl Input {
     pub const fn new() -> Input {
         Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new() }
@@ -189,6 +193,10 @@ pub struct Ui {
     pub(crate) hand: bool,
     pub(crate) focus: Option<String>,
     pub(crate) text: HashMap<String, String>,
+    command_hints: Option<extensions::Hints>,
+    mark_hover: people::Hover,
+    mark_bitmaps: people::Bitmaps,
+    image_clock: extensions::ImageClock,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -231,10 +239,14 @@ pub(crate) struct Resp {
 
 impl Ui {
     pub fn new(p: Painter, tokens: Tokens) -> Ui {
+        Self::with_data(p, tokens, Data::load())
+    }
+
+    pub(crate) fn with_data(p: Painter, tokens: Tokens, data: Data) -> Ui {
         Ui {
             p,
             c: Dl::new(&tokens),
-            data: Data::load(),
+            data,
             tab: HashMap::new(),
             scroll: HashMap::new(),
             content_h: 0.0,
@@ -243,6 +255,10 @@ impl Ui {
             hand: false,
             focus: None,
             text: HashMap::new(),
+            command_hints: None,
+            mark_hover: None,
+            mark_bitmaps: people::Bitmaps::default(),
+            image_clock: extensions::ImageClock::default(),
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -313,11 +329,19 @@ impl Ui {
     // ---- frame ------------------------------------------------------------------------------
 
     pub fn frame(&mut self, page: &'static str, pane: Rect, window: Rect, input: &Input, dt: f32) {
+        self.frame_with_dialog(Some(page), pane, window, input, dt);
+    }
+
+    pub(crate) fn chat_dialog(&mut self, window: Rect, input: &Input, dt: f32) {
+        self.frame_with_dialog(None, window, window, input, dt);
+    }
+
+    fn frame_with_dialog(&mut self, page: Option<&'static str>, pane: Rect, window: Rect, input: &Input, dt: f32) {
         self.dt = dt;
         self.animating = false;
         self.hand = false;
         self.clicked_any = false;
-        if page != self.page {
+        if let Some(page) = page.filter(|page| *page != self.page) {
             if !self.page.is_empty() {
                 // A page opened fresh shows what's on disk now (Evi on Discord may have changed it)
                 self.data = Data::load();
@@ -356,7 +380,13 @@ impl Ui {
             self.mouse = None;
         }
         self.typing_input(input);
+        if let Some(page) = page {
+            self.draw_page(page, pane, input);
+        }
+        self.finish_frame(window, dialog_mouse);
+    }
 
+    fn draw_page(&mut self, page: &'static str, pane: Rect, input: &Input) {
         let c = &self.c;
         self.p.fill(pane, 0.0, c.pane);
         self.p.clip(pane);
@@ -393,10 +423,15 @@ impl Ui {
             self.draw_menu();
         }
         self.p.unclip();
+    }
 
+    fn finish_frame(&mut self, window: Rect, dialog_mouse: Option<(f32, f32)>) {
         if self.dialog.is_some() {
             self.mouse = dialog_mouse;
             self.draw_dialog(window);
+            if let Some((rect, tip)) = self.mark_hover.take().filter(|_| self.menu.is_none()) {
+                self.mark_tooltip(window, rect, &tip);
+            }
             self.draw_menu();
         }
 
@@ -455,6 +490,7 @@ impl Ui {
         }
         self.caret_t += self.dt;
         let mut changed = false;
+        let multiline = id.starts_with("lines:");
         let text = self.text.entry(id).or_default();
         for &ch in &input.chars {
             match ch {
@@ -471,6 +507,8 @@ impl Ui {
                     self.focus = None;
                     return;
                 }
+                '\r' if multiline => text.push('\n'),
+                '\u{16}' if multiline => text.push_str(&clipboard().replace("\r\n", "\n")),
                 '\u{16}' => text.push_str(&clipboard().replace(['\r', '\n'], " ")),
                 '\u{1}' => {}
                 c if !c.is_control() => text.push(c),
@@ -1249,7 +1287,15 @@ impl Ui {
     }
 
     pub(crate) fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Plugin)) {
+            dialogs::close_from_ui();
+        }
+        self.command_hints = None;
         self.dialog_open = false;
+        self.mark_bitmaps.sweep();
+        self.anim
+            .retain(|k, _| !k.starts_with("review:") && !k.starts_with("close-image:"));
+        self.text.retain(|k, _| !k.starts_with("out:cmd:"));
     }
 
     pub fn modal(&self) -> bool {
@@ -1259,15 +1305,13 @@ impl Ui {
     /// The open dialog over the whole window, in and out the way Discord's modals move: the
     /// backdrop fades, the dialog fades and grows from 95%.
     pub(crate) fn draw_dialog(&mut self, window: Rect) {
+        self.mark_bitmaps.sweep();
         let Some(d) = self.dialog.clone() else { return };
         let t = self.ease("dialog", self.dialog_open as u8 as f32, 0.2);
         if !self.dialog_open && t <= 0.01 {
             self.dialog = None;
             self.anim.remove("dialog");
             return;
-        }
-        if self.anim.get("dialog").is_some_and(|v| *v == 1.0) && self.dialog_open && t == 1.0 && !self.anim.contains_key("dialog:seen") {
-            self.anim.insert("dialog:seen".into(), 1.0);
         }
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7 * t]));
         if let Dialog::Settings(id) = &d {
@@ -1276,6 +1320,12 @@ impl Ui {
         }
         if let Dialog::Dev = &d {
             self.dev_dialog(window, t);
+            return;
+        }
+        if let Dialog::Plugin = &d {
+            if !self.plugin_dialog(window, t) {
+                self.dialog = None;
+            }
             return;
         }
         let w = 440.0_f32.min(window.w - 32.0);
@@ -1300,7 +1350,7 @@ impl Ui {
                 }
                 (p.name.clone(), body, None)
             }
-            Dialog::Settings(_) | Dialog::Dev => return,
+            Dialog::Settings(_) | Dialog::Dev | Dialog::Plugin => return,
             Dialog::Remove(id) => {
                 let name = self.data.plugins.iter().find(|p| &p.id == id).map_or(id.clone(), |p| p.name.clone());
                 (
@@ -1400,6 +1450,7 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
@@ -1462,6 +1513,9 @@ impl Ui {
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => {
+                    changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
+                }
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
                     let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
@@ -1575,8 +1629,6 @@ impl Ui {
         if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
-        // Rows can change while it's open (Message Logger's counts)
-        crate::render::wake();
     }
 
     /// A setting's label and description, full width; where its control goes under them
@@ -1631,6 +1683,8 @@ pub(crate) enum Dialog {
     Remove(String),
     /// A Phoenix plugin's own settings and rows (`Plugin::options`, `Plugin::panel`)
     Settings(String),
+    /// A plugin-owned modal dialog (`ui/dialogs.rs`)
+    Plugin,
 }
 
 /// The clipboard's text (Ctrl+V into a text field)

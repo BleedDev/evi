@@ -1,6 +1,8 @@
 //! Draws Evi's native pages offscreen to a PNG, with Phoenix's fonts and colours read from its
 //! Discord.exe, so they can be looked at without restarting Phoenix.
 
+mod people;
+
 use std::path::Path;
 
 use windows::core::Interface;
@@ -46,8 +48,25 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     let surface: IDXGISurface = tex.cast().map_err(e)?;
     let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
     let tokens = crate::paint::tokens(img, theme);
-    let mut ui = Ui::new(painter, tokens);
-    if page == "chat" {
+    let _sample = match page {
+        "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
+        _ => None,
+    };
+    let mut ui = if _sample.is_some() {
+        // Data::load syncs plugins. The sample isn't installed, so that would unload it.
+        let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
+        Ui::with_data(painter, tokens, data)
+    } else {
+        Ui::new(painter, tokens)
+    };
+    if matches!(page, "row" | "counter") {
+        let name = if page == "row" { "Row inspector" } else { "Message counter" };
+        ui.data.plugins.push(crate::data::Plugin {
+            id: people::ID.into(), name: name.into(), description: String::new(), version: "1".into(),
+            authors: vec![], native: false, enabled_by_default: true, has_settings: true, store: false, changelog: vec![],
+        });
+        ui.open_dialog(crate::ui::Dialog::Settings(people::ID.into()));
+    } else if page == "chat" {
         preview_plugin();
     } else if page == "notices" {
         ui.preview_notices();
@@ -80,7 +99,9 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
             // Phoenix's sidebar, roughly, so the page sits where it does
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
-            if page == "chat" {
+            if page == "people" {
+                people::draw(&ui, win, step.mouse)?;
+            } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
             } else if page == "notices" {

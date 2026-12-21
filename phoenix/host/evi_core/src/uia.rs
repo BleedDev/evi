@@ -3,6 +3,8 @@
 //! thread. Phoenix's UI thread never waits on this thread, and this thread never holds a lock the
 //! UI thread wants, so reading the tree from inside Phoenix can't deadlock it.
 
+pub(crate) mod controls;
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -126,7 +128,7 @@ pub fn read_on_phoenix_thread() {
     });
 }
 
-/// Plugins mark chat messages and the chat is showing (Phoenix's thread: never waits)
+/// Request fresh row bounds for chat marks or a moving list.
 pub fn chat_wanted() -> bool {
     WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -148,6 +150,10 @@ static LAST_PANE: Mutex<Option<(isize, RECT, RECT)>> = Mutex::new(None);
 static LAST_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
 /// A press left of the pane while settings is open: (window, client x, y), for the reader to look at
 static PRESSED: Mutex<Option<(isize, i32, i32)>> = Mutex::new(None);
+pub(crate) fn wake_gestures() {
+    PRESSED_CV.notify_one();
+}
+
 static PRESSED_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// Plugins mark chat messages and the chat is showing: read them after each of Phoenix's frames
 static WANT_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -579,6 +585,28 @@ pub fn account_texts() -> Vec<String> {
     ACCOUNT.lock().unwrap().clone()
 }
 
+// Unit tests must never start a background reader of a real window.
+#[cfg(test)]
+pub(crate) fn fixture_panel(name: Option<&str>, channel: Option<(&str, bool)>) {
+    HERE_STARTED.call_once(|| {});
+    *HERE.lock().unwrap() = channel.map(|(id, dm)| (id.to_owned(), Some(dm)));
+    *ACCOUNT.lock().unwrap() = name.into_iter().map(str::to_owned).collect();
+    crate::discord::refresh_panel();
+}
+
+fn update_account(names: Vec<String>) {
+    // Settings can cover the panel. Keep the last account until we see another.
+    if names.is_empty() {
+        return;
+    }
+    let mut panel = ACCOUNT.lock().unwrap();
+    if *panel != names {
+        *panel = names;
+        drop(panel);
+        crate::discord::refresh_panel();
+    }
+}
+
 /// The channel id in a chat list's messages ("chat-messages-<channel>-<message>")
 unsafe fn channel_in(list: &IUIAutomationElement, groups: &IUIAutomationCondition, req: &IUIAutomationCacheRequest) -> Option<String> {
     let all = list.FindAllBuildCache(TreeScope_Descendants, groups, req).ok()?;
@@ -678,10 +706,7 @@ fn start_here() {
                 if let Ok(root) = uia.a.ElementFromHandle(HWND(h as _)) {
                     let (sel, names) = around.read(&root);
                     home = sel;
-                    // (no panel while settings or a profile page covers it: the last one read stays)
-                    if !names.is_empty() {
-                        *ACCOUNT.lock().unwrap() = names;
-                    }
+                    update_account(names);
                 }
             }
             *HERE.lock().unwrap() = now.map(|c| (c, home));
@@ -897,6 +922,25 @@ impl Uia {
         Ok(out)
     }
 
+    unsafe fn message_at(&self, hwnd: HWND, x: i32, y: i32) -> Option<(u64, u64)> {
+        let mut pt = POINT { x, y };
+        if !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt).as_bool()
+            || windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) != hwnd {
+            return None;
+        }
+        let mut e = self.a.ElementFromPoint(pt).ok()?;
+        for _ in 0..12 {
+            if e.CurrentProcessId().ok()? as u32 != GetCurrentProcessId() { return None; }
+            let id = e.CurrentAutomationId().ok()?.to_string();
+            if let Some(rest) = id.strip_prefix("chat-messages-") {
+                let (channel, message) = rest.split_once('-')?;
+                return Some((channel.parse::<std::num::NonZeroU64>().ok()?.get(), message.parse::<std::num::NonZeroU64>().ok()?.get()));
+            }
+            e = self.walker.GetParentElement(&e).ok()?;
+        }
+        None
+    }
+
     unsafe fn row_at(&self, hwnd: HWND, x: i32, y: i32) -> Option<&'static str> {
         let mut pt = POINT { x, y };
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
@@ -922,9 +966,6 @@ unsafe fn open_at(hwnd: HWND, page: &'static str, r: RECT, frame: RECT) -> Optio
     Some(Open { hwnd: hwnd.0 as isize, page, pane: to_client(hwnd, r), frame: to_client(hwnd, frame) })
 }
 
-impl Uia {
-}
-
 pub fn start() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -935,6 +976,7 @@ pub fn start() {
         // Plugins find messages on screen and the open channel through it
         crate::host::able("chat", true);
         crate::host::able("here", true);
+        for feature in ["compose", "mute", "ext.composer", "ext.voice"] { crate::host::able(feature, true); }
         let mut window: Option<HWND> = None;
         let mut cache = Cache::default();
         start_finder();
@@ -981,6 +1023,11 @@ pub fn start() {
                 },
                 None => (false, None),
             };
+            let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
+            let origin=front.zip(crate::discord::confirmed()).zip(HERE.lock().ok().and_then(|h|h.clone()));
+            if crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y)) {
+                if let Some(((window,account),(channel,_)))=origin { controls::channel_actions(&uia,window,account,&channel); }
+            }
             // Phoenix's panels solid while settings is open (not while one of Evi's file dialogs
             // hides settings from the tree: it's still open under it)
             if DIALOGS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1075,21 +1122,23 @@ pub fn start() {
                 crate::render::wake();
             }
             // Plugins: chat messages they asked to have found, while settings isn't covering it
-            let kept = if crate::plugins::any() && !crate::off("marks") { crate::plugins::watched() } else { Vec::new() };
+            let (kept, tinted, labels, notes) = if crate::plugins::any() {
+                crate::plugins::reported_marks()
+            } else {
+                Default::default()
+            };
+            let kept = if !crate::off("marks") { kept } else { Vec::new() };
             crate::cost::time(&crate::cost::LISTS, || {
-                crate::tint::set(&if crate::plugins::any() { crate::plugins::tinted() } else { Vec::new() });
-                crate::label::set(if crate::plugins::any() { crate::plugins::labels() } else { Vec::new() });
-                crate::label::set_notes(if crate::plugins::any() { crate::plugins::notes() } else { Vec::new() });
+                crate::tint::set(&tinted);
+                crate::label::set(labels);
+                crate::label::set_notes(notes);
             });
             let mut read_at = crate::scroll::FRAMES.load(std::sync::atomic::Ordering::SeqCst);
             *CHAT_WANT.lock().unwrap() = match (window, kept.is_empty() || settings) {
                 (Some(w), false) => Some((w.0 as isize, kept.clone())),
                 _ => None,
             };
-            // Phoenix is drawing: its thread reads the marks with each frame
-            let ui_reads = false;
-            let marks = match (window, kept.is_empty() || settings || ui_reads) {
-                (Some(_), true) if ui_reads && !kept.is_empty() && !settings => MARKS.lock().unwrap().clone(),
+            let marks = match (window, kept.is_empty() || settings) {
                 (Some(w), false) => match {
                     let f0 = crate::scroll::FRAMES.load(std::sync::atomic::Ordering::SeqCst);
                     let t = Instant::now();

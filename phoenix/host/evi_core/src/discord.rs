@@ -19,6 +19,9 @@ use serde::Deserialize;
 
 use crate::log;
 
+pub(crate) mod friends;
+pub(crate) mod people;
+
 struct User {
     id: String,
     /// Which READY named it (READY_SEQ), to find its gateway session's channel (inject.rs)
@@ -31,13 +34,52 @@ struct User {
 struct State {
     /// Every signed-in account, in the order their READYs came
     users: Vec<User>,
+    online: Option<std::collections::HashSet<u64>>,
     /// Channel (and thread) id -> its server's id
     guild_of: HashMap<u64, u64>,
     /// A 1:1 DM's channel id -> the person it's with
     dm_user: HashMap<u64, u64>,
+    group_dms: std::collections::HashSet<u64>,
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
+// Renderer callbacks must never wait on READY parsing or start UI Automation.
+// Updated by the panel reader and the READY worker, never by an inferred `me`.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn confirmed() -> Option<u64> {
+    std::num::NonZeroU64::new(SHOWN.load(std::sync::atomic::Ordering::Acquire)).map(|v| v.get())
+}
+
+// The UIA reader and READY worker may race each other. An odd revision
+// means the writer is publishing a transition. Readers on the UI thread
+// simply skip a stale revision, including a quick A -> B -> A switch.
+static PANEL_WRITE: Mutex<()> = Mutex::new(());
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn panel_snapshot() -> (u64, Option<u64>) {
+    let _guard = PANEL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    (revision(), confirmed())
+}
+
+pub(crate) fn refresh_panel() {
+    use std::sync::atomic::Ordering;
+    {
+        let _guard = PANEL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = panel_account();
+        if current == confirmed() { return; }
+        REVISION.fetch_add(1, Ordering::SeqCst);
+        crate::native_ui::labels::reset();
+        SHOWN.store(current.unwrap_or_default(), Ordering::SeqCst);
+        REVISION.fetch_add(1, Ordering::SeqCst);
+    }
+    crate::plugins::services::panel_changed();
+}
+
 static QUEUE: OnceLock<Mutex<Sender<(String, Vec<u8>, u64)>>> = OnceLock::new();
 /// READYs so far, counted as each arrives (before Phoenix gets it)
 pub static READY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -48,29 +90,39 @@ pub fn ready_seq_of(user: &str) -> Option<u64> {
 }
 
 /// Events naming a channel by `id` (with its `guild_id`)
-const CHANNELS: [&str; 4] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE", "THREAD_UPDATE"];
+const CHANNELS: [&str; 5] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "THREAD_CREATE", "THREAD_UPDATE"];
 /// Events naming a channel by `channel_id` (with its `guild_id`)
 const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "TYPING_START", "MESSAGE_REACTION_ADD", "VOICE_STATE_UPDATE"];
 
+fn panel_user(users: &[User]) -> Option<&User> {
+    let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
+    let one = |names: &dyn Fn(&User) -> &[String]| {
+        let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
+        match (hits.next(), hits.next()) {
+            (Some(u), None) => Some(u),
+            _ => None,
+        }
+    };
+    // Usernames are unique. Your accounts can share a display name.
+    one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]))
+}
+
+/// At startup the crash reporter can name each account in turn. Only the panel confirms a switch.
+pub(crate) fn panel_account() -> Option<u64> {
+    let g = STATE.read().ok()?;
+    id(&panel_user(&g.as_ref()?.users)?.id)
+}
+
 /// Your user id: the account Phoenix shows, once Discord has said
 pub fn me() -> Option<String> {
+    if let Some(id) = confirmed() { return Some(id.to_string()); }
     let g = STATE.read().ok()?;
     let users = &g.as_ref()?.users;
     match users.len() {
         0 => None,
         1 => Some(users[0].id.clone()),
         _ => {
-            // Several accounts: the one whose username is on the user panel (usernames are unique;
-            // two of your accounts can share a display name), else the one whose display name is
-            let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
-            let one = |names: &dyn Fn(&User) -> &[String]| {
-                let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
-                match (hits.next(), hits.next()) {
-                    (Some(u), None) => Some(u.id.clone()),
-                    _ => None,
-                }
-            };
-            let found = one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]));
+            let found = panel_user(users).map(|u| u.id.clone());
             let mut last = LAST_ME.lock().unwrap();
             if let Some(id) = &found {
                 *last = Some(id.clone());
@@ -110,6 +162,25 @@ pub fn dm_user(channel: u64) -> Option<u64> {
     STATE.read().ok()?.as_ref()?.dm_user.get(&channel).copied()
 }
 
+/// Only use this fallback on a Phoenix `close-dm` menu. Two accounts can
+/// have a different conversation with the same recipient.
+pub(crate) fn unique_dm(user: u64) -> Option<u64> {
+    let state = STATE.try_read().ok()?;
+    let state = state.as_ref()?;
+    let mut ids = state.dm_user.iter().filter_map(|(&id, &u)| (u == user && !state.guild_of.contains_key(&id)).then_some(id));
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
+}
+
+pub(crate) fn private_channel(channel: u64, user: Option<u64>) -> bool {
+    STATE.try_read().is_ok_and(|state| state.as_ref().is_some_and(|s| {
+        channel != 0 && !s.guild_of.contains_key(&channel) && match user {
+            Some(id) => s.dm_user.get(&channel) == Some(&id),
+            None => s.group_dms.contains(&channel) || s.dm_user.contains_key(&channel),
+        }
+    }))
+}
+
 /// Whether `user` is someone you have a 1:1 DM with
 pub fn is_dm_user(user: u64) -> bool {
     STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.dm_user.values().any(|u| *u == user))).unwrap_or(false)
@@ -122,7 +193,7 @@ pub fn guild_of(channel: &str) -> Option<String> {
 
 /// A gateway message on its way to Phoenix (gateway.rs), with its event name
 pub fn seen(event: &str, buf: &[u8]) {
-    if !(event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
+    if !(people::EXTRA.contains(&event) || friends::wants(event) || event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
         return;
     }
     let seq = if event == "READY" { READY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
@@ -132,6 +203,7 @@ pub fn seen(event: &str, buf: &[u8]) {
             .name("evi discord".into())
             .spawn(move || {
                 for (event, buf, seq) in rx {
+                    people::read(&event, &buf);
                     if let Err(e) = read(&event, &buf, seq) {
                         log(&format!("plugins: couldn't read {event}: {e}"));
                     }
@@ -204,8 +276,9 @@ impl Channel {
             return None;
         }
         let user = match (&self.recipient_ids, &self.recipients) {
-            (Some(ids), _) if ids.len() == 1 => id(&ids[0]),
-            (_, Some(us)) if us.len() == 1 => id(&us[0].id),
+            (Some(ids), Some(us)) if ids.len() == 1 && us.len() == 1 && ids[0] == us[0].id => id(&ids[0]),
+            (Some(ids), None) if ids.len() == 1 => id(&ids[0]),
+            (None, Some(us)) if us.len() == 1 => id(&us[0].id),
             _ => None,
         };
         Some((id(&self.id)?, user?))
@@ -220,6 +293,14 @@ struct InChannel {
     guild_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct Logout {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    user: Option<Obj>,
+}
+
 #[derive(Deserialize)]
 struct ThreadSync {
     guild_id: String,
@@ -227,8 +308,15 @@ struct ThreadSync {
     threads: Vec<Obj>,
 }
 
-fn id(s: &str) -> Option<u64> {
+pub(crate) fn id(s: &str) -> Option<u64> {
+    if s.starts_with('0') || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
     s.parse().ok()
+}
+
+/// Optional corroboration for an already rendered channel. Never wait for a
+/// READY parse on the UI thread or expose an unobserved channel this way.
+pub(crate) fn known_guild(channel: u64) -> Option<u64> {
+    STATE.try_read().ok()?.as_ref()?.guild_of.get(&channel).copied()
 }
 
 fn add_guild(map: &mut HashMap<u64, u64>, g: &Guild) -> usize {
@@ -259,6 +347,30 @@ fn pair(channel: Option<&str>, guild: Option<&str>) {
 fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
     let e = |e: serde_json::Error| e.to_string();
     match event {
+        "LOGOUT" => {
+            let uid = serde_json::from_slice::<Msg<Logout>>(buf)
+                .ok()
+                .and_then(|m| m.d.user_id.or_else(|| m.d.user.map(|u| u.id)));
+            with(|s| {
+                if let Some(ref uid) = uid {
+                    s.users.retain(|x| &x.id != uid);
+                } else {
+                    s.users.clear();
+                }
+                s.online = None;
+                if s.users.is_empty() {
+                    s.guild_of.clear();
+                    s.dm_user.clear();
+                    s.group_dms.clear();
+                }
+            });
+            if let Ok(mut last) = LAST_ME.lock() {
+                if uid.is_none() || *last == uid {
+                    *last = None;
+                }
+            }
+            refresh_panel();
+        }
         "READY" => {
             let r: Msg<Ready> = serde_json::from_slice(buf).map_err(e)?;
             let u = r.d.user;
@@ -272,14 +384,18 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                 for (c, u) in r.d.private_channels.iter().filter_map(Channel::dm) {
                     s.dm_user.insert(c, u);
                 }
+                s.group_dms.extend(r.d.private_channels.iter().filter(|c| c.kind == Some(3) && c.guild_id.is_none()).filter_map(|c| id(&c.id)));
                 // A reconnect's READY replaces its own account's; another account's is added
+                s.online = None;
                 s.users.retain(|x| x.id != u.id);
                 s.users.push(User { id: u.id, seq, names });
                 accounts = s.users.len();
             });
+            refresh_panel();
             let dms = r.d.private_channels.iter().filter_map(Channel::dm).count();
             log(&format!("plugins: READY for account {accounts}: {channels} channels in {} servers, {dms} of {} DMs with one person", r.d.guilds.len(), r.d.private_channels.len()));
         }
+        _ if friends::EVENTS.contains(&event) => friends::read(event, buf)?,
         "GUILD_CREATE" => {
             let g: Msg<Guild> = serde_json::from_slice(buf).map_err(e)?;
             with(|s| {
@@ -301,9 +417,21 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
         _ if CHANNELS.contains(&event) => {
             let c: Msg<Channel> = serde_json::from_slice(buf).map_err(e)?;
             pair(Some(&c.d.id), c.d.guild_id.as_deref());
-            if let Some((ch, u)) = c.d.dm() {
+            if let Some(ch) = id(&c.d.id) {
                 with(|s| {
-                    s.dm_user.insert(ch, u);
+                    if event == "CHANNEL_DELETE" || c.d.kind.is_some() || c.d.guild_id.is_some() {
+                        s.group_dms.remove(&ch);
+                    }
+                    if event == "CHANNEL_DELETE" {
+                        s.dm_user.remove(&ch);
+                    } else if c.d.kind == Some(3) && c.d.guild_id.is_none() {
+                        s.dm_user.remove(&ch);
+                        s.group_dms.insert(ch);
+                    } else if let Some((_, user)) = c.d.dm() {
+                        s.dm_user.insert(ch, user);
+                    } else if c.d.kind.is_some_and(|kind| kind != 1) || c.d.recipient_ids.is_some() || c.d.recipients.is_some() {
+                        s.dm_user.remove(&ch);
+                    }
                 });
             }
         }
@@ -317,11 +445,32 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_accounts() {
+    crate::uia::fixture_panel(None, None);
+    for (name, id) in [("first", 101), ("second", 102)] {
+        let ready = serde_json::json!({"t":"READY", "d":{
+            "user":{"id":id.to_string(), "username":name},
+            "guilds":[{"id":"12","channels":[{"id":"14"},{"id":"16"}]}],
+            "private_channels":[{"id":"19","type":1,"recipient_ids":["42"]},{"id":"20","type":3}]
+        }});
+        read("READY", &serde_json::to_vec(&ready).unwrap(), id).unwrap();
+    }
+    crate::uia::fixture_panel(Some("first"), Some(("14", false)));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn canonical_ids_only() {
+        for bad in ["", "0", "00", "01", "-2", "+1", " 1", "1 ", "18446744073709551616"] { assert_eq!(id(bad), None); }
+        assert_eq!(id("18446744073709551615"), Some(u64::MAX));
+    }
+
+    #[test]
     fn ready_and_after() {
+        crate::uia::fixture_panel(None, None);
         let ready = br#"{"t":"READY","s":1,"op":0,"d":{"v":9,"user":{"id":"42","username":"x"},"guilds":[{"id":"7","channels":[{"id":"70","type":0},{"id":"71"}],"threads":[{"id":"72"}]},{"id":"8","lazy":true,"channel_updates":[{"id":"82","last_message_id":"1"}]}],"private_channels":[{"id":"99"},{"id":"97","type":1,"recipient_ids":["501"]},{"id":"96","type":3,"recipient_ids":["1","2"]}]}}"#;
         read("READY", ready, 1).unwrap();
         assert_eq!(me().as_deref(), Some("42"));
@@ -331,6 +480,14 @@ mod tests {
         assert_eq!(guild_of("99"), None);
         assert_eq!(dm_user(97), Some(501));
         assert_eq!(dm_user(96), None);
+        assert!(private_channel(96, None));
+        assert!(!private_channel(96, Some(501)));
+        assert!(!private_channel(71, None));
+        assert_eq!(unique_dm(501), Some(97));
+        read("CHANNEL_CREATE", br#"{"d":{"id":"95","type":1,"recipient_ids":["501"]}}"#, 0).unwrap();
+        assert_eq!(unique_dm(501), None);
+        read("CHANNEL_DELETE", br#"{"d":{"id":"95"}}"#, 0).unwrap();
+        assert_eq!(unique_dm(501), Some(97));
         read("GUILD_CREATE", br#"{"t":"GUILD_CREATE","d":{"id":"8","channels":[{"id":"80"}]}}"#, 0).unwrap();
         assert_eq!(guild_of("80").as_deref(), Some("8"));
         read("THREAD_CREATE", br#"{"t":"THREAD_CREATE","d":{"id":"81","guild_id":"8","parent_id":"80"}}"#, 0).unwrap();
@@ -339,6 +496,12 @@ mod tests {
         assert_eq!(guild_of("98"), None);
         assert_eq!(dm_user(98), Some(500));
         assert!(is_dm_user(500));
+        read("CHANNEL_UPDATE", br#"{"d":{"id":"98","type":1}}"#, 0).unwrap();
+        assert_eq!(dm_user(98), Some(500));
+        read("CHANNEL_UPDATE", br#"{"d":{"id":"98","type":1,"recipient_ids":["500","501"]}}"#, 0).unwrap();
+        assert_eq!(dm_user(98), None);
+        read("CHANNEL_DELETE", br#"{"d":{"id":"97"}}"#, 0).unwrap();
+        assert_eq!(dm_user(97), None);
         read("THREAD_LIST_SYNC", br#"{"t":"THREAD_LIST_SYNC","d":{"guild_id":"7","threads":[{"id":"73"}]}}"#, 0).unwrap();
         assert_eq!(guild_of("73").as_deref(), Some("7"));
         // A message names its channel and server; a forward's reference to another channel doesn't count
@@ -349,5 +512,13 @@ mod tests {
         read("READY", br#"{"t":"READY","d":{"user":{"id":"43","username":"y"},"guilds":[]}}"#, 2).unwrap();
         assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 2);
         assert_eq!(guild_of("71").as_deref(), Some("7"));
+        // Logging out a specific account removes only that account; bare LOGOUT clears all
+        read("LOGOUT", br#"{"t":"LOGOUT","d":{"user_id":"43"}}"#, 0).unwrap();
+        assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 1);
+        assert_eq!(me().as_deref(), Some("42"));
+        read("LOGOUT", br#"{"t":"LOGOUT","d":{}}"#, 0).unwrap();
+        assert!(STATE.read().unwrap().as_ref().unwrap().users.is_empty());
+        assert_eq!(me(), None);
+        assert_eq!(confirmed(), None);
     }
 }

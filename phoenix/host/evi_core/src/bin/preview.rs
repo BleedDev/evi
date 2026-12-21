@@ -1,4 +1,4 @@
-//! preview <out.png> <page> <tab> [--hover x,y] [--click x,y] [--type text] [--wheel n] [--theme id]
+//! preview <out.png> <page> <tab> [--hover x,y] [--click x,y] [--type text] [--wheel n] [--theme id] [--scale n]
 //! Evi's native page drawn offscreen with Phoenix's fonts and colours (from its Discord.exe).
 use evi_core::paint::Rect;
 use evi_core::preview::{render, Step};
@@ -11,6 +11,7 @@ fn main() {
     let out = args.next().expect("out.png");
     let page: &'static str = Box::leak(args.next().expect("page").into_boxed_str());
     let tab: usize = args.next().expect("tab").parse().unwrap();
+    let mut scale: f32 = 1.125;
     let mut steps = Vec::new();
     let mut theme = "midnight".to_string();
     let xy = |s: String| {
@@ -30,6 +31,7 @@ fn main() {
             }
             "--type" => steps.push(Step { mouse: last, click: false, chars: args.next().unwrap().chars().collect(), wheel: 0.0 }),
             "--wheel" => steps.push(Step { mouse: last.or(Some((900.0, 400.0))), click: false, chars: vec![], wheel: args.next().unwrap().parse().unwrap() }),
+            "--scale" => scale = args.next().unwrap().parse::<f32>().unwrap().clamp(0.5, 3.0),
             "--theme" => theme = args.next().unwrap(),
             o => panic!("unknown {o}"),
         }
@@ -45,7 +47,11 @@ fn main() {
         let img = Image::at(h.0 as usize).unwrap();
         // Phoenix's settings at 1440x900 CSS px: sidebar 340 wide, the pane to the right
         let pane = Rect::new(340.0, 48.0, 1100.0, 852.0);
-        render(&img, &theme, page, tab, &steps, (1440.0, 900.0), pane, 1.125, std::path::Path::new(&out)).unwrap();
+        let size = if page == "people" { (760.0, 516.0) } else { (1440.0, 900.0) };
+        if let Err(e) = render(&img, &theme, page, tab, &steps, size, pane, scale, std::path::Path::new(&out)) {
+            eprintln!("preview: {e}");
+            std::process::exit(1);
+        }
     }
     println!("{out}");
 }

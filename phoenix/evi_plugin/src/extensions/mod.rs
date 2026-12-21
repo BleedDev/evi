@@ -27,8 +27,11 @@ use std::{ffi::c_void, mem::Discriminant, num::NonZeroU64, sync::{Mutex, MutexGu
 use ui::*;
 
 pub mod commands;
+pub mod discord;
+pub mod history;
 pub mod menus;
 pub mod settings;
+pub mod stores;
 pub mod ui;
 
 /// The host can support one part of the interface without taking on the rest.
@@ -37,6 +40,7 @@ pub mod ui;
 pub enum Capability {
     Views, Decorations, Menus, Composer, Dms, Shortcuts, GlobalShortcuts, Commands, Messages,
     Gateway, Settings, Appearance, Sounds, System, Storage, Media, Voice, Http,
+    History, Stores, DiscordOps,
 }
 
 impl Capability {
@@ -60,6 +64,9 @@ impl Capability {
             Self::Media => "ext.media",
             Self::Voice => "ext.voice",
             Self::Http => "ext.http",
+            Self::History => "ext.history",
+            Self::Stores => "ext.stores",
+            Self::DiscordOps => "ext.discord_ops",
         }
     }
 }
@@ -88,6 +95,17 @@ pub enum Resource {
     Look(Look),
     /// `plugin-alert` controls this plugin's chime; `message1` customizes the standard ping.
     Sound { name: String, mode: SoundMode },
+    /// Subscribe to coalesced changes on an account-scoped native store domain.
+    StoreSubscribe { store: stores::StoreDomain, filter: stores::StoreFilter },
+    /// Override outbound gateway `IDENTIFY` `d.properties` fields (`browser`, `os`, `device`).
+    IdentifyProperties {
+        #[serde(default)]
+        browser: Option<String>,
+        #[serde(default)]
+        os: Option<String>,
+        #[serde(default)]
+        device: Option<String>,
+    },
 }
 
 impl Resource {
@@ -108,9 +126,10 @@ impl Resource {
             Self::ViewerZoom(_) => Capability::Media,
             Self::VoiceJoin => Capability::Voice,
             Self::Command(_) => Capability::Commands,
-            Self::Subscribe { .. } => Capability::Gateway,
+            Self::Subscribe { .. } | Self::IdentifyProperties { .. } => Capability::Gateway,
             Self::Look(_) => Capability::Appearance,
             Self::Sound { .. } => Capability::Sounds,
+            Self::StoreSubscribe { .. } => Capability::Stores,
         }
     }
 
@@ -124,7 +143,10 @@ impl Resource {
     pub fn validate(&self) -> Result<(), Error> {
         let invalid = |msg: &str| Err(Error::Invalid(msg.into()));
         match self {
-            Self::View { root, .. } => root.validate().map_err(Error::Invalid),
+            Self::View { at, root } => {
+                at.validate().map_err(Error::Invalid)?;
+                root.validate().map_err(Error::Invalid)
+            }
             Self::Command(cmd) => cmd.validate().map_err(Error::Invalid),
             Self::Menu(m) if std::iter::once(&m.row).chain(&m.children).any(|r| r.icon.as_ref().is_some_and(|i| !i.valid())) => {
                 invalid("invalid menu icon")
@@ -158,6 +180,21 @@ impl Resource {
                     || !event.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
             {
                 invalid("expected a single gateway event name")
+            }
+            Self::IdentifyProperties { browser, os, device } => {
+                let fields = [browser.as_deref(), os.as_deref(), device.as_deref()];
+                if fields.iter().all(Option::is_none) {
+                    return invalid("identify properties require at least one field");
+                }
+                for value in fields.into_iter().flatten() {
+                    if value.is_empty()
+                        || value.len() > 64
+                        || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    {
+                        return invalid("identify property values must be 1 to 64 printable ASCII bytes");
+                    }
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -223,6 +260,18 @@ pub enum Action {
     OpenSharePicker,
     /// `hosts` narrows `Plugin::HOSTS`. It must never add a destination.
     Fetch { request: crate::Request, hosts: Vec<String> },
+    /// Navigate Phoenix to a validated channel or message destination.
+    Navigate(crate::links::Destination),
+    /// Prompt the user with a native save dialog and write UTF-8 text to their chosen file.
+    SaveFile { default_name: String, extension: String, content: String, reveal: bool },
+    /// Execute a narrow, confirmation- and rate-limit-gated Discord operation.
+    DiscordOp(discord::DiscordOp),
+    /// Start an async, cancellable channel history or pin fetch (reports via `HistoryProgress`/`HistoryPage`/`HistoryDone`).
+    HistoryFetch(history::HistoryRequest),
+    /// Start an async, cancellable message search job.
+    HistorySearch(history::SearchQuery),
+    /// Cancel an in-flight history or search job previously started with `tag`.
+    HistoryCancel { tag: u32 },
 }
 
 impl Action {
@@ -230,7 +279,7 @@ impl Action {
         match self {
             Self::Choose { .. } => Capability::Views,
             Self::InsertComposer(_) => Capability::Composer,
-            Self::Copy(_) | Self::Notify { .. } => Capability::System,
+            Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::SaveFile { .. } => Capability::System,
             Self::OpenImage(_) => Capability::Media,
             Self::OpenUrl(_) | Self::Fetch { .. } => Capability::Http,
             Self::RecordShortcut => Capability::GlobalShortcuts,
@@ -238,6 +287,38 @@ impl Action {
             Self::ImportSound(_) => Capability::Sounds,
             Self::OpenThemesFolder => Capability::Appearance,
             Self::Voice(_) | Self::OpenSharePicker => Capability::Voice,
+            Self::DiscordOp(_) => Capability::DiscordOps,
+            Self::HistoryFetch(_) | Self::HistorySearch(_) | Self::HistoryCancel { .. } => Capability::History,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::SaveFile { default_name, extension, content, .. } => {
+                let trimmed = default_name.trim();
+                let bad_name = trimmed.is_empty()
+                    || default_name.len() > 128
+                    || trimmed == "."
+                    || trimmed == ".."
+                    || default_name.starts_with('.')
+                    || default_name.ends_with('.')
+                    || default_name.contains("..")
+                    || default_name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+                let bad_ext = extension.is_empty()
+                    || extension.len() > 16
+                    || !extension.bytes().all(|b| b.is_ascii_alphanumeric());
+                if bad_name || bad_ext {
+                    return Err(Error::Invalid("invalid save file name or extension".into()));
+                }
+                if content.len() > 50 * 1024 * 1024 {
+                    return Err(Error::Invalid("save file content exceeds 50 MiB limit".into()));
+                }
+                Ok(())
+            }
+            Self::DiscordOp(op) => op.validate().map_err(Error::Invalid),
+            Self::HistoryFetch(req) => req.validate().map_err(Error::Invalid),
+            Self::HistorySearch(q) => q.validate().map_err(Error::Invalid),
+            _ => Ok(()),
         }
     }
 }
@@ -261,12 +342,24 @@ pub enum Query {
     InlineMarks { user: u64, place: crate::Place },
     /// Recent public Tenor tiles shown with the native favorite star (`Vec<Gif>`).
     FavoriteGifs,
+    /// Account-scoped single entity lookup from Phoenix's native stores.
+    Entity(stores::EntityLookup),
+    /// Account-scoped batch entity lookup (`Vec<Option<Value>>` in request order).
+    Entities(stores::BatchEntityLookup),
+    /// Account-scoped snapshot of a native store domain.
+    StoreSnapshot(stores::StoreKind),
+    /// Synchronous cache-only history lookup (`HistoryPage`, bounded).
+    History(history::HistoryRequest),
+    /// Synchronous cache-only / FTS5 local search (`HistoryPage`, bounded).
+    HistorySearch(history::SearchQuery),
+    /// Whether another installed plugin ID is currently enabled (`bool`).
+    PluginEnabled(String),
 }
 
 impl Query {
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Version | Self::LocalOffset(_) | Self::KeysHeld => Capability::System,
+            Self::Version | Self::LocalOffset(_) | Self::KeysHeld | Self::PluginEnabled(_) => Capability::System,
             Self::StorageKeys => Capability::Storage,
             Self::Setting(_) => Capability::Settings,
             Self::Themes | Self::Fonts => Capability::Appearance,
@@ -275,6 +368,36 @@ impl Query {
             Self::DrawnMessage(_) => Capability::Messages,
             Self::InlineMarks { .. } => Capability::Decorations,
             Self::FavoriteGifs => Capability::Media,
+            Self::Entity(_) | Self::Entities(_) | Self::StoreSnapshot(_) => Capability::Stores,
+            Self::History(_) | Self::HistorySearch(_) => Capability::History,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Entity(lookup) => lookup.validate().map_err(Error::Invalid),
+            Self::Entities(batch) => batch.validate().map_err(Error::Invalid),
+            Self::StoreSnapshot(kind) => kind.validate().map_err(Error::Invalid),
+            Self::History(req) => {
+                req.validate().map_err(Error::Invalid)?;
+                if req.policy != history::FetchPolicy::CacheOnly {
+                    return Err(Error::Invalid("synchronous Query::History requires FetchPolicy::CacheOnly".into()));
+                }
+                Ok(())
+            }
+            Self::HistorySearch(q) => {
+                q.validate().map_err(Error::Invalid)?;
+                if q.policy != history::FetchPolicy::CacheOnly {
+                    return Err(Error::Invalid("synchronous Query::HistorySearch requires FetchPolicy::CacheOnly".into()));
+                }
+                Ok(())
+            }
+            Self::PluginEnabled(id)
+                if id.is_empty() || id.len() > 64 || id.contains(['/', '\\', '.', ':']) || id.chars().any(char::is_control) =>
+            {
+                Err(Error::Invalid("invalid plugin id".into()))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -350,6 +473,14 @@ pub enum Event {
     Suggest { tag: u32, call: Invocation, parameter: String, typed: String, here: Option<Here> },
     Gateway { tag: u32, payload: crate::data::Payload },
     Completed { tag: u32, result: Result<Value, Error> },
+    /// Coalesced notification for a `Resource::StoreSubscribe` registration.
+    StoreChanged { tag: u32, store: stores::StoreDomain, ids: Vec<u64>, reset: bool },
+    /// Throttled progress update for an in-flight `Action::HistoryFetch` or `Action::HistorySearch`.
+    HistoryProgress { tag: u32, progress: history::HistoryProgress },
+    /// Incremental page streamed during an async history or search job.
+    HistoryPage { tag: u32, page: history::HistoryPage },
+    /// Terminal completion event for an async history or search job.
+    HistoryDone { tag: u32, result: Result<history::HistoryResult, Error> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -455,11 +586,13 @@ impl Evi {
 
     /// Check operation support without opening UI, making requests, or writing settings.
     pub fn probe_action(self, action: &Action) -> Result<(), Error> {
+        action.validate()?;
         self.expect_ok(Call::ProbeAction(action.clone()))
     }
 
     /// Check whether this query exists without reading its result.
     pub fn probe_query(self, query: &Query) -> Result<(), Error> {
+        query.validate()?;
         self.expect_ok(Call::ProbeQuery(query.clone()))
     }
 
@@ -488,6 +621,7 @@ impl Evi {
     }
 
     pub fn query<T: serde::de::DeserializeOwned>(self, query: Query) -> Result<T, Error> {
+        query.validate()?;
         match self.call(Call::Read(query))? {
             Answer::Data(value) => serde_json::from_value(value).map_err(|_| Error::Protocol),
             _ => Err(Error::Protocol),
@@ -495,7 +629,73 @@ impl Evi {
     }
 
     pub fn perform(self, tag: u32, action: Action) -> Result<(), Error> {
+        action.validate()?;
         self.expect_ok(Call::Perform { tag, action })
+    }
+
+    /// Look up one typed entity from the confirmed account's native stores.
+    pub fn entity<T: serde::de::DeserializeOwned>(self, lookup: stores::EntityLookup) -> Result<Option<T>, Error> {
+        self.query(Query::Entity(lookup))
+    }
+
+    /// Read a typed snapshot from the confirmed account's native stores.
+    pub fn store_snapshot<T: serde::de::DeserializeOwned>(self, kind: stores::StoreKind) -> Result<T, Error> {
+        self.query(Query::StoreSnapshot(kind))
+    }
+
+    /// Synchronous cache-only history lookup. Forces `FetchPolicy::CacheOnly`.
+    pub fn history_cached(self, request: history::HistoryRequest) -> Result<history::HistoryPage, Error> {
+        self.query(Query::History(request.policy(history::FetchPolicy::CacheOnly)))
+    }
+
+    /// Start an async, cancellable history fetch job.
+    pub fn history_fetch(self, tag: u32, request: history::HistoryRequest) -> Result<(), Error> {
+        self.perform(tag, Action::HistoryFetch(request))
+    }
+
+    /// Start an async, cancellable message search job.
+    pub fn history_search(self, tag: u32, query: history::SearchQuery) -> Result<(), Error> {
+        self.perform(tag, Action::HistorySearch(query))
+    }
+
+    /// Cancel an in-flight history or search job started under `tag`.
+    pub fn history_cancel(self, tag: u32) -> Result<(), Error> {
+        self.perform(tag, Action::HistoryCancel { tag })
+    }
+
+    /// Request a typed, policy-gated Discord operation.
+    pub fn discord_op(self, tag: u32, op: discord::DiscordOp) -> Result<(), Error> {
+        self.perform(tag, Action::DiscordOp(op))
+    }
+
+    /// Navigate Phoenix to a validated channel or message destination.
+    pub fn navigate(self, tag: u32, destination: crate::links::Destination) -> Result<(), Error> {
+        self.perform(tag, Action::Navigate(destination))
+    }
+
+    /// Prompt the user to save UTF-8 text to a file via a host-owned dialog.
+    pub fn save_file(
+        self,
+        tag: u32,
+        default_name: impl Into<String>,
+        extension: impl Into<String>,
+        content: impl Into<String>,
+        reveal: bool,
+    ) -> Result<(), Error> {
+        self.perform(
+            tag,
+            Action::SaveFile {
+                default_name: default_name.into(),
+                extension: extension.into(),
+                content: content.into(),
+                reveal,
+            },
+        )
+    }
+
+    /// Check whether another installed plugin ID is currently enabled.
+    pub fn plugin_enabled(self, id: impl Into<String>) -> Result<bool, Error> {
+        self.query(Query::PluginEnabled(id.into()))
     }
 }
 

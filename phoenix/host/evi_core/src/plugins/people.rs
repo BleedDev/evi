@@ -23,6 +23,20 @@ pub(crate) fn set_theme(tokens: &Tokens) {
     if let Ok(mut theme) = THEME.write() { *theme = Some(tokens.clone()); }
 }
 
+pub(crate) fn interactive_argb() -> u32 {
+    THEME
+        .try_read()
+        .ok()
+        .and_then(|g| {
+            let t = g.as_ref()?;
+            t.maybe("interactive-icon-default").or_else(|| t.maybe("icon-muted"))
+        })
+        .map_or(0xffb5_bac1, |c| {
+            let [r, g, b, a] = c.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            u32::from_be_bytes([a, r, g, b])
+        })
+}
+
 /// Host-only identity. Registration keys restart on every DLL load, and
 /// returning to the same account must not re-enable a stale click or dialog.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,18 +113,17 @@ impl People {
             Call::Release(key) => self.registry.entries().any(|(id, _, r)| id == *key && pred(r)),
             _ => false,
         };
-        let removed_marks = touches(&|r| matches!(r, Resource::Decorator { target: Decorate::Person { .. }, .. }), false);
         let look = touches(&|r| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_)), true);
         let layout = touches(&|r| matches!(r, Resource::DmList(_) | Resource::ChannelPins(_)), true);
         let repaint = layout || touches(&|r| matches!(r, Resource::View { .. }), true);
         let mutates = matches!(call, Call::Register { .. } | Call::Update { .. } | Call::Release(_));
-        let answer = self.registry.apply(call, |cap| {
-            matches!(
-                cap,
-                Capability::Decorations | Capability::Menus | Capability::Gateway | Capability::Commands
-                | Capability::Messages | Capability::Shortcuts | Capability::GlobalShortcuts | Capability::Sounds
-                | Capability::Voice | Capability::Views | Capability::Dms | Capability::Media | Capability::Appearance
-            )
+        let answer = self.registry.apply(call, |cap| match cap {
+            Capability::DiscordOps => crate::native_ui::discord_ops::available() || cfg!(test),
+            Capability::Decorations | Capability::Menus | Capability::Gateway | Capability::Commands
+            | Capability::Messages | Capability::Shortcuts | Capability::GlobalShortcuts | Capability::Sounds
+            | Capability::Voice | Capability::Views | Capability::Dms | Capability::Media | Capability::Appearance
+            | Capability::History | Capability::Stores => true,
+            _ => false,
         });
         if !matches!(answer, Answer::Error(_)) {
             if mutates { self.menu_rev = self.menu_rev.wrapping_add(1); }
@@ -123,7 +136,6 @@ impl People {
                 if layout { super::services::invalidate_layout(); }
                 crate::render::wake();
             }
-            if removed_marks { crate::uia::people::invalidate(); }
             if look { super::services::appearance::changed(); }
         }
         answer
@@ -214,21 +226,6 @@ fn collect_row(user: u64, place: Place, caller: Option<&HostCtx>) -> Result<Inli
     Ok(row)
 }
 
-pub(crate) fn watched_rows() -> Option<Vec<Place>> {
-    let mut places = Vec::new();
-    let loaded = LOADED.try_read().ok()?;
-    for l in loaded.iter() {
-        let state = l.ctx.people.try_lock().ok()?;
-        for (_, _, r) in state.registry.entries() {
-            if let Resource::Decorator { target: Decorate::Person { place, .. }, .. } = r {
-                if !places.contains(place) { places.push(*place); }
-            }
-        }
-    }
-    Some(places)
-}
-
-pub(crate) fn try_row(user: u64, place: Place) -> Option<InlineRow<Mark>> { collect_row(user, place, None).ok() }
 pub(crate) fn row(user: u64, place: Place) -> InlineRow<Mark> {
     collect_row(user, place, None).unwrap_or_else(|_| InlineRow::new(place))
 }

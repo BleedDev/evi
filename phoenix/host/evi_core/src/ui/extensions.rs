@@ -186,7 +186,17 @@ impl Ui {
             let value = self.text.get(&fid).map_or("", String::as_str);
             let result = match services::run(id, cmd, value) {
                 Ok(Outcome::Reply(text)) => text,
-                Ok(Outcome::Draft(text)) => format!("Draft: {text}"),
+                Ok(Outcome::Draft(text)) => {
+                    let queued = crate::plugins::ctx_of(id).is_some_and(|ctx| {
+                        crate::uia::controls::request(&ctx, None, crate::uia::controls::Control::Draft(text.clone(), false)).is_ok()
+                    });
+                    if queued { String::new() } else { format!("Draft: {text}") }
+                }
+                Ok(Outcome::View { title, root }) => match crate::ui::dialogs::open_view(id, title, root) {
+                    Ok(()) => String::new(),
+                    Err(e) => e,
+                },
+                Ok(Outcome::Silent) => String::new(),
                 Ok(_) => String::new(),
                 Err(e) => e,
             };

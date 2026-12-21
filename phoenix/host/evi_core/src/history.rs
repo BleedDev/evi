@@ -48,11 +48,17 @@ fn as_event(json: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let list: Value = serde_json::from_slice(json).ok()?;
-    let first = list.as_array()?.first()?;
+    let msgs = list.as_array()?;
+    let first = msgs.first()?;
     let channel = first.get("channel_id")?.as_str()?.to_string();
     first.get("id")?;
+    if let Ok(cid) = channel.parse::<u64>() {
+        if cid != 0 {
+            crate::plugins::services::history::on_loaded_page(cid, msgs);
+        }
+    }
     if crate::native_rows::owns(evi_plugin::Place::ChatHeader) {
-        crate::discord::people::loaded(list.as_array()?);
+        crate::discord::people::loaded(msgs);
     }
     let mut out = format!(r#"{{"t":"{EVENT}","s":null,"op":0,"d":{{"channel_id":{},"messages":"#, Value::String(channel)).into_bytes();
     out.extend_from_slice(&json[start..]);

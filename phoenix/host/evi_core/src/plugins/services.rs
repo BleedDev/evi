@@ -11,17 +11,22 @@ use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicU64, Ordering}, sync
 
 pub(crate) mod appearance;
 pub(super) mod choices;
+pub(crate) mod discord_ops;
 mod dms;
+pub(crate) mod files;
 pub(in crate::plugins) mod native_menu;
 pub(crate) mod gifs;
 pub(crate) mod gestures;
+pub(crate) mod history;
 pub(crate) mod hotkeys;
 mod panel;
 pub(crate) mod review;
 pub(crate) mod sounds;
 pub(crate) mod viewer;
 pub(super) use panel::items;
-pub(crate) use panel::{flush, header_pressed, input, run, run_local, suggest, valid_arguments};
+#[cfg(test)]
+pub(crate) use panel::header_pressed;
+pub(crate) use panel::{flush, input, mount_icon_pressed, run, run_local, suggest, valid_arguments};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -31,6 +36,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::Subscribe { event, .. } => {
             event.len() <= 96 && event.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
         }
+        Resource::IdentifyProperties { .. } => crate::native_ui::identify::available() || cfg!(test),
         Resource::Menu(m) if m.menu == Menu::Gif => {
             crate::native_ui::gifs::available()
                 && !m.conditional && m.children.is_empty() && valid_choice(&m.row)
@@ -41,9 +47,18 @@ pub(super) fn supported(resource: &Resource) -> bool {
                 && m.children.len() <= 8 && valid_choice(&m.row) && m.children.iter().all(valid_choice)
         }
         Resource::View { at: Mount::HeaderActions, root } => {
-            matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_))) && panel::supported(root)
+            (crate::native_ui::header::available() || cfg!(test))
+                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
+                && panel::supported(root)
+        }
+        Resource::View { at: Mount::ComposerActions, root } => {
+            (crate::native_ui::composer_actions::available() || cfg!(test))
+                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
+                && panel::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
+        Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
+        Resource::StoreSubscribe { .. } => true,
         Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
         Resource::ChannelPins(_) => crate::native_ui::channels::available(),
         Resource::ViewerZoom(_) => crate::native_ui::viewer::available(),
@@ -66,7 +81,7 @@ pub(super) fn for_current_plugins(mut visit: impl FnMut(&Loaded, &super::people:
 }
 
 /// One launcher per plugin, even if it registers more than one view.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct HeaderIcon {
     pub id: String,
     pub image: Image,
@@ -74,17 +89,27 @@ pub(crate) struct HeaderIcon {
     key: NonZeroU64,
 }
 
-pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
+fn mount_icons(target: Mount) -> Option<Vec<HeaderIcon>> {
     let mut icons = Vec::new();
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
-            if let Resource::View { at: Mount::HeaderActions, root: Node { widget: Widget::Icon(image), .. } } = resource {
-                icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
-                break;
+            if let Resource::View { at, root: Node { widget: Widget::Icon(image), .. } } = resource {
+                if *at == target {
+                    icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
+                    break;
+                }
             }
         }
     })?;
     Some(icons)
+}
+
+pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
+    mount_icons(Mount::HeaderActions)
+}
+
+pub(crate) fn composer_icons() -> Option<Vec<HeaderIcon>> {
+    mount_icons(Mount::ComposerActions)
 }
 
 /// Snapshot the registrations, not plugin pointers. A picker can outlive its DLL.
@@ -105,6 +130,24 @@ impl LocalCommand {
     pub(crate) fn current(&self) -> bool {
         self.owner.upgrade().is_some_and(|ctx| Ticket(self.scope).valid(&ctx))
     }
+
+    pub(crate) fn ctx(&self) -> Option<Arc<HostCtx>> {
+        self.owner.upgrade()
+    }
+}
+
+pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, NonZeroU64, Node)> {
+    let g = LOADED.try_read().ok()?;
+    let l = g.iter().find(|l| l.id == plugin_id)?;
+    let s = l.ctx.people.try_lock().ok()?;
+    if !s.current() {
+        return None;
+    }
+    let found = s.registry.entries().find_map(|(key, _, r)| match r {
+        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id => Some((s.scope.0, key, root.clone())),
+        _ => None,
+    });
+    found
 }
 
 #[cfg(test)]
@@ -134,10 +177,34 @@ fn operation(available: bool) -> Answer {
     if available { Answer::Ok } else { Answer::Error(Error::Unsupported) }
 }
 
+const MAX_EXCHANGE_BYTES: usize = 64 * 1024;
+const MAX_SAVE_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn parse_call(request: &str) -> Option<Call> {
+    if request.len() <= MAX_EXCHANGE_BYTES {
+        return serde_json::from_str(request).ok();
+    }
+    if request.len() > MAX_SAVE_EXCHANGE_BYTES {
+        return None;
+    }
+    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON).
+    let head = &request.as_bytes()[..request.len().min(256)];
+    if !head.windows(9).any(|w| w == b"\"perform\"") || !head.windows(11).any(|w| w == b"\"save_file\"") {
+        return None;
+    }
+    let call: Call = serde_json::from_str(request).ok()?;
+    matches!(call, Call::Perform { action: Action::SaveFile { .. }, .. }).then_some(call)
+}
+
 fn supports_action(action: &Action) -> bool {
     match action {
         Action::ImportSound(name) => choices::enabled() && sounds::supported(name),
         Action::RecordShortcut => choices::enabled(),
+        Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
+        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } => true,
+        // Navigation requires a live GPUI &mut App pointer on Phoenix's UI thread (available in menu handlers only).
+        Action::Navigate(_) => false,
+        Action::DiscordOp(op) => discord_ops::supports(op),
         Action::Voice(_) | Action::OpenSharePicker | Action::InsertComposer(_) | Action::Choose { .. }
         | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
@@ -146,7 +213,7 @@ fn supports_action(action: &Action) -> bool {
 }
 
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
-    let call = (request.len() <= 64 * 1024).then(|| serde_json::from_str(request).ok()).flatten();
+    let call = parse_call(request);
     if let Some(ref call) = call {
         if !matches!(call, Call::Release(_)) && !ctx.alive.try_read().is_ok_and(|alive| *alive) {
             return serde_json::to_string(&Answer::Error(Error::Refused)).expect("extension answer");
@@ -154,22 +221,63 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     }
     let mut dropped_hotkey = None;
     let answer = match call {
-        Some(Call::ProbeAction(action)) => operation(supports_action(&action)),
+        Some(Call::ProbeAction(action)) => {
+            if !supports_action(&action) {
+                Answer::Error(Error::Unsupported)
+            } else if let Err(e) = action.validate() {
+                Answer::Error(e)
+            } else {
+                Answer::Ok
+            }
+        }
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
-        Some(Call::ProbeQuery(query)) => operation(matches!(
-            query,
-            Query::Version | Query::LocalOffset(_) | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
-            | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
-            | Query::InlineMarks { .. }
-        )),
+        Some(Call::ProbeQuery(query)) => {
+            if let Err(e) = query.validate() {
+                Answer::Error(e)
+            } else {
+                operation(matches!(
+                    query,
+                    Query::Version | Query::LocalOffset(_) | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
+                    | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
+                    | Query::InlineMarks { .. } | Query::Entity(_) | Query::Entities(_) | Query::StoreSnapshot(_)
+                    | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_)
+                ))
+            }
+        }
         Some(Call::Read(query)) => read(ctx, query).map_or_else(Answer::Error, Answer::Data),
         Some(Call::Perform { tag, action }) => perform(ctx, tag, action).map_or_else(Answer::Error, |_| Answer::Ok),
         Some(mut call) => match appearance::prepare(&mut call) {
             Err(e) => Answer::Error(e),
-            Ok(()) => ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
-                if let Call::Release(key) = &call { dropped_hotkey = state.hotkeys.take_release(*key); }
-                hotkeys::apply(ctx, &mut state, call)
-            }),
+            Ok(()) => {
+                let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
+                let mut dialog_release: Option<NonZeroU64> = None;
+                let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                    match &call {
+                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id }, root } } => {
+                            dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
+                        }
+                        Call::Release(key) => {
+                            dropped_hotkey = state.hotkeys.take_release(*key);
+                            if state.registry.entries().any(|(k, _, r)| {
+                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. }, .. })
+                            }) {
+                                dialog_release = Some(*key);
+                            }
+                        }
+                        _ => {}
+                    }
+                    hotkeys::apply(ctx, &mut state, call)
+                });
+                if !matches!(ans, Answer::Error(_)) {
+                    if let Some((dialog_id, scope, key, root)) = dialog_update {
+                        crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);
+                    }
+                    if let Some(key) = dialog_release {
+                        crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                }
+                ans
+            }
         },
         None => Answer::Error(Error::Protocol),
     };
@@ -199,6 +307,15 @@ fn read(ctx: &HostCtx, query: Query) -> Result<Value, Error> {
             let (left, top, right, bottom) = (r.left.max(clip.left), r.top.max(clip.top), r.right.min(clip.right), r.bottom.min(clip.bottom));
             if left >= right || top >= bottom { Value::Null } else { json!({ "left": left, "top": top, "right": right, "bottom": bottom }) }
         }
+        Query::Entity(lookup) => crate::stores::entity(&lookup)?,
+        Query::Entities(batch) => crate::stores::entities(&batch)?,
+        Query::StoreSnapshot(kind) => crate::stores::snapshot(&kind)?,
+        Query::History(req) => json!(history::query(&req)?),
+        Query::HistorySearch(q) => json!(history::search(&q)?),
+        Query::PluginEnabled(id) => {
+            Query::PluginEnabled(id.clone()).validate()?;
+            json!(crate::plugins::any_running(&id))
+        }
         _ => return Err(Error::Unsupported),
     })
 }
@@ -217,6 +334,14 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
         }
         Action::Fetch { request, hosts } => crate::host::fetch_extension(ctx, tag, request, hosts),
         Action::SetSetting { key, value } => panel::queue(ctx, tag, key, value),
+        Action::SaveFile { default_name, extension, content, reveal } => {
+            files::save(ctx, tag, default_name, extension, content, reveal)
+        }
+        Action::HistoryFetch(req) => history::start_fetch(ctx, tag, req),
+        Action::HistorySearch(q) => history::start_search(ctx, tag, q),
+        Action::HistoryCancel { tag: target } => history::cancel(ctx, target),
+        Action::DiscordOp(op) => discord_ops::perform(ctx, tag, op),
+        Action::Navigate(_) => Err(Error::Unsupported),
         _ => Err(Error::Unsupported),
     }
 }
@@ -303,18 +428,130 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
 pub(crate) fn panel_changed() {
     crate::under::refresh();
     crate::native_ui::voice::reset();
+    crate::native_ui::history_ops::reset();
+    discord_ops::reset();
+    crate::stores::on_account_changed();
+    history::cancel_all();
+    crate::ui::dialogs::clear_all();
     invalidate_layout();
     native_menu::clear_all();
+    review::cancel_confirms();
     crate::notices::clear_plugin_toasts();
-    crate::uia::header::invalidate();
     appearance::changed();
     let mut dropped_hotkeys = Vec::new();
     if let Ok(loaded) = LOADED.read() {
         for plugin in loaded.iter() {
             if let Some(binding) = account(plugin) { dropped_hotkeys.push(binding); }
         }
+        notify_store_reset(&loaded);
     }
     drop(dropped_hotkeys);
+}
+
+fn notify_store_reset(loaded: &[Loaded]) {
+    for l in loaded {
+        let subs: Vec<(u32, evi_plugin::extensions::stores::StoreDomain)> = {
+            let Ok(s) = l.ctx.people.lock() else { continue };
+            s.registry
+                .entries()
+                .filter_map(|(_, tag, r)| match r {
+                    Resource::StoreSubscribe { store, .. } => Some((tag, *store)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (tag, store) in subs {
+            unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+        }
+    }
+}
+
+pub(super) fn notify_stores(
+    loaded: &[Loaded],
+    deltas: &[(evi_plugin::extensions::stores::StoreDomain, Vec<u64>, bool)],
+    bytes: &[u8],
+) {
+    use evi_plugin::extensions::stores::{StoreDomain, StoreFilter};
+    if deltas.is_empty() || loaded.is_empty() {
+        return;
+    }
+    let mut parsed_ctx: Option<(Option<u64>, Option<u64>)> = None;
+    let mut get_event_ctx = || -> (Option<u64>, Option<u64>) {
+        *parsed_ctx.get_or_insert_with(|| {
+            let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return (None, None) };
+            let d = &v["d"];
+            let parse_id = |k: &str| {
+                d.get(k)
+                    .and_then(|x| x.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| x.as_u64()))
+            };
+            (parse_id("guild_id"), parse_id("channel_id"))
+        })
+    };
+    for l in loaded {
+        let subs: Vec<(u32, StoreDomain, StoreFilter)> = {
+            let Ok(s) = l.ctx.people.lock() else { continue };
+            if !s.current() {
+                continue;
+            }
+            s.registry
+                .entries()
+                .filter_map(|(_, tag, r)| match r {
+                    Resource::StoreSubscribe { store, filter } => Some((tag, *store, *filter)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if subs.is_empty() {
+            continue;
+        }
+        for (tag, store, filter) in subs {
+            for (domain, ids, reset) in deltas {
+                if *domain != store {
+                    continue;
+                }
+                if *reset {
+                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+                    continue;
+                }
+                let matched_ids = if filter == StoreFilter::default() {
+                    ids.clone()
+                } else {
+                    match domain {
+                        StoreDomain::Guilds | StoreDomain::UserGuildSettings => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(Some(id), None, None))
+                            .collect(),
+                        StoreDomain::Channels | StoreDomain::ReadStates | StoreDomain::Drafts => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(crate::discord::known_guild(id), Some(id), None))
+                            .collect(),
+                        StoreDomain::Users
+                        | StoreDomain::Relationships
+                        | StoreDomain::Presences
+                        | StoreDomain::Activities => ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| filter.matches(None, None, Some(id)))
+                            .collect(),
+                        StoreDomain::Members | StoreDomain::VoiceStates => {
+                            let (eg, ec) = if filter.guild.is_some() || filter.channel.is_some() {
+                                get_event_ctx()
+                            } else {
+                                (None, None)
+                            };
+                            ids.iter().copied().filter(|&id| filter.matches(eg, ec, Some(id))).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                };
+                if !matched_ids.is_empty() || (filter == StoreFilter::default() && ids.is_empty()) {
+                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: matched_ids, reset: false }) };
+                }
+            }
+        }
+    }
 }
 
 static LAYOUT: AtomicU64 = AtomicU64::new(1);
@@ -349,6 +586,40 @@ pub(crate) fn channel_pins() -> Option<Vec<evi_plugin::links::Destination>> {
         }
     })?;
     Some(pins)
+}
+
+/// First active plugin's outbound `IDENTIFY` property overrides (`browser`, `os`, `device`).
+/// Allows registrations before `READY` confirms an account (since initial `IDENTIFY` precedes `READY`),
+/// and restricts to the confirmed account once one is active.
+pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let confirmed = crate::discord::confirmed();
+    let loaded = LOADED.try_read().ok()?;
+    let mut providers: Vec<_> = loaded.iter().collect();
+    providers.sort_unstable_by_key(|p| &p.id);
+    for plugin in providers {
+        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        if let Some(account) = confirmed {
+            if !state.current() || state.current_user != Some(account) {
+                continue;
+            }
+        } else if state.changing_account {
+            continue;
+        }
+        let candidate = state
+            .registry
+            .entries()
+            .filter_map(|(k, _, r)| match r {
+                Resource::IdentifyProperties { browser, os, device } => {
+                    Some((k, browser, os, device))
+                }
+                _ => None,
+            })
+            .min_by_key(|(k, _, _, _)| *k);
+        if let Some((_, browser, os, device)) = candidate {
+            return Some((browser.clone(), os.clone(), device.clone()));
+        }
+    }
+    None
 }
 
 // Delivered by panel readers or on load. Returned hotkey binding must drop outside LOADED.
@@ -389,7 +660,6 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
     }
     drop(state);
     if had_appearance { appearance::changed(); }
-    crate::uia::header::invalidate();
     crate::render::wake();
     released_hotkey
 }

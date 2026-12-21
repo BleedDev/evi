@@ -4,8 +4,6 @@
 //! UI thread wants, so reading the tree from inside Phoenix can't deadlock it.
 
 pub(crate) mod controls;
-pub(crate) mod header;
-pub(crate) mod people;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -132,7 +130,7 @@ pub fn read_on_phoenix_thread() {
 
 /// Request fresh row bounds for chat marks or a moving list.
 pub fn chat_wanted() -> bool {
-    WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed) || people::tracking()
+    WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Marks are on screen and read with each frame (Phoenix's thread: never waits on the lock)
@@ -164,7 +162,6 @@ static FRAME_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// One of Phoenix's frames went out (on Phoenix's thread: never waits)
 pub fn frame() {
-    people::laid_out();
     if WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
         if let Ok(mut g) = LAST_FRAME.try_lock() {
             *g = Some(Instant::now());
@@ -607,7 +604,6 @@ fn update_account(names: Vec<String>) {
         *panel = names;
         drop(panel);
         crate::discord::refresh_panel();
-        people::invalidate();
     }
 }
 
@@ -983,9 +979,7 @@ pub fn start() {
         for feature in ["compose", "mute", "ext.composer", "ext.voice"] { crate::host::able(feature, true); }
         let mut window: Option<HWND> = None;
         let mut cache = Cache::default();
-        let mut toolbar = header::Tracker::default();
         start_finder();
-        people::start();
         let mut fast = FastChat::new(&uia).ok();
         let mut last_err = String::new();
         let (mut reads, mut spent, mut worst) = (0u32, 0f64, 0f64);
@@ -1029,7 +1023,6 @@ pub fn start() {
                 },
                 None => (false, None),
             };
-            toolbar.update(&uia, window.filter(|_| !settings));
             let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
             let origin=front.zip(crate::discord::confirmed()).zip(HERE.lock().ok().and_then(|h|h.clone()));
             if crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y)) {

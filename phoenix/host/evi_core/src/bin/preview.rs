@@ -47,17 +47,7 @@ fn main() {
         let img = Image::at(h.0 as usize).unwrap();
         // Phoenix's settings at 1440x900 CSS px: sidebar 340 wide, the pane to the right
         let pane = Rect::new(340.0, 48.0, 1100.0, 852.0);
-        let size = if page == "measured" {
-            // UI Automation reports physical pixels, even to a DPI-unaware preview.
-            use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let hwnd = std::env::var("EVI_ROW_HWND").expect("Set EVI_ROW_HWND").parse::<isize>().unwrap();
-            let hwnd = windows::Win32::Foundation::HWND(hwnd as _);
-            let mut client = windows::Win32::Foundation::RECT::default();
-            windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client).unwrap();
-            scale = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-            (client.right as f32 / scale, client.bottom as f32 / scale)
-        } else if page == "people" { (760.0, 516.0) } else { (1440.0, 900.0) };
+        let size = if page == "people" { (760.0, 516.0) } else { (1440.0, 900.0) };
         if let Err(e) = render(&img, &theme, page, tab, &steps, size, pane, scale, std::path::Path::new(&out)) {
             eprintln!("preview: {e}");
             std::process::exit(1);

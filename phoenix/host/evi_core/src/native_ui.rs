@@ -12,12 +12,18 @@ use windows::Win32::System::{
 };
 
 pub(crate) mod channels;
+pub(crate) mod composer_actions;
+pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
+pub(crate) mod header;
+pub(crate) mod history_ops;
+pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
+pub(crate) mod quests;
 pub(crate) mod sidebar;
 pub(crate) mod targets;
 pub(crate) mod viewer;
@@ -98,10 +104,15 @@ fn groups() -> Vec<Group> {
         crate::native_rows::group(),
         sidebar::group(),
         channels::group(),
+        header::group(),
+        composer_actions::group(),
         gifs::group(),
         viewer::group(),
         labels::group(),
         targets::group(),
+        history_ops::group(),
+        discord_ops::group(),
+        quests::group(),
     ]
 }
 
@@ -200,7 +211,15 @@ pub(crate) unsafe fn install(img: &Image) {
 /// `native_commands`), logs status, updates `host::able`, and finalizes `native_rows`.
 pub(crate) unsafe fn finalize(img: &Image) {
     let Some(pending) = PENDING.get() else { return };
-    let (mut rows_ready, mut channels_ready) = (false, false);
+    let (
+        mut rows_ready,
+        mut channels_ready,
+        mut header_ready,
+        mut composer_ready,
+        mut history_ops_ready,
+        mut discord_ops_ready,
+        mut quests_ready,
+    ) = (false, false, false, false, false, false, false);
     for entry in pending {
         let result = match (&entry.result, entry.hook) {
             (Ok(()), Some(install_hook)) => {
@@ -214,12 +233,24 @@ pub(crate) unsafe fn finalize(img: &Image) {
             (Err(e), _) => Err(e.clone()),
         };
         let ok = result.is_ok();
-        if entry.name == "native_person_rows" {
-            rows_ready = ok;
-        } else if entry.name == "native_channel_pins" {
-            channels_ready = ok;
+        match entry.name {
+            "native_person_rows" => rows_ready = ok,
+            "native_channel_pins" => channels_ready = ok,
+            "native_header_actions" => header_ready = ok,
+            "native_composer_actions" => composer_ready = ok,
+            "native_history_ops" => history_ops_ready = ok,
+            "native_discord_ops" => discord_ops_ready = ok,
+            "native_quests" => quests_ready = ok,
+            _ => {}
         }
-        if entry.name != "native_channel_pins" {
+        if !matches!(
+            entry.name,
+            "native_channel_pins"
+                | "native_header_actions"
+                | "native_composer_actions"
+                | "native_discord_ops"
+                | "native_quests"
+        ) {
             crate::host::able(entry.name, ok);
         }
         match result {
@@ -227,7 +258,16 @@ pub(crate) unsafe fn finalize(img: &Image) {
             Err(e) => crate::log(&format!("Phoenix: {} off ({e})", entry.name)),
         }
     }
+    let discord_ops_live = discord_ops_ready && history_ops_ready;
+    let quests_live = quests_ready && history_ops_ready;
+    let any_discord_ops = discord_ops_live || quests_live;
     crate::host::able("native_channel_pins", channels_ready && rows_ready);
+    crate::host::able("native_header_actions", header_ready && rows_ready);
+    crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
+    crate::host::able("native_discord_ops", discord_ops_live);
+    crate::host::able("native_quests", quests_live);
+    crate::host::able("discord_ops", any_discord_ops);
+    crate::host::able("ext.discord_ops", any_discord_ops);
     if rows_ready {
         crate::native_rows::finalize();
     }
@@ -235,20 +275,25 @@ pub(crate) unsafe fn finalize(img: &Image) {
 
 static SCANNED_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Installs the 5 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// Installs the 6 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 pub(crate) unsafe fn install_scanned(img: &Image) {
     if SCANNED_INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let items: [(&str, Result<(), String>); 5] = [
+    let items: [(&str, Result<(), String>); 6] = [
         ("native_commands", crate::native_commands::install(img)),
         ("native_font_families", fonts::install(img)),
         ("native_message_sound", notifications::install(img)),
         ("native_share_picker", voice::install(img)),
         ("native_navigation", navigation::install(img)),
+        ("native_identify", identify::install(img)),
     ];
     for (name, res) in items {
-        crate::host::able(name, res.is_ok());
+        let ok = res.is_ok();
+        crate::host::able(name, ok);
+        if name == "native_identify" {
+            crate::host::able("identify_properties", ok);
+        }
         match res {
             Ok(()) => crate::log(&format!("Phoenix: {name} ready")),
             Err(e) => crate::log(&format!("Phoenix: {name} off ({e})")),
@@ -264,6 +309,7 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
         ("native_message_sound", "native_message_sound", notifications::find(img).map(|f| crate::log(&format!("notifications: submit {:#x}", f - img.base)))),
         ("native_share_picker", "", voice::find(img).map(|f| crate::log(&format!("voice: stream label {:#x}", f - img.base)))),
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
+        ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
     ];
     let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
     out.extend(groups().into_iter().map(|g| {
@@ -271,10 +317,15 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
             "native_dm_list" => "native_dm_list",
             "native_channel_pins" => "native_channel_pins",
+            "native_header_actions" => "native_header_actions",
+            "native_composer_actions" => "native_composer_actions",
             "native_gif_picker" => "native_gif_picker",
             "native_viewer_zoom" => "native_viewer_zoom",
             "native_menu_tree" => "attach_menu",
             "lookup" => "lookup",
+            "native_history_ops" => "native_history_ops",
+            "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
+            "native_quests" => "native_quests, discord_ops, ext.discord_ops",
             _ => "",
         };
         let res = g.verify_image(img, text);

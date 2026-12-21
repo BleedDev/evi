@@ -12,15 +12,28 @@ use std::{
     },
 };
 
-mod lists;
+pub(crate) mod lists;
 mod phoenix;
-mod tiles;
 
 pub(crate) use lists::pin;
 pub(crate) use phoenix::{group, retained_pin};
 
 fn pin_color(priority: usize) -> u32 {
     if priority == 0 { 0xffc857 } else { 0x8995ff }
+}
+
+pub(crate) fn pin_url(priority: usize) -> Option<Arc<str>> {
+    static PINS: [OnceLock<Option<Arc<str>>>; 2] = [OnceLock::new(), OnceLock::new()];
+    PINS[usize::from(priority != 0)]
+        .get_or_init(|| {
+            let glyph = evi_plugin::extensions::ui::Glyph {
+                image: evi_plugin::Icon::PIN.into(),
+                argb: Some(0xff00_0000 | pin_color(priority)),
+                fallback: None,
+            };
+            artwork(&Mark::glyph(&glyph, "Pinned")?).url()
+        })
+        .clone()
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -43,15 +56,11 @@ pub(crate) fn finalize() {
 struct Art {
     pixels: Arc<Pixmap>,
     url: OnceLock<Option<Arc<str>>>,
-    tiles: OnceLock<Vec<tiles::Tile>>,
 }
 
 impl Art {
     fn url(&self) -> Option<Arc<str>> {
         self.url.get_or_init(|| Mark::png(&self.pixels).map(Arc::from)).clone()
-    }
-    fn tiles(&self) -> &[tiles::Tile] {
-        self.tiles.get_or_init(|| tiles::compile(&self.pixels))
     }
 }
 
@@ -64,7 +73,7 @@ fn artwork(mark: &Mark) -> Arc<Art> {
         if let Some(a) = cache.iter().find(|a| Arc::ptr_eq(&a.pixels, &mark.pixels)) {
             return a.clone();
         }
-        let art = Arc::new(Art { pixels: mark.pixels.clone(), url: OnceLock::new(), tiles: OnceLock::new() });
+        let art = Arc::new(Art { pixels: mark.pixels.clone(), url: OnceLock::new() });
         if cache.len() >= 64 {
             cache.pop_front();
         }
@@ -125,7 +134,7 @@ mod tests {
                 assert_eq!(results[0].0, Slot::AfterName);
                 assert_eq!(results[2].0, Slot::AfterBadges);
             }
-            assert!(results.iter().all(|(_, art)| !art.tiles().is_empty() && art.url().is_some()));
+            assert!(results.iter().all(|(_, art)| art.url().is_some()));
             assert!(ordered(&people::row(43, place), place).is_empty());
         }
         plugins::unload("second");
@@ -147,7 +156,6 @@ mod tests {
         assert_eq!(marks[3].0, Slot::AfterBadges);
         assert!(Arc::ptr_eq(&marks[0].1, &marks[3].1));
         assert!(marks[0].1.url().unwrap().starts_with("data:image/png;base64,"));
-        assert!(!marks[0].1.tiles().is_empty());
         row.push_resolved(Slot::AfterName, Mark::named("Clock", "icon-muted", "d").unwrap());
         assert!(ordered(&row, Place::DmList).iter().all(|m| m.0 == Slot::AfterName));
     }

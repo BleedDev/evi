@@ -57,15 +57,6 @@ fn upload(ui: &Ui, px: &Pixmap) -> windows::core::Result<ID2D1Bitmap1> {
 pub(super) type Hover = Option<(Rect, String)>;
 
 impl Ui {
-    pub(crate) fn discord_icons(&self, icons: &[crate::uia::people::Icon], scale: f32) -> windows::core::Result<()> {
-        for icon in icons {
-            let r = icon.rect;
-            let dst = Rect::new(r.left as f32 / scale, r.top as f32 / scale, (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
-            draw_icon(self, &icon.mark, dst)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn person(&self, person: &Person, r: Rect, mouse: Option<(f32, f32)>) -> windows::core::Result<(usize, Hover)> {
         let p = &self.p;
         let (name, time, tag) = (ts(16., 600, self.c.strong, 24.), ts(12., 400, self.c.muted, 24.), ts(12., 600, self.c.default, 18.));

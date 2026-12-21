@@ -49,13 +49,9 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
-        "people" | "measured" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
+        "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
         _ => None,
     };
-    let measured = if page == "measured" {
-        let hwnd = std::env::var("EVI_ROW_HWND").ok().and_then(|s| s.parse::<isize>().ok()).filter(|h| *h != 0).ok_or("Set EVI_ROW_HWND to the Phoenix window handle")?;
-        Some(crate::uia::people::measured_icons(windows::Win32::Foundation::HWND(hwnd as _), scale)?)
-    } else { None };
     let mut ui = if _sample.is_some() {
         // Data::load syncs plugins. The sample isn't installed, so that would unload it.
         let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
@@ -101,11 +97,6 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
                 }
             }
             ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
-            if let Some(icons) = &measured {
-                ui.discord_icons(icons, scale).map_err(e)?;
-                ui.painter().end().map_err(e)?;
-                continue;
-            }
             // Phoenix's sidebar, roughly, so the page sits where it does
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
             if page == "people" {
@@ -161,20 +152,10 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     for y in 0..ph {
         let row = std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), (pw * 4) as usize);
         for px in row.chunks(4) {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], if measured.is_some() { px[3] } else { 255 }]);
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
     }
     ctx.Unmap(&staging, 0);
-    if let Some(icons) = &measured {
-        people::check_pixels(icons, &rgba, pw)?;
-        // The swap chain is premultiplied, PNG isn't.
-        for px in rgba.chunks_exact_mut(4) {
-            let alpha = px[3] as u16;
-            if alpha != 0 {
-                for c in &mut px[..3] { *c = ((*c as u16 * 255 + alpha / 2) / alpha).min(255) as u8; }
-            }
-        }
-    }
     std::fs::write(out, png(pw, ph, &rgba)).map_err(|e| e.to_string())
 }
 

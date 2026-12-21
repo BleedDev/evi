@@ -95,6 +95,10 @@ pub enum Outcome {
     Reply(String),
     /// A draft for the user to review before sending.
     Draft(String),
+    /// Open an interactive local view or modal with structured widgets.
+    View { title: String, root: super::ui::Node },
+    /// Command completed without showing a toast or modifying the draft.
+    Silent,
 }
 
 fn bounds<T: PartialOrd>(min: Option<T>, max: Option<T>) -> bool {

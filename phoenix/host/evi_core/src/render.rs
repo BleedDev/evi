@@ -23,10 +23,25 @@ use crate::uia;
 
 static WAKE: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: Condvar = Condvar::new();
+static PENDING_DIALOG: Mutex<Option<String>> = Mutex::new(None);
+static CLOSE_DIALOG: AtomicBool = AtomicBool::new(false);
 
 pub fn wake() {
     *WAKE.lock().unwrap() = true;
     WAKE_CV.notify_one();
+}
+
+pub(crate) fn open_plugin_dialog(id: String) {
+    CLOSE_DIALOG.store(false, Ordering::Release);
+    if let Ok(mut pending) = PENDING_DIALOG.lock() {
+        *pending = Some(id);
+    }
+    wake();
+}
+
+pub(crate) fn close_chat_dialog() {
+    CLOSE_DIALOG.store(true, Ordering::Release);
+    wake();
 }
 
 pub static INPUT: Mutex<Input> = Mutex::new(Input::new());
@@ -80,13 +95,6 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
         (g.0 == hwnd.0 as isize && g.2.iter().any(|r| x >= r.left && y >= r.top && x < r.right && y < r.bottom)).then_some(g.1)
     };
     match msg {
-        WM_NCHITTEST => {
-            // A toolbar button in the title bar must not start a window drag.
-            let (x, y) = lparam_point(lp);
-            let mut p = POINT { x, y };
-            if !ScreenToClient(hwnd, &mut p).as_bool() { return None; }
-            over(p.x, p.y).map(|_| LRESULT(HTCLIENT as isize))
-        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point(lp);
             let mut n = NOTICE_INPUT.lock().unwrap();
@@ -168,20 +176,6 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_TAB, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT};
-    if matches!(msg, WM_SIZE | WM_DPICHANGED) {
-        uia::people::invalidate();
-    } else if msg == WM_MOUSEWHEEL && wp.0 & 0x000c == 0 {
-        let (x, y) = lparam_point(lp);
-        let mut point = POINT { x, y };
-        if ScreenToClient(hwnd, &mut point).as_bool() {
-            uia::people::wheel(point);
-        }
-    } else if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_VSCROLL | WM_MOUSEHWHEEL)
-        || msg == WM_MOUSEMOVE && wp.0 & 1 != 0
-        || msg == WM_KEYDOWN && matches!(VIRTUAL_KEY(wp.0 as u16), VK_TAB | VK_RETURN | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_HOME | VK_END | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
-        uia::people::follow_layout();
-    }
     if matches!(msg, WM_KILLFOCUS | WM_SETFOCUS) { wake(); }
     // Evi's pop-ups are above everything, Evi's page included
     if let Some(r) = notice_msg(hwnd, msg, lp) {
@@ -226,7 +220,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
                 }
                 if hover.moved(mouse) {
-                    uia::people::follow_layout();
                     wake();
                 }
             }
@@ -372,7 +365,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     crate::log(&format!("pages: Advanced's colours read in {} ms", t.elapsed().as_millis()));
     let mut shown_on: Option<isize> = None;
     let mut chat_dialog = false;
-    let mut icon_deadline: Option<Instant> = None;
     let mut logged: Option<&'static str> = None;
     // The settings pane at rest (and the window size it was seen at)
     let mut steady: Option<(Rect, (u32, u32))> = None;
@@ -401,10 +393,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             // Phoenix doesn't draw one (comp.rs)
             if comp::waiting() {
                 wait = wait.min(Duration::from_millis(90));
-            }
-            // Expire what we actually painted, even if UI Automation stalls mid-scroll.
-            if let Some(deadline) = icon_deadline.take() {
-                wait = wait.min(deadline.saturating_duration_since(Instant::now()));
             }
             if let Some(d) = ui.image_wait() {
                 wait = wait.min(d);
@@ -441,7 +429,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             gone_said = false;
         }
         // Message Logger's marks in the chat, while no Evi page is open
-        let people = if open.is_none() { uia::people::frame() } else { None };
         let (marks, marks_frame) = if open.is_none() { uia::marks_at() } else { (None, 0) };
         // Pop-ups over Discord: on its main window, settings open or not
         crate::plugins::services::appearance::flush(&mut ui.p);
@@ -449,12 +436,50 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         ui.notices_sync();
         let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *uia::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
-        let header = uia::header::current().filter(|_| open.is_none() && closing.is_none());
-        if chat_dialog && open.is_some() {
-            ui.dialog = None;
-            chat_dialog = false;
+        let plugin_dialog_open = crate::ui::dialogs::is_open();
+        if open.is_some() {
+            let _ = PENDING_DIALOG.lock().unwrap().take();
+            CLOSE_DIALOG.store(false, Ordering::Release);
+            if chat_dialog {
+                if !plugin_dialog_open {
+                    ui.dialog = None;
+                }
+                chat_dialog = false;
+                crate::plugins::services::review::cancel_confirms();
+            }
+            if plugin_dialog_open && ui.dialog != Some(crate::ui::Dialog::Plugin) {
+                ui.open_dialog(crate::ui::Dialog::Plugin);
+            } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
+                ui.dialog = None;
+                ui.dialog_open = false;
+            }
+        } else if closing.is_none() {
+            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog {
+                ui.close_dialog();
+            }
+            if let Some(id) = PENDING_DIALOG.lock().unwrap().take() {
+                if plugin_dialog_open {
+                    crate::ui::dialogs::close_from_ui();
+                }
+                ui.open_dialog(crate::ui::Dialog::Settings(id));
+                chat_dialog = true;
+                *INPUT.lock().unwrap() = Input::new();
+            } else if plugin_dialog_open && (!chat_dialog || ui.dialog != Some(crate::ui::Dialog::Plugin)) {
+                if ui.dialog != Some(crate::ui::Dialog::Plugin) {
+                    ui.open_dialog(crate::ui::Dialog::Plugin);
+                }
+                chat_dialog = true;
+                *INPUT.lock().unwrap() = Input::new();
+            } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
+                ui.dialog = None;
+                ui.dialog_open = false;
+                ui.focus = None;
+                ui.menu = None;
+                chat_dialog = false;
+            }
         }
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(people.as_ref().map(|f| f.hwnd)).or(header.as_ref().map(|f| f.hwnd)).or(shown_on).or(notices_on);
+        let dialog_on = chat_dialog.then(|| *uia::MAIN.lock().unwrap()).flatten();
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(dialog_on).or(shown_on).or(notices_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -628,16 +653,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 shown_on = None;
                 let mut hover_rows = Vec::new();
                 let mut p = POINT::default();
-                let cursor = ((people.is_some() || marks.is_some()) && GetForegroundWindow().0 as isize == layer.hwnd
+                let cursor = (marks.is_some() && GetForegroundWindow().0 as isize == layer.hwnd
                     && GetCursorPos(&mut p).is_ok() && ScreenToClient(HWND(layer.hwnd as _), &mut p).as_bool()).then_some((p.x, p.y));
                 ui.dt = dt;
                 ui.animating = false;
-                if let Some(f) = people.as_ref().filter(|f| f.hwnd == layer.hwnd) {
-                    icon_deadline = Some(f.deadline());
-                    let _ = ui.discord_icons(&f.icons, scale);
-                    hover_rows.extend(f.icons.iter().map(|i| i.rect));
-                    shown_on = Some(f.hwnd);
-                }
                 if let Some((h, rows, clip)) = &marks {
                     // Where the chat has scrolled to on screen since UI Automation's answer
                     let dy = crate::scroll::shift(scale);
@@ -656,14 +675,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     shown_on = Some(*h);
                 }
                 let hover = HoverRows::painted(hover_rows, cursor);
-                // Icon bounds come first, ahead of the chat rows that contain them.
-                if let Some(f) = people.as_ref().filter(|f| f.hwnd == layer.hwnd) {
-                    if let Some(icon) = hover.over.and_then(|i| f.icons.get(i)).filter(|i| !i.mark.tip.is_empty()) {
-                        let r = icon.rect;
-                        let dst = Rect::new(r.left as f32 / scale, r.top as f32 / scale, (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
-                        ui.mark_tooltip(window, dst, &icon.mark.tip);
-                    }
-                }
                 *HOVER_ROWS.lock().unwrap() = hover;
             }
         }
@@ -671,20 +682,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         let notice_in = take_input(&NOTICE_INPUT);
         let front = GetForegroundWindow().0 as isize == layer.hwnd;
         let mut rects = Vec::new();
-        let mut header_hand = false;
         if chat_dialog {
             ui.chat_dialog(window, &take_input(&INPUT), dt);
             chat_dialog = ui.modal();
-            if !chat_dialog { ui.focus = None; ui.menu = None; }
-        } else if let Some(bar) = header.as_ref().filter(|bar| bar.hwnd == layer.hwnd && moving_with.is_none()) {
-            let input = if front { notice_in.clone() } else { Input::new() };
-            if ui.modal() { ui.dialog = None; }
-            (rects, header_hand) = ui.header_icons(bar, scale, window, &input);
-            if ui.modal() {
-                chat_dialog = true;
-                rects.clear();
-                *INPUT.lock().unwrap() = Input::new();
-                wake();
+            if !chat_dialog {
+                ui.focus = None;
+                ui.menu = None;
+                crate::plugins::services::review::cancel_confirms();
             }
         }
         if chat_dialog {
@@ -696,10 +700,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             *PANE.lock().unwrap() = None;
             TYPING.store(false, Ordering::Relaxed);
         }
-        if chat_dialog || !rects.is_empty() { shown_on = Some(layer.hwnd); }
+        if chat_dialog { shown_on = Some(layer.hwnd); }
         rects.extend(ui.notices(window, &notice_in, front));
         let noticed = ui.notices_visible();
-        NOTICE_HAND.store(header_hand || (notice_in.mouse.is_some() && ui.notices_busy() && ui.hand()), Ordering::Relaxed);
+        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.notices_busy() && ui.hand(), Ordering::Relaxed);
         let px = |v: f32| (v * scale).round() as i32;
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
         ui.painter().end()?;
@@ -707,7 +711,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // Nothing to show: the layer goes with Phoenix's next frame instead (comp.rs), keeping what
         // it shows until then
         let hr = if layer.show(shown_on.is_some() || noticed) {
-            layer.swapchain.Present(if marks.is_some() || people.is_some() || followed { 0 } else { 1 }, DXGI_PRESENT(0))
+            layer.swapchain.Present(if marks.is_some() || followed { 0 } else { 1 }, DXGI_PRESENT(0))
         } else {
             windows::core::HRESULT(0)
         };

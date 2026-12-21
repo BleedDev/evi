@@ -311,3 +311,277 @@ fn rows_between_sample_dlls() {
     plugins::unload(provider);
     assert_eq!(inspect("place=friends user=42 width=44"), "No icons");
 }
+
+#[test]
+fn stage2c_features_probes_and_exchange_limits() {
+    use evi_plugin::extensions::{discord::DiscordOp, history::*, stores::*};
+    use std::num::NonZeroU64;
+
+    // Feature flags distinguish live surfaces from still-stubbed discord_ops.
+    for name in ["dialogs", "stores", "ext.stores", "history", "ext.history", "inter_plugin", "sounds"] {
+        assert!(crate::host::has(name), "expected host::has({name:?}) == true");
+    }
+    for stubbed in ["discord_ops", "ext.discord_ops"] {
+        assert!(!crate::host::has(stubbed), "expected host::has({stubbed:?}) == false");
+    }
+
+    let ctx = HostCtx::new("stage2c-test");
+    let ask = |call: Call| -> Answer {
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap()
+    };
+    let nz = |v| NonZeroU64::new(v).unwrap();
+
+    // New probes: supported queries & actions succeed, stubbed ones return Unsupported.
+    assert_eq!(ask(Call::ProbeQuery(Query::PluginEnabled("other".into()))), Answer::Ok);
+    assert_eq!(ask(Call::ProbeQuery(Query::Entity(EntityLookup::new(EntityKind::User, nz(1))))), Answer::Ok);
+    assert_eq!(
+        ask(Call::ProbeQuery(Query::Entities(BatchEntityLookup {
+            items: vec![EntityLookup::new(EntityKind::Guild, nz(2))],
+        }))),
+        Answer::Ok
+    );
+    assert_eq!(ask(Call::ProbeQuery(Query::StoreSnapshot(StoreKind::Guilds))), Answer::Ok);
+    assert_eq!(
+        ask(Call::ProbeQuery(Query::History(HistoryRequest::latest(nz(10), 20).policy(FetchPolicy::CacheOnly)))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeQuery(Query::HistorySearch(SearchQuery::new(SearchScope::AllLocal, 20)))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::SaveFile {
+            default_name: "export".into(),
+            extension: "json".into(),
+            content: "{}".into(),
+            reveal: false,
+        })),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::SaveFile {
+            default_name: "bad".into(),
+            extension: "exe".into(),
+            content: "x".into(),
+            reveal: false,
+        })),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(ask(Call::ProbeAction(Action::HistoryFetch(HistoryRequest::latest(nz(10), 20)))), Answer::Ok);
+    assert_eq!(ask(Call::ProbeAction(Action::HistorySearch(SearchQuery::new(SearchScope::AllLocal, 20)))), Answer::Ok);
+    assert_eq!(ask(Call::ProbeAction(Action::HistoryCancel { tag: 1 })), Answer::Ok);
+    assert_eq!(
+        ask(Call::ProbeAction(Action::Navigate(evi_plugin::links::Destination {
+            guild: None,
+            channel: nz(10),
+            message: None,
+        }))),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Error(Error::Unsupported));
+
+    // PluginEnabled reads live loaded state and validates IDs.
+    assert_eq!(ask(Call::Read(Query::PluginEnabled("not-loaded".into()))), Answer::Data(json!(false)));
+    assert!(matches!(ask(Call::Read(Query::PluginEnabled("../bad".into()))), Answer::Error(Error::Invalid(_))));
+
+    // StoreSubscribe & Mount::Dialog registration, update, and release.
+    let Answer::Registered(sub_id) = ask(Call::Register {
+        tag: 7,
+        resource: Resource::StoreSubscribe { store: StoreDomain::Presences, filter: StoreFilter::default() },
+    }) else {
+        panic!("StoreSubscribe should register");
+    };
+    assert_eq!(ask(Call::Release(sub_id)), Answer::Ok);
+
+    let _dlg_lock = crate::ui::dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::ui::dialogs::clear_all();
+    let Answer::Registered(dlg_id) = ask(Call::Register {
+        tag: 8,
+        resource: Resource::View { at: Mount::Dialog { id: "demo".into() }, root: Node::text(1, "v1") },
+    }) else {
+        panic!("Mount::Dialog should register");
+    };
+    let scope = ctx.people.lock().unwrap().scope.0;
+    crate::ui::dialogs::open_mount(&ctx.id, "demo", "Demo".into(), scope, dlg_id, Node::text(1, "v1")).unwrap();
+    assert_eq!(
+        ask(Call::Update {
+            id: dlg_id,
+            resource: Resource::View { at: Mount::Dialog { id: "demo".into() }, root: Node::text(1, "v2") },
+        }),
+        Answer::Ok
+    );
+    assert!(matches!(
+        crate::ui::dialogs::active().unwrap().kind,
+        crate::ui::dialogs::DialogKind::Node { ref root, .. } if *root == Node::text(1, "v2")
+    ));
+    assert_eq!(ask(Call::Release(dlg_id)), Answer::Ok);
+    assert!(!crate::ui::dialogs::is_open());
+
+    // Exchange size cap: >64 KiB SaveFile parses cleanly (rejected later by foreground/account check, NOT Protocol),
+    // while >64 KiB non-SaveFile is rejected at parse time with Error::Protocol.
+    let big_save = serde_json::to_string(&Call::Perform {
+        tag: 9,
+        action: Action::SaveFile {
+            default_name: "big".into(),
+            extension: "txt".into(),
+            content: "a".repeat(80 * 1024),
+            reveal: false,
+        },
+    })
+    .unwrap();
+    assert!(big_save.len() > 64 * 1024);
+    let save_ans: Answer = serde_json::from_str(&exchange(&ctx, &big_save)).unwrap();
+    assert_ne!(save_ans, Answer::Error(Error::Protocol));
+
+    let big_copy = serde_json::to_string(&Call::Perform {
+        tag: 10,
+        action: Action::Copy("b".repeat(80 * 1024)),
+    })
+    .unwrap();
+    assert!(big_copy.len() > 64 * 1024);
+    let copy_ans: Answer = serde_json::from_str(&exchange(&ctx, &big_copy)).unwrap();
+    assert_eq!(copy_ans, Answer::Error(Error::Protocol));
+}
+
+#[test]
+fn wave3_composer_actions_and_mark_read_probes() {
+    use evi_plugin::extensions::discord::{CustomStatusInput, DiscordOp};
+    use std::num::NonZeroU64;
+
+    // ComposerActions accepts only local named/SVG icons, matching HeaderActions.
+    let accepts = |at, widget| supported(&Resource::View { at, root: Node::new(1, widget) });
+    assert!(accepts(Mount::ComposerActions, Widget::Icon(Image::Named("Clock".into()))));
+    assert!(accepts(Mount::ComposerActions, Widget::Icon(Image::Svg("<svg/>".into()))));
+    assert!(!accepts(Mount::ComposerActions, Widget::Icon(Image::Url("https://example.org/x.png".into()))));
+    assert!(!accepts(Mount::ComposerActions, Widget::Icon(Image::Svg("x".repeat(8193)))));
+    assert!(!accepts(Mount::ComposerActions, Widget::Divider));
+    // Unverified leyline mounts remain cleanly unsupported.
+    assert!(!accepts(Mount::MessageActions, Widget::Icon(Image::Named("Clock".into()))));
+    assert!(!accepts(Mount::ChatBanner, Widget::Text { value: "hi".into(), style: TextStyle::Body, rgb: None }));
+
+    let ctx = HostCtx::new("wave3-test");
+    let ask = |call: Call| -> Answer {
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap()
+    };
+    let nz = |v| NonZeroU64::new(v).unwrap();
+
+    // Mount::ComposerActions registers, updates, and releases cleanly.
+    assert_eq!(
+        ask(Call::Probe(Resource::View {
+            at: Mount::ComposerActions,
+            root: Node::new(3, Widget::Icon(Image::Named("Clock".into()))),
+        })),
+        Answer::Ok
+    );
+    let Answer::Registered(key) = ask(Call::Register {
+        tag: 11,
+        resource: Resource::View {
+            at: Mount::ComposerActions,
+            root: Node::new(3, Widget::Icon(Image::Named("Clock".into()))),
+        },
+    }) else {
+        panic!("Mount::ComposerActions should register");
+    };
+    assert_eq!(ask(Call::Release(key)), Answer::Ok);
+
+    // DiscordOp::MarkRead probes Ok (in test/native mode) while other variants stay Unsupported.
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::MarkRead { channel: nz(10), message: None }))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::MarkRead { channel: nz(10), message: Some(nz(99)) }))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SetCustomStatus(CustomStatusInput {
+            text: Some("busy".into()),
+            ..Default::default()
+        })))),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SendMessage {
+            channel: nz(10),
+            content: "hello".into(),
+            reply_to: None,
+            mention_replied_user: None,
+        }))),
+        Answer::Error(Error::Unsupported)
+    );
+}
+
+#[test]
+fn wave4_identify_properties_and_quest_ops_probes() {
+    use evi_plugin::extensions::discord::DiscordOp;
+    use std::num::NonZeroU64;
+
+    let ctx = HostCtx::new("wave4-test");
+    let ask = |call: Call| -> Answer {
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap()
+    };
+    let nz = |v| NonZeroU64::new(v).unwrap();
+
+    let props = Resource::IdentifyProperties {
+        browser: Some("Discord iOS".into()),
+        os: None,
+        device: None,
+    };
+    assert!(supported(&props));
+    assert_eq!(ask(Call::Probe(props.clone())), Answer::Ok);
+    let Answer::Registered(key) = ask(Call::Register { tag: 21, resource: props }) else {
+        panic!("Resource::IdentifyProperties should register");
+    };
+    assert_eq!(
+        ask(Call::Update {
+            id: key,
+            resource: Resource::IdentifyProperties {
+                browser: Some("Discord VR".into()),
+                os: None,
+                device: None,
+            },
+        }),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::Probe(Resource::IdentifyProperties { browser: None, os: None, device: None })),
+        Answer::Error(Error::Invalid("identify properties require at least one field".into()))
+    );
+    assert_eq!(ask(Call::Release(key)), Answer::Ok);
+
+    // Supported native quest ops probe Ok; EnrollQuest / ClaimQuestReward stay Unsupported.
+    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::RefreshQuests))), Answer::Ok);
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestVideoProgress {
+            quest_id: nz(77),
+            timestamp_secs: 30.0,
+        }))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestHeartbeat { quest_id: nz(77) }))),
+        Answer::Ok
+    );
+    assert!(matches!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::QuestVideoProgress {
+            quest_id: nz(77),
+            timestamp_secs: -1.0,
+        }))),
+        Answer::Error(Error::Invalid(_))
+    ));
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::EnrollQuest {
+            quest_id: nz(77),
+            location: 11,
+        }))),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClaimQuestReward { quest_id: nz(77) }))),
+        Answer::Error(Error::Unsupported)
+    );
+}

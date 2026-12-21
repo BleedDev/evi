@@ -15,7 +15,7 @@ pub(super) const ID: &str = "people-preview";
 impl Sample {
     pub(super) fn load(tokens: &Tokens, page: &str) -> Result<Self, String> {
         let dll = std::env::var_os("EVI_PLUGIN").ok_or("Set EVI_PLUGIN to the sample DLL")?;
-        let rows = matches!(page, "people" | "measured");
+        let rows = page == "people";
         plugins::people::set_theme(tokens);
         plugins::load_with(ID, Path::new(&dll), HostCtx::with_rows(ID, rows))?;
         plugins::sync_preview(ID, "{}");
@@ -105,34 +105,5 @@ pub(super) fn draw(ui: &Ui, win: Rect, mouse: Option<(f32, f32)>) -> Result<(), 
     if let Some((r, tip)) = tooltip {
         ui.mark_tooltip(win, r, &tip);
     }
-    Ok(())
-}
-
-// Check the actual Direct2D readback, not just the slot arithmetic. No Discord pixels are copied.
-pub(super) fn check_pixels(
-    icons: &[crate::uia::people::Icon],
-    rgba: &[u8],
-    width: u32,
-) -> Result<(), String> {
-    let mut painted = vec![false; icons.len()];
-    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
-        if pixel[3] == 0 {
-            continue;
-        }
-        let x = (i % width as usize) as i32;
-        let y = (i / width as usize) as i32;
-        let slot = icons
-            .iter()
-            .position(|icon| {
-                let r = icon.rect;
-                x >= r.left && x < r.right && y >= r.top && y < r.bottom
-            })
-            .ok_or_else(|| format!("Unexpected pixel at {x},{y}"))?;
-        painted[slot] = true;
-    }
-    if painted.contains(&false) {
-        return Err("An icon drew no pixels".into());
-    }
-    crate::log(&format!("preview: {} icons painted within bounds", icons.len()));
     Ok(())
 }

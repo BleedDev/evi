@@ -54,6 +54,7 @@ mod history;
 mod trace;
 mod cost;
 mod secret;
+pub(crate) mod stores;
 mod timers;
 pub mod ui;
 mod uia;

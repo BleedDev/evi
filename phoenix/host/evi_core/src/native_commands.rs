@@ -2,7 +2,7 @@
 //! query, sorting, option fields and selection; plugins run asynchronously on submit.
 //! Discovered dynamically via `scan.rs` + `scans.rs` (no hardcoded build RVAs).
 use crate::{log, plugins::services, scan::Image};
-use evi_plugin::extensions::commands::{Command, Kind, Outcome, Shape};
+use evi_plugin::extensions::commands::{Children, Command, Kind, Outcome, Parameter, Shape};
 use retour::GenericDetour;
 use std::{
     collections::{HashMap, HashSet},
@@ -200,6 +200,40 @@ fn is_live(c: &services::LocalCommand) -> bool {
     c.current() || (cfg!(test) && c.plugin == "test")
 }
 
+fn strip_snowflake(raw: &str, prefixes: &[&str]) -> Option<String> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(raw.into());
+    }
+    let body = raw.strip_suffix('>')?;
+    for prefix in prefixes {
+        if let Some(id) = body.strip_prefix(prefix) {
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(id.into());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_value(param: &Parameter, value: &str) -> String {
+    match &param.kind {
+        Kind::User => strip_snowflake(value, &["<@!", "<@"]).unwrap_or_else(|| value.into()),
+        Kind::Role => strip_snowflake(value, &["<@&"]).unwrap_or_else(|| value.into()),
+        Kind::Mentionable => strip_snowflake(value, &["<@&", "<@!", "<@"]).unwrap_or_else(|| value.into()),
+        Kind::Channel(types) => {
+            if value.contains(':') {
+                return value.into();
+            }
+            if let Some(id) = strip_snowflake(value, &["<#"]) {
+                let kind = types.first().copied().unwrap_or(0);
+                return format!("{id}:{kind}");
+            }
+            value.into()
+        }
+        _ => value.into(),
+    }
+}
+
 fn arguments(command: &Command, text: &str) -> Option<String> {
     if text.len() > 2048 || text.contains(['\r', '\n']) {
         return None;
@@ -207,20 +241,44 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
     if command.shape == Shape::Raw {
         return Some(text.strip_prefix("input:").map(str::trim_start).unwrap_or(text).into());
     }
-    let Shape::Options(params) = &command.shape else { return None };
     if services::valid_arguments(command, text) {
         return Some(text.into());
     }
     let mut fields = Vec::new();
     let mut words = text.split_whitespace();
+    let params: &[Parameter] = match &command.shape {
+        Shape::Options(params) => params,
+        Shape::Branches(branches) => {
+            let branch_name = words.next()?;
+            let branch = branches.iter().find(|b| b.name == branch_name)?;
+            fields.push(branch_name.to_string());
+            match &branch.children {
+                Children::Options(params) => params,
+                Children::Group(group) => {
+                    let sub_name = words.next()?;
+                    let sub = group.iter().find(|s| s.name == sub_name)?;
+                    fields.push(sub_name.to_string());
+                    &sub.options
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut positional = 0usize;
     while let Some(word) = words.next() {
         let named = word.split_once([':', '=']).filter(|(key, _)| params.iter().any(|p| p.name == *key));
-        let (key, value) = match named {
-            Some((key, "")) => (key, words.next()?),
-            Some(pair) => pair,
-            None => (params.get(fields.len())?.name.as_str(), word),
+        let (param, value) = match named {
+            Some((key, "")) => (params.iter().find(|p| p.name == key)?, words.next()?),
+            Some((key, value)) => (params.iter().find(|p| p.name == key)?, value),
+            None => {
+                let param = params.get(positional)?;
+                (param, word)
+            }
         };
-        fields.push(format!("{key}={value}"));
+        positional += 1;
+        let normalized = normalize_value(param, value);
+        fields.push(format!("{}={normalized}", param.name));
     }
     let text = fields.join(" ");
     services::valid_arguments(command, &text).then_some(text)
@@ -255,6 +313,58 @@ fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
     slots.iter().find(|s| s.command.name == name && is_live(s)).cloned().map(|c| (c, tail))
 }
 
+fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
+    match result {
+        Ok(Outcome::Reply(msg)) => {
+            crate::notices::plugin(
+                &selected.plugin,
+                &format!("/{}", selected.command.name),
+                &msg.chars().take(500).collect::<String>(),
+                "info",
+                false,
+            );
+        }
+        Ok(Outcome::Draft(msg)) => {
+            let inserted = selected
+                .ctx()
+                .is_some_and(|ctx| crate::uia::controls::request(&ctx, None, crate::uia::controls::Control::Draft(msg, false)).is_ok());
+            if !inserted {
+                crate::notices::plugin(
+                    &selected.plugin,
+                    &format!("/{}", selected.command.name),
+                    "Couldn't insert draft into composer",
+                    "failure",
+                    false,
+                );
+            }
+        }
+        Ok(Outcome::View { title, root }) => {
+            if let Err(err) = crate::ui::dialogs::open_view(&selected.plugin, title, root) {
+                crate::notices::plugin(
+                    &selected.plugin,
+                    &format!("/{}", selected.command.name),
+                    &err.chars().take(500).collect::<String>(),
+                    "failure",
+                    false,
+                );
+            }
+        }
+        Ok(Outcome::Silent) => {}
+        Ok(other) => {
+            log(&format!("commands: /{} returned unhandled outcome: {other:?}", selected.command.name));
+        }
+        Err(msg) => {
+            crate::notices::plugin(
+                &selected.plugin,
+                &format!("/{}", selected.command.name),
+                &msg.chars().take(500).collect::<String>(),
+                "failure",
+                false,
+            );
+        }
+    }
+}
+
 fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
     if !is_live(&selected) {
         return;
@@ -269,19 +379,14 @@ fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
         return;
     };
     let _ = std::thread::Builder::new().name("evi-command".into()).spawn(move || {
-        let (msg, tone) = match services::run_local(&selected, &args, &channel.to_string(), account) {
-            Ok(Outcome::Reply(msg)) => (msg, "info"),
-            Ok(Outcome::Draft(msg)) => (format!("Draft: {msg}"), "info"),
-            Ok(_) => return,
-            Err(e) => (e, "failure"),
-        };
+        let result = services::run_local(&selected, &args, &channel.to_string(), account);
         if !selected.current() {
-            if tone == "failure" {
+            if let Err(msg) = result {
                 log(&format!("commands: /{} finished after unload/switch: {msg}", selected.command.name));
             }
             return;
         }
-        crate::notices::plugin(&selected.plugin, &format!("/{}", selected.command.name), &msg.chars().take(500).collect::<String>(), tone, false);
+        apply_outcome(&selected, result);
     });
 }
 
@@ -351,6 +456,18 @@ fn fields(name: &str, description: &str, flags: usize) -> Descriptor {
     [0, 0, 0, 0, name.as_ptr() as usize, name.len(), KEY.as_ptr() as usize, KEY.len(), description.as_ptr() as usize, description.len(), flags]
 }
 
+/// Encodes a command's options into Phoenix's built-in `Descriptor` rows.
+///
+/// Build-independent (`cmd:cat1`): `row[10] >> 32` carries the Discord application command
+/// option type (`3..=11`) verbatim to `CommandOption+0x122`, `row[3]` encodes string `max_length`
+/// as `(max << 32) | 1`, and `row[0..3]` carries `[1, min.to_bits(), max.to_bits()]` for
+/// `Integer` / `Number` bounds.
+///
+/// Note: `Parameter.choices` (requires binary-verifying `choices_from_preset` at `0x0cddecf0`
+/// and Phoenix's `Vec<Choice>` allocator ABI) and `Shape::Branches` (requires binary-verifying
+/// `CommandOption+0x68` nested `Vec<CommandOption>` allocation in `0x0bcaf350`) are intentionally
+/// kept out of Phoenix's built-in table until verified so non-choice commands remain crash-free;
+/// those commands continue working via Evi's settings panel.
 fn options(command: &Command) -> Option<Vec<Descriptor>> {
     if command.shape == Shape::Raw {
         return Some(vec![fields("input", &command.description, 3 << 32)]);
@@ -366,15 +483,34 @@ fn options(command: &Command) -> Option<Vec<Descriptor>> {
                 Kind::Text { autocomplete: false, .. } => 3,
                 Kind::Integer { .. } => 4,
                 Kind::Boolean => 5,
+                Kind::User => 6,
+                Kind::Channel(_) => 7,
+                Kind::Role => 8,
+                Kind::Mentionable => 9,
+                Kind::Number { .. } => 10,
+                Kind::Attachment => 11,
                 _ => return None,
             };
             let mut row = fields(&param.name, &param.description, (kind << 32) | if param.required { 0x101 } else { 0 });
-            if let Kind::Integer { min: Some(lo), max: Some(hi) } = param.kind {
-                if lo.unsigned_abs().max(hi.unsigned_abs()) <= 1 << 53 {
+            match param.kind {
+                Kind::Text { max: Some(max), .. } if max > 0 => {
+                    row[3] = ((max as usize) << 32) | 1;
+                }
+                Kind::Integer { min: Some(lo), max: Some(hi) }
+                    if lo <= hi && lo.unsigned_abs().max(hi.unsigned_abs()) <= 1 << 53 =>
+                {
                     row[0] = 1;
                     row[1] = (lo as f64).to_bits() as usize;
                     row[2] = (hi as f64).to_bits() as usize;
                 }
+                Kind::Number { min: Some(lo), max: Some(hi) }
+                    if lo.is_finite() && hi.is_finite() && lo <= hi =>
+                {
+                    row[0] = 1;
+                    row[1] = lo.to_bits() as usize;
+                    row[2] = hi.to_bits() as usize;
+                }
+                _ => {}
             }
             Some(row)
         })
@@ -450,7 +586,10 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evi_plugin::extensions::commands::Parameter;
+    use evi_plugin::extensions::{
+        commands::{Argument, Branch, Subcommand},
+        ui::Node,
+    };
 
     fn sample() -> Command {
         let option = |name: &str, kind, required| Parameter { name: name.into(), description: name.into(), kind, required, choices: vec![] };
@@ -461,7 +600,7 @@ mod tests {
             shape: Shape::Options(vec![
                 option("size", Kind::Integer { min: Some(1), max: Some(20) }, true),
                 option("verbose", Kind::Boolean, false),
-                option("label", Kind::Text { min: None, max: None, autocomplete: false }, false),
+                option("label", Kind::Text { min: None, max: Some(32), autocomplete: false }, false),
             ]),
         }
     }
@@ -473,9 +612,106 @@ mod tests {
         assert_eq!(args.iter().map(|row| row[10]).collect::<Vec<_>>(), [0x400000101, 0x500000000, 0x300000000]);
         assert_eq!(descriptor(&command, FIRST_ID, &args)[9], 3);
         assert_eq!(&args[0][..3], &[1, 1f64.to_bits() as usize, 20f64.to_bits() as usize]);
-        let Shape::Options(params) = &mut command.shape else { unreachable!() };
-        params[1].kind = Kind::Attachment;
+        assert_eq!(args[2][3], (32usize << 32) | 1);
+
+        // Unblocked kinds: User(6), Channel(7), Role(8), Mentionable(9), Number(10), Attachment(11).
+        let option = |name: &str, kind, required| Parameter { name: name.into(), description: name.into(), kind, required, choices: vec![] };
+        let typed = Command {
+            name: "typed".into(),
+            description: "All option kinds".into(),
+            icon: None,
+            shape: Shape::Options(vec![
+                option("who", Kind::User, true),
+                option("chan", Kind::Channel(vec![0]), false),
+                option("role", Kind::Role, false),
+                option("target", Kind::Mentionable, false),
+                option("ratio", Kind::Number { min: Some(0.5), max: Some(1.5) }, false),
+                option("file", Kind::Attachment, false),
+            ]),
+        };
+        let rows = options(&typed).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row[10]).collect::<Vec<_>>(),
+            [0x600000101, 0x700000000, 0x800000000, 0x900000000, 0xa00000000, 0xb00000000],
+        );
+        assert_eq!(&rows[4][..3], &[1, 0.5f64.to_bits() as usize, 1.5f64.to_bits() as usize]);
+
+        // Autocomplete, static choices, and branches remain gated out of Phoenix's built-in table.
+        if let Shape::Options(params) = &mut command.shape {
+            params[2].kind = Kind::Text { min: None, max: None, autocomplete: true };
+        }
         assert!(options(&command).is_none());
+        if let Shape::Options(params) = &mut command.shape {
+            params[2].kind = Kind::Text { min: None, max: None, autocomplete: false };
+            params[2].choices = vec![("One".into(), Argument::Text("one".into()))];
+        }
+        assert!(options(&command).is_none());
+        command.shape = Shape::Branches(vec![Branch {
+            name: "run".into(),
+            description: "Run branch".into(),
+            children: Children::Options(vec![]),
+        }]);
+        assert!(options(&command).is_none());
+    }
+
+    #[test]
+    fn native_arguments_normalize_mentions_channels_and_branches() {
+        let option = |name: &str, kind, required| Parameter { name: name.into(), description: name.into(), kind, required, choices: vec![] };
+        let typed = Command {
+            name: "inspect".into(),
+            description: "Inspect entities".into(),
+            icon: None,
+            shape: Shape::Options(vec![
+                option("who", Kind::User, true),
+                option("chan", Kind::Channel(vec![2]), false),
+                option("role", Kind::Role, false),
+                option("target", Kind::Mentionable, false),
+                option("ratio", Kind::Number { min: Some(0.0), max: Some(10.0) }, false),
+            ]),
+        };
+        assert_eq!(
+            arguments(&typed, "who:<@!123> chan:<#456> role:<@&789> target:<@42> ratio:2.5").as_deref(),
+            Some("who=123 chan=456:2 role=789 target=42 ratio=2.5"),
+        );
+        assert_eq!(arguments(&typed, "<@123> 456").as_deref(), Some("who=123 chan=456:2"));
+
+        let branched = Command {
+            name: "manage".into(),
+            description: "Manage items".into(),
+            icon: None,
+            shape: Shape::Branches(vec![Branch {
+                name: "user".into(),
+                description: "User ops".into(),
+                children: Children::Group(vec![Subcommand {
+                    name: "show".into(),
+                    description: "Show user".into(),
+                    options: vec![option("who", Kind::User, true)],
+                }]),
+            }]),
+        };
+        assert_eq!(arguments(&branched, "user show who:<@999>").as_deref(), Some("user show who=999"));
+    }
+
+    #[test]
+    fn command_outcomes_route_view_and_silent() {
+        let _guard = crate::ui::dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let selected = services::test_command(sample());
+        crate::ui::dialogs::clear_all();
+        apply_outcome(&selected, Ok(Outcome::Silent));
+        assert!(!crate::ui::dialogs::is_open());
+
+        apply_outcome(
+            &selected,
+            Ok(Outcome::View {
+                title: "Command Output".into(),
+                root: Node::text(1, "Hello from slash command"),
+            }),
+        );
+        let active = crate::ui::dialogs::active().expect("view dialog opened");
+        assert_eq!(active.plugin_id, "test");
+        assert_eq!(active.title, "Command Output");
+        crate::ui::dialogs::clear_all();
+        assert!(!crate::ui::dialogs::is_open());
     }
 
     #[test]

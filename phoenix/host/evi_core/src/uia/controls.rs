@@ -4,10 +4,7 @@ use crate::host::HostCtx;
 use evi_plugin::extensions::{Action, Error, Voice};
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock};
-use windows::core::HSTRING;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
-};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
@@ -62,9 +59,31 @@ fn foreground() -> Option<isize> {
     (h != 0 && unsafe { GetForegroundWindow() }.0 as isize == h).then_some(h)
 }
 
+const MAX_DRAFT_UTF16: usize = 4000;
+const MAX_PREVIEW_BYTES: usize = 1500;
+
+fn valid_draft(text: &str, all: bool) -> bool {
+    !(!all && text.is_empty())
+        && text.encode_utf16().count() <= MAX_DRAFT_UTF16
+        && crate::plugins::services::review::plain(text)
+}
+
+fn draft_preview(op: &str, text: &str) -> String {
+    let header = format!("{op} in this chat? Nothing will be sent.\n\n");
+    if text.len() <= MAX_PREVIEW_BYTES {
+        return format!("{header}{text}");
+    }
+    let mut cut = MAX_PREVIEW_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let units = text.encode_utf16().count();
+    format!("{header}{}\u{2026}\n({units} UTF-16 units total)", &text[..cut])
+}
+
 pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) -> Result<(), Error> {
     if let Control::Draft(text, all) = &control {
-        if (!all && text.is_empty()) || text.encode_utf16().count() > 512 || !crate::plugins::services::review::plain(text) {
+        if !valid_draft(text, *all) {
             return Err(Error::Refused);
         }
     }
@@ -88,7 +107,7 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) ->
         };
         let result = unsafe {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let result = run(HWND(window as _), &ctx.id, &control, channel.as_deref(), valid);
+            let result = run(HWND(window as _), &ctx, &control, channel.as_deref(), valid);
             if initialized { windows::Win32::System::Com::CoUninitialize(); }
             result
         };
@@ -114,7 +133,7 @@ fn edit(value: String, parts: (&str, &str, &str), insert: &str) -> Option<Snapsh
     let (left, selected, right) = parts;
     if [left, selected, right].concat() != value { return None; }
     let after = [left, insert, right].concat();
-    (after.encode_utf16().count() <= 4000).then_some(Snapshot::Draft { before: value, after, start: left.len(), end: left.len() + selected.len() })
+    (after.encode_utf16().count() <= MAX_DRAFT_UTF16).then_some(Snapshot::Draft { before: value, after, start: left.len(), end: left.len() + selected.len() })
 }
 
 unsafe fn draft(e: &IUIAutomationElement, insert: &str, all: bool) -> Option<Snapshot> {
@@ -218,26 +237,49 @@ pub(super) unsafe fn channel_actions(uia: &Uia, window: HWND, account: u64, chan
     valid() && apply(&button, &action).is_some()
 }
 
-unsafe fn run(window: HWND, plugin: &str, control: &Control, channel: Option<&str>, valid: impl Fn() -> bool) -> Result<(), Error> {
+unsafe fn run(window: HWND, ctx: &Arc<HostCtx>, control: &Control, channel: Option<&str>, valid: impl Fn() -> bool) -> Result<(), Error> {
     if !valid() { return Err(Error::Refused); }
     let uia = Uia::new().map_err(|_| Error::Unsupported)?;
     let (first, snapshot) = read(&uia, window, control, channel).ok_or(Error::Refused)?;
-    let question = match (control, &snapshot) {
-        (Control::Leave, Snapshot::Invoke { .. }) => "Disconnect from your current voice channel?".into(),
-        (Control::SharePicker, Snapshot::Invoke { .. }) => "Open Discord’s screen picker? You choose what to share in Discord.".into(),
+    let (title, body, label, danger): (&str, String, &str, bool) = match (control, &snapshot) {
+        (Control::Leave, Snapshot::Invoke { .. }) => (
+            "Disconnect from voice?",
+            "Disconnect from your current voice channel?".into(),
+            "Disconnect",
+            true,
+        ),
+        (Control::SharePicker, Snapshot::Invoke { .. }) => (
+            "Open screen picker?",
+            "Open Discord’s screen picker? You choose what to share in Discord.".into(),
+            "Open picker",
+            false,
+        ),
         (Control::Draft(text, all), _) => {
             let op = if *all { "Replace the entire draft" } else { "Insert at the caret or replace the selection" };
-            format!("{op} in this chat? Nothing will be sent.\n\n{text}")
+            (
+                if *all { "Replace draft?" } else { "Insert into draft?" },
+                draft_preview(op, text),
+                if *all { "Replace draft" } else { "Insert text" },
+                false,
+            )
         }
         (_, Snapshot::Toggle { before, after }) if before == after => return Ok(()),
-        (Control::Deafen, Snapshot::Toggle { after, .. }) => if *after { "Deafen and mute yourself?" } else { "Undeafen? This may turn on your microphone." }.into(),
-        (_, Snapshot::Toggle { after, .. }) => if *after { "Mute your microphone?" } else { "Turn on your microphone?" }.into(),
+        (Control::Deafen, Snapshot::Toggle { after, .. }) => if *after {
+            ("Deafen yourself?", "Deafen and mute yourself?".into(), "Deafen", false)
+        } else {
+            ("Undeafen yourself?", "Undeafen? This may turn on your microphone.".into(), "Undeafen", true)
+        },
+        (_, Snapshot::Toggle { after, .. }) => if *after {
+            ("Mute microphone?", "Mute your microphone?".into(), "Mute", false)
+        } else {
+            ("Unmute microphone?", "Turn on your microphone?".into(), "Unmute", true)
+        },
         _ => return Err(Error::Unsupported),
     };
-    if !valid()
-        || MessageBoxW(HWND(std::ptr::null_mut()), &HSTRING::from(question), &HSTRING::from(format!("Evi: {plugin}")), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES
-        || !valid()
-    {
+    let guard = crate::plugins::services::review::confirm(ctx, title.into(), body, label, danger)?;
+    let approved = guard.wait(Duration::from_secs(60), &valid);
+    drop(guard);
+    if !approved || !valid() {
         return Err(Error::Refused);
     }
     let (e, current) = read(&uia, window, control, channel).ok_or(Error::Refused)?;
@@ -258,7 +300,30 @@ mod tests {
         assert!(matches!(&s, Snapshot::Draft { after, .. } if after == "🙂 茶!"));
         assert!(edit(original.into(), ("🙂 ", "", "!"), "茶").is_none());
         assert_ne!(s, edit(original.into(), ("🙂 café", "", "!"), "茶").unwrap());
+        assert!(edit("".into(), ("", "", ""), &"🙂".repeat(2000)).is_some());
         assert!(edit("".into(), ("", "", ""), &"🙂".repeat(2001)).is_none());
+    }
+
+    #[test]
+    fn draft_limit_matches_4000_utf16_and_preview_fits_review() {
+        assert!(!valid_draft("", false));
+        assert!(valid_draft("", true));
+        assert!(valid_draft(&"a".repeat(513), false));
+        assert!(valid_draft(&"a".repeat(4000), false));
+        assert!(!valid_draft(&"a".repeat(4001), false));
+        assert!(valid_draft(&"🙂".repeat(2000), false));
+        assert!(!valid_draft(&"🙂".repeat(2001), false));
+        assert!(!valid_draft("bad\x07control", false));
+        assert!(!valid_draft("bidi\u{202e}spoof", false));
+
+        for sample in ["🙂".repeat(2000), "茶".repeat(4000), "a".repeat(4000)] {
+            let body = draft_preview("Insert at the caret or replace the selection", &sample);
+            assert!(body.len() <= 2048, "preview exceeded review limit: {}", body.len());
+            assert!(crate::plugins::services::review::plain(&body));
+            assert!(body.contains("4000 UTF-16 units total"));
+        }
+        let short = draft_preview("Replace the entire draft", "hello");
+        assert!(short.ends_with("hello"));
     }
 
     #[test]

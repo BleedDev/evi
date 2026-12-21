@@ -122,11 +122,24 @@ pub fn has(name: &str) -> bool {
             | "ext.views"
             | "fields_v1"
             | "toasts"
+            | "sounds"
+            | "dialogs"
+            | "stores"
+            | "ext.stores"
+            | "history"
+            | "ext.history"
+            | "inter_plugin"
     ) {
         return true;
     }
     match name {
         "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "discord_ops" | "ext.discord_ops" => {
+            crate::native_ui::discord_ops::available()
+                || crate::native_ui::quests::available()
+                || able_has(name)
+        }
+        "identify_properties" => crate::native_ui::identify::available() || able_has(name),
         "messages" => crate::messages::works() || able_has(name),
         "files" => crate::media::port().is_some() || able_has(name),
         _ => able_has(name),
@@ -175,16 +188,25 @@ unsafe extern "C" fn h_timer(c: *mut c_void, id: Str, after_ms: u64) -> bool {
     !id.is_empty() && crate::timers::set(&ctx(c).id, id, after_ms)
 }
 
-/// Only a short-lived label seen on a native row for the confirmed account.
+/// Account-scoped lookup backed by native stores (SQLite + live gateway) with row-label fallback.
 unsafe extern "C" fn h_lookup(_: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
-    let Some(value) = crate::native_ui::labels::lookup(kind.get(), id.get()) else { return false };
+    let Some(value) = crate::stores::legacy_lookup(kind.get(), id.get()) else { return false };
     push(sink, Str::new(&value));
     true
 }
 unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
     let mut parts = line.get().split(evi_plugin::LABEL_SEP);
-    let (Some("toast"), Some(tone), Some(_icon), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-    crate::notices::plugin(&ctx(c).id, text, "", tone, false)
+    match parts.next() {
+        Some("toast") => {
+            let (Some(tone), Some(_icon), Some(text)) = (parts.next(), parts.next(), parts.next()) else { return false };
+            crate::notices::plugin(&ctx(c).id, text, "", tone, false)
+        }
+        Some("sound") => {
+            let Some(name) = parts.next() else { return false };
+            !name.is_empty() && crate::plugins::services::sounds::play(&ctx(c).id)
+        }
+        _ => false,
+    }
 }
 
 unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void, push: Sink) {
@@ -193,7 +215,7 @@ unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void
     let answer = crate::plugins::services::exchange(&Arc::from_raw(ptr), request.get());
     push(sink, Str::new(&answer));
 }
-/// Discord requests and plugin dialogs still have no backend.
+/// Direct Discord REST requests still have no backend.
 unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
     false
 }
@@ -208,8 +230,8 @@ unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
 unsafe extern "C" fn h_compose(c: *mut c_void, text: Str, all: bool) -> bool {
     control(c, crate::uia::controls::Control::Draft(text.get().into(), all))
 }
-unsafe extern "C" fn h_show(_: *mut c_void, _id: Str, _open: bool) -> bool {
-    false
+unsafe extern "C" fn h_show(c: *mut c_void, id: Str, open: bool) -> bool {
+    crate::ui::dialogs::show(&ctx(c).id, id.get(), open)
 }
 
 unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {

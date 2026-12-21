@@ -23,6 +23,13 @@ pub(super) fn supported(node: &Node) -> bool {
     }
 }
 
+pub(super) fn dialog_supported(node: &Node) -> bool {
+    match &node.widget {
+        Widget::Stack { .. } => node.children.iter().all(dialog_supported),
+        _ => supported(node),
+    }
+}
+
 fn find_node(root: &Node, tag: u32) -> bool {
     root.tag == tag || root.children.iter().any(|child| find_node(child, tag))
 }
@@ -57,21 +64,30 @@ fn here() -> Option<Here> {
     Some(Here { channel, dm: guild.is_none() && home == Some(true), guild })
 }
 
-/// Only a pass from a still-mounted action opens the default panel.
-pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::HeaderAnchor) -> Option<Reply> {
+/// Only a pass from a still-mounted icon action opens the default panel.
+pub(crate) fn mount_icon_pressed(
+    mount: Mount,
+    icon: &HeaderIcon,
+    anchor: evi_plugin::extensions::HeaderAnchor,
+) -> Option<Reply> {
     let loaded = LOADED.try_read().ok()?;
     let plugin = loaded.iter().find(|p| p.id == icon.id)?;
     let (tag, node) = {
         let state = plugin.ctx.people.try_lock().ok()?;
         if state.scope != icon.scope || !state.current() { return None; }
         let found = state.registry.entries().find_map(|(key, tag, resource)| match resource {
-            Resource::View { at: Mount::HeaderActions, root }
-                if key == icon.key && matches!(&root.widget, Widget::Icon(image) if *image == icon.image) => Some((tag, root.tag)),
+            Resource::View { at, root }
+                if *at == mount && key == icon.key && matches!(&root.widget, Widget::Icon(image) if *image == icon.image) => Some((tag, root.tag)),
             _ => None,
         })?;
         found
     };
     Some(unsafe { send(plugin.vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
+}
+
+#[cfg(test)]
+pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::HeaderAnchor) -> Option<Reply> {
+    mount_icon_pressed(Mount::HeaderActions, icon, anchor)
 }
 
 pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input) {

@@ -193,6 +193,31 @@ pub enum Mount {
     /// A single `Widget::Icon` (named or SVG) in the channel or DM toolbar.
     HeaderActions,
     SettingsPage,
+    /// Interactive banner bar at the top of the open chat (e.g. unread/catch-up bar).
+    ChatBanner,
+    /// Icon action(s) beside the message composer controls.
+    ComposerActions,
+    /// Slot bar rendered above the message composer.
+    AboveComposer,
+    /// Button in the message hover action toolbar.
+    MessageActions,
+    /// Modal dialog view opened via `Evi::show(id)`.
+    Dialog { id: String },
+    /// Anchored popout view identified by `id`.
+    Popout { id: String },
+}
+
+impl Mount {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Dialog { id } | Self::Popout { id }
+                if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) =>
+            {
+                Err("mount id must be 1 to 64 bytes without control characters".into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

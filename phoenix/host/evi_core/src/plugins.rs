@@ -193,8 +193,8 @@ fn unload_locked(id: &str) {
     drop(dropped_hotkey);
     services::invalidate_layout();
     services::native_menu::clear_plugin(id);
-    crate::uia::people::invalidate();
-    crate::uia::header::invalidate();
+    services::history::cancel_plugin(id);
+    crate::ui::dialogs::clear_plugin(id);
     crate::notices::clear_plugin(id);
     if had_sheet {
         services::appearance::changed();
@@ -355,16 +355,33 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     let event = event_name(buf)?;
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
     crate::discord::seen(&event, buf);
+    if event == "LOGOUT" {
+        crate::native_ui::history_ops::reset();
+    }
+    // Keep live store mirror updated even if no plugin currently subscribes.
+    let store_deltas = crate::stores::observe_gateway(&event, buf);
+    // `message` (host.rs) opens only the messages Discord's own event is about;
+    // also tombstone deleted IDs in history so stale SQLite rows never resurrect.
+    let about = crate::host::messages_about(&event, buf);
+    if matches!(event.as_str(), "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK") {
+        if let Some((ch_str, _)) = about.first() {
+            if let Ok(ch) = ch_str.parse::<u64>() {
+                let ids: Vec<u64> = about.iter().filter_map(|(_, id)| id.parse::<u64>().ok()).collect();
+                if !ids.is_empty() {
+                    services::history::record_deleted(ch, &ids);
+                }
+            }
+        }
+    }
     // Waits out a plugin starting or stopping, so no event is missed
     let Ok(g) = LOADED.read() else { return None };
     if g.is_empty() {
         return None;
     }
+    services::notify_stores(&g, &store_deltas, buf);
     let mut told = false;
     // A replacement goes on to the plugins after (as the same event, whatever it says now)
     let mut replaced: Option<Vec<u8>> = None;
-    // `message` (host.rs) opens only the messages Discord's own event is about
-    let about = crate::host::messages_about(&event, buf);
     crate::host::with_messages(about, || for l in g.iter() {
         let legacy = l.events.contains(&event);
         if !legacy && !services::listens(&l.ctx, &event) { continue; }
@@ -620,6 +637,27 @@ pub fn timer(id: &str, timer: &str) {
 /// Whether a plugin is running now
 pub fn any_running(id: &str) -> bool {
     LOADED.try_read().is_ok_and(|g| g.iter().any(|l| l.id == id))
+}
+
+/// Host context for a currently running plugin (non-blocking on `LOADED`).
+pub(crate) fn ctx_of(id: &str) -> Option<Arc<HostCtx>> {
+    LOADED.try_read().ok()?.iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx))
+}
+
+/// Queries a running plugin's legacy `Vtable::dialog` callback (non-blocking on `LOADED`).
+pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<String>> {
+    let g = LOADED.try_read().ok()?;
+    let l = g.iter().find(|l| l.id == plugin_id)?;
+    unsafe { crate::ui::dialogs::query_vtable(l.vt, dialog_id) }
+}
+
+/// Sends a legacy dialog input event (`Vtable::input`) to a running plugin.
+pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str) {
+    let Ok(g) = LOADED.try_read() else { return };
+    let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return };
+    unsafe {
+        let _ = crate::ui::dialogs::send_vtable_input(l.vt, dialog_id, item_id, value);
+    }
 }
 
 /// A panel row's button was pressed

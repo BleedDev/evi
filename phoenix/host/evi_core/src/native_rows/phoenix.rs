@@ -70,6 +70,10 @@ const EVIDENCE: &[Check] = &[
     (lists::INTO_ANY, &[0xe9, 0x6b, 5, 0xea, 0xff]),
     (0x0ce9_e1f0, &[0x55, 0x56, 0x53, 0x48, 0x81, 0xec, 0x70, 1, 0, 0]),
     (lists::PUSH, &[0x48, 0x83, 0xc1, 0x40, 0xe9, 0x97, 0x39, 0, 0]),
+    (lists::SHARED_STR_NEW, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x4c]),
+    (lists::IMG_NEW, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x28, 0x05, 0x00, 0x00, 0x48, 0x8d, 0xac]),
+    (lists::IMG_SIZE_FULL, &[0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x82, 0x48]),
+    (lists::IMG_INTO_ANY, &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x18, 0x0b, 0x00, 0x00, 0x48]),
 ];
 
 pub(crate) fn group() -> Group {
@@ -135,23 +139,13 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
 }
 
 pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
-    use std::sync::{Arc, OnceLock};
     if div.is_null() || !READY.load(Ordering::Acquire) {
         return div;
     }
     std::panic::catch_unwind(|| {
-        static PINS: [OnceLock<Option<Arc<str>>>; 2] = [OnceLock::new(), OnceLock::new()];
-        let uri = PINS[usize::from(priority != 0)].get_or_init(|| {
-            let glyph = evi_plugin::extensions::ui::Glyph {
-                image: evi_plugin::Icon::PIN.into(),
-                argb: Some(0xff00_0000 | super::pin_color(priority)),
-                fallback: None,
-            };
-            super::artwork(&super::Mark::glyph(&glyph, "Pinned")?).url()
-        });
         let mut row = div.cast();
-        if let Some(uri) = uri {
-            append_marks(&mut row, std::slice::from_ref(uri), true);
+        if let Some(uri) = super::pin_url(priority) {
+            append_marks(&mut row, std::slice::from_ref(&uri), true);
         }
         row.cast()
     })

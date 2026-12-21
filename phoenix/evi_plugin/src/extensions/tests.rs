@@ -375,3 +375,273 @@ fn account_store_and_panicking_drop_are_safe() {
     impl Plugin for PanicDrop { fn new(_: Evi) -> Self { Self } }
     drop(LoadedPlugin::from_host::<PanicDrop>(evi.host));
 }
+
+fn nz(v: u64) -> NonZeroU64 {
+    NonZeroU64::new(v).unwrap()
+}
+
+#[test]
+fn stores_models_round_trip_and_validate() {
+    use stores::*;
+    assert!(EntityLookup::new(EntityKind::Member, nz(2)).validate().is_err());
+    let member_lookup = EntityLookup::member(nz(1), nz(2));
+    member_lookup.validate().unwrap();
+    let rt: EntityLookup = serde_json::from_str(&serde_json::to_string(&member_lookup).unwrap()).unwrap();
+    assert_eq!(rt, member_lookup);
+
+    assert!(BatchEntityLookup { items: vec![] }.validate().is_err());
+    assert!(BatchEntityLookup { items: vec![EntityLookup::new(EntityKind::User, nz(1)); MAX_BATCH_IDS + 1] }.validate().is_err());
+    BatchEntityLookup { items: vec![EntityLookup::new(EntityKind::User, nz(5)), member_lookup] }.validate().unwrap();
+
+    assert!(StoreKind::Users { user_ids: vec![] }.validate().is_err());
+    assert!(StoreKind::Users { user_ids: vec![nz(1); MAX_BATCH_IDS + 1] }.validate().is_err());
+    assert!(StoreKind::Members { guild: nz(1), user_ids: vec![nz(2); MAX_BATCH_IDS + 1] }.validate().is_err());
+    assert!(StoreKind::Presences { user_ids: vec![nz(2); MAX_PRESENCE_IDS + 1] }.validate().is_err());
+    StoreKind::Channels { guild: Some(nz(1)), include_threads: true }.validate().unwrap();
+
+    let filter = StoreFilter { guild: Some(nz(10)), channel: None, user: Some(nz(20)) };
+    assert!(filter.matches(Some(10), Some(99), Some(20)));
+    assert!(!filter.matches(Some(11), Some(99), Some(20)));
+    assert!(!filter.matches(Some(10), Some(99), None));
+
+    let user = UserSummary { id: 42, username: "ada".into(), global_name: Some("Ada".into()), ..Default::default() };
+    assert_eq!(user.display_name(), "Ada");
+    let ch = ChannelSummary { id: 9, kind: 11, guild_id: Some(1), ..Default::default() };
+    assert!(!ch.is_dm() && ch.is_thread());
+    let dm = ChannelSummary { id: 8, kind: 1, ..Default::default() };
+    assert!(dm.is_dm() && !dm.is_thread());
+    let rel = Relationship { user_id: 7, kind: 1, ..Default::default() };
+    assert!(rel.is_friend() && !rel.is_blocked());
+    let cs = ClientStatus { desktop: Some("online".into()), ..Default::default() };
+    assert!(cs.is_online());
+    assert!(CustomStatus::default().is_empty());
+    let quest = QuestSummary { id: "q1".into(), target_seconds: 900, progress_seconds: 450, ..Default::default() };
+    assert_eq!(quest.progress_percent(), 50);
+    let done_quest = QuestSummary { completed_at: Some("2026-01-01T00:00:00Z".into()), ..quest.clone() };
+    assert_eq!(done_quest.progress_percent(), 100);
+
+    // Round-trip key store snapshots & events
+    let settings = UserSettings {
+        status: Some("dnd".into()),
+        custom_status: Some(CustomStatus { text: Some("Coding".into()), ..Default::default() }),
+        suppress_notifications: true,
+        ..Default::default()
+    };
+    assert_eq!(serde_json::from_str::<UserSettings>(&serde_json::to_string(&settings).unwrap()).unwrap(), settings);
+    let gs = UserGuildSetting {
+        guild_id: Some(10),
+        muted: true,
+        suppress_everyone: true,
+        channel_overrides: vec![ChannelOverride { channel_id: 11, muted: true, ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(serde_json::from_str::<UserGuildSetting>(&serde_json::to_string(&gs).unwrap()).unwrap(), gs);
+    let ev = Event::StoreChanged { tag: 5, store: StoreDomain::ReadStates, ids: vec![1, 2], reset: false };
+    assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&ev).unwrap()).unwrap(), ev);
+    let sub = Resource::StoreSubscribe { store: StoreDomain::Presences, filter };
+    assert_eq!(sub.capability(), Capability::Stores);
+    sub.validate().unwrap();
+}
+
+#[test]
+fn history_search_validation_dedup_and_merge() {
+    use history::*;
+    let req = HistoryRequest::range(nz(100), nz(10), nz(50), 500).policy(FetchPolicy::CacheOnly);
+    req.validate().unwrap();
+    assert_eq!(serde_json::from_str::<HistoryRequest>(&serde_json::to_string(&req).unwrap()).unwrap(), req);
+    assert!(HistoryRequest::latest(nz(100), 0).validate().is_err());
+    assert!(HistoryRequest::latest(nz(100), MAX_PAGE_LIMIT + 1).validate().is_err());
+    assert!(HistoryRequest::range(nz(100), nz(1), nz(2), MAX_RANGE_LIMIT + 1).validate().is_err());
+    assert!(Query::History(HistoryRequest::latest(nz(100), 50)).validate().is_err());
+    assert!(Query::History(HistoryRequest::latest(nz(100), 50).policy(FetchPolicy::CacheOnly)).validate().is_ok());
+
+    let mut q = SearchQuery::new(SearchScope::Guild(nz(7)), 100);
+    q.query = Some("hello".into());
+    q.has = vec![SearchHas::File, SearchHas::Link];
+    q.min_id = Some(nz(10));
+    q.max_id = Some(nz(20));
+    q.validate().unwrap();
+    assert_eq!(serde_json::from_str::<SearchQuery>(&serde_json::to_string(&q).unwrap()).unwrap(), q);
+
+    let mut bad_q = q.clone();
+    bad_q.min_id = Some(nz(30));
+    assert!(bad_q.validate().is_err());
+    let mut bad_local = SearchQuery::new(SearchScope::AllLocal, 50);
+    bad_local.policy = FetchPolicy::NetworkOnly;
+    assert!(bad_local.validate().is_err());
+    assert!(Query::HistorySearch(q.clone()).validate().is_err());
+    assert!(Query::HistorySearch(SearchQuery::new(SearchScope::AllLocal, 50)).validate().is_ok());
+
+    // Deduplication: keeps latest copy, drops invalid IDs, deterministic ordering
+    let msgs = vec![
+        json!({"id": "30", "content": "c"}),
+        json!({"id": "10", "content": "old"}),
+        json!({"id": "0", "content": "bad"}),
+        json!({"id": "20", "content": "b"}),
+        json!({"id": "10", "content": "new"}),
+    ];
+    let asc = dedup_messages(msgs.clone(), true);
+    assert_eq!(asc.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["10", "20", "30"]);
+    assert_eq!(asc[0]["content"], "new");
+    let desc = dedup_messages(msgs, false);
+    assert_eq!(desc.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["30", "20", "10"]);
+
+    let mut p1 = HistoryPage {
+        messages: vec![json!({"id": "20", "content": "v1"}), json!({"id": "10", "content": "a"})],
+        complete: true,
+        source: HistorySource::LocalCache,
+        ..Default::default()
+    };
+    p1.normalize(true);
+    assert_eq!((p1.oldest_id, p1.newest_id), (Some(10), Some(20)));
+    let p2 = HistoryPage {
+        messages: vec![json!({"id": "20", "content": "v2"}), json!({"id": "30", "content": "c"})],
+        complete: false,
+        partial_reason: Some(PartialReason::GapDetected),
+        has_more_after: true,
+        source: HistorySource::Network,
+        ..Default::default()
+    };
+    p1.merge(p2, true);
+    assert_eq!(p1.messages.len(), 3);
+    assert_eq!(p1.messages[1]["content"], "v2");
+    assert_eq!((p1.oldest_id, p1.newest_id), (Some(10), Some(30)));
+    assert!(!p1.complete);
+    assert_eq!(p1.partial_reason, Some(PartialReason::GapDetected));
+    assert_eq!(p1.source, HistorySource::Merged);
+
+    let done = Event::HistoryDone {
+        tag: 9,
+        result: Ok(HistoryResult { page: p1, pages_fetched: 2, cancelled: false }),
+    };
+    assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&done).unwrap()).unwrap(), done);
+}
+
+#[test]
+fn discord_ops_mounts_outcomes_and_validation() {
+    use discord::*;
+    let ops = [
+        DiscordOp::SendMessage { channel: nz(1), content: "hi".into(), reply_to: Some(nz(2)), mention_replied_user: Some(false) },
+        DiscordOp::EditMessage { channel: nz(1), message: nz(2), content: "edited".into() },
+        DiscordOp::DeleteMessage { channel: nz(1), message: nz(2) },
+        DiscordOp::AddReaction { channel: nz(1), message: nz(2), emoji: "👍".into() },
+        DiscordOp::RemoveReaction { channel: nz(1), message: nz(2), emoji: "evi:123".into() },
+        DiscordOp::PinMessage { channel: nz(1), message: nz(2) },
+        DiscordOp::UnpinMessage { channel: nz(1), message: nz(2) },
+        DiscordOp::MarkRead { channel: nz(1), message: Some(nz(2)) },
+        DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Listening".into()), emoji_name: Some("🎵".into()), ..Default::default() }),
+        DiscordOp::ClearCustomStatus,
+        DiscordOp::RestoreCustomStatus,
+    ];
+    for op in &ops {
+        op.validate().unwrap();
+        let rt: DiscordOp = serde_json::from_str(&serde_json::to_string(op).unwrap()).unwrap();
+        assert_eq!(&rt, op);
+    }
+    assert!(ops[0].requires_confirmation());
+    assert!(!ops[7].requires_confirmation());
+
+    let bad_ops = [
+        DiscordOp::SendMessage { channel: nz(1), content: "   ".into(), reply_to: None, mention_replied_user: None },
+        DiscordOp::EditMessage { channel: nz(1), message: nz(2), content: "a".repeat(MAX_MESSAGE_CHARS + 1) },
+        DiscordOp::AddReaction { channel: nz(1), message: nz(2), emoji: "../bad".into() },
+        DiscordOp::SetCustomStatus(CustomStatusInput::default()),
+        DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("x".repeat(MAX_STATUS_CHARS + 1)), ..Default::default() }),
+    ];
+    for bad in bad_ops {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+
+    // Extended mounts & outcomes
+    for mount in [
+        Mount::ChatBanner,
+        Mount::ComposerActions,
+        Mount::AboveComposer,
+        Mount::MessageActions,
+        Mount::Dialog { id: "review".into() },
+        Mount::Popout { id: "quick".into() },
+    ] {
+        Resource::View { at: mount, root: Node::text(1, "ok") }.validate().unwrap();
+    }
+    assert!(Resource::View { at: Mount::Dialog { id: String::new() }, root: Node::text(1, "bad") }.validate().is_err());
+    assert!(Resource::View { at: Mount::Popout { id: "a\nb".into() }, root: Node::text(1, "bad") }.validate().is_err());
+
+    let view_outcome = Outcome::View { title: "Result".into(), root: Node::text(1, "done") };
+    assert_eq!(serde_json::from_str::<Outcome>(&serde_json::to_string(&view_outcome).unwrap()).unwrap(), view_outcome);
+    assert_eq!(serde_json::from_str::<Outcome>(&serde_json::to_string(&Outcome::Silent).unwrap()).unwrap(), Outcome::Silent);
+
+    // SaveFile, PluginEnabled, and fail-closed on unsupported host
+    assert!(Action::SaveFile { default_name: "export".into(), extension: "txt".into(), content: "hi".into(), reveal: true }.validate().is_ok());
+    assert!(Action::SaveFile { default_name: "../evil".into(), extension: "txt".into(), content: "hi".into(), reveal: false }.validate().is_err());
+    assert!(Action::SaveFile { default_name: ".".into(), extension: "txt".into(), content: "hi".into(), reveal: false }.validate().is_err());
+    assert!(Action::SaveFile { default_name: "..".into(), extension: "txt".into(), content: "hi".into(), reveal: false }.validate().is_err());
+    assert!(Action::SaveFile { default_name: "ok".into(), extension: "txt;exe".into(), content: "hi".into(), reveal: false }.validate().is_err());
+    assert!(Query::PluginEnabled("message-logger-plus".into()).validate().is_ok());
+    assert!(Query::PluginEnabled("../bad".into()).validate().is_err());
+
+    let evi = Evi::for_tests();
+    assert_eq!(evi.plugin_enabled("foo"), Err(Error::Unsupported));
+    assert_eq!(evi.discord_op(1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));
+    assert_eq!(evi.history_cancel(1), Err(Error::Unsupported));
+    assert_eq!(evi.store_snapshot::<Vec<stores::GuildSummary>>(stores::StoreKind::Guilds), Err(Error::Unsupported));
+}
+
+#[test]
+fn identify_properties_and_quest_discord_ops_round_trip_and_validate() {
+    use discord::*;
+
+    assert_eq!(Feature::IdentifyProperties.name(), "identify_properties");
+    assert!(Feature::ALL.contains(&Feature::IdentifyProperties));
+    let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
+    assert_eq!(names.len(), Feature::ALL.len());
+
+    let valid_identify = [
+        Resource::IdentifyProperties { browser: Some("Discord iOS".into()), os: None, device: None },
+        Resource::IdentifyProperties {
+            browser: Some("Discord Embedded".into()),
+            os: Some("Windows".into()),
+            device: Some("Xbox".into()),
+        },
+        Resource::IdentifyProperties { browser: None, os: Some("a".repeat(64)), device: None },
+    ];
+    for res in &valid_identify {
+        assert_eq!(res.capability(), Capability::Gateway);
+        res.validate().unwrap();
+        let rt: Resource = serde_json::from_str(&serde_json::to_string(res).unwrap()).unwrap();
+        assert_eq!(&rt, res);
+    }
+
+    let invalid_identify = [
+        Resource::IdentifyProperties { browser: None, os: None, device: None },
+        Resource::IdentifyProperties { browser: Some(String::new()), os: None, device: None },
+        Resource::IdentifyProperties { browser: Some("a".repeat(65)), os: None, device: None },
+        Resource::IdentifyProperties { browser: Some("Discord\nClient".into()), os: None, device: None },
+        Resource::IdentifyProperties { browser: Some("Discord\u{7f}".into()), os: None, device: None },
+        Resource::IdentifyProperties { browser: None, os: Some("Wíndows".into()), device: None },
+        Resource::IdentifyProperties { browser: None, os: None, device: Some("bad\0dev".into()) },
+    ];
+    for bad in invalid_identify {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+
+    let quest_ops = [
+        (DiscordOp::RefreshQuests, false),
+        (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 0.0 }, false),
+        (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 42.5 }, false),
+        (DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: 86_400.0 }, false),
+        (DiscordOp::QuestHeartbeat { quest_id: nz(101) }, false),
+        (DiscordOp::EnrollQuest { quest_id: nz(102), location: 11 }, true),
+        (DiscordOp::ClaimQuestReward { quest_id: nz(103) }, true),
+    ];
+    for (op, confirm) in &quest_ops {
+        op.validate().unwrap();
+        assert_eq!(op.requires_confirmation(), *confirm, "{op:?}");
+        let rt: DiscordOp = serde_json::from_str(&serde_json::to_string(op).unwrap()).unwrap();
+        assert_eq!(&rt, op);
+    }
+
+    for bad_ts in [-0.01, -1.0, 86_400.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let op = DiscordOp::QuestVideoProgress { quest_id: nz(100), timestamp_secs: bad_ts };
+        assert!(op.validate().is_err(), "expected invalid timestamp {bad_ts}");
+    }
+}

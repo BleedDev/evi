@@ -28,6 +28,7 @@ pub struct Input {
     pub keys: Vec<u32>,
 }
 
+pub(crate) mod dialogs;
 mod extensions;
 pub(crate) mod people;
 
@@ -1272,47 +1273,6 @@ impl Ui {
 
     // ---- dialogs ----------------------------------------------------------------------------
 
-    pub(crate) fn header_icons(&mut self, header: &crate::uia::header::Header, scale: f32, window: Rect, input: &Input) -> (Vec<Rect>, bool) {
-        use evi_plugin::extensions::ui::Glyph;
-        let gap = header.gap;
-        let side = (gap.bottom - gap.top) as f32 / scale;
-        let mut right = gap.right as f32 / scale;
-        let mut buttons = Vec::new();
-        let mut hand = false;
-        for icon in &header.icons {
-            let (id, image) = (&icon.id, &icon.image);
-            let r = Rect::new(right - side, gap.top as f32 / scale, side, side);
-            if r.x < gap.left as f32 / scale || r.right() > window.right() || r.y < 0.0 { break; }
-            let Some(plugin) = self.data.plugins.iter().find(|p| &p.id == id) else { continue };
-            let hover = input.mouse.is_some_and(|(x, y)| r.contains(x, y));
-            let colour = if hover { self.c.interactive_hover } else { self.c.interactive };
-            let [red, green, blue, alpha] = colour.0.map(|v| (v * 255.0).round() as u8);
-            let glyph = Glyph { image: image.clone(), argb: Some(u32::from_be_bytes([alpha, red, green, blue])), fallback: None };
-            let Some(mark) = crate::plugins::people::Mark::glyph(&glyph, &plugin.name) else { continue };
-            let pad = side / 8.0;
-            if people::draw_icon(self, &mark, r.inset(pad, pad)).is_err() { continue; }
-            buttons.push(r);
-            if hover {
-                hand = true;
-                self.mark_tooltip(window, r, &plugin.name);
-                if input.released && r.contains(input.press_at.0, input.press_at.1) {
-                    use evi_plugin::extensions::{HeaderAnchor, Reply};
-                    let px = |v: f32| (v * scale).round() as i32;
-                    let anchor = HeaderAnchor {
-                        window: header.hwnd as u64,
-                        left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()),
-                    };
-                    if matches!(crate::plugins::services::header_pressed(icon, anchor), Some(Reply::Pass)) {
-                        self.open_dialog(Dialog::Settings(id.clone()));
-                    }
-                    break;
-                }
-            }
-            right -= side * 1.25;
-        }
-        (buttons, hand)
-    }
-
     pub(crate) fn open_dialog(&mut self, d: Dialog) {
         // It grows in from nothing (ease starts a new key at its target, so without this the
         // dialog appeared at once); opened again while closing, it turns back from where it is
@@ -1327,6 +1287,9 @@ impl Ui {
     }
 
     pub(crate) fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Plugin)) {
+            dialogs::close_from_ui();
+        }
         self.command_hints = None;
         self.dialog_open = false;
         self.mark_bitmaps.sweep();
@@ -1359,6 +1322,12 @@ impl Ui {
             self.dev_dialog(window, t);
             return;
         }
+        if let Dialog::Plugin = &d {
+            if !self.plugin_dialog(window, t) {
+                self.dialog = None;
+            }
+            return;
+        }
         let w = 440.0_f32.min(window.w - 32.0);
         let (title, body, confirm): (String, Vec<(String, TextStyle, f32)>, Option<&str>) = match &d {
             Dialog::Details(id) => {
@@ -1381,7 +1350,7 @@ impl Ui {
                 }
                 (p.name.clone(), body, None)
             }
-            Dialog::Settings(_) | Dialog::Dev => return,
+            Dialog::Settings(_) | Dialog::Dev | Dialog::Plugin => return,
             Dialog::Remove(id) => {
                 let name = self.data.plugins.iter().find(|p| &p.id == id).map_or(id.clone(), |p| p.name.clone());
                 (
@@ -1714,6 +1683,8 @@ pub(crate) enum Dialog {
     Remove(String),
     /// A Phoenix plugin's own settings and rows (`Plugin::options`, `Plugin::panel`)
     Settings(String),
+    /// A plugin-owned modal dialog (`ui/dialogs.rs`)
+    Plugin,
 }
 
 /// The clipboard's text (Ctrl+V into a text field)

@@ -469,10 +469,20 @@ pub enum Feature {
     Extensions,
     /// Additional settings controls in `Plugin::fields`.
     RichSettings,
+    /// Account-scoped channel history, pins, and search extensions (`Capability::History`).
+    History,
+    /// Account-scoped native store lookups and subscriptions (`Capability::Stores`).
+    Stores,
+    /// Narrow, confirmation- and rate-limit-gated Discord actions (`Capability::DiscordOps`).
+    DiscordOps,
+    /// Querying whether cooperating plugins are enabled (`Query::PluginEnabled`).
+    InterPlugin,
+    /// Rewriting outbound gateway `IDENTIFY` client properties (`Resource::IdentifyProperties`).
+    IdentifyProperties,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 47] = [
+    pub const ALL: [Feature; 52] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -520,6 +530,11 @@ impl Feature {
         Feature::NativePersonRows,
         Feature::Extensions,
         Feature::RichSettings,
+        Feature::History,
+        Feature::Stores,
+        Feature::DiscordOps,
+        Feature::InterPlugin,
+        Feature::IdentifyProperties,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -571,6 +586,11 @@ impl Feature {
             Feature::NativePersonRows => "native_person_rows",
             Feature::Extensions => "extensions_v1",
             Feature::RichSettings => "fields_v1",
+            Feature::History => "history",
+            Feature::Stores => "stores",
+            Feature::DiscordOps => "discord_ops",
+            Feature::InterPlugin => "inter_plugin",
+            Feature::IdentifyProperties => "identify_properties",
         }
     }
 }
@@ -780,6 +800,10 @@ impl Evi {
     /// On `MESSAGE_SEND`, Discord gets this message's `content` instead (and only that).
     pub fn replace_event(&self, json: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, replace)) && unsafe { ((*self.host).replace)((*self.host).ctx, Str::new(json)) }
+    }
+    /// Replace a gateway dispatch's `d` payload while keeping envelope metadata and placing `"t"` first.
+    pub fn replace_dispatch(&self, raw: &mut [u8], event: &str, data: &serde_json::Value) -> bool {
+        crate::data::replace_dispatch(*self, raw, event, data)
     }
     /// Inside `Plugin::gateway`, for a `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` or `MESSAGE_UPDATE`
     /// from Discord: the message it's about, as Phoenix has it (its JSON: id, channel_id, author,
@@ -1587,6 +1611,14 @@ impl Opt {
 }
 
 impl Row {
+    /// Informational row with no button.
+    pub fn info(title: impl Into<String>, text: impl Into<String>) -> Row {
+        Row { id: String::new(), title: title.into(), text: text.into(), button: None, danger: false, enabled: true }
+    }
+    /// Interactive row with an enabled button.
+    pub fn action(id: impl Into<String>, title: impl Into<String>, text: impl Into<String>, button: impl Into<String>) -> Row {
+        Row { id: id.into(), title: title.into(), text: text.into(), button: Some(button.into()), danger: false, enabled: true }
+    }
     #[doc(hidden)]
     pub fn line(&self) -> String {
         ui_line(&["row", &self.id, &self.title, &self.text, self.button.as_deref().unwrap_or(""), if self.danger { "1" } else { "0" }, if self.enabled { "1" } else { "0" }])
@@ -2595,7 +2627,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 47);
+        assert_eq!(Feature::ALL.len(), 52);
         let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
         assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);

@@ -371,6 +371,9 @@ pub struct Floating {
 pub enum Mount {
     ComposerActions,
     AccountActions,
+    /// A single `Widget::Icon` (named or SVG) in the channel or DM toolbar.
+    /// The first icon per plugin receives `Event::Input` with `Input::Header`
+    /// and the current conversation, if known. Passing opens the plugin panel.
     HeaderActions,
     ServerList,
     GifPicker,

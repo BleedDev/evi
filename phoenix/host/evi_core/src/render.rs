@@ -80,6 +80,13 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
         (g.0 == hwnd.0 as isize && g.2.iter().any(|r| x >= r.left && y >= r.top && x < r.right && y < r.bottom)).then_some(g.1)
     };
     match msg {
+        WM_NCHITTEST => {
+            // A toolbar button in the title bar must not start a window drag.
+            let (x, y) = lparam_point(lp);
+            let mut p = POINT { x, y };
+            if !ScreenToClient(hwnd, &mut p).as_bool() { return None; }
+            over(p.x, p.y).map(|_| LRESULT(HTCLIENT as isize))
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point(lp);
             let mut n = NOTICE_INPUT.lock().unwrap();
@@ -144,6 +151,15 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
         }
         _ => None,
     }
+}
+
+fn take_input(source: &Mutex<Input>) -> Input {
+    let mut g = source.lock().unwrap();
+    let input = std::mem::take(&mut *g);
+    g.mouse = input.mouse;
+    g.down = input.down;
+    g.press_at = input.press_at;
+    input
 }
 
 fn lparam_point(lp: LPARAM) -> (i32, i32) {
@@ -355,6 +371,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     ui.warm_advanced();
     crate::log(&format!("pages: Advanced's colours read in {} ms", t.elapsed().as_millis()));
     let mut shown_on: Option<isize> = None;
+    let mut chat_dialog = false;
     let mut icon_deadline: Option<Instant> = None;
     let mut logged: Option<&'static str> = None;
     // The settings pane at rest (and the window size it was seen at)
@@ -432,7 +449,12 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         ui.notices_sync();
         let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *uia::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(people.as_ref().map(|f| f.hwnd)).or(shown_on).or(notices_on);
+        let header = uia::header::current().filter(|_| open.is_none() && closing.is_none());
+        if chat_dialog && open.is_some() {
+            ui.dialog = None;
+            chat_dialog = false;
+        }
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(people.as_ref().map(|f| f.hwnd)).or(header.as_ref().map(|f| f.hwnd)).or(shown_on).or(notices_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -513,15 +535,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     (o.pane.right - o.pane.left) as f32 / scale,
                     (o.pane.bottom - o.pane.top) as f32 / scale,
                 );
-                let input = std::mem::take(&mut *INPUT.lock().unwrap());
-                {
-                    // Keep what persists between frames (where the mouse is, whether it's held)
-                    let mut g = INPUT.lock().unwrap();
-                    g.mouse = input.mouse;
-                    g.down = input.down;
-                    // Where the button went down: a click is judged on release, a frame or more later
-                    g.press_at = input.press_at;
-                }
+                let input = take_input(&INPUT);
                 // Phoenix scales and fades its settings in and out. The pane's settled size is the
                 // largest seen in this window size; a smaller pane is mid-animation, so the page is
                 // laid out at the settled size and scaled and faded with it.
@@ -606,9 +620,11 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 *SHOWN.lock().unwrap() = None;
                 // Settings closed or another page: the chat's marks if there are any, else one
                 // transparent frame, then nothing. Marks never take the mouse.
-                *PANE.lock().unwrap() = None;
-                TYPING.store(false, Ordering::Relaxed);
-                MODAL.store(false, Ordering::Relaxed);
+                if !chat_dialog {
+                    *PANE.lock().unwrap() = None;
+                    TYPING.store(false, Ordering::Relaxed);
+                    MODAL.store(false, Ordering::Relaxed);
+                }
                 shown_on = None;
                 let mut hover_rows = Vec::new();
                 let mut p = POINT::default();
@@ -652,18 +668,38 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
         }
         // The pop-ups, over whatever was drawn
-        let notice_in = {
-            let mut g = NOTICE_INPUT.lock().unwrap();
-            let i = std::mem::take(&mut *g);
-            g.mouse = i.mouse;
-            g.down = i.down;
-            g.press_at = i.press_at;
-            i
-        };
+        let notice_in = take_input(&NOTICE_INPUT);
         let front = GetForegroundWindow().0 as isize == layer.hwnd;
-        let rects = ui.notices(window, &notice_in, front);
+        let mut rects = Vec::new();
+        let mut header_hand = false;
+        if chat_dialog {
+            ui.chat_dialog(window, &take_input(&INPUT), dt);
+            chat_dialog = ui.modal();
+            if !chat_dialog { ui.focus = None; ui.menu = None; }
+        } else if let Some(bar) = header.as_ref().filter(|bar| bar.hwnd == layer.hwnd && moving_with.is_none()) {
+            let input = if front { notice_in.clone() } else { Input::new() };
+            if ui.modal() { ui.dialog = None; }
+            (rects, header_hand) = ui.header_icons(bar, scale, window, &input);
+            if ui.modal() {
+                chat_dialog = true;
+                rects.clear();
+                *INPUT.lock().unwrap() = Input::new();
+                wake();
+            }
+        }
+        if chat_dialog {
+            *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
+            MODAL.store(true, Ordering::Relaxed);
+            TYPING.store(true, Ordering::Relaxed);
+            HAND.store(ui.hand(), Ordering::Relaxed);
+        } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
+            *PANE.lock().unwrap() = None;
+            TYPING.store(false, Ordering::Relaxed);
+        }
+        if chat_dialog || !rects.is_empty() { shown_on = Some(layer.hwnd); }
+        rects.extend(ui.notices(window, &notice_in, front));
         let noticed = ui.notices_visible();
-        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.hand(), Ordering::Relaxed);
+        NOTICE_HAND.store(header_hand || (notice_in.mouse.is_some() && ui.notices_busy() && ui.hand()), Ordering::Relaxed);
         let px = |v: f32| (v * scale).round() as i32;
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
         ui.painter().end()?;

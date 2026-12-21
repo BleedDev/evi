@@ -15,7 +15,7 @@ mod panel;
 pub(crate) mod review;
 pub(crate) mod viewer;
 pub(super) use panel::items;
-pub(crate) use panel::{flush, input, run, suggest};
+pub(crate) use panel::{flush, header_pressed, input, run, suggest};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -36,6 +36,13 @@ pub(super) fn supported(resource: &Resource) -> bool {
                 && m.children.iter().all(valid_choice)
         }
         Resource::View {
+            at: Mount::HeaderActions,
+            root,
+        } => {
+            matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
+                && panel::supported(root)
+        }
+        Resource::View {
             at: Mount::SettingsPage,
             root,
         } => panel::supported(root),
@@ -47,6 +54,41 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::Command(c) => c.icon.is_none(),
         _ => false,
     }
+}
+
+/// One launcher per plugin, even if it registers more than one view.
+#[derive(PartialEq)]
+pub(crate) struct HeaderIcon {
+    pub id: String,
+    pub image: Image,
+    key: NonZeroU64,
+}
+
+pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
+    let loaded = LOADED.try_read().ok()?;
+    let mut icons = Vec::new();
+    for plugin in loaded.iter() {
+        let state = plugin.ctx.people.try_lock().ok()?;
+        for (key, _, resource) in state.registry.entries() {
+            if let Resource::View {
+                at: Mount::HeaderActions,
+                root:
+                    Node {
+                        widget: Widget::Icon(image),
+                        ..
+                    },
+            } = resource
+            {
+                icons.push(HeaderIcon {
+                    id: plugin.id.clone(),
+                    image: image.clone(),
+                    key,
+                });
+                break;
+            }
+        }
+    }
+    Some(icons)
 }
 
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {

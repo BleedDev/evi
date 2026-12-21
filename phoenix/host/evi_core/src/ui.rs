@@ -328,11 +328,19 @@ impl Ui {
     // ---- frame ------------------------------------------------------------------------------
 
     pub fn frame(&mut self, page: &'static str, pane: Rect, window: Rect, input: &Input, dt: f32) {
+        self.frame_with_dialog(Some(page), pane, window, input, dt);
+    }
+
+    pub(crate) fn chat_dialog(&mut self, window: Rect, input: &Input, dt: f32) {
+        self.frame_with_dialog(None, window, window, input, dt);
+    }
+
+    fn frame_with_dialog(&mut self, page: Option<&'static str>, pane: Rect, window: Rect, input: &Input, dt: f32) {
         self.dt = dt;
         self.animating = false;
         self.hand = false;
         self.clicked_any = false;
-        if page != self.page {
+        if let Some(page) = page.filter(|page| *page != self.page) {
             if !self.page.is_empty() {
                 // A page opened fresh shows what's on disk now (Evi on Discord may have changed it)
                 self.data = Data::load();
@@ -371,7 +379,13 @@ impl Ui {
             self.mouse = None;
         }
         self.typing_input(input);
+        if let Some(page) = page {
+            self.draw_page(page, pane, input);
+        }
+        self.finish_frame(window, dialog_mouse);
+    }
 
+    fn draw_page(&mut self, page: &'static str, pane: Rect, input: &Input) {
         let c = &self.c;
         self.p.fill(pane, 0.0, c.pane);
         self.p.clip(pane);
@@ -408,7 +422,9 @@ impl Ui {
             self.draw_menu();
         }
         self.p.unclip();
+    }
 
+    fn finish_frame(&mut self, window: Rect, dialog_mouse: Option<(f32, f32)>) {
         if self.dialog.is_some() {
             self.mouse = dialog_mouse;
             self.draw_dialog(window);
@@ -1255,6 +1271,47 @@ impl Ui {
     }
 
     // ---- dialogs ----------------------------------------------------------------------------
+
+    pub(crate) fn header_icons(&mut self, header: &crate::uia::header::Header, scale: f32, window: Rect, input: &Input) -> (Vec<Rect>, bool) {
+        use evi_plugin::extensions::ui::Glyph;
+        let gap = header.gap;
+        let side = (gap.bottom - gap.top) as f32 / scale;
+        let mut right = gap.right as f32 / scale;
+        let mut buttons = Vec::new();
+        let mut hand = false;
+        for icon in &header.icons {
+            let (id, image) = (&icon.id, &icon.image);
+            let r = Rect::new(right - side, gap.top as f32 / scale, side, side);
+            if r.x < gap.left as f32 / scale || r.right() > window.right() || r.y < 0.0 { break; }
+            let Some(plugin) = self.data.plugins.iter().find(|p| &p.id == id) else { continue };
+            let hover = input.mouse.is_some_and(|(x, y)| r.contains(x, y));
+            let colour = if hover { self.c.interactive_hover } else { self.c.interactive };
+            let [red, green, blue, alpha] = colour.0.map(|v| (v * 255.0).round() as u8);
+            let glyph = Glyph { image: image.clone(), argb: Some(u32::from_be_bytes([alpha, red, green, blue])), fallback: None };
+            let Some(mark) = crate::plugins::people::Mark::glyph(&glyph, &plugin.name) else { continue };
+            let pad = side / 8.0;
+            if people::draw_icon(self, &mark, r.inset(pad, pad)).is_err() { continue; }
+            buttons.push(r);
+            if hover {
+                hand = true;
+                self.mark_tooltip(window, r, &plugin.name);
+                if input.released && r.contains(input.press_at.0, input.press_at.1) {
+                    use evi_plugin::extensions::{HeaderAnchor, Reply};
+                    let px = |v: f32| (v * scale).round() as i32;
+                    let anchor = HeaderAnchor {
+                        window: header.hwnd as u64,
+                        left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()),
+                    };
+                    if matches!(crate::plugins::services::header_pressed(icon, anchor), Some(Reply::Pass)) {
+                        self.open_dialog(Dialog::Settings(id.clone()));
+                    }
+                    break;
+                }
+            }
+            right -= side * 1.25;
+        }
+        (buttons, hand)
+    }
 
     pub(crate) fn open_dialog(&mut self, d: Dialog) {
         // It grows in from nothing (ease starts a new key at its target, so without this the

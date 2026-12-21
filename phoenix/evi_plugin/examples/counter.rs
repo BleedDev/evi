@@ -3,7 +3,7 @@ use evi_plugin::data::Filter;
 use evi_plugin::extensions::{
     commands::{Command, Outcome, Shape},
     settings::{Control, Field},
-    ui::{Choice, Menu, MenuEntry, Mount, Node, Scale, Shortcut, Widget},
+    ui::{Choice, Image, Menu, MenuEntry, Mount, Node, Scale, Shortcut, Widget},
     Action, Event, Handle, Input, MenuEvent, Query, Reply, Resource,
 };
 use evi_plugin::{Evi, Plugin};
@@ -67,6 +67,10 @@ impl Plugin for Counter {
                 global: false,
             },
             Resource::DoubleTap(Some(evi_plugin::extensions::Modifier::Ctrl)),
+            Resource::View {
+                at: Mount::HeaderActions,
+                root: Node::new(7, Widget::Icon(Image::Named("Clock".into()))),
+            },
         ];
         Self {
             evi,
@@ -119,6 +123,13 @@ impl Plugin for Counter {
             Event::DoubleTap { tag: 5, message } if message["channel_id"] == "42" => {
                 self.count.store(0, Relaxed)
             }
+            // Handle the button here instead of opening the settings panel.
+            Event::Input {
+                tag: 6,
+                node: 7,
+                input: Input::Header(_),
+                ..
+            } => self.count.store(0, Relaxed),
             Event::Shortcut { tag: 4 } => self.count.store(0, Relaxed),
             Event::Menu {
                 tag: 2,

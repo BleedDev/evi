@@ -4,6 +4,7 @@
 //! UI thread wants, so reading the tree from inside Phoenix can't deadlock it.
 
 pub(crate) mod controls;
+pub(crate) mod header;
 pub(crate) mod people;
 
 use std::sync::Mutex;
@@ -975,6 +976,7 @@ pub fn start() {
         for feature in ["compose", "mute", "ext.composer", "ext.voice"] { crate::host::able(feature, true); }
         let mut window: Option<HWND> = None;
         let mut cache = Cache::default();
+        let mut toolbar = header::Tracker::default();
         start_finder();
         people::start();
         let mut fast = FastChat::new(&uia).ok();
@@ -1020,6 +1022,7 @@ pub fn start() {
                 },
                 None => (false, None),
             };
+            toolbar.update(&uia, window.filter(|_| !settings));
             let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
             crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y));
             // Phoenix's panels solid while settings is open (not while one of Evi's file dialogs

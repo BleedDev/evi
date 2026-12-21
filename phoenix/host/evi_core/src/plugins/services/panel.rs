@@ -81,6 +81,41 @@ fn here() -> Option<Here> {
         guild,
     })
 }
+/// Only a pass from a still-mounted action opens the default panel. A stale
+/// frame must not route its click to a different view after an update.
+pub(crate) fn header_pressed(
+    icon: &HeaderIcon,
+    anchor: evi_plugin::extensions::HeaderAnchor,
+) -> Option<Reply> {
+    let loaded = LOADED.try_read().ok()?;
+    let plugin = loaded.iter().find(|p| p.id == icon.id)?;
+    let (tag, node) = {
+        let state = plugin.ctx.people.try_lock().ok()?;
+        let found = state
+            .registry
+            .entries()
+            .find_map(|(key, tag, resource)| match resource {
+                Resource::View {
+                    at: Mount::HeaderActions,
+                    root,
+                } if key == icon.key
+                    && matches!(&root.widget, Widget::Icon(image) if *image == icon.image) =>
+                {
+                    Some((tag, root.tag))
+                }
+                _ => None,
+            });
+        found?
+    };
+    let event = Event::Input {
+        tag,
+        node,
+        input: Input::Header(anchor),
+        here: here(),
+    };
+    Some(unsafe { send(plugin.vt, &event) })
+}
+
 pub(crate) fn input(id: &str, key: NonZeroU64, node: u32, input: Input) {
     let Ok(g) = LOADED.try_read() else { return };
     let Some(l) = g.iter().find(|l| l.id == id) else {

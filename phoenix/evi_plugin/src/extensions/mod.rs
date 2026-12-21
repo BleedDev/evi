@@ -356,10 +356,23 @@ impl Query {
     }
 }
 
+/// Position of a conversation toolbar action. Coordinates are physical pixels
+/// relative to the client area of `window` (the Phoenix HWND on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderAnchor {
+    pub window: u64,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Input {
     Press,
+    /// Return `Reply::Handled` to show your own UI, or `Reply::Pass` to open the plugin panel.
+    Header(HeaderAnchor),
     Input(String),
     Submit(String),
     Toggled(bool),

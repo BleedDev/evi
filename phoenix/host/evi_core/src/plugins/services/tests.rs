@@ -38,6 +38,59 @@ fn host_and_plugin_must_both_allow_the_site() {
 }
 
 #[test]
+fn header_accepts_only_local_icons() {
+    let accepts = |widget| {
+        supported(&Resource::View {
+            at: Mount::HeaderActions,
+            root: Node::new(1, widget),
+        })
+    };
+    assert!(accepts(Widget::Icon(Image::Named("Clock".into()))));
+    assert!(!accepts(Widget::Icon(Image::Url(
+        "https://example.org/icon.png".into()
+    ))));
+    assert!(!accepts(Widget::Icon(Image::Svg("x".repeat(8193)))));
+    assert!(!accepts(Widget::Divider));
+}
+
+#[test]
+#[ignore = "set EVI_PLUGIN to a DLL with a channel toolbar icon and a panel"]
+fn toolbar_through_plugin_dll() {
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap();
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "toolbar-example";
+    plugins::load(id, Path::new(&dll)).unwrap();
+    let icons = header_icons().unwrap();
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].id, id);
+    let icon = Glyph {
+        image: icons[0].image.clone(),
+        argb: Some(0xffffffff),
+        fallback: None,
+    };
+    let mark = plugins::people::Mark::glyph(&icon, id).unwrap();
+    assert!(mark.pixels.data().iter().any(|&b| b != 0));
+    assert!(plugins::ui(id).iter().any(|item| matches!(
+        item,
+        UiItem::Row {
+            button: Some(_),
+            ..
+        }
+    )));
+    let anchor = evi_plugin::extensions::HeaderAnchor {
+        window: 0,
+        left: 20,
+        top: 15,
+        right: 60,
+        bottom: 55,
+    };
+    assert!(header_pressed(&icons[0], anchor).is_some());
+    plugins::unload(id);
+    assert!(header_pressed(&icons[0], anchor).is_none());
+    assert!(header_icons().unwrap().is_empty());
+}
+
+#[test]
 fn unknown_services_dont_claim_success() {
     let ctx = HostCtx::new("sample");
     assert_eq!(read(&ctx, Query::FavoriteGifs), Err(Error::Unsupported));
@@ -90,6 +143,18 @@ fn counter_through_sample_dll() {
     assert_eq!(count(), Outcome::Reply("Count: 1".into()));
     plugins::sync_preview(id, r#"{"limit":10}"#);
     assert_eq!(count(), Outcome::Reply("Count: 2".into()));
+    let icons = header_icons().unwrap();
+    let anchor = evi_plugin::extensions::HeaderAnchor {
+        window: 7,
+        left: 20,
+        top: 15,
+        right: 60,
+        bottom: 55,
+    };
+    assert_eq!(header_pressed(&icons[0], anchor), Some(Reply::Handled));
+    assert_eq!(count(), Outcome::Reply("Count: 0".into()));
+    post(42);
+    post(42);
     let reset = || gestures::queue(7, gestures::Gesture::Chord(0x78, true, false, true));
     assert!(reset());
     gestures::dispatch(None, |_, _| unreachable!());

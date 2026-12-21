@@ -55,6 +55,7 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
             _ => (),
         }
     }
+    items.extend(chats::row(&ctx.id));
     items
 }
 

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicU64, Ordering}, sync::Arc};
 
 pub(crate) mod appearance;
+pub(crate) mod chats;
 pub(super) mod choices;
 pub(crate) mod discord_ops;
 mod dms;
@@ -297,7 +298,11 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     serde_json::to_string(&answer).expect("extension answer")
 }
 
-fn read(ctx: &HostCtx, query: Query) -> Result<Value, Error> {
+fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
+    if chats::reads(&query) {
+        query.validate()?;
+        chats::check(ctx)?;
+    }
     Ok(match query {
         Query::SoundNames => json!(sounds::names()),
         Query::FavoriteGifs if crate::native_ui::gifs::available() => json!(gifs::favorites(ctx)?),
@@ -349,8 +354,7 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
         Action::SaveFile { default_name, extension, content, reveal } => {
             files::save(ctx, tag, default_name, extension, content, reveal)
         }
-        Action::HistoryFetch(req) => history::start_fetch(ctx, tag, req),
-        Action::HistorySearch(q) => history::start_search(ctx, tag, q),
+        Action::HistoryFetch(_) | Action::HistorySearch(_) => chats::start(ctx, tag, action),
         Action::HistoryCancel { tag: target } => history::cancel(ctx, target),
         Action::DiscordOp(op) => discord_ops::perform(ctx, tag, op),
         Action::Navigate(_) => Err(Error::Unsupported),

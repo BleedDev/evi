@@ -265,6 +265,11 @@ fn emit(ctx: &HostCtx, ticket: Ticket, event: &Event) -> bool {
     true
 }
 
+/// Ends a job that never started
+pub(super) fn refuse(ctx: &HostCtx, ticket: Ticket, tag: u32, error: Error) {
+    let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(error) });
+}
+
 fn run_fetch_job(
     ctx: &HostCtx,
     ticket: Ticket,

@@ -16,7 +16,7 @@
 //! (small functions only) to the reader-shaped ones. Only an answer that is a list of messages is
 //! handed on; a reader of anything else that holds messages leaves its JSON as it is.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -29,10 +29,9 @@ use crate::scan::Image;
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
 static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
-/// JSON handed to Phoenix in place of Discord's, kept in a bounded ring:
-/// anything Phoenix borrows during deserialization stays valid without unbounded growth.
-static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
-const MAX_KEPT: usize = 32;
+/// JSON handed to Phoenix in place of Discord's, kept for good: nothing tells Evi when Phoenix is
+/// done with what it borrows from it
+static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 static CHANGED: AtomicUsize = AtomicUsize::new(0);
 
@@ -103,10 +102,7 @@ unsafe fn to_plugins(json: *const u8, len: usize) -> Option<(*const u8, usize)> 
     let new = new.into_boxed_slice();
     let at = (new.as_ptr(), new.len());
     if let Ok(mut k) = KEPT.lock() {
-        while k.len() >= MAX_KEPT {
-            k.pop_front();
-        }
-        k.push_back(new);
+        k.push(new);
     }
     Some(at)
 }

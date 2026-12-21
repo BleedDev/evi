@@ -34,7 +34,7 @@ fn write_atomic_locked(p: &Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_atomic(p: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(p: &Path, text: &str) -> Result<(), String> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     write_atomic_locked(p, text)
 }

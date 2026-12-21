@@ -88,19 +88,24 @@ pub(crate) struct ConfirmGuard {
 
 impl ConfirmGuard {
     pub(crate) fn wait(&self, timeout: Duration, valid: impl Fn() -> bool) -> bool {
+        self.answer(timeout, valid) == Some(true)
+    }
+
+    /// None when nobody answered
+    pub(crate) fn answer(&self, timeout: Duration, valid: impl Fn() -> bool) -> Option<bool> {
         let deadline = Instant::now() + timeout;
         loop {
             if !valid() {
-                return false;
+                return None;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                return None;
             }
             match self.rx.recv_timeout(left.min(Duration::from_millis(100))) {
-                Ok(yes) => return yes,
+                Ok(yes) => return Some(yes),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
@@ -150,6 +155,11 @@ pub(crate) fn confirm(ctx: &Arc<HostCtx>, title: String, body: String, label: &s
     }
     crate::render::open_plugin_dialog(ctx.id.clone());
     Ok(ConfirmGuard { ctx: Arc::downgrade(ctx), token, rx })
+}
+
+#[cfg(test)]
+pub(crate) fn reply(token: u64, yes: bool) {
+    CONFIRMS.lock().unwrap().remove(&token).unwrap().try_send(yes).unwrap();
 }
 
 pub(crate) fn cancel_confirms() {

@@ -244,6 +244,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     let trash = staging.join(format!("{id}-removed-{n:x}"));
     std::fs::rename(&folder, &trash).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&trash);
+    services::chats::forget(id);
     // What it saved goes with it
     if let Some(data) = crate::host::data_dir(id) {
         let _ = std::fs::remove_dir_all(data);
@@ -662,6 +663,10 @@ pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, valu
 
 /// A panel row's button was pressed
 pub fn press(id: &str, row: &str) {
+    if row == services::chats::ROW {
+        services::chats::pressed(id);
+        return;
+    }
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             unsafe {

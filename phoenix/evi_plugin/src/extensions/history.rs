@@ -4,6 +4,11 @@
 //! embeds, replies, reactions, and timestamps without lossy re-encoding. Every response
 //! explicitly distinguishes complete ranges from partial/cached/gapped results via
 //! [`HistoryPage::complete`] and [`HistoryPage::partial_reason`].
+//!
+//! Evi asks the person before a plugin's first read of saved chats (this module, and drafts in
+//! [`super::stores`]) and keeps the answer. Until then a query is `Error::Refused`; a fetch or search
+//! waits for the answer, and ends in `HistoryDone` with `Error::Refused` when it's no. They can
+//! change the answer in the plugin's settings, so be ready for `Refused` at any time.
 use crate::data::JsonExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

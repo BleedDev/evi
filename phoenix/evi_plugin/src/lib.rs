@@ -358,6 +358,7 @@ pub const fn covers(size: u32, offset: usize, len: usize) -> bool {
 
 /// What a plugin can ask Evi for (`Evi::has`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Feature {
     /// Gateway events (`Plugin::EVENTS`, `Plugin::gateway`)
     Gateway,
@@ -1140,13 +1141,32 @@ struct TestRequest {
 
 /// Whether a plugin's `API` list lets it make a request, as Evi checks it: each entry is a method,
 /// a space and a path, `*` standing for any one part of it ("DELETE /channels/*/messages/*").
-/// The query isn't matched.
+/// The query isn't matched. A path with a part that isn't plain is never allowed, whatever the
+/// list says: `.` or `..`, an empty part (`//`, a trailing `/`), a backslash, an escaped dot,
+/// slash or backslash (`%2e`, `%2f`, `%5c`), spaces or other than ASCII. Cleaned up by an HTTP
+/// client, those would reach a route the list doesn't name: `/channels/5/messages/..` is
+/// `/channels/5`, and DELETE on that deletes the channel.
 pub fn api_allows(api: &str, method: &str, path: &str) -> bool {
-    let path: Vec<&str> = path.split('?').next().unwrap_or("").split('/').collect();
+    let Some(path) = path.split('?').next().and_then(|p| p.strip_prefix('/')) else { return false };
+    let path: Vec<&str> = path.split('/').collect();
+    if !path.iter().all(|part| plain_part(part)) {
+        return false;
+    }
     api.split(',').filter_map(|entry| entry.trim().split_once(' ')).any(|(m, pattern)| {
-        let pattern: Vec<&str> = pattern.trim().split('/').collect();
-        m.eq_ignore_ascii_case(method) && pattern.len() == path.len() && pattern.iter().zip(&path).all(|(p, part)| (*p == "*" && !part.is_empty()) || p == part)
+        let Some(pattern) = pattern.trim().strip_prefix('/') else { return false };
+        let pattern: Vec<&str> = pattern.split('/').collect();
+        m.eq_ignore_ascii_case(method) && pattern.len() == path.len() && pattern.iter().zip(&path).all(|(p, part)| *p == "*" || p == part)
     })
+}
+
+/// One part of a path that goes where it says: not a dot segment, empty, or an escaped separator
+fn plain_part(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e))
+        && part.bytes().all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#')
 }
 
 /// Put at the end of a line of text (after a space, so a link before it stays whole), it makes GPUI
@@ -1188,6 +1208,7 @@ pub struct Opt {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum OptKind {
     /// On or off, and which it is until changed
     Switch(bool),
@@ -1270,6 +1291,7 @@ pub struct Dialog {
 /// A part of a dialog. Its id comes back to `Plugin::input` with its value as text: "1" or "0" for
 /// a switch or a tick, the number, the text, or the choice's id; "" for a button.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Item {
     /// A paragraph
     Text(String),
@@ -1365,6 +1387,7 @@ pub fn ui_line(fields: &[&str]) -> String {
 
 /// What a right-click menu is about
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MenuKind {
     /// A menu Evi can't tell (plugins get no target ids for it)
     #[default]
@@ -1532,6 +1555,7 @@ pub struct Note {
 
 /// A list of people where Phoenix draws a name (`Plugin::person`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Place {
     /// The DM list
     DmList,
@@ -1656,6 +1680,7 @@ impl Mark {
 /// Something a plugin adds to a person's row (`Plugin::person`), drawn by Phoenix in the row's
 /// own style
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Decoration {
     /// A line under the name, small and in `Token::TEXT_MUTED`, where the row has room for one
     /// (the DM and member lists, where Phoenix shows no line of its own); one per row, the first
@@ -1683,6 +1708,7 @@ impl Decoration {
 
 /// Which of Discord's toasts
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Tone {
     #[default]
     Info,
@@ -1726,6 +1752,7 @@ impl Sound {
 
 /// Something to tell you (`Evi::notice`), shown or played by Phoenix and Windows
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Notice {
     /// One of Discord's toasts at the bottom of Phoenix's window
     Toast { text: String, tone: Tone, icon: Option<Icon> },
@@ -1761,6 +1788,7 @@ impl Notice {
 
 /// A change to where you are in voice (`Evi::voice`)
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Voice {
     /// Joins a voice channel as clicking it does; `guild` None for a DM or group call
     Join { guild: Option<String>, channel: String },
@@ -2350,6 +2378,14 @@ mod tests {
         assert!(!api_allows(api, "GET", "/users//profile"), "* is never nothing");
         assert!(!api_allows(api, "DELETE", "/channels/1/messages"));
         assert!(!api_allows("", "GET", "/users/@me"));
+        // Paths an HTTP client would clean up into a route the list doesn't name
+        for sneaky in ["/channels/1/messages/..", "/channels/1/messages/.", "/channels/1/messages/%2e%2E", "/channels/1/messages/%2F", "/channels/1/messages/a%5cb", "/channels/1/messages/a\\b", "/channels//messages/2", "/channels/1/messages/2/", "/channels/1/messages/a b", "channels/1/messages/2"] {
+            assert!(!api_allows(api, "DELETE", sneaky), "{sneaky}");
+        }
+        // Escapes that aren't separators still go, as reactions need
+        let reactions = "PUT /channels/*/messages/*/reactions/*/@me";
+        assert!(api_allows(reactions, "PUT", "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me"));
+        assert!(api_allows(reactions, "PUT", "/channels/1/messages/2/reactions/evi:123/@me"));
     }
 
     #[test]

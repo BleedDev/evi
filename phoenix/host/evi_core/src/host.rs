@@ -58,6 +58,10 @@ pub fn table(ctx: &Arc<HostCtx>) -> Box<Host> {
         timer: h_timer,
         lookup: h_lookup,
         notice: h_notice,
+        discord: h_discord,
+        voice: h_voice,
+        compose: h_compose,
+        show: h_show,
     })
 }
 
@@ -134,6 +138,20 @@ unsafe extern "C" fn h_lookup(_: *mut c_void, _kind: Str, _id: Str, _sink: *mut 
     false
 }
 unsafe extern "C" fn h_notice(_: *mut c_void, _line: Str) -> bool {
+    false
+}
+/// SDK #15 (requests to Discord as you, voice, the message box, dialogs): not built yet, so their
+/// features read false and these refuse
+unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
+    false
+}
+unsafe extern "C" fn h_voice(_: *mut c_void, _line: Str) -> bool {
+    false
+}
+unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
+    false
+}
+unsafe extern "C" fn h_show(_: *mut c_void, _id: Str, _open: bool) -> bool {
     false
 }
 

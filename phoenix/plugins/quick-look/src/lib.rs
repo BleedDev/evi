@@ -20,7 +20,12 @@ pub struct QuickLook {
 }
 const PAIRS: [(&str, &str, &str, &str); 5] = [
     ("windows", "Segoe UI and Consolas", "Segoe UI", "Consolas"),
-    ("classic", "Verdana and Courier New", "Verdana", "Courier New"),
+    (
+        "classic",
+        "Verdana and Courier New",
+        "Verdana",
+        "Courier New",
+    ),
     (
         "modern",
         "Segoe UI Variable and Cascadia Mono",
@@ -28,7 +33,12 @@ const PAIRS: [(&str, &str, &str, &str); 5] = [
         "Cascadia Mono",
     ),
     ("serif", "Georgia and Consolas", "Georgia", "Consolas"),
-    ("compact", "Tahoma and Lucida Console", "Tahoma", "Lucida Console"),
+    (
+        "compact",
+        "Tahoma and Lucida Console",
+        "Tahoma",
+        "Lucida Console",
+    ),
 ];
 fn installed_pairs(evi: Evi) -> Vec<(&'static str, &'static str)> {
     let Ok(names) = evi.query::<Vec<String>>(Query::Fonts) else {
@@ -72,21 +82,23 @@ fn layers(settings: &Value) -> Vec<Resource> {
             mono: (*mono).into(),
         }));
     }
-    let mut zoom = ViewerZoom::default();
-    zoom.first = match settings["zoom"].as_str() {
-        Some("150") => 150,
-        Some("200") => 200,
-        Some("300") => 300,
-        Some("400") => 400,
-        _ => 250,
+    let default_zoom = ViewerZoom::default();
+    let zoom = ViewerZoom {
+        first: match settings["zoom"].as_str() {
+            Some("150") => 150,
+            Some("200") => 200,
+            Some("300") => 300,
+            Some("400") => 400,
+            _ => default_zoom.first,
+        },
+        wheel: match settings["wheel"].as_str() {
+            Some("50") => 50,
+            Some("200") => 200,
+            _ => default_zoom.wheel,
+        },
+        inverted: settings["invert"] == true,
     };
-    zoom.wheel = match settings["wheel"].as_str() {
-        Some("50") => 50,
-        Some("200") => 200,
-        _ => 100,
-    };
-    zoom.inverted = settings["invert"] == true;
-    if zoom != ViewerZoom::default() {
+    if zoom != default_zoom {
         resources.push(Resource::ViewerZoom(zoom));
     }
     let tone = match settings["tone"].as_str() {
@@ -118,8 +130,15 @@ impl Plugin for QuickLook {
             evi,
             handles: Mutex::default(),
             pairs: installed_pairs(evi),
-            _menu: evi.register(1, Resource::Menu(MenuEntry::dynamic(Menu::Attach, "Quick Look"))).ok(),
-            viewer: evi.probe(&Resource::ViewerZoom(ViewerZoom::default())).is_ok(),
+            _menu: evi
+                .register(
+                    1,
+                    Resource::Menu(MenuEntry::dynamic(Menu::Attach, "Quick Look")),
+                )
+                .ok(),
+            viewer: evi
+                .probe(&Resource::ViewerZoom(ViewerZoom::default()))
+                .is_ok(),
             notifications: evi
                 .probe(&Resource::Sound {
                     name: "message1".into(),
@@ -175,7 +194,11 @@ impl Plugin for QuickLook {
                     "Wheel sensitivity",
                     "Scale zoom on the image viewer's wheel gesture.",
                     "100",
-                    &[("50", "Half speed"), ("100", "Normal"), ("200", "Double speed")],
+                    &[
+                        ("50", "Half speed"),
+                        ("100", "Normal"),
+                        ("200", "Double speed"),
+                    ],
                 ),
                 Opt::switch(
                     "invert",
@@ -224,10 +247,20 @@ impl Plugin for QuickLook {
                 tag: 1,
                 event: MenuEvent::Children,
                 ..
-            } => Reply::MenuTree(self.options().into_iter().map(|o| Row::setting(2, o.key)).collect()),
-            Event::Completed { tag: 2, result: Err(_) } => {
-                self.evi
-                    .notice(Notice::toast("Couldn't save the selected preference.", Tone::Failure));
+            } => Reply::MenuTree(
+                self.options()
+                    .into_iter()
+                    .map(|o| Row::setting(2, o.key))
+                    .collect(),
+            ),
+            Event::Completed {
+                tag: 2,
+                result: Err(_),
+            } => {
+                self.evi.notice(Notice::toast(
+                    "Couldn't save the selected preference.",
+                    Tone::Failure,
+                ));
                 Reply::Handled
             }
             _ => Reply::Pass,
@@ -240,7 +273,9 @@ impl Plugin for QuickLook {
         let mut handles = self.handles.lock().unwrap();
         handles.clear();
         for layer in layers(&settings) {
-            if matches!(&layer, Resource::Look(Look::PhoenixFonts { .. })) && !self.pairs.iter().any(|(k, _)| settings["type"] == *k) {
+            if matches!(&layer, Resource::Look(Look::PhoenixFonts { .. }))
+                && !self.pairs.iter().any(|(k, _)| settings["type"] == *k)
+            {
                 continue;
             }
             if matches!(&layer, Resource::ViewerZoom(_)) && !self.viewer {
@@ -252,8 +287,10 @@ impl Plugin for QuickLook {
             match self.evi.register(0, layer) {
                 Ok(handle) => handles.push(handle),
                 Err(_) => {
-                    self.evi
-                        .notice(Notice::toast("This appearance option isn't available here.", Tone::Failure));
+                    self.evi.notice(Notice::toast(
+                        "This appearance option isn't available here.",
+                        Tone::Failure,
+                    ));
                 }
             }
         }
@@ -284,5 +321,8 @@ fn only_named_presets_can_create_a_layer() {
             inverted: true
         })]
     );
-    assert_eq!(layers(&json!({"palette":"berry","type":"windows"})).len(), 2);
+    assert_eq!(
+        layers(&json!({"palette":"berry","type":"windows"})).len(),
+        2
+    );
 }

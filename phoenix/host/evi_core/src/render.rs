@@ -302,6 +302,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     return LRESULT(0);
                 }
+                WM_KEYDOWN if MODAL.load(Ordering::Relaxed) && wp.0 == 0x1b && !TYPING.load(Ordering::Relaxed) => {
+                    INPUT.lock().unwrap().chars.push('\u{1b}');
+                    wake();
+                    return LRESULT(0);
+                }
                 WM_KEYDOWN if TYPING.load(Ordering::Relaxed) => {
                     INPUT.lock().unwrap().keys.push(wp.0 as u32);
                     wake();
@@ -694,7 +699,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if chat_dialog {
             *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
             MODAL.store(true, Ordering::Relaxed);
-            TYPING.store(true, Ordering::Relaxed);
+            TYPING.store(ui.focus.is_some(), Ordering::Relaxed);
             HAND.store(ui.hand(), Ordering::Relaxed);
         } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
             *PANE.lock().unwrap() = None;

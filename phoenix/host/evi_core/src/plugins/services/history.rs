@@ -8,6 +8,7 @@
 use super::{send, Ticket, LOADED};
 use crate::host::HostCtx;
 use crate::native_ui::history_ops::{self, FetchTrigger};
+use crate::native_ui::messages_http;
 use evi_plugin::{
     data::JsonExt,
     extensions::{history::*, Error, Event},
@@ -328,17 +329,79 @@ fn run_fetch_job(
         }
     }
 
-    // Attempt optional native network backfill when requested and local cache is incomplete.
+    // Attempt native HTTP fetch first (supports before/after/around/latest), then fall back to
+    // `history_ops::trigger_fetch` (`preload_channel`) when requested and local cache is incomplete.
     if req.policy != FetchPolicy::CacheOnly && !page.complete && !cancel.load(Ordering::Acquire) {
-        let trigger = match req.mode {
-            HistoryMode::Latest { .. } => Some(FetchTrigger::Latest),
-            HistoryMode::Before { id, .. }
-            | HistoryMode::After { id, .. }
-            | HistoryMode::Around { id, .. }
-            | HistoryMode::Single { id } => Some(FetchTrigger::Around(id.get())),
-            HistoryMode::Range { from, to, .. } => Some(FetchTrigger::Around(from.get().max(to.get()))),
-            HistoryMode::Pins => None,
-            _ => None,
+        let mut fetched_http = false;
+        if messages_http::available() {
+            let (before, after, around, limit) = match req.mode {
+                HistoryMode::Latest { limit } => (None, None, None, limit.min(100) as u16),
+                HistoryMode::Before { id, limit } => (Some(id.get()), None, None, limit.min(100) as u16),
+                HistoryMode::After { id, limit } => (None, Some(id.get()), None, limit.min(100) as u16),
+                HistoryMode::Around { id, limit } => (None, None, Some(id.get()), limit.min(100) as u16),
+                HistoryMode::Single { id } => (None, None, Some(id.get()), 1),
+                HistoryMode::Range { to, max_messages, .. } => (Some(to.get().saturating_add(1)), None, None, max_messages.min(100) as u16),
+                HistoryMode::Pins => (None, None, None, 0),
+                _ => (None, None, None, 0),
+            };
+            if limit > 0 {
+                match messages_http::fetch_messages(req.channel.get(), before, after, around, limit) {
+                    Ok(network_msgs) => {
+                        on_loaded_page(req.channel.get(), &network_msgs);
+                        let deleted = snapshot_deleted_for_channel(req.channel.get());
+                        let filtered = filter_messages_for_mode(network_msgs, &req, &deleted);
+                        let mut net_page = HistoryPage {
+                            messages: filtered,
+                            complete: false,
+                            partial_reason: None,
+                            source: HistorySource::Network,
+                            ..Default::default()
+                        };
+                        net_page.normalize(oldest_first);
+                        pages_fetched = pages_fetched.saturating_add(1);
+                        if !net_page.messages.is_empty() {
+                            let _ = emit(ctx, ticket, &Event::HistoryPage { tag, page: net_page.clone() });
+                        }
+                        if req.policy == FetchPolicy::NetworkOnly {
+                            page = net_page;
+                        } else {
+                            page.merge(net_page, oldest_first);
+                        }
+                        trim_page_to_mode_limit(&mut page, &req.mode, oldest_first);
+                        let _ = emit(ctx, ticket, &Event::HistoryProgress {
+                            tag,
+                            progress: HistoryProgress {
+                                fetched: page.messages.len() as u32,
+                                total_estimate: mode_target_limit(&req.mode),
+                                source: page.source,
+                            },
+                        });
+                        fetched_http = true;
+                    }
+                    Err(err) => {
+                        page.partial_reason = Some(match err.status {
+                            Some(403) => PartialReason::PermissionDenied,
+                            Some(429) => PartialReason::RateLimited,
+                            _ => PartialReason::CacheOnly,
+                        });
+                    }
+                }
+            }
+        }
+
+        let trigger = if fetched_http {
+            None
+        } else {
+            match req.mode {
+                HistoryMode::Latest { .. } => Some(FetchTrigger::Latest),
+                HistoryMode::Before { id, .. }
+                | HistoryMode::After { id, .. }
+                | HistoryMode::Around { id, .. }
+                | HistoryMode::Single { id } => Some(FetchTrigger::Around(id.get())),
+                HistoryMode::Range { from, to, .. } => Some(FetchTrigger::Around(from.get().max(to.get()))),
+                HistoryMode::Pins => None,
+                _ => None,
+            }
         };
 
         if let Some(trig) = trigger {
@@ -418,11 +481,15 @@ fn run_search_job(
         return;
     }
 
-    let mut page = match search_for_account(account, &query, None) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
-            return;
+    let mut page = if query.policy == FetchPolicy::NetworkOnly {
+        HistoryPage { source: HistorySource::Network, ..Default::default() }
+    } else {
+        match search_for_account(account, &query, None) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
+                return;
+            }
         }
     };
 
@@ -430,8 +497,60 @@ fn run_search_job(
         return;
     }
 
-    if query.policy != FetchPolicy::CacheOnly && !page.complete && page.partial_reason.is_none() {
-        page.partial_reason = Some(PartialReason::CacheOnly);
+    if query.policy != FetchPolicy::CacheOnly && !cancel.load(Ordering::Acquire) {
+        let (guild_opt, chan_opt) = match query.scope {
+            SearchScope::Guild(g) => (Some(g.get()), None),
+            SearchScope::Channel(c) => (None, Some(c.get())),
+            _ => (None, None),
+        };
+        if (guild_opt.is_some() || chan_opt.is_some()) && messages_http::available() {
+            let qs = build_http_search_query(&query);
+            let oldest_first = query.sort == SearchSort::Oldest;
+            match messages_http::search_messages(guild_opt, chan_opt, &qs) {
+                Ok(sr) => {
+                    let deleted = snapshot_all_deleted();
+                    let net_msgs: Vec<Value> = sr
+                        .messages
+                        .into_iter()
+                        .filter(|m| {
+                            let ch = m["channel_id"].snowflake().unwrap_or(0);
+                            let mid = m["id"].snowflake().unwrap_or(0);
+                            mid != 0 && !deleted.contains(&(ch, mid))
+                        })
+                        .collect();
+                    let mut net_page = HistoryPage {
+                        messages: net_msgs,
+                        complete: sr.indexing_retry_after_ms.is_none(),
+                        partial_reason: sr.indexing_retry_after_ms.map(|_| PartialReason::Indexing),
+                        total_results: sr.total_results,
+                        source: HistorySource::Network,
+                        ..Default::default()
+                    };
+                    net_page.normalize(oldest_first);
+                    if query.policy == FetchPolicy::NetworkOnly {
+                        page = net_page;
+                    } else {
+                        page.merge(net_page, oldest_first);
+                    }
+                    let cap = query.limit as usize;
+                    if page.messages.len() > cap {
+                        page.messages.truncate(cap);
+                        page.normalize(oldest_first);
+                        page.complete = false;
+                        page.partial_reason = Some(PartialReason::Truncated);
+                    }
+                }
+                Err(err) => {
+                    page.partial_reason = Some(match err.status {
+                        Some(403) => PartialReason::PermissionDenied,
+                        Some(429) => PartialReason::RateLimited,
+                        _ => PartialReason::CacheOnly,
+                    });
+                }
+            }
+        } else if !page.complete && page.partial_reason.is_none() {
+            page.partial_reason = Some(PartialReason::CacheOnly);
+        }
     }
 
     let mut pages_fetched = 0u32;
@@ -476,6 +595,66 @@ fn run_search_job(
         tag,
         result: Ok(HistoryResult { page, pages_fetched: pages_fetched.max(1), cancelled }),
     });
+}
+
+fn build_http_search_query(query: &SearchQuery) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(author) = query.author_id {
+        parts.push(format!("author_id={author}"));
+    }
+    if let Some(mentions) = query.mentions {
+        parts.push(format!("mentions={mentions}"));
+    }
+    if let Some(text) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("content={}", messages_http::encode_query_value(text)));
+    }
+    for ch in &query.channel_ids {
+        parts.push(format!("channel_id={ch}"));
+    }
+    for has in &query.has {
+        let name = match has {
+            SearchHas::Link => "link",
+            SearchHas::Embed => "embed",
+            SearchHas::File => "file",
+            SearchHas::Image => "image",
+            SearchHas::Video => "video",
+            SearchHas::Sound => "sound",
+            SearchHas::Sticker => "sticker",
+            SearchHas::Poll => "poll",
+            _ => continue,
+        };
+        parts.push(format!("has={name}"));
+    }
+    let ms_to_snowflake = |ms: u64| ms.saturating_sub(DISCORD_EPOCH_MS) << 22;
+    let min_id = query.min_id.map(std::num::NonZeroU64::get).or_else(|| query.after_ms.map(ms_to_snowflake));
+    let max_id = query.max_id.map(std::num::NonZeroU64::get).or_else(|| query.before_ms.map(ms_to_snowflake));
+    if let Some(lo) = min_id.filter(|&v| v > 0) {
+        parts.push(format!("min_id={lo}"));
+    }
+    if let Some(hi) = max_id.filter(|&v| v > 0) {
+        parts.push(format!("max_id={hi}"));
+    }
+    if let Some(pinned) = query.pinned {
+        parts.push(format!("pinned={pinned}"));
+    }
+    if query.include_nsfw {
+        parts.push("include_nsfw=true".into());
+    }
+    match query.sort {
+        SearchSort::Oldest => {
+            parts.push("sort_by=timestamp".into());
+            parts.push("sort_order=asc".into());
+        }
+        SearchSort::Relevance => {
+            parts.push("sort_by=relevance".into());
+            parts.push("sort_order=desc".into());
+        }
+        _ => {
+            parts.push("sort_by=timestamp".into());
+            parts.push("sort_order=desc".into());
+        }
+    }
+    parts.join("&")
 }
 
 fn fetch_via_native(

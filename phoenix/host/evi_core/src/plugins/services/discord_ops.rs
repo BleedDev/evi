@@ -1,11 +1,13 @@
 //! Policy-gated, rate-limited, account-scoped `Action::DiscordOp` dispatcher.
 //!
-//! Supports `DiscordOp::MarkRead` (`native_ui::discord_ops`) and all five native quest ops:
+//! Supports `DiscordOp::MarkRead` (`native_ui::discord_ops`), `DiscordOp::DeleteMessage` and
+//! `DiscordOp::EditMessage` (`native_ui::messages_http`), and all five native quest ops:
 //! `RefreshQuests`, `EnrollQuest`, `ClaimQuestReward`, `QuestVideoProgress`, and `QuestHeartbeat`
-//! (`native_ui::quests`). Quest ops run in the background without foreground-focus gating and use
-//! dedicated rate-limit buckets allowing concurrent in-flight requests.
+//! (`native_ui::quests`). Quest and message-mutation ops run in the background without
+//! foreground-focus gating (so owned plugin windows like Redactor+ can drive them cleanly) and use
+//! dedicated rate-limit buckets honoring Discord's real 429 `retry_after_ms`.
 use super::*;
-use crate::native_ui::quests::QuestOpError;
+use crate::native_ui::{messages_http::HttpOpError, quests::QuestOpError};
 use evi_plugin::extensions::discord::DiscordOp;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -17,12 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const CHAT_MAX_OPS_PER_WINDOW: usize = 5;
 const CHAT_MIN_OP_SPACING: Duration = Duration::from_millis(250);
+const MSG_MUTATE_MAX_OPS_PER_WINDOW: usize = 10;
+const MSG_MUTATE_MIN_OP_SPACING: Duration = Duration::from_millis(200);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
     Chat,
+    MessageMutate,
     QuestProgress,
     QuestAction,
 }
@@ -30,6 +35,7 @@ enum Bucket {
 impl Bucket {
     fn for_op(op: &DiscordOp) -> Self {
         match op {
+            DiscordOp::DeleteMessage { .. } | DiscordOp::EditMessage { .. } => Self::MessageMutate,
             DiscordOp::RefreshQuests
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
@@ -38,13 +44,14 @@ impl Bucket {
         }
     }
 
-    const fn is_quest(self) -> bool {
-        matches!(self, Self::QuestProgress | Self::QuestAction)
+    const fn requires_foreground(self) -> bool {
+        matches!(self, Self::Chat)
     }
 
     const fn max_ops(self) -> usize {
         match self {
             Self::Chat => CHAT_MAX_OPS_PER_WINDOW,
+            Self::MessageMutate => MSG_MUTATE_MAX_OPS_PER_WINDOW,
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
         }
@@ -53,6 +60,7 @@ impl Bucket {
     const fn min_spacing(self) -> Duration {
         match self {
             Self::Chat => CHAT_MIN_OP_SPACING,
+            Self::MessageMutate => MSG_MUTATE_MIN_OP_SPACING,
             Self::QuestProgress | Self::QuestAction => Duration::ZERO,
         }
     }
@@ -98,6 +106,9 @@ pub(crate) fn reset() {
 pub(crate) fn supports(op: &DiscordOp) -> bool {
     match op {
         DiscordOp::MarkRead { .. } => crate::native_ui::discord_ops::available() || cfg!(test),
+        DiscordOp::DeleteMessage { .. } | DiscordOp::EditMessage { .. } => {
+            crate::native_ui::messages_http::available() || cfg!(test)
+        }
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
         | DiscordOp::ClaimQuestReward { .. }
@@ -156,8 +167,12 @@ fn format_quest_error(err: QuestOpError) -> Error {
     Error::Failed(msg)
 }
 
+fn format_http_error(err: HttpOpError) -> Error {
+    Error::Failed(err.format_for_plugin())
+}
+
 /// Executes a supported `Action::DiscordOp` on a worker thread after verifying account scoping,
-/// foreground focus (for chat mutations only), and per-bucket rate limits.
+/// foreground focus (for chat-read ops only), and per-bucket rate limits.
 pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(), Error> {
     if !supports(&op) {
         return Err(Error::Unsupported);
@@ -166,6 +181,8 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
     if !matches!(
         op,
         DiscordOp::MarkRead { .. }
+            | DiscordOp::DeleteMessage { .. }
+            | DiscordOp::EditMessage { .. }
             | DiscordOp::RefreshQuests
             | DiscordOp::EnrollQuest { .. }
             | DiscordOp::ClaimQuestReward { .. }
@@ -176,7 +193,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
     }
 
     let bucket = Bucket::for_op(&op);
-    let owner = if cfg!(test) || bucket.is_quest() {
+    let owner = if cfg!(test) || !bucket.requires_foreground() {
         None
     } else {
         Some(phoenix_foreground_hwnd()?)
@@ -213,6 +230,45 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             "channel": channel.to_string(),
                             "acked": outcome.acked,
                             "message": outcome.message_id.map(|id| id.to_string()),
+                        }))
+                    }
+                    DiscordOp::DeleteMessage { channel, message } => {
+                        match crate::native_ui::messages_http::delete_message(
+                            channel.get(),
+                            message.get(),
+                        ) {
+                            Ok(()) => {
+                                super::history::record_deleted(channel.get(), &[message.get()]);
+                                Ok(json!({
+                                    "channel": channel.to_string(),
+                                    "message": message.to_string(),
+                                    "deleted": true,
+                                }))
+                            }
+                            Err(err) if err.status == Some(404) => {
+                                super::history::record_deleted(channel.get(), &[message.get()]);
+                                Ok(json!({
+                                    "channel": channel.to_string(),
+                                    "message": message.to_string(),
+                                    "deleted": true,
+                                    "status": 404,
+                                }))
+                            }
+                            Err(err) => Err(format_http_error(err)),
+                        }
+                    }
+                    DiscordOp::EditMessage { channel, message, content } => {
+                        let edited = crate::native_ui::messages_http::edit_message(
+                            channel.get(),
+                            message.get(),
+                            &content,
+                        )
+                        .map_err(format_http_error)?;
+                        Ok(json!({
+                            "channel": channel.to_string(),
+                            "message": message.to_string(),
+                            "edited": true,
+                            "body": edited,
                         }))
                     }
                     DiscordOp::RefreshQuests => {
@@ -317,7 +373,12 @@ mod tests {
             reply_to: None,
             mention_replied_user: None,
         }));
-        assert!(!supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(supports(&DiscordOp::EditMessage {
+            channel: nz(10),
+            message: nz(20),
+            content: "[redacted]".into(),
+        }));
     }
 
     #[test]
@@ -354,6 +415,27 @@ mod tests {
         let a2 = acquire_slot(id, Bucket::QuestAction, t0).expect("concurrent action 2 allowed");
         drop((a1, a2));
 
+        // Message mutate bucket enforces 200ms spacing and 10 ops / 10s independently of chat/quest.
+        let m0 = acquire_slot(id, Bucket::MessageMutate, t0).expect("first mutate allowed");
+        drop(m0);
+        assert!(matches!(
+            acquire_slot(id, Bucket::MessageMutate, t0 + Duration::from_millis(50)),
+            Err(Error::Refused)
+        ));
+        for i in 1..MSG_MUTATE_MAX_OPS_PER_WINDOW {
+            let mg = acquire_slot(id, Bucket::MessageMutate, t0 + Duration::from_millis(250 * i as u64))
+                .expect("within mutate window");
+            drop(mg);
+        }
+        assert!(matches!(
+            acquire_slot(
+                id,
+                Bucket::MessageMutate,
+                t0 + Duration::from_millis(250 * MSG_MUTATE_MAX_OPS_PER_WINDOW as u64)
+            ),
+            Err(Error::Refused)
+        ));
+
         // After window elapses, chat is allowed again.
         let g_after = acquire_slot(id, Bucket::Chat, t0 + RATE_WINDOW + Duration::from_millis(1)).expect("after window");
         drop(g_after);
@@ -378,6 +460,22 @@ mod tests {
             Err(Error::Refused)
         );
         assert_eq!(perform(&ctx, 3, DiscordOp::RefreshQuests), Err(Error::Refused));
+        assert_eq!(
+            perform(&ctx, 7, DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }),
+            Err(Error::Refused)
+        );
+        assert_eq!(
+            perform(
+                &ctx,
+                8,
+                DiscordOp::EditMessage {
+                    channel: nz(10),
+                    message: nz(20),
+                    content: "edited".into(),
+                }
+            ),
+            Err(Error::Refused)
+        );
         assert_eq!(
             perform(&ctx, 4, DiscordOp::EnrollQuest { quest_id: nz(30), location: Some(11) }),
             Err(Error::Refused)

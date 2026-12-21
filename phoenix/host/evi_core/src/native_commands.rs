@@ -456,69 +456,110 @@ fn fields(name: &str, description: &str, flags: usize) -> Descriptor {
     [0, 0, 0, 0, name.as_ptr() as usize, name.len(), KEY.as_ptr() as usize, KEY.len(), description.as_ptr() as usize, description.len(), flags]
 }
 
-/// Encodes a command's options into Phoenix's built-in `Descriptor` rows.
+/// Encodes a command's options into Phoenix's built-in `Descriptor` rows, returning owned backing
+/// strings that must stay alive until `collect` finishes calling the original collector.
 ///
 /// Build-independent (`cmd:cat1`): `row[10] >> 32` carries the Discord application command
 /// option type (`3..=11`) verbatim to `CommandOption+0x122`, `row[3]` encodes string `max_length`
 /// as `(max << 32) | 1`, and `row[0..3]` carries `[1, min.to_bits(), max.to_bits()]` for
 /// `Integer` / `Number` bounds.
 ///
-/// Note: `Parameter.choices` (requires binary-verifying `choices_from_preset` at `0x0cddecf0`
-/// and Phoenix's `Vec<Choice>` allocator ABI) and `Shape::Branches` (requires binary-verifying
-/// `CommandOption+0x68` nested `Vec<CommandOption>` allocation in `0x0bcaf350`) are intentionally
-/// kept out of Phoenix's built-in table until verified so non-choice commands remain crash-free;
-/// those commands continue working via Evi's settings panel.
-fn options(command: &Command) -> Option<Vec<Descriptor>> {
+/// Commands with `Parameter.choices` are emitted as their underlying option kind (`Kind::Text`,
+/// `Kind::Integer`, etc.) with the valid choice values appended to the parameter description so
+/// they register and execute in Phoenix's slash command picker without relying on Phoenix's
+/// unverified `Vec<Choice>` allocator ABI. `autocomplete: true` text options are emitted as plain
+/// `Kind::Text`. `Shape::Branches` remains kept out of Phoenix's built-in table until nested
+/// `Vec<CommandOption>` allocation in `0x0bcaf350` is verified.
+fn choice_token(arg: &evi_plugin::extensions::commands::Argument, label: &str) -> String {
+    use evi_plugin::extensions::commands::Argument;
+    match arg {
+        Argument::Text(v) => v.clone(),
+        Argument::Integer(n) => n.to_string(),
+        Argument::Number(n) => n.to_string(),
+        _ => label.to_string(),
+    }
+}
+
+fn choice_description(param: &Parameter) -> Option<String> {
+    if param.choices.is_empty() {
+        return None;
+    }
+    let vals: Vec<String> = param
+        .choices
+        .iter()
+        .map(|(label, arg)| choice_token(arg, label))
+        .collect();
+    let suffix = format!("({})", vals.join(" | "));
+    let desc = param.description.trim_end();
+    if desc.is_empty() {
+        Some(suffix)
+    } else if desc.contains(&suffix) {
+        None
+    } else {
+        Some(format!("{desc} {suffix}"))
+    }
+}
+
+fn options(command: &Command) -> Option<(Vec<Descriptor>, Vec<String>)> {
     if command.shape == Shape::Raw {
-        return Some(vec![fields("input", &command.description, 3 << 32)]);
+        return Some((vec![fields("input", &command.description, 3 << 32)], Vec::new()));
     }
     let Shape::Options(parameters) = &command.shape else { return None };
-    parameters
-        .iter()
-        .map(|param| {
-            if !param.choices.is_empty() {
-                return None;
+    let mut backing = Vec::new();
+    let mut rows = Vec::with_capacity(parameters.len());
+    for param in parameters {
+        let kind: usize = match param.kind {
+            Kind::Text { .. } => 3,
+            Kind::Integer { .. } => 4,
+            Kind::Boolean => 5,
+            Kind::User => 6,
+            Kind::Channel(_) => 7,
+            Kind::Role => 8,
+            Kind::Mentionable => 9,
+            Kind::Number { .. } => 10,
+            Kind::Attachment => 11,
+            _ => return None,
+        };
+        let desc_ptr = match choice_description(param) {
+            Some(desc) => {
+                backing.push(desc);
+                backing.last().unwrap().as_str()
             }
-            let kind: usize = match param.kind {
-                Kind::Text { autocomplete: false, .. } => 3,
-                Kind::Integer { .. } => 4,
-                Kind::Boolean => 5,
-                Kind::User => 6,
-                Kind::Channel(_) => 7,
-                Kind::Role => 8,
-                Kind::Mentionable => 9,
-                Kind::Number { .. } => 10,
-                Kind::Attachment => 11,
-                _ => return None,
-            };
-            let mut row = fields(&param.name, &param.description, (kind << 32) | if param.required { 0x101 } else { 0 });
-            match param.kind {
-                Kind::Text { max: Some(max), .. } if max > 0 => {
-                    row[3] = ((max as usize) << 32) | 1;
-                }
-                Kind::Integer { min: Some(lo), max: Some(hi) }
-                    if lo <= hi && lo.unsigned_abs().max(hi.unsigned_abs()) <= 1 << 53 =>
-                {
-                    row[0] = 1;
-                    row[1] = (lo as f64).to_bits() as usize;
-                    row[2] = (hi as f64).to_bits() as usize;
-                }
-                Kind::Number { min: Some(lo), max: Some(hi) }
-                    if lo.is_finite() && hi.is_finite() && lo <= hi =>
-                {
-                    row[0] = 1;
-                    row[1] = lo.to_bits() as usize;
-                    row[2] = hi.to_bits() as usize;
-                }
-                _ => {}
+            None => param.description.as_str(),
+        };
+        let mut row = fields(&param.name, desc_ptr, (kind << 32) | if param.required { 0x101 } else { 0 });
+        match param.kind {
+            Kind::Text { max: Some(max), .. } if max > 0 => {
+                row[3] = ((max as usize) << 32) | 1;
             }
-            Some(row)
-        })
-        .collect()
+            Kind::Integer { min: Some(lo), max: Some(hi) }
+                if lo <= hi && lo.unsigned_abs().max(hi.unsigned_abs()) <= 1 << 53 =>
+            {
+                row[0] = 1;
+                row[1] = (lo as f64).to_bits() as usize;
+                row[2] = (hi as f64).to_bits() as usize;
+            }
+            Kind::Number { min: Some(lo), max: Some(hi) }
+                if lo.is_finite() && hi.is_finite() && lo <= hi =>
+            {
+                row[0] = 1;
+                row[1] = lo.to_bits() as usize;
+                row[2] = hi.to_bits() as usize;
+            }
+            _ => {}
+        }
+        rows.push(row);
+    }
+    Some((rows, backing))
 }
 
 fn descriptor(command: &Command, id: usize, options: &[Descriptor]) -> Descriptor {
-    [0, 0, command.name.as_ptr() as usize, command.name.len(), KEY.as_ptr() as usize, KEY.len(), command.description.as_ptr() as usize, command.description.len(), options.as_ptr() as usize, options.len(), (id << 8) | 1]
+    // Phoenix's built-in table (`0x17f647a8`) sets flag bit 0 (`f = 1`) only for single-line
+    // commands (`gif`, `sticker`, `shrug`, `tts`, `me`, `spoiler`). Multi-option commands (`nick`,
+    // `thread`, `kick`, `ban`, `timeout`, `msg`, `roll-dice`) use `f = 0`.
+    let has_options = matches!(&command.shape, Shape::Options(params) if !params.is_empty());
+    let flag = usize::from(!has_options);
+    [0, 0, command.name.as_ptr() as usize, command.name.len(), KEY.as_ptr() as usize, KEY.len(), command.description.as_ptr() as usize, command.description.len(), options.as_ptr() as usize, options.len(), (id << 8) | flag]
 }
 
 unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
@@ -536,26 +577,28 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
         let native = std::slice::from_raw_parts(start as *const Descriptor, builtins);
         let mut entries = native.to_vec();
         let mut args = Vec::new();
+        let mut backing = Vec::new();
         {
             let mut names: HashSet<&[u8]> = native.iter().map(|i| std::slice::from_raw_parts(i[2] as *const u8, i[3])).collect();
             for c in &commands {
                 if !names.insert(c.command.name.as_bytes()) {
                     continue;
                 }
-                let Some(params) = options(&c.command) else { continue };
+                let Some((params, descs)) = options(&c.command) else { continue };
                 let Some(id) = reserve(c) else { continue };
                 entries.push(descriptor(&c.command, id, &params));
                 args.push(params);
+                backing.push(descs);
             }
         }
         if !args.is_empty() && !SEEN.swap(true, Ordering::Relaxed) {
             log(&format!("commands: Phoenix built {} plugin commands", args.len()));
         }
-        Some((commands, entries, args))
+        Some((commands, entries, args, backing))
     })
     .ok()
     .flatten();
-    let Some((_commands, entries, _args)) = built else { return original.call(out, iter) };
+    let Some((_commands, entries, _args, _backing)) = built else { return original.call(out, iter) };
     let first = entries.as_ptr() as usize;
     iter.write([first, first + entries.len() * size_of::<Descriptor>()]);
     let result = original.call(out, iter);
@@ -608,9 +651,11 @@ mod tests {
     #[test]
     fn native_option_types_and_required_flags() {
         let mut command = sample();
-        let args = options(&command).unwrap();
+        let (args, _backing) = options(&command).unwrap();
         assert_eq!(args.iter().map(|row| row[10]).collect::<Vec<_>>(), [0x400000101, 0x500000000, 0x300000000]);
-        assert_eq!(descriptor(&command, FIRST_ID, &args)[9], 3);
+        let desc = descriptor(&command, FIRST_ID, &args);
+        assert_eq!(desc[9], 3);
+        assert_eq!(desc[10], FIRST_ID << 8, "optioned commands must use f = 0");
         assert_eq!(&args[0][..3], &[1, 1f64.to_bits() as usize, 20f64.to_bits() as usize]);
         assert_eq!(args[2][3], (32usize << 32) | 1);
 
@@ -629,23 +674,59 @@ mod tests {
                 option("file", Kind::Attachment, false),
             ]),
         };
-        let rows = options(&typed).unwrap();
+        let (rows, _backing) = options(&typed).unwrap();
         assert_eq!(
             rows.iter().map(|row| row[10]).collect::<Vec<_>>(),
             [0x600000101, 0x700000000, 0x800000000, 0x900000000, 0xa00000000, 0xb00000000],
         );
         assert_eq!(&rows[4][..3], &[1, 0.5f64.to_bits() as usize, 1.5f64.to_bits() as usize]);
 
-        // Autocomplete, static choices, and branches remain gated out of Phoenix's built-in table.
+        // Autocomplete text options emit as normal Kind::Text (type 3).
         if let Shape::Options(params) = &mut command.shape {
             params[2].kind = Kind::Text { min: None, max: None, autocomplete: true };
         }
-        assert!(options(&command).is_none());
-        if let Shape::Options(params) = &mut command.shape {
-            params[2].kind = Kind::Text { min: None, max: None, autocomplete: false };
-            params[2].choices = vec![("One".into(), Argument::Text("one".into()))];
-        }
-        assert!(options(&command).is_none());
+        let (auto_rows, _auto_backing) = options(&command).expect("autocomplete command should register");
+        assert_eq!(auto_rows[2][10], 0x300000000);
+
+        // Choice-bearing commands (like /questify) register with choices appended to description.
+        let questify = Command {
+            name: "questify".into(),
+            description: "Control Questify".into(),
+            icon: None,
+            shape: Shape::Options(vec![Parameter {
+                name: "action".into(),
+                description: "Action to run".into(),
+                kind: Kind::Text { min: None, max: None, autocomplete: false },
+                required: false,
+                choices: vec![
+                    ("Status".into(), Argument::Text("status".into())),
+                    ("Fetch".into(), Argument::Text("fetch".into())),
+                    ("Queue All".into(), Argument::Text("queue-all".into())),
+                    ("Stop".into(), Argument::Text("stop".into())),
+                    ("Open".into(), Argument::Text("open".into())),
+                ],
+            }]),
+        };
+        let (q_rows, q_backing) = options(&questify).expect("choice command should register");
+        assert_eq!(q_rows.len(), 1);
+        assert_eq!(q_rows[0][10], 0x300000000);
+        let q_desc = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(q_rows[0][8] as *const u8, q_rows[0][9])).unwrap()
+        };
+        assert_eq!(q_desc, "Action to run (status | fetch | queue-all | stop | open)");
+        assert_eq!(descriptor(&questify, FIRST_ID, &q_rows)[10], FIRST_ID << 8);
+        drop(q_backing);
+
+        // Empty options and Shape::Raw keep f = 1.
+        let empty = Command { name: "empty".into(), description: "No args".into(), icon: None, shape: Shape::Options(vec![]) };
+        let (e_rows, _) = options(&empty).unwrap();
+        assert_eq!(descriptor(&empty, FIRST_ID, &e_rows)[10], (FIRST_ID << 8) | 1);
+
+        let raw = Command { name: "raw".into(), description: "Free text".into(), icon: None, shape: Shape::Raw };
+        let (r_rows, _) = options(&raw).unwrap();
+        assert_eq!(descriptor(&raw, FIRST_ID, &r_rows)[10], (FIRST_ID << 8) | 1);
+
+        // Branches remain gated out of Phoenix's built-in table.
         command.shape = Shape::Branches(vec![Branch {
             name: "run".into(),
             description: "Run branch".into(),
@@ -726,7 +807,7 @@ mod tests {
             assert!(arguments(&cmd, input).is_none(), "{input}");
         }
         cmd.shape = Shape::Raw;
-        assert_eq!(options(&cmd).unwrap().len(), 1);
+        assert_eq!(options(&cmd).unwrap().0.len(), 1);
         assert_eq!(arguments(&cmd, "input: two words").as_deref(), Some("two words"));
     }
 

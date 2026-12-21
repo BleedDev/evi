@@ -5,6 +5,7 @@
 //!
 //! Rendered inside Evi's existing DirectComposition modal overlay (`ui.rs` + `render.rs`).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
@@ -14,13 +15,13 @@ use std::sync::{
 };
 
 use evi_plugin::extensions::{
-    ui::{ButtonStyle, Glyph, Image, Node, Scale, TextStyle as UiTextStyle, Widget},
+    ui::{Align, ButtonStyle, Glyph, Image, Node, Picker, Scale, TextStyle as UiTextStyle, Widget},
     Input as ExtInput,
 };
 use evi_plugin::{covers, Str, Vtable, LABEL_SEP};
 use windows::Foundation::Numerics::Matrix3x2;
 
-use super::{ts, Colour, Rect, Ui};
+use super::{ts, Colour, Rect, Resp, Ui};
 
 const MAX_DIALOG_ID: usize = 64;
 const MAX_TITLE_LEN: usize = 256;
@@ -126,6 +127,51 @@ fn valid_dialog_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_DIALOG_ID && !id.chars().any(char::is_control)
 }
 
+type StackKey = (String, NonZeroU64, u64, u32);
+static SETTINGS_STACKS: LazyLock<Mutex<HashMap<StackKey, Node>>> = LazyLock::new(Default::default);
+
+pub(crate) fn clear_settings_stacks(plugin_id: &str) {
+    if let Ok(mut guard) = SETTINGS_STACKS.lock() {
+        guard.retain(|(id, ..), _| id != plugin_id);
+    }
+}
+
+pub(crate) fn put_settings_stack(plugin_id: &str, key: NonZeroU64, scope: u64, node: Node) {
+    if let Ok(mut guard) = SETTINGS_STACKS.lock() {
+        guard.insert((plugin_id.to_string(), key, scope, node.tag), node);
+    }
+}
+
+pub(crate) fn settings_stack(plugin_id: &str, key: NonZeroU64, scope: u64, tag: u32) -> Option<Node> {
+    SETTINGS_STACKS.lock().ok()?.get(&(plugin_id.to_string(), key, scope, tag)).cloned()
+}
+
+fn humanize_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_uppercase()) {
+        return trimmed.to_string();
+    }
+    let parts: Vec<String> = trimmed
+        .split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        trimmed.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn sanitize_title(raw: &str, fallback: &str) -> String {
     let clean: String = raw
         .chars()
@@ -134,9 +180,9 @@ fn sanitize_title(raw: &str, fallback: &str) -> String {
         .collect();
     let trimmed = clean.trim();
     if trimmed.is_empty() {
-        fallback.to_string()
+        humanize_title(fallback)
     } else {
-        trimmed.to_string()
+        humanize_title(trimmed)
     }
 }
 
@@ -327,6 +373,7 @@ pub(crate) fn close_from_ui() {
 
 /// Auto-closes any modal owned by `plugin_id` on plugin unload (no callback into unloading DLL).
 pub(crate) fn clear_plugin(plugin_id: &str) {
+    clear_settings_stacks(plugin_id);
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.as_ref().is_some_and(|d| d.plugin_id == plugin_id) {
         *guard = None;
@@ -338,6 +385,9 @@ pub(crate) fn clear_plugin(plugin_id: &str) {
 
 /// Auto-closes any active plugin modal on account switch (`services::panel_changed`).
 pub(crate) fn clear_all() {
+    if let Ok(mut stacks) = SETTINGS_STACKS.lock() {
+        stacks.clear();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.take().is_some() {
         bump_generation();
@@ -618,6 +668,14 @@ impl Ui {
             state = resolved;
         }
 
+        let key = (state.plugin_id.clone(), state.dialog_id.clone(), state.title.clone());
+        if self.plugin_dialog_key.as_ref() != Some(&key) {
+            self.plugin_dialog_key = Some(key);
+            self.anim.insert("dialog:scroll".into(), 0.0);
+            self.focus = None;
+            self.menu = None;
+        }
+
         let w = 520.0_f32.min(window.w - 32.0).max(240.0);
         let inner = w - 32.0;
         let content_h = match &state.kind {
@@ -672,7 +730,7 @@ impl Ui {
         let body = Rect::new(x, y + head, w, body_h);
         let max_scroll = (content_h + 24.0 - body_h).max(0.0);
         let mut scroll = *self.anim.get("dialog:scroll").unwrap_or(&0.0);
-        if self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
+        if self.menu.is_none() && self.menu_mouse.is_none() && self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
             scroll -= self.input.wheel / 120.0 * 60.0;
         }
         scroll = scroll.clamp(0.0, max_scroll);
@@ -709,6 +767,14 @@ impl Ui {
         self.p.unclip();
         self.view = saved_view;
         self.mouse = saved_mouse;
+
+        if max_scroll > 0.5 {
+            let track = Rect::new(body.right() - 8.0, body.y + 4.0, 4.0, (body.h - 8.0).max(8.0));
+            let visible_ratio = (body_h / (content_h + 24.0)).clamp(0.0, 1.0);
+            let thumb_h = (track.h * visible_ratio).max(28.0).min(track.h);
+            let thumb_y = track.y + (track.h - thumb_h) * (scroll / max_scroll);
+            self.p.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), 2.0, self.c.thumb);
+        }
 
         // Footer buttons
         let fy = y + h - 16.0 - 34.0;
@@ -795,7 +861,10 @@ impl Ui {
 
     fn cleanup_plugin_dialog_state(&mut self) {
         self.text.retain(|k, _| !k.starts_with("pd:") && !k.starts_with("lines:pd:"));
-        self.anim.retain(|k, _| !k.starts_with("pd:"));
+        self.anim.retain(|k, _| !k.starts_with("pd:") && k != "dialog:scroll");
+        self.plugin_dialog_key = None;
+        self.focus = None;
+        self.menu = None;
     }
 
     // ---- Legacy layout & draw -------------------------------------------------------------------
@@ -981,21 +1050,175 @@ impl Ui {
         }
     }
 
-    fn node_height(&self, node: &Node, w: f32) -> f32 {
+    fn dialog_button_w(&self, style: ButtonStyle, label: &str, icon: Option<&Image>) -> f32 {
+        let has_icon = matches!(icon, Some(Image::Named(_)));
+        let text_w = if label.is_empty() {
+            0.0
+        } else {
+            self.p.measure(label, &ts(14.0, 500, self.c.strong, 18.0)).ceil()
+        };
+        match style {
+            ButtonStyle::Icon => {
+                if label.is_empty() {
+                    32.0
+                } else {
+                    (16.0 + text_w + if has_icon { 20.0 } else { 0.0 }).max(32.0)
+                }
+            }
+            ButtonStyle::Pill => 24.0 + text_w + if has_icon { 20.0 } else { 0.0 },
+            ButtonStyle::Ghost => 20.0 + text_w + if has_icon { 20.0 } else { 0.0 },
+            _ => 26.0 + text_w + if has_icon { 22.0 } else { 0.0 },
+        }
+    }
+
+    fn picker_choice_widths(&self, style: Picker, choices: &[(String, String)], max_w: f32) -> Vec<f32> {
+        let ts_choice = match style {
+            Picker::Tabs => ts(14.0, 500, self.c.strong, 18.0),
+            _ => ts(13.0, 500, self.c.strong, 18.0),
+        };
+        let pad = match style {
+            Picker::Tabs => 20.0,
+            Picker::Segmented => 24.0,
+            _ => 16.0,
+        };
+        choices
+            .iter()
+            .map(|(_, label)| (self.p.measure(label, &ts_choice).ceil() + pad).min(max_w.max(24.0)))
+            .collect()
+    }
+
+    fn picker_height(&self, style: Picker, choices: &[(String, String)], w: f32) -> f32 {
+        match style {
+            Picker::Select => 40.0,
+            Picker::Radio => {
+                if choices.is_empty() {
+                    0.0
+                } else {
+                    choices.len() as f32 * 28.0 + (choices.len() - 1) as f32 * 4.0
+                }
+            }
+            Picker::Segmented => {
+                let inner_w = (w - 6.0).max(24.0);
+                let widths = self.picker_choice_widths(style, choices, inner_w);
+                let rows = pack_rows(&widths.iter().map(|&cw| (cw, false)).collect::<Vec<_>>(), 4.0, inner_w);
+                6.0 + rows.len().max(1) as f32 * 30.0 + rows.len().saturating_sub(1) as f32 * 4.0
+            }
+            Picker::Tabs => {
+                let widths = self.picker_choice_widths(style, choices, w.max(24.0));
+                let rows = pack_rows(&widths.iter().map(|&cw| (cw, false)).collect::<Vec<_>>(), 4.0, w.max(24.0));
+                rows.len().max(1) as f32 * 34.0
+            }
+            _ => 40.0,
+        }
+    }
+
+    fn widget_intrinsic_w(&self, node: &Node, max_w: f32) -> (f32, bool) {
+        let max_w = max_w.max(24.0);
+        match &node.widget {
+            Widget::Button { style, label, icon, .. } => {
+                (self.dialog_button_w(*style, label, icon.as_ref()).min(max_w), false)
+            }
+            Widget::Badge { text, .. } => {
+                let st = ts(13.0, 600, self.c.strong, 18.0);
+                ((self.p.measure(text, &st).ceil() + 16.0).min(max_w), false)
+            }
+            Widget::Icon(_) => (28.0_f32.min(max_w), false),
+            Widget::Image { width, .. } => (((*width).clamp(16, 160) as f32).min(max_w), false),
+            Widget::Picker { style, choices, .. } => match style {
+                Picker::Select => (140.0_f32.min(max_w), true),
+                Picker::Radio => (max_w, true),
+                Picker::Segmented => {
+                    let widths = self.picker_choice_widths(*style, choices, max_w);
+                    let total = widths.iter().sum::<f32>() + 4.0 * widths.len().saturating_sub(1) as f32 + 6.0;
+                    (total.min(max_w), false)
+                }
+                Picker::Tabs => {
+                    let widths = self.picker_choice_widths(*style, choices, max_w);
+                    let total = widths.iter().sum::<f32>() + 4.0 * widths.len().saturating_sub(1) as f32;
+                    (total.min(max_w), false)
+                }
+                _ => (140.0_f32.min(max_w), true),
+            },
+            Widget::Text { value, style, rgb } => {
+                let st = self.node_text_style(*style, *rgb);
+                let natural = self.p.measure(value, &st).ceil();
+                if natural <= max_w * 0.55 && !value.contains('\n') {
+                    (natural.max(12.0), false)
+                } else {
+                    (max_w.min(120.0), true)
+                }
+            }
+            Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => {
+                let natural = self.p.measure(label, &ts(16.0, 500, self.c.strong, 20.0)).ceil() + 56.0;
+                if natural <= max_w * 0.6 {
+                    (natural, false)
+                } else {
+                    (max_w.min(160.0), true)
+                }
+            }
+            Widget::Input { .. } => (140.0_f32.min(max_w), true),
+            Widget::Stack { .. } => (max_w.min(140.0), true),
+            _ => (max_w.min(120.0), true),
+        }
+    }
+
+    fn hstack_layout(&self, children: &[Node], gap: f32, max_w: f32, align: Align) -> (Vec<(usize, Rect)>, f32) {
+        if children.is_empty() {
+            return (Vec::new(), 0.0);
+        }
+        let max_w = max_w.max(24.0);
+        let items: Vec<(f32, bool)> = children.iter().map(|c| self.widget_intrinsic_w(c, max_w)).collect();
+        let rows = pack_rows(&items, gap, max_w);
+        let mut rects = Vec::with_capacity(children.len());
+        let mut y = 0.0_f32;
+        for (ri, row) in rows.iter().enumerate() {
+            let total_gaps = gap * row.len().saturating_sub(1) as f32;
+            let fixed_sum: f32 = row.iter().filter(|&&i| !items[i].1).map(|&i| items[i].0).sum();
+            let flex_count = row.iter().filter(|&&i| items[i].1).count();
+            let flex_w = if flex_count > 0 {
+                ((max_w - fixed_sum - total_gaps) / flex_count as f32).max(40.0)
+            } else {
+                0.0
+            };
+            let widths: Vec<f32> = row
+                .iter()
+                .map(|&i| if items[i].1 { flex_w.max(items[i].0).min(max_w) } else { items[i].0.min(max_w) })
+                .collect();
+            let heights: Vec<f32> = row
+                .iter()
+                .zip(&widths)
+                .map(|(&i, &cw)| self.node_height(&children[i], cw))
+                .collect();
+            let row_h = heights.iter().copied().fold(0.0_f32, f32::max);
+            let mut x = 0.0_f32;
+            for ((&i, &cw), &ch) in row.iter().zip(&widths).zip(&heights) {
+                let cy = match align {
+                    Align::Center => y + (row_h - ch) * 0.5,
+                    Align::End => y + (row_h - ch),
+                    _ => y,
+                };
+                let final_h = if align == Align::Stretch { row_h } else { ch };
+                rects.push((i, Rect::new(x, cy, cw, final_h)));
+                x += cw + gap;
+            }
+            y += row_h;
+            if ri + 1 < rows.len() {
+                y += gap;
+            }
+        }
+        (rects, y)
+    }
+
+    pub(super) fn node_height(&self, node: &Node, w: f32) -> f32 {
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
                 let g = f32::from(*gap).min(48.0);
                 let sum: f32 = node.children.iter().map(|c| self.node_height(c, w)).sum();
                 sum + g * node.children.len().saturating_sub(1) as f32
             }
-            Widget::Stack { horizontal: true, gap, .. } => {
-                if node.children.is_empty() {
-                    return 0.0;
-                }
+            Widget::Stack { horizontal: true, gap, align, .. } => {
                 let g = f32::from(*gap).min(48.0);
-                let n = node.children.len() as f32;
-                let cw = ((w - g * (n - 1.0)) / n).max(40.0);
-                node.children.iter().map(|c| self.node_height(c, cw)).fold(0.0_f32, f32::max)
+                self.hstack_layout(&node.children, g, w, *align).1
             }
             Widget::Text { value, style, rgb } => {
                 let st = self.node_text_style(*style, *rgb);
@@ -1003,7 +1226,8 @@ impl Ui {
             }
             Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => self.switch_row_h(label, "", w).max(32.0),
             Widget::Input { multiline: true, .. } => 100.0,
-            Widget::Input { multiline: false, .. } | Widget::Picker { .. } => 40.0,
+            Widget::Input { multiline: false, .. } => 40.0,
+            Widget::Picker { style, choices, .. } => self.picker_height(*style, choices, w),
             Widget::Image { height, .. } => (*height).clamp(16, 160) as f32,
             Widget::Icon(_) => 28.0,
             Widget::Badge { .. } => 26.0,
@@ -1015,7 +1239,7 @@ impl Ui {
         }
     }
 
-    fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
+    pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
         let mut out: Option<(u32, ExtInput)> = None;
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
@@ -1030,21 +1254,16 @@ impl Ui {
                     y += h + g;
                 }
             }
-            Widget::Stack { horizontal: true, gap, .. } => {
-                if node.children.is_empty() {
-                    return None;
-                }
+            Widget::Stack { horizontal: true, gap, align, .. } => {
                 let g = f32::from(*gap).min(48.0);
-                let n = node.children.len() as f32;
-                let cw = ((r.w - g * (n - 1.0)) / n).max(40.0);
-                let mut x = r.x;
-                for child in &node.children {
-                    let h = self.node_height(child, cw);
-                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(x, r.y, cw, h));
+                let (layout, _) = self.hstack_layout(&node.children, g, r.w, *align);
+                for (idx, rel) in layout {
+                    let child = &node.children[idx];
+                    let cr = Rect::new(r.x + rel.x, r.y + rel.y, rel.w, rel.h);
+                    let ev = self.draw_node(plugin_id, dialog_id, child, cr);
                     if out.is_none() {
                         out = ev;
                     }
-                    x += cw + g;
                 }
             }
             _ => {
@@ -1055,6 +1274,232 @@ impl Ui {
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dialog_button(
+        &mut self,
+        id: &str,
+        label: &str,
+        icon: Option<&Image>,
+        style: ButtonStyle,
+        r: Rect,
+        active: bool,
+        disabled: bool,
+    ) -> bool {
+        let natural = self.dialog_button_w(style, label, icon);
+        let bw = natural.min(r.w).max(24.0);
+        let bh = match style {
+            ButtonStyle::Icon if label.is_empty() => 32.0_f32,
+            _ => 34.0_f32,
+        }
+        .min(r.h.max(24.0));
+        let br = Rect::new(r.x, r.y + (r.h - bh).max(0.0) * 0.5, bw, bh);
+        let resp = if disabled { Resp::default() } else { self.hit(br) };
+        let hover = self.ease(&format!("{id}:h"), resp.hover as u8 as f32, 0.15);
+        let press = self.ease(&format!("{id}:p"), resp.down as u8 as f32, 0.2);
+        let s = 1.0 - 0.03 * press;
+        let dr = Rect::new(
+            br.x + br.w * (1.0 - s) * 0.5,
+            br.y + br.h * (1.0 - s) * 0.5,
+            br.w * s,
+            br.h * s,
+        );
+        let alpha = if disabled { 0.5 } else { 1.0 };
+        let radius = match style {
+            ButtonStyle::Pill => bh * 0.5,
+            _ => 8.0,
+        };
+        let (bg, border, fg) = match style {
+            ButtonStyle::Danger => (
+                Some(self.c.danger.mix(Colour([0.0, 0.0, 0.0, 1.0]), 1.0 - 0.12 * hover)),
+                None,
+                Colour::hex("#ffffff"),
+            ),
+            ButtonStyle::Primary => (
+                Some(self.c.brand.mix(Colour([1.0, 1.0, 1.0, 1.0]), 1.0 - 0.08 * hover)),
+                None,
+                self.c.on_accent,
+            ),
+            ButtonStyle::Ghost => {
+                if active {
+                    (Some(self.c.brand.alpha(0.18 + 0.08 * hover)), None, self.c.brand)
+                } else {
+                    (
+                        (hover > 0.01).then_some(self.c.hover.alpha(hover)),
+                        None,
+                        self.c.strong.mix(self.c.interactive, hover),
+                    )
+                }
+            }
+            ButtonStyle::Icon => {
+                if active {
+                    (Some(self.c.brand.alpha(0.22 + 0.08 * hover)), None, self.c.brand)
+                } else {
+                    (
+                        (hover > 0.01).then_some(self.c.hover.alpha(hover)),
+                        None,
+                        self.c.interactive_hover.mix(self.c.interactive, hover),
+                    )
+                }
+            }
+            ButtonStyle::Pill => {
+                if active {
+                    (Some(self.c.brand), None, self.c.on_accent)
+                } else {
+                    (
+                        Some(self.c.emphasis.mix(self.c.hover, hover)),
+                        Some(self.c.control),
+                        self.c.strong,
+                    )
+                }
+            }
+            _ => {
+                if active {
+                    (Some(self.c.brand), None, self.c.on_accent)
+                } else {
+                    (
+                        Some(self.c.hover.mix(self.c.emphasis, hover)),
+                        Some(self.c.control),
+                        self.c.strong,
+                    )
+                }
+            }
+        };
+        if let Some(bg) = bg {
+            self.p.fill(dr, radius, bg.alpha(alpha));
+        }
+        if let Some(border) = border {
+            self.p.stroke(dr, radius, 1.0, border.alpha(alpha));
+        }
+        self.p.clip(br);
+        let pad_x = match style {
+            ButtonStyle::Icon if label.is_empty() => (bw - 16.0) * 0.5,
+            ButtonStyle::Icon => 8.0,
+            ButtonStyle::Ghost => 10.0,
+            ButtonStyle::Pill => 12.0,
+            _ => 13.0,
+        };
+        let mut tx = br.x + pad_x;
+        if let Some(Image::Named(name)) = icon {
+            self.icon(name, tx, br.y + (bh - 16.0) * 0.5, 16.0, fg.alpha(alpha));
+            tx += 20.0;
+        }
+        if !label.is_empty() {
+            let max_tw = (br.right() - 8.0 - tx).max(0.0);
+            let ty = br.y + (bh - 18.0) * 0.5;
+            self.p.text(label, tx, ty, max_tw, &ts(14.0, 500, fg.alpha(alpha), 18.0), false);
+        }
+        self.p.unclip();
+        if disabled {
+            self.hand = self.hand && !self.mouse.is_some_and(|(mx, my)| br.contains(mx, my));
+        }
+        resp.clicked
+    }
+
+    fn draw_picker(&mut self, id: &str, style: Picker, choices: &[(String, String)], selected: Option<&String>, r: Rect) -> Option<String> {
+        let sel = choices.iter().position(|(k, _)| selected == Some(k));
+        match style {
+            Picker::Select => {
+                let idx = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel.unwrap_or(0), r)?;
+                Some(choices.get(idx)?.0.clone())
+            }
+            Picker::Segmented => {
+                let inner_w = (r.w - 6.0).max(24.0);
+                let widths = self.picker_choice_widths(style, choices, inner_w);
+                let rows = pack_rows(&widths.iter().map(|&cw| (cw, false)).collect::<Vec<_>>(), 4.0, inner_w);
+                self.p.fill(r, 8.0, self.c.input);
+                self.p.stroke(r, 8.0, 1.0, self.c.control);
+                let mut picked = None;
+                let mut ry = r.y + 3.0;
+                for row in rows {
+                    let mut rx = r.x + 3.0;
+                    for i in row {
+                        let cw = widths[i];
+                        let sr = Rect::new(rx, ry, cw, 30.0);
+                        let active = sel == Some(i);
+                        let resp = self.hit(sr);
+                        if active {
+                            self.p.fill(sr, 6.0, self.c.brand);
+                        } else if resp.hover {
+                            self.p.fill(sr, 6.0, self.c.hover);
+                        }
+                        let fg = if active { self.c.on_accent } else if resp.hover { self.c.strong } else { self.c.default };
+                        let st = ts(13.0, if active { 600 } else { 500 }, fg, 18.0);
+                        let tw = self.p.measure(&choices[i].1, &st).min(cw - 8.0);
+                        self.p.clip(sr);
+                        self.p.text(&choices[i].1, sr.x + (sr.w - tw) * 0.5, sr.y + 6.0, tw, &st, false);
+                        self.p.unclip();
+                        if resp.clicked && picked.is_none() {
+                            picked = Some(choices[i].0.clone());
+                        }
+                        rx += cw + 4.0;
+                    }
+                    ry += 34.0;
+                }
+                picked
+            }
+            Picker::Tabs => {
+                let widths = self.picker_choice_widths(style, choices, r.w.max(24.0));
+                let rows = pack_rows(&widths.iter().map(|&cw| (cw, false)).collect::<Vec<_>>(), 4.0, r.w.max(24.0));
+                let mut picked = None;
+                let mut ry = r.y;
+                for row in rows {
+                    self.p.fill(Rect::new(r.x, ry + 33.0, r.w, 1.0), 0.0, self.c.divider);
+                    let mut rx = r.x;
+                    for i in row {
+                        let cw = widths[i];
+                        let tr = Rect::new(rx, ry, cw, 34.0);
+                        let active = sel == Some(i);
+                        let resp = self.hit(tr);
+                        let fg = if active { self.c.strong } else if resp.hover { self.c.interactive_hover } else { self.c.subtle };
+                        let st = ts(14.0, if active { 600 } else { 500 }, fg, 18.0);
+                        let tw = self.p.measure(&choices[i].1, &st).min(cw - 8.0);
+                        self.p.clip(tr);
+                        self.p.text(&choices[i].1, tr.x + (tr.w - tw) * 0.5, tr.y + 7.0, tw, &st, false);
+                        self.p.unclip();
+                        if active {
+                            self.p.fill(Rect::new(tr.x + 4.0, tr.bottom() - 2.0, (tr.w - 8.0).max(8.0), 2.0), 1.0, self.c.brand);
+                        }
+                        if resp.clicked && picked.is_none() {
+                            picked = Some(choices[i].0.clone());
+                        }
+                        rx += cw + 4.0;
+                    }
+                    ry += 34.0;
+                }
+                picked
+            }
+            Picker::Radio => {
+                let mut picked = None;
+                let mut ry = r.y;
+                for (i, (key, label)) in choices.iter().enumerate() {
+                    let rr = Rect::new(r.x, ry, r.w, 28.0);
+                    let active = sel == Some(i);
+                    let resp = self.hit(rr);
+                    if resp.hover {
+                        self.p.fill(rr, 6.0, self.c.hover);
+                    }
+                    let (cx, cy) = (rr.x + 12.0, rr.y + 14.0);
+                    let ring = Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0);
+                    self.p.stroke(ring, 8.0, 1.5, if active { self.c.brand } else { self.c.control });
+                    if active {
+                        self.p.circle(cx, cy, 4.0, self.c.brand);
+                    }
+                    let fg = if active || resp.hover { self.c.strong } else { self.c.default };
+                    self.p.text(label, rr.x + 28.0, rr.y + 5.0, (rr.w - 34.0).max(0.0), &ts(14.0, if active { 500 } else { 400 }, fg, 18.0), false);
+                    if resp.clicked && picked.is_none() {
+                        picked = Some(key.clone());
+                    }
+                    ry += 32.0;
+                }
+                picked
+            }
+            _ => {
+                let idx = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel.unwrap_or(0), r)?;
+                Some(choices.get(idx)?.0.clone())
+            }
+        }
     }
 
     fn draw_dialog_widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
@@ -1096,13 +1541,10 @@ impl Ui {
                 self.p.fill(Rect::new(r.x, r.y, w, 26.0), 6.0, colour(*rgb, self.c.emphasis));
                 self.p.text(text, r.x + 8.0, r.y + 4.0, (w - 16.0).max(0.0), &style, false);
             }
-            Widget::Button { style, label, disabled, active, .. } => {
-                let hit = if *style == ButtonStyle::Danger && !disabled {
-                    self.danger_button(id, label, r.x, r.y)
-                } else {
-                    self.button(id, label, None, r.x, r.y, *active || *style == ButtonStyle::Primary, *disabled)
-                };
-                return hit.then_some(ExtInput::Press);
+            Widget::Button { style, label, icon, disabled, active, .. } => {
+                return self
+                    .dialog_button(id, label, icon.as_ref(), *style, r, *active, *disabled)
+                    .then_some(ExtInput::Press);
             }
             Widget::Input { value, placeholder, search, multiline } => {
                 let fid = if *multiline { format!("lines:{id}") } else { id.to_owned() };
@@ -1145,10 +1587,10 @@ impl Ui {
             Widget::Divider => {
                 self.p.fill(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0), 0.0, self.c.divider);
             }
-            Widget::Picker { choices, selected, .. } => {
-                let sel = choices.iter().position(|(k, _)| selected.as_ref() == Some(k)).unwrap_or(0);
-                let idx = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel, r)?;
-                return Some(ExtInput::Selected(choices.get(idx)?.0.clone()));
+            Widget::Picker { style, choices, selected } => {
+                return self
+                    .draw_picker(id, *style, choices, selected.as_ref(), r)
+                    .map(ExtInput::Selected);
             }
             Widget::Progress { value, label } => {
                 self.p.text(label, r.x, r.y, r.w, &ts(14.0, 500, self.c.strong, 20.0), false);
@@ -1192,6 +1634,27 @@ impl Ui {
         let next = scale_snap(scale, (self.mouse?.0 - bar.x) / bar.w);
         (next != value && scale.contains(next)).then_some(next)
     }
+}
+
+fn pack_rows(items: &[(f32, bool)], gap: f32, max_w: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (i, &(w, _)) in items.iter().enumerate() {
+        let needed = if cur.is_empty() { w } else { cur_w + gap + w };
+        if !cur.is_empty() && needed > max_w + 0.01 {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = w;
+            cur.push(i);
+        } else {
+            cur_w = needed;
+            cur.push(i);
+        }
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -1398,5 +1861,25 @@ mod tests {
 
             (vt.stop)(vt.state);
         }
+    }
+
+    #[test]
+    fn humanize_title_formats_slugs_and_preserves_display_titles() {
+        assert_eq!(humanize_title("questify"), "Questify");
+        assert_eq!(humanize_title("export-messages"), "Export Messages");
+        assert_eq!(humanize_title("catch_up_bar"), "Catch Up Bar");
+        assert_eq!(humanize_title("Export Messages"), "Export Messages");
+        assert_eq!(humanize_title("Summary"), "Summary");
+        assert_eq!(sanitize_title("", "export-messages"), "Export Messages");
+    }
+
+    #[test]
+    fn pack_rows_wraps_overflowing_controls_instead_of_squishing() {
+        let items = vec![(140.0, false), (160.0, false), (150.0, false), (120.0, false)];
+        let rows = pack_rows(&items, 8.0, 360.0);
+        assert_eq!(rows, vec![vec![0, 1], vec![2, 3]]);
+
+        let single_wide = vec![(400.0, false), (100.0, false)];
+        assert_eq!(pack_rows(&single_wide, 8.0, 300.0), vec![vec![0], vec![1]]);
     }
 }

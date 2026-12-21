@@ -8,7 +8,7 @@ use std::sync::{Mutex, Weak};
 
 pub(super) fn supported(node: &Node) -> bool {
     match &node.widget {
-        Widget::Stack { horizontal: false, .. } => node.children.iter().all(supported),
+        Widget::Stack { .. } => node.children.iter().all(supported),
         Widget::Icon(image) | Widget::Image { image, .. } => match image {
             Image::Frames { svgs, .. } => image.valid() && svgs.iter().all(|svg| svg.len() <= 8192),
             Image::Svg(svg) => svg.len() <= 8192,
@@ -34,11 +34,18 @@ fn find_node(root: &Node, tag: u32) -> bool {
     root.tag == tag || root.children.iter().any(|child| find_node(child, tag))
 }
 
-fn append(out: &mut Vec<UiItem>, key: NonZeroU64, scope: u64, node: &Node) {
-    if matches!(node.widget, Widget::Stack { .. }) {
-        for child in &node.children { append(out, key, scope, child); }
-    } else {
-        out.push(UiItem::Widget { key, scope, node: node.tag, widget: node.widget.clone() });
+fn append(plugin_id: &str, out: &mut Vec<UiItem>, key: NonZeroU64, scope: u64, node: &Node) {
+    match &node.widget {
+        Widget::Stack { horizontal: false, .. } => {
+            for child in &node.children { append(plugin_id, out, key, scope, child); }
+        }
+        Widget::Stack { horizontal: true, .. } => {
+            crate::ui::dialogs::put_settings_stack(plugin_id, key, scope, node.clone());
+            out.push(UiItem::Widget { key, scope, node: node.tag, widget: node.widget.clone() });
+        }
+        _ => {
+            out.push(UiItem::Widget { key, scope, node: node.tag, widget: node.widget.clone() });
+        }
     }
 }
 
@@ -46,11 +53,12 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
     let mut items = Vec::new();
     let Ok(s) = ctx.people.lock() else { return items };
     if !s.current() { return items; }
+    crate::ui::dialogs::clear_settings_stacks(&ctx.id);
     if let Some(v) = &s.viewer { items.push(UiItem::Viewer(v.clone())); }
     if let Some(review) = &s.review { items.push(UiItem::Review(Box::new(review.clone()))); }
     for (key, _, r) in s.registry.entries() {
         match r {
-            Resource::View { at: Mount::SettingsPage, root } => append(&mut items, key, s.scope.0, root),
+            Resource::View { at: Mount::SettingsPage, root } => append(&ctx.id, &mut items, key, s.scope.0, root),
             Resource::Command(command) => items.push(UiItem::Command(command.clone())),
             _ => (),
         }
@@ -290,5 +298,62 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     }
     for (ctx, ticket, tag, valid) in replies {
         complete(&ctx, ticket, tag, if valid { saved.clone() } else { Err(Error::Refused) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evi_plugin::extensions::ui::{Align, ButtonStyle};
+
+    #[test]
+    fn supported_allows_horizontal_stacks_for_settings_page() {
+        let mut row = Node::new(
+            1,
+            Widget::Stack {
+                horizontal: true,
+                gap: 8,
+                align: Align::Center,
+                wrap: true,
+            },
+        );
+        row.children.push(Node::new(
+            2,
+            Widget::Button {
+                label: "Save".into(),
+                icon: None,
+                style: ButtonStyle::Primary,
+                active: false,
+                disabled: false,
+                active_rgb: None,
+            },
+        ));
+        row.children.push(Node::new(
+            3,
+            Widget::Button {
+                label: "Reset".into(),
+                icon: None,
+                style: ButtonStyle::Secondary,
+                active: false,
+                disabled: false,
+                active_rgb: None,
+            },
+        ));
+        assert!(supported(&row));
+        assert!(dialog_supported(&row));
+
+        let key = NonZeroU64::new(42).unwrap();
+        let mut out = Vec::new();
+        append("test-panel-hstack", &mut out, key, 1, &row);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            UiItem::Widget { node: 1, widget: Widget::Stack { horizontal: true, .. }, .. }
+        ));
+        let stored = crate::ui::dialogs::settings_stack("test-panel-hstack", key, 1, 1)
+            .expect("horizontal stack node cached for settings_dialog");
+        assert_eq!(stored.children.len(), 2);
+        crate::ui::dialogs::clear_settings_stacks("test-panel-hstack");
+        assert!(crate::ui::dialogs::settings_stack("test-panel-hstack", key, 1, 1).is_none());
     }
 }

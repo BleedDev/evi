@@ -117,7 +117,7 @@ impl Arena {
         px(style, 0x1c8, y);
         px(style, 0x1e0, x);
         for edge in 0..4 {
-            px(style, 0x110 + 8 * edge, radius);
+            px(style, 0x130 + 8 * edge, radius);
         }
         style.add(0x250).cast::<u32>().write(1);
         style.add(0x254).cast::<[f32; 4]>().write(color);

@@ -52,11 +52,48 @@ pub(super) enum IconMount {
     ComposerActions,
 }
 
+const STYLE_FLEX_GROW_OFF: usize = 0x0f0;
+const STYLE_FLEX_SHRINK_OFF: usize = 0x0f8;
+const STYLE_CORNER_RADII_OFF: usize = 0x130;
+const STYLE_MARGIN_LEFT_OFF: usize = 0x230;
+const STYLE_FLEX_BASIS_OFF: usize = 0x238;
+const STYLE_POSITION_OFF: usize = 0x275;
+const STYLE_DISPLAY_OFF: usize = 0x277;
+const STYLE_ALIGN_ITEMS_OFF: usize = 0x279;
+const STYLE_JUSTIFY_CONTENT_OFF: usize = 0x27c;
+const STYLE_CURSOR_OFF: usize = 0x27d;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IconMetrics {
+    button_px: f32,
+    icon_px: f32,
+    radius_px: f32,
+    margin_left_px: f32,
+}
+
 impl IconMount {
     fn as_mount(self) -> Mount {
         match self {
             Self::HeaderActions => Mount::HeaderActions,
             Self::ComposerActions => Mount::ComposerActions,
+        }
+    }
+
+    /// Phoenix 2.0.101989 native button metrics:
+    /// - Header toolbar (`0x096849cb`, called by `tb-bell`, `tb-threads`, etc.):
+    ///   `size(32px)`, `flex_none()`, `flex()`, `items_center()`, `justify_center()`,
+    ///   `rounded(8px)`, `relative()`, inner icon `size(20px)`. Parent toolbar sets `gap(8px)`.
+    /// - Composer strip (`composer_buttons.rs:196,220,285`, `composer.rs:1290..3170`):
+    ///   same `size(32px)`, `flex()`, `items_center()`, `justify_center()`, `rounded(8px)`,
+    ///   `relative()`, inner icon `size(20px)`. Parent strip packs buttons with `gap(0)`.
+    fn metrics(self) -> IconMetrics {
+        match self {
+            Self::HeaderActions | Self::ComposerActions => IconMetrics {
+                button_px: 32.0,
+                icon_px: 20.0,
+                radius_px: 8.0,
+                margin_left_px: 0.0,
+            },
         }
     }
 }
@@ -143,12 +180,13 @@ unsafe extern "C" fn on_mouse_up(
         } else {
             (0, 0)
         };
+        let half = (click.mount.metrics().button_px * 0.5) as i32;
         let anchor = HeaderAnchor {
             window: hwnd as u64,
-            left: (x - 14).max(0),
-            top: (y - 14).max(0),
-            right: (x + 14).max(0),
-            bottom: (y + 14).max(0),
+            left: (x - half).max(0),
+            top: (y - half).max(0),
+            right: (x + half).max(0),
+            bottom: (y + half).max(0),
         };
         if matches!(services::mount_icon_pressed(click.mount.as_mount(), &click.icon, anchor), Some(Reply::Pass)) {
             crate::render::open_plugin_dialog(click.icon.id.clone());
@@ -199,7 +237,33 @@ fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
     })
 }
 
-/// Appends up to 8 clickable 28x28 GPUI icon buttons (20x20 centered PNG `Img` + `MOUSE_UP_VT`)
+/// Matches Phoenix GPUI `flex_none()` (`0x0b0d08a0`):
+/// `flex_grow: Some(0.0)`, `flex_shrink: Some(0.0)`, `flex_basis: Some(Auto)`.
+unsafe fn apply_flex_none(style: *mut u8) {
+    style.add(STYLE_FLEX_GROW_OFF).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
+    style.add(STYLE_FLEX_SHRINK_OFF).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
+    style.add(STYLE_FLEX_BASIS_OFF).cast::<u64>().write(0xffff_ffff);
+}
+
+/// Applies Phoenix 2.0.101989 native toolbar/composer button styling (`0x096849cb` / `0x02f94780`)
+/// to a `Div`'s `StyleRefinement`. Leaves `border_widths` (`0x110..0x12f`) untouched so the inner
+/// icon is never pushed down/right by a spurious border.
+unsafe fn apply_button_style(style: *mut u8, metrics: IconMetrics) {
+    apply_flex_none(style);
+    for corner in 0..4 {
+        px(style, STYLE_CORNER_RADII_OFF + 8 * corner, metrics.radius_px);
+    }
+    if metrics.margin_left_px != 0.0 {
+        px(style, STYLE_MARGIN_LEFT_OFF, metrics.margin_left_px);
+    }
+    *style.add(STYLE_POSITION_OFF) = 0; // Position::Relative (0x0e3283f1)
+    *style.add(STYLE_DISPLAY_OFF) = 1; // Display::Flex (0x0b0d0810)
+    *style.add(STYLE_ALIGN_ITEMS_OFF) = 4; // AlignItems::Center (0x0b0d07b0)
+    *style.add(STYLE_JUSTIFY_CONTENT_OFF) = 4; // JustifyContent::Center (0x0b0d07e0)
+    *style.add(STYLE_CURSOR_OFF) = 5; // CursorStyle::PointingHand
+}
+
+/// Appends up to 8 clickable 32x32 GPUI icon buttons (centered 20x20 PNG `Img` + `MOUSE_UP_VT`)
 /// into `parent` (`*mut Div`). Caller must ensure `interactivity_ready()` and `native_rows`
 /// arena readiness (`Arena::at(img_base)`) hold.
 pub(super) unsafe fn append_icon_buttons(
@@ -211,25 +275,18 @@ pub(super) unsafe fn append_icon_buttons(
     if parent.is_null() || icons.is_empty() {
         return;
     }
+    let metrics = mount.metrics();
     let argb = people::interactive_argb();
     let arena = Arena::at(img_base);
     for icon in icons.into_iter().take(8) {
         let Some(uri) = icon_uri(&icon, argb) else { continue };
-        let mut btn = arena.cell(28.0, 28.0);
+        let mut btn = arena.cell(metrics.button_px, metrics.button_px);
         let s = arena.style_mut(&mut btn);
-        px(s, 0x1f8, 28.0);
-        px(s, 0x230, 4.0);
-        for edge in 0..4 {
-            px(s, 0x110 + 8 * edge, 4.0);
-        }
-        // CursorStyle::PointingHand == 5
-        *s.add(0x27d) = 5;
+        apply_button_style(s, metrics);
 
-        let mut inner = arena.cell(20.0, 20.0);
+        let mut inner = arena.cell(metrics.icon_px, metrics.icon_px);
         let is = arena.style_mut(&mut inner);
-        *is.add(0x275) = 1; // Position::Absolute
-        px(is, 0x1c8, 4.0); // top
-        px(is, 0x1e0, 4.0); // left
+        apply_flex_none(is);
         arena.push_image((&mut inner as *mut Div).cast(), &uri);
         arena.child((&mut btn as *mut Div).cast(), &mut inner);
 
@@ -264,5 +321,56 @@ mod tests {
         assert_eq!(vt.0[2], 1);
         assert_ne!(vt.0[0], 0);
         assert_eq!(vt.0[3], vt.0[5]);
+    }
+
+    #[test]
+    fn button_metrics_and_style_match_phoenix_toolbar_and_composer() {
+        for mount in [IconMount::HeaderActions, IconMount::ComposerActions] {
+            let m = mount.metrics();
+            assert_eq!(m.button_px, 32.0);
+            assert_eq!(m.icon_px, 20.0);
+            assert_eq!(m.radius_px, 8.0);
+            assert_eq!(m.margin_left_px, 0.0);
+
+            let mut buf = [0u8; 0x280];
+            unsafe { apply_button_style(buf.as_mut_ptr(), m) };
+
+            let read_u32 = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let read_u64 = |off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let read_f32 = |off: usize| f32::from_bits(read_u32(off));
+
+            // flex_none()
+            assert_eq!(read_u32(STYLE_FLEX_GROW_OFF), 1);
+            assert_eq!(read_f32(STYLE_FLEX_GROW_OFF + 4), 0.0);
+            assert_eq!(read_u32(STYLE_FLEX_SHRINK_OFF), 1);
+            assert_eq!(read_f32(STYLE_FLEX_SHRINK_OFF + 4), 0.0);
+            assert_eq!(read_u64(STYLE_FLEX_BASIS_OFF), 0xffff_ffff);
+
+            // border_widths (0x110..0x130) MUST stay untouched!
+            assert!(buf[0x110..0x130].iter().all(|&b| b == 0));
+
+            // corner_radii (0x130..0x150) == 8.0px on all four corners
+            for corner in 0..4 {
+                let off = STYLE_CORNER_RADII_OFF + 8 * corner;
+                assert_eq!(read_u32(off), 0);
+                assert_eq!(read_f32(off + 4), 8.0);
+            }
+
+            // margin_left (0x230..0x238) stays zero (parent toolbar provides gap(8px); composer is flush)
+            assert!(buf[STYLE_MARGIN_LEFT_OFF..STYLE_MARGIN_LEFT_OFF + 8].iter().all(|&b| b == 0));
+
+            // relative().flex().items_center().justify_center().cursor_pointer()
+            assert_eq!(buf[STYLE_POSITION_OFF], 0);
+            assert_eq!(buf[STYLE_DISPLAY_OFF], 1);
+            assert_eq!(buf[STYLE_ALIGN_ITEMS_OFF], 4);
+            assert_eq!(buf[STYLE_JUSTIFY_CONTENT_OFF], 4);
+            assert_eq!(buf[STYLE_CURSOR_OFF], 5);
+        }
+
+        // Inner icon wrapper is centered by parent flex container, not Position::Absolute.
+        let mut inner = [0u8; 0x280];
+        unsafe { apply_flex_none(inner.as_mut_ptr()) };
+        assert_eq!(inner[STYLE_POSITION_OFF], 0);
+        assert!(inner[0x1c8..0x1e8].iter().all(|&b| b == 0));
     }
 }

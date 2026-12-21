@@ -21,6 +21,7 @@ pub(crate) mod history_ops;
 pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
+pub(crate) mod messages_http;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
@@ -112,6 +113,7 @@ fn groups() -> Vec<Group> {
         targets::group(),
         history_ops::group(),
         discord_ops::group(),
+        messages_http::group(),
         quests::group(),
     ]
 }

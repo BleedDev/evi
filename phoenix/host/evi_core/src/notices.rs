@@ -183,6 +183,23 @@ impl Toast {
     }
 }
 
+static PLUGIN_TOASTS: Mutex<VecDeque<Toast>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if title.trim().is_empty() || title.len() > 512 || body.len() > 2048 { return false; }
+    let Ok(mut queue) = PLUGIN_TOASTS.lock() else { return false };
+    if queue.len() >= 16 || queue.iter().any(|t| t.from == id) { return false; }
+    let key = format!("plugin:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let kind = match tone { "success" => "fixed", "danger" | "error" | "failure" => "broken", _ => "update" };
+    let mut toast = Toast::new(key, kind, id.into(), title.into(), body.into(), Open::Plugins);
+    if sticky { toast.left = f32::INFINITY; }
+    queue.push_back(toast);
+    drop(queue);
+    crate::render::wake();
+    true
+}
+
 struct Current {
     a: Announcement,
     shown: Instant,
@@ -233,6 +250,16 @@ fn ease_in(x: f32) -> f32 {
 impl Ui {
     /// Reads what evi.rest and pulls.rs said since the last frame into the queues
     pub(crate) fn notices_sync(&mut self) {
+        if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+            if self.data.flag("liveToasts", true) {
+                for t in queue.drain(..) {
+                    let n = &mut self.notices;
+                    if n.waiting.len() < 16 && !n.waiting.iter().chain(&n.toasts).any(|old| old.from == t.from) {
+                        n.waiting.push_back(t);
+                    }
+                }
+            } else { queue.clear(); }
+        }
         let gen = FEED_GEN.load(Ordering::SeqCst);
         if gen != self.notices.feed_gen {
             self.notices.feed_gen = gen;
@@ -275,7 +302,7 @@ impl Ui {
             // Waiting for Discord to come to the front
             return Some(Duration::from_millis(500));
         }
-        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| Duration::from_secs_f32(t.left.max(0.0) + 0.01).min(Duration::from_millis(500))).min()
+        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).min()
     }
 
     fn sync_announcements(&mut self, list: Vec<Announcement>) {
@@ -662,4 +689,15 @@ impl Ui {
         self.notices.pulls_gen = crate::pulls::GEN.load(Ordering::SeqCst);
         self.notices.feed_gen = FEED_GEN.load(Ordering::SeqCst);
     }
+}
+
+fn toast_wait(left: f32) -> Duration {
+    // Sticky toasts live forever. Windows timers don't.
+    Duration::from_secs_f32((left.max(0.0) + 0.01).min(0.5))
+}
+
+#[test]
+fn sticky_toast_has_a_finite_wait() {
+    assert_eq!(toast_wait(f32::INFINITY), Duration::from_millis(500));
+    assert!(toast_wait(0.1) < Duration::from_millis(120));
 }

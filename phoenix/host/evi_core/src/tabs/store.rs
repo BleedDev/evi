@@ -1202,8 +1202,12 @@ fn uninstall_theme(id: String) -> Result<String, String> {
 
 // ---- images (WIC) ------------------------------------------------------------------------------------
 
-/// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px wide
+/// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px on either side
 fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    wic_decode_bounded(bytes, 64 * 1024 * 1024, 1600)
+}
+
+pub(crate) fn wic_decode_bounded(bytes: &[u8], max_pixels: u64, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
     unsafe {
@@ -1215,15 +1219,15 @@ fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
             return None;
         }
-        let source: IWICBitmapSource = if w > 1600 {
+        let source: IWICBitmapSource = if w.max(h) > edge {
             let scaler = f.CreateBitmapScaler().ok()?;
-            let nh = ((h as f32) * 1600.0 / w as f32).round().max(1.0) as u32;
-            scaler.Initialize(&frame, 1600, nh, WICBitmapInterpolationModeFant).ok()?;
-            w = 1600;
-            h = nh;
+            let scale = edge as f64 / w.max(h) as f64;
+            w = (w as f64 * scale).round().max(1.) as u32;
+            h = (h as f64 * scale).round().max(1.) as u32;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant).ok()?;
             windows::core::Interface::cast(&scaler).ok()?
         } else {
             windows::core::Interface::cast(&frame).ok()?

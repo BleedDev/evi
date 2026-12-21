@@ -1,0 +1,452 @@
+//! The plugin owns the answer until the sink returns. Everything kept for layout belongs to Evi.
+use super::LOADED;
+use crate::host::HostCtx;
+use crate::paint::Tokens;
+use evi_plugin::extensions::{
+    registry::{Registry, Render},
+    ui::{Decorate, InlineIcon, Rendered},
+    Answer, Call, Capability, Error, Event, Reply, Resource,
+};
+use evi_plugin::{covers, InlineRow, Place, Slot, Str, Vtable};
+use std::ffi::c_void;
+use std::mem::{offset_of, size_of};
+use std::num::NonZeroU64;
+use std::sync::RwLock;
+
+mod glyph;
+pub(crate) use glyph::Mark;
+
+pub(crate) fn sample_presence() {
+    let mut msg=br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"friends":[{"user_id":"42","client_status":{"desktop":"online","mobile":"idle"}}]}}}"#.to_vec();
+    super::gateway(&mut msg);
+}
+
+static THEME: RwLock<Option<Tokens>> = RwLock::new(None);
+
+pub(crate) fn set_theme(tokens: &Tokens) {
+    if let Ok(mut theme) = THEME.write() {
+        *theme = Some(tokens.clone());
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct People {
+    pub(super) registry: Registry,
+    pub(super) viewer: Option<super::services::viewer::Viewer>,
+    pub(super) review: Option<super::services::review::Review>,
+    pub(super) settings: serde_json::Value,
+    pub(super) current_user: Option<u64>,
+    pub(super) changing_account: bool,
+}
+
+impl People {
+    pub(super) fn clear_cache(&mut self) {
+        self.registry.clear_rendered();
+    }
+
+    pub(super) fn apply(&mut self, call: Call) -> Answer {
+        if let Call::Register { resource, .. } | Call::Update { resource, .. } = &call {
+            let supported = match resource {
+                Resource::Decorator {
+                    target: Decorate::Person { place, slot },
+                    ..
+                } => {
+                    // Row renderers may load after the decorator. Registration isn't a live row.
+                    slot.fits(*place)
+                }
+                _ => super::services::supported(resource),
+            };
+            if !supported {
+                return Answer::Error(Error::Unsupported);
+            }
+            if matches!(call, Call::Register { .. }) && self.registry.entries().count() >= 32 {
+                return Answer::Error(Error::Refused);
+            }
+        }
+        let removed_marks = match &call {
+            Call::Release(key) | Call::Update { id: key, .. } => {
+                self.registry.entries().any(|(id, _, r)| {
+                    id == *key
+                        && matches!(
+                            r,
+                            Resource::Decorator {
+                                target: Decorate::Person { .. },
+                                ..
+                            }
+                        )
+                })
+            }
+            _ => false,
+        };
+        let look = match &call {
+            Call::Register {
+                resource: Resource::Look(_),
+                ..
+            }
+            | Call::Update {
+                resource: Resource::Look(_),
+                ..
+            } => true,
+            Call::Release(key) => self
+                .registry
+                .entries()
+                .any(|(id, _, r)| id == *key && matches!(r, Resource::Look(_))),
+            _ => false,
+        };
+        let answer = self.registry.apply(call, |cap| {
+            matches!(
+                cap,
+                Capability::Decorations
+                    | Capability::Menus
+                    | Capability::Gateway
+                    | Capability::Commands
+                    | Capability::Messages
+                    | Capability::Shortcuts
+                    | Capability::Views
+                    | Capability::Appearance
+            )
+        });
+        if removed_marks && !matches!(answer, Answer::Error(_)) {
+            crate::uia::people::invalidate();
+        }
+        if look && !matches!(answer, Answer::Error(_)) {
+            super::services::appearance::changed();
+        }
+        answer
+    }
+}
+
+#[derive(Default)]
+struct Lines {
+    values: Vec<String>,
+    invalid: bool,
+}
+
+unsafe extern "C" fn collect(sink: *mut c_void, line: Str) {
+    let lines = &mut *sink.cast::<Lines>();
+    if line.len > 16 * 1024 || lines.values.len() >= 16 {
+        lines.invalid = true;
+    } else {
+        lines.values.push(line.get().to_owned());
+    }
+}
+
+// The caller holds LOADED for reading. An older DLL may end before either callback.
+unsafe fn lines(vt: *const Vtable, user: &str, place: Place) -> Vec<String> {
+    let mut result = Lines::default();
+    let sink = (&mut result as *mut Lines).cast();
+    if covers((*vt).size, offset_of!(Vtable, person), size_of::<usize>()) {
+        ((*vt).person)(
+            (*vt).state,
+            Str::new(user),
+            Str::new(place.name()),
+            sink,
+            collect,
+        );
+    } else if place == Place::DmList
+        && covers(
+            (*vt).size,
+            offset_of!(Vtable, under_name),
+            size_of::<usize>(),
+        )
+    {
+        ((*vt).under_name)((*vt).state, Str::new(user), sink, collect);
+        return result
+            .values
+            .first()
+            .map(|s| evi_plugin::ui_line(&["line", s]))
+            .into_iter()
+            .collect();
+    }
+    result.values
+}
+
+pub(super) unsafe fn subtitle(vt: *const Vtable, user: &str) -> Option<String> {
+    let mut row = InlineRow::<()>::new(Place::DmList);
+    for line in lines(vt, user, Place::DmList) {
+        row.push(&line, |_, _, _| None);
+    }
+    row.subtitle()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() < 200)
+        .map(str::to_owned)
+}
+
+// LOADED keeps the DLL around. Don't keep the registry locked: a callback can
+// invalidate or even drop the handle we're calling it about.
+pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
+    if !covers(
+        (*vt).size,
+        offset_of!(Vtable, extension),
+        size_of::<usize>(),
+    ) {
+        return Reply::Pass;
+    }
+    let Ok(json) = serde_json::to_string(event) else {
+        return Reply::Pass;
+    };
+    let mut result = Lines::default();
+    ((*vt).extension)(
+        (*vt).state,
+        Str::new(&json),
+        (&mut result as *mut Lines).cast(),
+        collect,
+    );
+    match result.values.as_slice() {
+        [line] if !result.invalid => serde_json::from_str(line).unwrap_or(Reply::Pass),
+        _ => Reply::Pass,
+    }
+}
+
+unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) -> Option<Rendered> {
+    if !covers(
+        (*vt).size,
+        offset_of!(Vtable, extension),
+        size_of::<usize>(),
+    ) {
+        return None;
+    }
+    let pending = {
+        let state = ctx.people.lock().ok()?;
+        if state.changing_account {
+            return None;
+        }
+        match state.registry.render(id, user).ok()? {
+            Render::Cached(value) => return Some(value.clone()),
+            Render::Request(pending) => pending,
+        }
+    };
+    let Reply::Render(value) = send(vt, &pending.event()) else {
+        return None;
+    };
+    ctx.people
+        .lock()
+        .ok()?
+        .registry
+        .remember(pending, value.clone())
+        .then_some(value)
+}
+
+unsafe fn append(
+    row: &mut InlineRow<Mark>,
+    ctx: &HostCtx,
+    vt: *const Vtable,
+    user: u64,
+    place: Place,
+) {
+    for line in lines(vt, &user.to_string(), place) {
+        row.push(&line, Mark::named);
+    }
+    let mut jobs = {
+        let Ok(state) = ctx.people.lock() else {
+            return;
+        };
+        state
+            .registry
+            .entries()
+            .filter_map(|(id, _, resource)| match resource {
+                Resource::Decorator {
+                    target: Decorate::Person { place: at, slot },
+                    priority,
+                } if *at == place => Some((*priority, id, *slot)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    jobs.sort_by_key(|(priority, ..)| std::cmp::Reverse(*priority));
+    for (_, id, slot) in jobs {
+        if let Some(value) = render(ctx, vt, id, user) {
+            value.add_to(row, slot, Mark::glyph);
+        }
+    }
+}
+
+thread_local! {
+    static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn collect_row(
+    user: u64,
+    place: Place,
+    caller: Option<&HostCtx>,
+) -> Result<InlineRow<Mark>, Error> {
+    if user == 0 {
+        return Err(Error::Invalid("missing user".into()));
+    }
+    let loaded = LOADED.try_read().map_err(|_| Error::Refused)?;
+    // A decorator asking for its own row would call itself, via another DLL.
+    if BUILDING.replace(true) {
+        return Err(Error::Refused);
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILDING.set(false);
+        }
+    }
+    let _reset = Reset;
+    let mut row = InlineRow::new(place);
+    if !loaded.is_empty() {
+        let account = crate::discord::panel_account();
+        for l in loaded.iter() {
+            if caller.is_some_and(|ctx| std::ptr::eq(ctx, &*l.ctx)) {
+                continue;
+            }
+            // The user panel can switch before the next gateway event.
+            super::services::account(l, account);
+            unsafe { append(&mut row, &l.ctx, l.vt, user, place) };
+        }
+    }
+    Ok(row)
+}
+
+pub(crate) fn watched_rows() -> Vec<Place> {
+    let mut places = Vec::new();
+    if let Ok(loaded) = LOADED.try_read() {
+        for l in loaded.iter() {
+            let Ok(state) = l.ctx.people.try_lock() else {
+                continue;
+            };
+            for (_, _, r) in state.registry.entries() {
+                if let Resource::Decorator {
+                    target: Decorate::Person { place, .. },
+                    ..
+                } = r
+                {
+                    if !places.contains(place) {
+                        places.push(*place);
+                    }
+                }
+            }
+        }
+    }
+    places
+}
+
+pub(crate) fn row(user: u64, place: Place) -> InlineRow<Mark> {
+    collect_row(user, place, None).unwrap_or_else(|_| InlineRow::new(place))
+}
+
+pub(super) fn icons(caller: &HostCtx, user: u64, place: Place) -> Result<Vec<InlineIcon>, Error> {
+    let row = collect_row(user, place, Some(caller))?;
+    let mut icons = Vec::new();
+    let mut left = 8.0;
+    for slot in [
+        Slot::AfterName,
+        Slot::AfterBadges,
+        Slot::BeforeTimestamp,
+        Slot::AfterTimestamp,
+        Slot::ProfileBadges,
+    ] {
+        row.insert(slot, &mut left, 1.0, 0.0, |m| {
+            if let Some(data_url) = m.data_url() {
+                icons.push(InlineIcon {
+                    slot,
+                    tooltip: m.tip.clone(),
+                    data_url,
+                });
+            }
+        });
+    }
+    Ok(icons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evi_plugin::{Decoration, Evi, Plugin};
+
+    struct LastSeen;
+    impl Plugin for LastSeen {
+        fn new(_: Evi) -> Self {
+            Self
+        }
+        fn under_name(&self, user: &str) -> Option<String> {
+            (user == "42").then(|| "last seen".to_string())
+        }
+        fn person(&self, _: &str, _: Place) -> Vec<Decoration> {
+            vec![Decoration::Line("today".into())]
+        }
+    }
+
+    #[test]
+    fn old_and_new_dm_subtitles() {
+        unsafe extern "C" fn old_line(
+            _: *mut c_void,
+            user: Str,
+            sink: *mut c_void,
+            push: evi_plugin::Sink,
+        ) {
+            if user.get() == "42" {
+                push(sink, Str::new("old line"));
+            }
+        }
+        let ctx = HostCtx::new("last-seen");
+        let host = crate::host::table(&ctx);
+        unsafe {
+            let mut vt = Box::from_raw(evi_plugin::__export::<LastSeen>(&*host).cast_mut());
+            assert_eq!(subtitle(&*vt, "42").as_deref(), Some("last seen"));
+            assert_eq!(subtitle(&*vt, "43").as_deref(), Some("today"));
+            vt.under_name = old_line;
+            vt.size = offset_of!(Vtable, person) as u32;
+            assert_eq!(subtitle(&*vt, "42").as_deref(), Some("old line"));
+            assert!(subtitle(&*vt, "43").is_none());
+            vt.size = offset_of!(Vtable, under_name) as u32;
+            assert!(subtitle(&*vt, "42").is_none());
+            (vt.stop)(vt.state);
+        }
+    }
+
+    fn registration(place: Place, slot: Slot) -> Call {
+        Call::Register {
+            tag: 1,
+            resource: Resource::Decorator {
+                target: Decorate::Person { place, slot },
+                priority: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn decorators_can_load_before_a_row_renderer() {
+        let mut state = People::default();
+        for place in Place::ALL {
+            assert!(matches!(
+                state.apply(registration(place, Slot::AfterName)),
+                Answer::Registered(_)
+            ));
+        }
+        assert!(matches!(
+            state.apply(registration(Place::FriendsList, Slot::BeforeTimestamp)),
+            Answer::Error(_)
+        ));
+    }
+
+    #[test]
+    fn a_row_cant_request_another_row() {
+        BUILDING.set(true);
+        assert!(matches!(
+            collect_row(42, Place::FriendsList, None),
+            Err(Error::Refused)
+        ));
+        assert!(BUILDING.replace(false));
+        assert!(matches!(
+            collect_row(0, Place::ChatHeader, None),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn settings_invalidate_in_flight_renders() {
+        let mut state = People::default();
+        let Answer::Registered(id) = state.apply(registration(Place::Profile, Slot::ProfileBadges))
+        else {
+            panic!()
+        };
+        let Render::Request(job) = state.registry.render(id, 42).unwrap() else {
+            panic!()
+        };
+        state.clear_cache();
+        assert!(!state.registry.remember(job, Rendered::default()));
+    }
+}

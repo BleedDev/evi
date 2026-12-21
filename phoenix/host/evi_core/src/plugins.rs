@@ -21,6 +21,9 @@ use windows::core::{HSTRING, PCSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
+pub(crate) mod people;
+pub(crate) mod services;
+
 use crate::host::HostCtx;
 use crate::log;
 use crate::paint::{Colour, Rect};
@@ -95,6 +98,10 @@ pub fn installed() -> Vec<Installed> {
 
 /// Loads a plugin's DLL and starts it
 pub fn load(id: &str, dll: &Path) -> Result<(), String> {
+    load_with(id, dll, HostCtx::new(id))
+}
+
+pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
     let mut g = LOADED.write().unwrap();
     if g.iter().any(|l| l.id == id) {
         return Ok(());
@@ -106,7 +113,6 @@ pub fn load(id: &str, dll: &Path) -> Result<(), String> {
             return Err("it isn't an Evi plugin (no evi_plugin export)".into());
         };
         let entry: evi_plugin::Entry = std::mem::transmute(entry);
-        let ctx = HostCtx::new(id);
         let host = crate::host::table(&ctx);
         let vt = entry(&*host);
         // Its table has at least what this interface family started with (it only grows)
@@ -138,6 +144,8 @@ pub fn unload(id: &str) {
     let mut g = LOADED.write().unwrap();
     let Some(i) = g.iter().position(|l| l.id == id) else { return };
     let l = g.remove(i);
+    crate::uia::people::invalidate();
+    if l.ctx.people.lock().is_ok_and(|s| services::appearance::has_sheet(&s)) { services::appearance::changed(); }
     crate::timers::forget(id);
     // Web answers still on their way stop here (a callback running now finishes first)
     *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
@@ -225,7 +233,7 @@ pub fn sync(settings: &Value) {
         // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
         let json = settings.pointer(&format!("/plugins/{}/settings", l.id)).and_then(|v| v.as_object()).map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
         if json != l.settings {
-            unsafe { ((*l.vt).settings)((*l.vt).state, Str::new(&json)) };
+            services::configure(&l.ctx, l.vt, &json);
             l.settings = json;
         }
     }
@@ -250,7 +258,7 @@ fn sweep(installed: &[Installed]) {
 /// Passes settings to one loaded plugin (previews, which don't read settings.json)
 pub fn sync_preview(id: &str, json: &str) {
     if let Some(l) = LOADED.read().unwrap().iter().find(|l| l.id == id) {
-        unsafe { ((*l.vt).settings)((*l.vt).state, Str::new(json)) };
+        services::configure(&l.ctx, l.vt, json);
     }
 }
 
@@ -267,21 +275,28 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     crate::discord::seen(&event, buf);
     // Waits out a plugin starting or stopping, so no event is missed
     let Ok(g) = LOADED.read() else { return None };
-    if g.is_empty() || g.iter().all(|l| l.events.is_empty()) {
+    if g.is_empty() {
         return None;
     }
     let mut told = false;
+    let account = crate::discord::panel_account();
     // A replacement goes on to the plugins after (as the same event, whatever it says now)
     let mut replaced: Option<Vec<u8>> = None;
     // `message` (host.rs) opens only the messages Discord's own event is about
     let about = crate::host::messages_about(&event, buf);
-    crate::host::with_messages(about, || for l in g.iter().filter(|l| l.events.iter().any(|e| *e == event)) {
+    crate::host::with_messages(about, || for l in g.iter() {
+        services::account(l, account);
+        let legacy = l.events.contains(&event);
+        if !legacy && !services::listens(&l.ctx, &event) { continue; }
         let now: &mut [u8] = match replaced.as_mut() {
             Some(v) => v.as_mut_slice(),
             None => &mut *buf,
         };
         let (ptr, len) = (now.as_mut_ptr(), now.len());
-        if let Some(v) = crate::host::replacing(|| unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(&event), ptr, len) }) {
+        if let Some(v) = crate::host::replacing(|| {
+            services::deliver(&l.ctx, l.vt, &event, now);
+            if legacy { unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(&event), ptr, len) }; }
+        }) {
             // Presences come by the dozen: the first few are logged
             static PRESENCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if event != "PRESENCE_UPDATE" || PRESENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
@@ -306,13 +321,29 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     replaced
 }
 
-/// {"t":"MESSAGE_DELETE",...}: Discord puts the event name first
 fn event_name(buf: &[u8]) -> Option<String> {
-    let head = &buf[..buf.len().min(96)];
-    let at = head.windows(5).position(|w| w == b"\"t\":\"")?;
-    let start = at + 5;
-    let len = head[start..].iter().position(|&b| b == b'"')?;
-    std::str::from_utf8(&head[start..start + len]).ok().map(String::from)
+    // Discord usually puts t first. A member batch can put it several KB after d.
+    if let Some(rest) = buf.strip_prefix(b"{\"t\":\"") {
+        if let Some(end) = rest.iter().take(96).position(|&b| b == b'"' || b == b'\\') {
+            if rest[end] == b'"' {
+                return std::str::from_utf8(&rest[..end]).ok().map(String::from);
+            }
+        }
+    }
+    // Skip d without building a second copy. Nested fields named t aren't event names.
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        t: String,
+    }
+    serde_json::from_slice::<Envelope>(buf).ok().map(|e| e.t)
+}
+
+#[test]
+fn only_the_outer_event_type_counts() {
+    let reordered = br#"{"d":{"t":"other"}, "t": "READY"}"#;
+    assert_eq!(event_name(reordered).as_deref(), Some("READY"));
+    assert!(event_name(br#"{"d":{"t":"other"}}"#).is_none());
+    assert!(event_name(br#"{"t":null}"#).is_none());
 }
 
 unsafe extern "C" fn push_id(sink: *mut c_void, id: Str) {
@@ -336,6 +367,11 @@ fn reported() -> Vec<String> {
 /// A setting or a panel row a plugin has (`Plugin::options`, `Plugin::panel`)
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiItem {
+    Viewer(services::viewer::Viewer),
+    Review(Box<services::review::Review>),
+    Field(evi_plugin::extensions::settings::Field),
+    Command(evi_plugin::extensions::commands::Command),
+    Widget { key: std::num::NonZeroU64, node: u32, widget: evi_plugin::extensions::ui::Widget },
     Switch { key: String, label: String, description: String, default: bool },
     Number { key: String, label: String, description: String, default: i64, min: i64, max: i64, step: i64 },
     /// One line of text, at most `max` bytes; a secret one shows dots and is kept encrypted (secret.rs)
@@ -371,6 +407,22 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
                 (Some("opt"), Some("select")) => {
                     let choices: Vec<(String, String)> = f.get(6..).unwrap_or(&[]).chunks_exact(2).map(|c| (c[0].to_string(), c[1].to_string())).collect();
                     (!choices.is_empty()).then(|| UiItem::Select { key: s(1), label: s(3), description: s(4), default: s(5), choices })
+                }
+                (Some("field_v1"), Some(_)) => None,
+                (Some("field_v1"), None) => {
+                    use evi_plugin::extensions::settings::{Control, Field};
+                    let field = serde_json::from_str::<Field>(f.get(1)?).ok()?;
+                    if !field.valid() { return None; }
+                    let Field { key, title, description, control } = field;
+                    match control {
+                        Control::Switch { default, hold: None } => Some(UiItem::Switch { key, label: title, description, default }),
+                        Control::Switch { .. } => None,
+                        Control::Button(_) | Control::Notice { .. } => Some(UiItem::Row {
+                            id: key, title, text: description, button: matches!(control, Control::Button(_)).then(|| "Run".into()),
+                            danger: matches!(control, Control::Notice { danger: true }), enabled: true,
+                        }),
+                        _ => Some(UiItem::Field(Field { key, title, description, control })),
+                    }
                 }
                 (Some("row"), _) => {
                     let button = s(4);
@@ -408,9 +460,11 @@ fn ui_cache(id: &str) -> PathBuf {
 pub fn ui(id: &str) -> Vec<UiItem> {
     let mut lines: Vec<String> = Vec::new();
     let mut running = false;
+    let mut extra = Vec::new();
     if let Ok(g) = LOADED.try_read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             running = true;
+            extra = services::items(&l.ctx);
             unsafe {
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, ui), std::mem::size_of::<usize>()) {
                     ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id);
@@ -422,11 +476,13 @@ pub fn ui(id: &str) -> Vec<UiItem> {
         lines = std::fs::read_to_string(ui_cache(id)).map_or(Vec::new(), |s| s.lines().map(String::from).collect());
         return note_ui(id, parse_ui(&lines));
     }
-    let options: String = lines.iter().filter(|l| l.starts_with("opt")).map(|l| format!("{}\n", l.replace('\n', " "))).collect();
+    let options: String = lines.iter().filter(|l| l.starts_with("opt") || l.starts_with("field_v1")).map(|l| format!("{}\n", l.replace('\n', " "))).collect();
     if std::fs::read_to_string(ui_cache(id)).ok().as_deref() != Some(options.as_str()) {
         let _ = std::fs::write(ui_cache(id), &options);
     }
-    note_ui(id, parse_ui(&lines))
+    let mut items = parse_ui(&lines);
+    items.extend(extra);
+    note_ui(id, items)
 }
 
 /// A plugin's timer is due (timers.rs, on its thread). The list stays read meanwhile, so the plugin
@@ -474,7 +530,8 @@ pub fn menu_items(target: &str) -> Vec<(String, evi_plugin::MenuItem)> {
             }
             ((*l.vt).menu)((*l.vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id);
         }
-        out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).take(8).map(|i| (l.id.clone(), i)));
+        let extra = services::menu(&l.ctx, l.vt, target);
+        out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).chain(extra).take(8).map(|i| (l.id.clone(), i)));
     }
     out
 }
@@ -483,19 +540,7 @@ pub fn menu_items(target: &str) -> Vec<(String, evi_plugin::MenuItem)> {
 /// for a plugin being loaded or stopped
 pub fn under_name(user: &str) -> Option<String> {
     let g = LOADED.try_read().ok()?;
-    for l in g.iter() {
-        let mut lines: Vec<String> = Vec::new();
-        unsafe {
-            if !evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, under_name), std::mem::size_of::<usize>()) {
-                continue;
-            }
-            ((*l.vt).under_name)((*l.vt).state, Str::new(user), &mut lines as *mut Vec<String> as *mut c_void, push_id);
-        }
-        if let Some(line) = lines.into_iter().next() {
-            return Some(line);
-        }
-    }
-    None
+    g.iter().find_map(|l| unsafe { people::subtitle(l.vt, user) })
 }
 
 /// A plugin's menu item was clicked
@@ -503,6 +548,7 @@ pub fn menu_pressed(id: &str, item: &str, target: &str) {
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             unsafe {
+                if services::clicked(&l.ctx, l.vt, item, target) { return; }
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
                     ((*l.vt).menu_pressed)((*l.vt).state, Str::new(item), Str::new(target));
                 }

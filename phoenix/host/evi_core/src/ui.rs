@@ -28,6 +28,9 @@ pub struct Input {
     pub keys: Vec<u32>,
 }
 
+mod extensions;
+mod people;
+
 impl Input {
     pub const fn new() -> Input {
         Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new() }
@@ -189,6 +192,10 @@ pub struct Ui {
     pub(crate) hand: bool,
     pub(crate) focus: Option<String>,
     pub(crate) text: HashMap<String, String>,
+    command_hints: Option<extensions::Hints>,
+    mark_hover: people::Hover,
+    mark_bitmaps: people::Bitmaps,
+    image_clock: extensions::ImageClock,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -231,10 +238,14 @@ pub(crate) struct Resp {
 
 impl Ui {
     pub fn new(p: Painter, tokens: Tokens) -> Ui {
+        Self::with_data(p, tokens, Data::load())
+    }
+
+    pub(crate) fn with_data(p: Painter, tokens: Tokens, data: Data) -> Ui {
         Ui {
             p,
             c: Dl::new(&tokens),
-            data: Data::load(),
+            data,
             tab: HashMap::new(),
             scroll: HashMap::new(),
             content_h: 0.0,
@@ -243,6 +254,10 @@ impl Ui {
             hand: false,
             focus: None,
             text: HashMap::new(),
+            command_hints: None,
+            mark_hover: None,
+            mark_bitmaps: people::Bitmaps::default(),
+            image_clock: extensions::ImageClock::default(),
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -397,6 +412,9 @@ impl Ui {
         if self.dialog.is_some() {
             self.mouse = dialog_mouse;
             self.draw_dialog(window);
+            if let Some((rect, tip)) = self.mark_hover.take().filter(|_| self.menu.is_none()) {
+                self.mark_tooltip(window, rect, &tip);
+            }
             self.draw_menu();
         }
 
@@ -455,6 +473,7 @@ impl Ui {
         }
         self.caret_t += self.dt;
         let mut changed = false;
+        let multiline = id.starts_with("lines:");
         let text = self.text.entry(id).or_default();
         for &ch in &input.chars {
             match ch {
@@ -471,6 +490,8 @@ impl Ui {
                     self.focus = None;
                     return;
                 }
+                '\r' if multiline => text.push('\n'),
+                '\u{16}' if multiline => text.push_str(&clipboard().replace("\r\n", "\n")),
                 '\u{16}' => text.push_str(&clipboard().replace(['\r', '\n'], " ")),
                 '\u{1}' => {}
                 c if !c.is_control() => text.push(c),
@@ -1249,6 +1270,7 @@ impl Ui {
     }
 
     pub(crate) fn close_dialog(&mut self) {
+        self.command_hints = None;
         self.dialog_open = false;
     }
 
@@ -1400,6 +1422,7 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
@@ -1462,6 +1485,9 @@ impl Ui {
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => {
+                    changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
+                }
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
                     let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);

@@ -14,9 +14,11 @@
 //!   `has(Feature::Notes)`; not on 2.0.101652). Changing the message itself (`Evi::replace_event`)
 //!   works on every build.
 //! - `timer`: a timer it set (`Evi::timer`) is due.
-//! - `person`: what it adds to someone's row in the DM, member or voice list, a line under the
-//!   name or Discord's own icons after it (`Decoration`), on Phoenix builds where Evi finds that
-//!   list (`Place::feature`). `under_name` is the DM list's line, answered here too.
+//! - `person`: lines under names and icons beside names, badges and timestamps. See [`Place`]
+//!   for the rows Evi can find and [`Slot`] for where a plugin can put an icon.
+//! - [`data`] works with JSON from existing callbacks. [`pattern`] searches it without host calls.
+//! - [`extensions`] covers optional commands, views and other host services. The host has to
+//!   advertise each one. An older host can still use the rest of the plugin.
 //! - `dialog` + `input`: what's in a dialog of its own that it opened (`Evi::show`), and what you
 //!   typed, ticked or pressed in it.
 //!
@@ -66,6 +68,12 @@
 //!
 //! Calls come from different threads (the gateway's, Evi's renderer), so a plugin is `Send + Sync`
 //! and keeps its state behind a `Mutex`.
+
+/// JSON and pattern matching available to store plugins without their own Cargo manifest.
+pub use {regex, serde_json};
+pub mod data;
+pub mod extensions;
+pub mod pattern;
 
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -277,6 +285,8 @@ pub struct Host {
     /// Opens (true) or closes (false) the plugin's dialog with this id (`Vtable::dialog`); false
     /// when it couldn't
     pub show: unsafe extern "C" fn(*mut c_void, Str, bool) -> bool,
+    /// Optional v1 extensions: one `extensions::Call` in, one `extensions::Answer` through the sink.
+    pub extension: Option<extensions::Exchange>,
     // New entries go here, at the end
 }
 
@@ -347,6 +357,8 @@ pub struct Vtable {
     /// Something changed in a dialog: (its id, the part's id, the value now); a part id of ""
     /// means you closed it
     pub input: unsafe extern "C" fn(*mut c_void, Str, Str, Str),
+    /// `extensions::Event` in, `extensions::Reply` out. Missing or unknown replies mean pass.
+    pub extension: extensions::Exchange,
     // New entries go here, at the end
 }
 
@@ -437,10 +449,26 @@ pub enum Feature {
     Sending,
     /// Dialogs of the plugin's own (`Plugin::dialog`, `Evi::show`)
     Dialogs,
+    /// A row in Friends (`Place::FriendsList`)
+    DecorateFriends,
+    /// A person in Active Now (`Place::ActiveNow`)
+    DecorateActiveNow,
+    /// A message header, including messages loaded from history (`Place::ChatHeader`)
+    DecorateChatHeaders,
+    /// A profile panel or full profile (`Place::Profile`)
+    DecorateProfiles,
+    /// The small profile opened from an avatar (`Place::ProfilePopout`)
+    DecorateProfilePopouts,
+    /// Explicit icon positions in rows that also accept plain marks (`Mark::at`)
+    MarkSlots,
+    /// Versioned JSON calls. Check the individual service with `Evi::supports` as well.
+    Extensions,
+    /// Additional settings controls in `Plugin::fields`.
+    RichSettings,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 38] = [
+    pub const ALL: [Feature; 46] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -479,6 +507,14 @@ impl Feature {
         Feature::AttachMenu,
         Feature::Sending,
         Feature::Dialogs,
+        Feature::DecorateFriends,
+        Feature::DecorateActiveNow,
+        Feature::DecorateChatHeaders,
+        Feature::DecorateProfiles,
+        Feature::DecorateProfilePopouts,
+        Feature::MarkSlots,
+        Feature::Extensions,
+        Feature::RichSettings,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -521,12 +557,20 @@ impl Feature {
             Feature::AttachMenu => "attach_menu",
             Feature::Sending => "sending",
             Feature::Dialogs => "dialogs",
+            Feature::DecorateFriends => "decorate_friends",
+            Feature::DecorateActiveNow => "decorate_active_now",
+            Feature::DecorateChatHeaders => "decorate_chat_headers",
+            Feature::DecorateProfiles => "decorate_profiles",
+            Feature::DecorateProfilePopouts => "decorate_profile_popouts",
+            Feature::MarkSlots => "mark_slots",
+            Feature::Extensions => "extensions_v1",
+            Feature::RichSettings => "fields_v1",
         }
     }
 }
 
 /// Where you are in Discord (`Evi::here`)
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Here {
     /// The open channel (a DM's too)
     pub channel: String,
@@ -537,7 +581,7 @@ pub struct Here {
 }
 
 /// A web request (`Evi::fetch`)
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Request {
     pub method: String,
     /// https only, to a site in the plugin's `HOSTS`
@@ -823,16 +867,14 @@ impl Evi {
     pub fn notice(&self, n: Notice) -> bool {
         self.host_has(std::mem::offset_of!(Host, notice)) && unsafe { ((*self.host).notice)((*self.host).ctx, Str::new(&n.line())) }
     }
-    /// Changes where you are in voice as Phoenix's own buttons do, so its voice engine and its UI
-    /// both follow. Joining puts your microphone live, so Evi joins only a channel you were in
-    /// during the last minute, at most six times a minute. False when it couldn't
-    /// (`Feature::Voice`, `Feature::Mute`).
+    /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
+    /// On hosts that ask first, true means queued for approval, not that the mic changed.
     pub fn voice(&self, v: Voice) -> bool {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
     }
     /// Puts text into the open chat's message box at the caret, in place of what's selected, as
-    /// typing it would. Nothing is sent: it waits for you to press Enter. False when no chat is
-    /// open or this Phoenix can't (`Feature::Compose`).
+    /// typing it would. Nothing is sent. On hosts that ask first, true means queued for approval.
+    /// Use `extensions::Action::InsertComposer` for a completion event (`Feature::Compose`).
     pub fn insert_text(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), false) }
     }
@@ -978,7 +1020,9 @@ impl Evi {
             0
         }
         unsafe extern "C" fn has(_: *mut c_void, f: Str) -> bool {
-            matches!(f.get(), "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "decorate_dms" | "decorate_members" | "decorate_voice" | "lookup" | "toasts" | "system_notices" | "sounds" | "discord" | "voice" | "mute" | "compose" | "dialogs")
+            let f = f.get();
+            matches!(f, "me" | "storage" | "rewrite" | "messages" | "colour" | "dispatch" | "files" | "timers" | "text_options" | "checks" | "lookup" | "toasts" | "sounds" | "mark_slots" | "system_notices" | "discord" | "voice" | "mute" | "compose" | "dialogs")
+                || Place::ALL.iter().any(|p| p.feature().name() == f)
         }
         unsafe extern "C" fn me(_: *mut c_void, sink: *mut c_void, push: Sink) {
             push(sink, Str::new("1"));
@@ -1111,6 +1155,7 @@ impl Evi {
             voice,
             compose,
             show,
+            extension: None,
         }));
         Evi { host }
     }
@@ -1553,8 +1598,11 @@ pub struct Note {
     pub formatted: bool,
 }
 
-/// A list of people where Phoenix draws a name (`Plugin::person`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+mod inline;
+pub use inline::{InlineRow, Slot};
+
+/// Where Phoenix is drawing someone ([`Plugin::person`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum Place {
     /// The DM list
@@ -1563,28 +1611,51 @@ pub enum Place {
     MemberList,
     /// The people under a voice channel in the channel list
     VoiceList,
+    /// A row in Friends
+    FriendsList,
+    /// A person in Active Now
+    ActiveNow,
+    /// A message header, including messages loaded from history
+    ChatHeader,
+    /// A profile panel or full profile
+    Profile,
+    /// The small profile opened from an avatar
+    ProfilePopout,
 }
 
 impl Place {
-    pub const ALL: [Place; 3] = [Place::DmList, Place::MemberList, Place::VoiceList];
+    pub const ALL: [Place; 8] = [
+        Place::DmList, Place::MemberList, Place::VoiceList, Place::FriendsList,
+        Place::ActiveNow, Place::ChatHeader, Place::Profile, Place::ProfilePopout,
+    ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
         match self {
             Place::DmList => "dm",
             Place::MemberList => "members",
             Place::VoiceList => "voice",
+            Place::FriendsList => "friends",
+            Place::ActiveNow => "active_now",
+            Place::ChatHeader => "chat_header",
+            Place::Profile => "profile",
+            Place::ProfilePopout => "profile_popout",
         }
     }
     #[doc(hidden)]
     pub fn parse(name: &str) -> Option<Place> {
         Place::ALL.into_iter().find(|p| p.name() == name)
     }
-    /// The feature that says Evi draws decorations in this list on the Phoenix build running
+    /// Whether Evi can find this row on the current Phoenix build.
     pub fn feature(self) -> Feature {
         match self {
             Place::DmList => Feature::DecorateDms,
             Place::MemberList => Feature::DecorateMembers,
             Place::VoiceList => Feature::DecorateVoice,
+            Place::FriendsList => Feature::DecorateFriends,
+            Place::ActiveNow => Feature::DecorateActiveNow,
+            Place::ChatHeader => Feature::DecorateChatHeaders,
+            Place::Profile => Feature::DecorateProfiles,
+            Place::ProfilePopout => Feature::DecorateProfilePopouts,
         }
     }
 }
@@ -1622,9 +1693,12 @@ impl Icon {
     /// say who someone is, or a name that can't be one. Evi draws nothing for a name its Phoenix
     /// build doesn't have.
     pub fn named(name: &'static str) -> Option<Icon> {
+        Self::valid(name).then_some(Icon(name))
+    }
+    fn valid(name: &str) -> bool {
         let shaped = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric());
         let says_who = Icon::WHO_SOMEONE_IS.iter().any(|w| name.contains(w));
-        (shaped && !says_who).then_some(Icon(name))
+        shaped && !says_who
     }
     pub fn name(self) -> &'static str {
         self.0
@@ -1649,15 +1723,17 @@ impl Token {
     /// Any other token of Discord's, by its name ("status-idle"); `None` for a name that can't
     /// be one. Evi uses its default colour for a name its Phoenix build doesn't have.
     pub fn named(name: &'static str) -> Option<Token> {
-        let shaped = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        shaped.then_some(Token(name))
+        Self::valid(name).then_some(Token(name))
+    }
+    fn valid(name: &str) -> bool {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     }
     pub fn name(self) -> &'static str {
         self.0
     }
 }
 
-/// A small icon after someone's name, with a tooltip
+/// An icon with a tooltip. Defaults to [`Slot::AfterName`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub icon: Icon,
@@ -1670,6 +1746,10 @@ pub struct Mark {
 impl Mark {
     pub fn new(icon: Icon, tooltip: &str) -> Mark {
         Mark { icon, tooltip: tooltip.into(), colour: Token::ICON_MUTED }
+    }
+    /// Put the icon in a particular part of the row. See [`Slot::fits`].
+    pub fn at(self, slot: Slot) -> Decoration {
+        Decoration::At(slot, self)
     }
     pub fn colour(mut self, token: Token) -> Mark {
         self.colour = token;
@@ -1688,6 +1768,8 @@ pub enum Decoration {
     Line(String),
     /// An icon after the name; several plugins' sit side by side
     Mark(Mark),
+    /// An icon at a particular point in the row (`Mark::at`).
+    At(Slot, Mark),
 }
 
 impl From<Mark> for Decoration {
@@ -1701,7 +1783,8 @@ impl Decoration {
     pub fn line(&self) -> String {
         match self {
             Decoration::Line(text) => ui_line(&["line", text]),
-            Decoration::Mark(m) => ui_line(&["mark", m.icon.name(), m.colour.name(), &m.tooltip]),
+            Decoration::Mark(m) | Decoration::At(Slot::AfterName, m) => ui_line(&["mark", m.icon.name(), m.colour.name(), &m.tooltip]),
+            Decoration::At(slot, m) => ui_line(&["at", slot.name(), m.icon.name(), m.colour.name(), &m.tooltip]),
         }
     }
 }
@@ -1923,6 +2006,14 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     fn options(&self) -> Vec<Opt> {
         Vec::new()
     }
+    /// Extra settings. Hosts without `fields_v1` get ordinary controls where possible.
+    fn fields(&self) -> Vec<extensions::settings::Field> {
+        Vec::new()
+    }
+    /// Requests from an extensions host. See [`extensions`] for a working command example.
+    fn extension(&self, _event: extensions::Event) -> extensions::Reply {
+        extensions::Reply::Pass
+    }
     /// Rows under its settings, each with a button (see `Row`). Evis older than this show none.
     fn panel(&self) -> Vec<Row> {
         Vec::new()
@@ -1953,12 +2044,30 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     /// A timer set with `Evi::timer` is due (its id). Called on one of Evi's threads, one call at a
     /// time for a plugin's timers. Evis older than this never call it.
     fn timer(&self, _id: &str) {}
-    /// What it adds to someone's row (`user`, their id) in one of Phoenix's lists of people: a
-    /// line under the name, icons after it (a speaker for people in voice, a clock for their
-    /// time zone). Phoenix draws them in the row's own style. Called as Phoenix draws the row,
-    /// so keep it quick (`try_lock`, and nothing for a row it can't answer at once). Evi doesn't
-    /// call it for a list it can't find on the Phoenix build running (`Place::feature`); an Evi
-    /// older than this calls it only for the DM list's line (`Feature::UnderNames`).
+    /// Called once per row, with the user id Phoenix is drawing. In chat this is the
+    /// author, not the message id. Use [`Mark::at`] to choose a position in the row.
+    /// Check `evi.has(place.feature())` for the row and [`Feature::MarkSlots`] for
+    /// explicit positions. Older hosts can still show a DM line through `under_name`.
+    ///
+    /// This runs during layout. If `try_lock` fails, skip the row.
+    ///
+    /// ```
+    /// use evi_plugin::{Decoration, Evi, Icon, Mark, Place, Plugin, Slot};
+    /// pub struct LocalTime;
+    /// impl Plugin for LocalTime {
+    ///     fn new(_: Evi) -> Self { LocalTime }
+    ///     fn person(&self, user: &str, place: Place) -> Vec<Decoration> {
+    ///         if user != "42" { return vec![]; }
+    ///         let slot = match place {
+    ///             Place::ChatHeader => Slot::BeforeTimestamp,
+    ///             Place::Profile | Place::ProfilePopout => Slot::ProfileBadges,
+    ///             Place::FriendsList | Place::MemberList | Place::DmList => Slot::AfterBadges,
+    ///             _ => Slot::AfterName,
+    ///         };
+    ///         vec![Mark::new(Icon::CLOCK, "UTC+2").at(slot)]
+    ///     }
+    /// }
+    /// ```
     fn person(&self, _user: &str, _place: Place) -> Vec<Decoration> {
         Vec::new()
     }
@@ -2037,6 +2146,15 @@ unsafe extern "C" fn ui<P: Plugin>(s: *mut c_void, sink: *mut c_void, push: Sink
                 push(sink, Str::new(&o.line()));
             }
         }
+        let fields = b.plugin.fields();
+        if !fields.is_empty() {
+            let rich = b.evi.has(Feature::RichSettings);
+            for field in fields {
+                if let Some(line) = field.line(rich, newer) {
+                    push(sink, Str::new(&line));
+                }
+            }
+        }
         for r in b.plugin.panel() {
             push(sink, Str::new(&r.line()));
         }
@@ -2088,7 +2206,7 @@ unsafe extern "C" fn under_name<P: Plugin>(s: *mut c_void, user: Str, sink: *mut
         let from_person = || {
             b.plugin.person(user, Place::DmList).into_iter().find_map(|d| match d {
                 Decoration::Line(text) => Some(text),
-                Decoration::Mark(_) => None,
+                Decoration::Mark(_) | Decoration::At(..) => None,
             })
         };
         if let Some(line) = b.plugin.under_name(user).or_else(from_person) {
@@ -2110,6 +2228,11 @@ unsafe extern "C" fn person<P: Plugin>(s: *mut c_void, user: Str, place: Str, si
         let user = user.get();
         let under = (place == Place::DmList).then(|| b.plugin.under_name(user)).flatten().map(Decoration::Line);
         for d in under.into_iter().chain(b.plugin.person(user, place)) {
+            if let Decoration::At(slot, _) = &d {
+                if !slot.fits(place) || (*slot != Slot::AfterName && !b.evi.has(Feature::MarkSlots)) {
+                    continue;
+                }
+            }
             push(sink, Str::new(&d.line()));
         }
     });
@@ -2154,6 +2277,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         api: Str::new(P::API),
         dialog: dialog::<P>,
         input: input::<P>,
+        extension: extensions::receive::<P>,
     }))
 }
 
@@ -2446,7 +2570,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 38);
+        assert_eq!(Feature::ALL.len(), 46);
+        let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
+        assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, menu_pressed), std::mem::offset_of!(Vtable, menu) + 8);
         assert_eq!(std::mem::offset_of!(Host, replace), std::mem::offset_of!(Host, fetch) + 8);

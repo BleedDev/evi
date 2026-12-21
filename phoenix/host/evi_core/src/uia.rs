@@ -3,6 +3,9 @@
 //! thread. Phoenix's UI thread never waits on this thread, and this thread never holds a lock the
 //! UI thread wants, so reading the tree from inside Phoenix can't deadlock it.
 
+pub(crate) mod controls;
+pub(crate) mod people;
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -126,9 +129,9 @@ pub fn read_on_phoenix_thread() {
     });
 }
 
-/// Plugins mark chat messages and the chat is showing (Phoenix's thread: never waits)
+/// Request fresh row bounds for chat marks or a moving list.
 pub fn chat_wanted() -> bool {
-    WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+    WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed) || people::tracking()
 }
 
 /// Marks are on screen and read with each frame (Phoenix's thread: never waits on the lock)
@@ -148,6 +151,10 @@ static LAST_PANE: Mutex<Option<(isize, RECT, RECT)>> = Mutex::new(None);
 static LAST_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
 /// A press left of the pane while settings is open: (window, client x, y), for the reader to look at
 static PRESSED: Mutex<Option<(isize, i32, i32)>> = Mutex::new(None);
+pub(crate) fn wake_gestures() {
+    PRESSED_CV.notify_one();
+}
+
 static PRESSED_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// Plugins mark chat messages and the chat is showing: read them after each of Phoenix's frames
 static WANT_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -156,6 +163,7 @@ static FRAME_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// One of Phoenix's frames went out (on Phoenix's thread: never waits)
 pub fn frame() {
+    people::laid_out();
     if WANT_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
         if let Ok(mut g) = LAST_FRAME.try_lock() {
             *g = Some(Instant::now());
@@ -579,6 +587,19 @@ pub fn account_texts() -> Vec<String> {
     ACCOUNT.lock().unwrap().clone()
 }
 
+fn update_account(names: Vec<String>) {
+    // Settings can cover the panel. Keep the last account until we see another.
+    if names.is_empty() {
+        return;
+    }
+    let mut panel = ACCOUNT.lock().unwrap();
+    if *panel != names {
+        *panel = names;
+        drop(panel);
+        people::invalidate();
+    }
+}
+
 /// The channel id in a chat list's messages ("chat-messages-<channel>-<message>")
 unsafe fn channel_in(list: &IUIAutomationElement, groups: &IUIAutomationCondition, req: &IUIAutomationCacheRequest) -> Option<String> {
     let all = list.FindAllBuildCache(TreeScope_Descendants, groups, req).ok()?;
@@ -678,10 +699,7 @@ fn start_here() {
                 if let Ok(root) = uia.a.ElementFromHandle(HWND(h as _)) {
                     let (sel, names) = around.read(&root);
                     home = sel;
-                    // (no panel while settings or a profile page covers it: the last one read stays)
-                    if !names.is_empty() {
-                        *ACCOUNT.lock().unwrap() = names;
-                    }
+                    update_account(names);
                 }
             }
             *HERE.lock().unwrap() = now.map(|c| (c, home));
@@ -897,6 +915,25 @@ impl Uia {
         Ok(out)
     }
 
+    unsafe fn message_at(&self, hwnd: HWND, x: i32, y: i32) -> Option<(u64, u64)> {
+        let mut pt = POINT { x, y };
+        if !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt).as_bool()
+            || windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) != hwnd {
+            return None;
+        }
+        let mut e = self.a.ElementFromPoint(pt).ok()?;
+        for _ in 0..12 {
+            if e.CurrentProcessId().ok()? as u32 != GetCurrentProcessId() { return None; }
+            let id = e.CurrentAutomationId().ok()?.to_string();
+            if let Some(rest) = id.strip_prefix("chat-messages-") {
+                let (channel, message) = rest.split_once('-')?;
+                return Some((channel.parse::<std::num::NonZeroU64>().ok()?.get(), message.parse::<std::num::NonZeroU64>().ok()?.get()));
+            }
+            e = self.walker.GetParentElement(&e).ok()?;
+        }
+        None
+    }
+
     unsafe fn row_at(&self, hwnd: HWND, x: i32, y: i32) -> Option<&'static str> {
         let mut pt = POINT { x, y };
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
@@ -935,9 +972,11 @@ pub fn start() {
         // Plugins find messages on screen and the open channel through it
         crate::host::able("chat", true);
         crate::host::able("here", true);
+        for feature in ["compose", "mute", "ext.composer", "ext.voice"] { crate::host::able(feature, true); }
         let mut window: Option<HWND> = None;
         let mut cache = Cache::default();
         start_finder();
+        people::start();
         let mut fast = FastChat::new(&uia).ok();
         let mut last_err = String::new();
         let (mut reads, mut spent, mut worst) = (0u32, 0f64, 0f64);
@@ -981,6 +1020,8 @@ pub fn start() {
                 },
                 None => (false, None),
             };
+            let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
+            crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y));
             // Phoenix's panels solid while settings is open (not while one of Evi's file dialogs
             // hides settings from the tree: it's still open under it)
             if DIALOGS.load(std::sync::atomic::Ordering::SeqCst) == 0 {

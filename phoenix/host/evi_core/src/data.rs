@@ -280,10 +280,32 @@ pub fn open_url(url: &str) {
 }
 
 pub fn open_path(p: &Path) {
+    try_open(p);
+}
+
+pub(crate) fn try_open(p: &Path) -> bool {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
     }
+}
+
+// Another window may have saved settings since this panel opened.
+pub(crate) fn save_plugin_changes(path: &Path, changes: &[(String, String, Value)]) -> Result<Value, String> {
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    for (id, key, value) in changes {
+        let mut entry = &mut settings;
+        for name in ["plugins", id.as_str(), "settings"] {
+            entry = entry.as_object_mut().ok_or("Invalid settings object")?.entry(name).or_insert_with(|| json!({}));
+        }
+        entry.as_object_mut().ok_or("Invalid plugin settings")?.insert(key.clone(), value.clone());
+    }
+    write_atomic(path, &serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)?;
+    Ok(settings)
 }

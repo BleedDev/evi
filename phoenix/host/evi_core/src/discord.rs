@@ -19,6 +19,9 @@ use serde::Deserialize;
 
 use crate::log;
 
+pub(crate) mod friends;
+pub(crate) mod people;
+
 struct User {
     id: String,
     /// Which READY named it (READY_SEQ), to find its gateway session's channel (inject.rs)
@@ -31,6 +34,7 @@ struct User {
 struct State {
     /// Every signed-in account, in the order their READYs came
     users: Vec<User>,
+    online: Option<std::collections::HashSet<u64>>,
     /// Channel (and thread) id -> its server's id
     guild_of: HashMap<u64, u64>,
     /// A 1:1 DM's channel id -> the person it's with
@@ -52,6 +56,25 @@ const CHANNELS: [&str; 4] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE"
 /// Events naming a channel by `channel_id` (with its `guild_id`)
 const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "TYPING_START", "MESSAGE_REACTION_ADD", "VOICE_STATE_UPDATE"];
 
+fn panel_user(users: &[User]) -> Option<&User> {
+    let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
+    let one = |names: &dyn Fn(&User) -> &[String]| {
+        let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
+        match (hits.next(), hits.next()) {
+            (Some(u), None) => Some(u),
+            _ => None,
+        }
+    };
+    // Usernames are unique. Your accounts can share a display name.
+    one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]))
+}
+
+/// At startup the crash reporter can name each account in turn. Only the panel confirms a switch.
+pub(crate) fn panel_account() -> Option<u64> {
+    let g = STATE.read().ok()?;
+    panel_user(&g.as_ref()?.users)?.id.parse().ok()
+}
+
 /// Your user id: the account Phoenix shows, once Discord has said
 pub fn me() -> Option<String> {
     let g = STATE.read().ok()?;
@@ -60,17 +83,7 @@ pub fn me() -> Option<String> {
         0 => None,
         1 => Some(users[0].id.clone()),
         _ => {
-            // Several accounts: the one whose username is on the user panel (usernames are unique;
-            // two of your accounts can share a display name), else the one whose display name is
-            let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
-            let one = |names: &dyn Fn(&User) -> &[String]| {
-                let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
-                match (hits.next(), hits.next()) {
-                    (Some(u), None) => Some(u.id.clone()),
-                    _ => None,
-                }
-            };
-            let found = one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]));
+            let found = panel_user(users).map(|u| u.id.clone());
             let mut last = LAST_ME.lock().unwrap();
             if let Some(id) = &found {
                 *last = Some(id.clone());
@@ -122,7 +135,7 @@ pub fn guild_of(channel: &str) -> Option<String> {
 
 /// A gateway message on its way to Phoenix (gateway.rs), with its event name
 pub fn seen(event: &str, buf: &[u8]) {
-    if !(event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
+    if !(people::EXTRA.contains(&event) || friends::EVENTS.contains(&event) || event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
         return;
     }
     let seq = if event == "READY" { READY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
@@ -132,6 +145,7 @@ pub fn seen(event: &str, buf: &[u8]) {
             .name("evi discord".into())
             .spawn(move || {
                 for (event, buf, seq) in rx {
+                    people::read(&event, &buf);
                     if let Err(e) = read(&event, &buf, seq) {
                         log(&format!("plugins: couldn't read {event}: {e}"));
                     }
@@ -273,6 +287,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                     s.dm_user.insert(c, u);
                 }
                 // A reconnect's READY replaces its own account's; another account's is added
+                s.online = None;
                 s.users.retain(|x| x.id != u.id);
                 s.users.push(User { id: u.id, seq, names });
                 accounts = s.users.len();
@@ -280,6 +295,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
             let dms = r.d.private_channels.iter().filter_map(Channel::dm).count();
             log(&format!("plugins: READY for account {accounts}: {channels} channels in {} servers, {dms} of {} DMs with one person", r.d.guilds.len(), r.d.private_channels.len()));
         }
+        _ if friends::EVENTS.contains(&event) => friends::read(event, buf)?,
         "GUILD_CREATE" => {
             let g: Msg<Guild> = serde_json::from_slice(buf).map_err(e)?;
             with(|s| {

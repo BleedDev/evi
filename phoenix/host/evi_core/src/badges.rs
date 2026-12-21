@@ -84,7 +84,7 @@ fn key(id: &str) -> &str {
     }
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -233,21 +233,49 @@ pub fn start() {
 fn with_badges(json: &[u8]) -> Option<Vec<u8>> {
     // A profile always says whose it is near the start: a quick look before reading it all
     let head = &json[..json.len().min(4096)];
-    let g = BY_USER.read().ok()?;
-    let by = g.as_ref()?;
-    if by.is_empty() || !head.windows(4).any(|w| w == b"\"id\"") {
+    if !head.windows(4).any(|w| w == b"\"id\"") {
+        return None;
+    }
+    let plugins = crate::plugins::any();
+    if !plugins && BY_USER.read().ok()?.as_ref().is_none_or(HashMap::is_empty) {
         return None;
     }
     let mut v: Value = serde_json::from_slice(json).ok()?;
     let id = v.pointer("/user/id").and_then(Value::as_str)?;
-    let ours = by.get(id)?;
-    let obj = v.as_object_mut()?;
-    let list = obj.entry("badges").or_insert_with(|| Value::Array(Vec::new())).as_array_mut()?;
-    list.retain(|b| !b.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("evi-")));
-    for (i, b) in ours.iter().enumerate() {
-        list.insert(i, b.clone());
+    // Don't hold the badge list across plugin calls.
+    let ours = BY_USER.read().ok()?.as_ref().and_then(|by| by.get(id)).cloned().unwrap_or_default();
+    let mut extra = Vec::new();
+    if let Some(user) = id.parse::<u64>().ok().filter(|u| *u != 0 && plugins) {
+        let row = crate::plugins::people::row(user, evi_plugin::Place::Profile);
+        extra = profile_marks(&row);
     }
+    merge_badges(&mut v, ours, extra)?;
     serde_json::to_vec(&v).ok()
+}
+
+fn profile_marks(row: &evi_plugin::InlineRow<crate::plugins::people::Mark>) -> Vec<Value> {
+    let mut badges = Vec::new();
+    // Phoenix lays out the strip. Limit the plugin share to four whole badges.
+    let mut slots = 4.0;
+    row.insert(evi_plugin::Slot::ProfileBadges, &mut slots, 1.0, 0.0, |mark| {
+        let Some(src) = mark.data_url() else { return };
+        badges.push(json!({
+            "id": format!("evi-plugin-{}", badges.len()), "description": mark.tip,
+            "icon": "", "icon_src": src,
+        }));
+    });
+    badges
+}
+
+fn merge_badges(v: &mut Value, ours: Vec<Value>, extra: Vec<Value>) -> Option<()> {
+    if ours.is_empty() && extra.is_empty() {
+        return None;
+    }
+    let list = v.as_object_mut()?.entry("badges").or_insert_with(|| Value::Array(Vec::new())).as_array_mut()?;
+    list.retain(|b| !b.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("evi-")));
+    list.splice(0..0, ours);
+    list.extend(extra);
+    Some(())
 }
 
 unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
@@ -923,6 +951,46 @@ mod tests {
         let (pa, sup) = (badge_number("plugin-author"), badge_number("supporter"));
         assert_eq!(to_prefs(&[pa, 3, sup, 4_200_000_000], false, &keys), vec![json!("plugin-author"), json!(3), json!("supporter")]);
         assert_eq!(to_prefs(&[7, sup], true, &keys), vec![json!("supporter")], "hidden: ours only");
+    }
+
+    #[test]
+    fn profile_marks_follow_native_badges_once() {
+        let mut row = evi_plugin::InlineRow::new(evi_plugin::Place::Profile);
+        for name in ["Missing", "Clock", "Heart", "Star", "Bell", "Clock"] {
+            row.push(&evi_plugin::ui_line(&["at", "profile_badges", name, "icon-muted", name]), crate::plugins::people::Mark::named);
+        }
+        let mut v = json!({"badges": [{"id": "premium"}], "other": 5});
+        for _ in 0..2 {
+            merge_badges(&mut v, vec![json!({"id": "evi-developer"})], profile_marks(&row)).unwrap();
+            let list = v["badges"].as_array().unwrap();
+            assert_eq!(list.len(), 6);
+            assert_eq!(list[0]["id"], "evi-developer");
+            assert_eq!(list[1]["id"], "premium");
+            assert_eq!(list[2]["description"], "Clock");
+            assert_eq!(list[5]["description"], "Bell");
+            assert!(list[2]["icon_src"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+            assert_eq!(v["other"], 5);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs EVI_PLUGIN pointing at the people example"]
+    fn profile_through_sample_dll() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap();
+        let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+        let input = br#"{"user":{"id":"42"},"badges":[{"id":"premium"}]}"#;
+        crate::plugins::load("people-example", std::path::Path::new(&dll)).unwrap();
+        assert!(with_badges(input).is_none());
+        crate::plugins::people::sample_presence();
+        let result = with_badges(input);
+        let other = with_badges(br#"{"user":{"id":"43"}}"#);
+        crate::plugins::unload("people-example");
+        let v: Value = serde_json::from_slice(&result.unwrap()).unwrap();
+        assert_eq!(v["badges"][0]["id"], "premium");
+        assert_eq!(v["badges"][1]["description"], "Desktop");
+        assert_eq!(v["badges"][2]["description"], "Mobile");
+        assert!(other.is_none());
+        assert!(with_badges(input).is_none());
     }
 
     #[test]

@@ -741,7 +741,7 @@ pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Resul
         ("lines under names in the DM list", "under_names", under::find(img).map(|(l, r)| log(&format!("under names: line {:#x}, row {:#x}", l - img.base, r - img.base)))),
         ("plugins' menu items", "", menus::find_views(img).map(|(c, r)| log(&format!("menus: views {:#x}, reserve {:#x}", c - img.base, r - img.base)))),
         ("kept attachments standing in", "", stand_in::find(img).map(|f| log(&format!("stand-in: Request::new {:#x}", f - img.base)))),
-        ("Evi's badges on profiles", "", badges::find(img).map(|f| log(&format!("badges: profile reader {:#x}", f - img.base)))),
+        ("Evi's badges on profiles", "decorate_profiles", badges::find(img).map(|f| log(&format!("badges: profile reader {:#x}", f - img.base)))),
         ("Evi's badges in Phoenix's badge list", "", badges::find(img).and_then(|p| badges::find_readers(img, p)).and_then(|r| badges::find_path(img).map(|p| (r, p))).map(|(r, p)| {
             let r: Vec<String> = r.iter().map(|r| format!("{:#x}", r - img.base)).collect();
             log(&format!("badges: list readers {}, path {:#x}", r.join(", "), p - img.base))
@@ -873,9 +873,8 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 }
                 let ok = unsafe { under::install(&img) }.map_err(|e| log(&format!("under names: off: {e}"))).is_ok();
                 host::able("under_names", ok);
-                if let Err(e) = unsafe { badges::install(&img) } {
-                    log(&format!("badges: Evi's badges aren't on profiles: {e}"));
-                }
+                let ok = unsafe { badges::install(&img) }.map_err(|e| log(&format!("badges: Evi's badges aren't on profiles: {e}"))).is_ok();
+                host::able("decorate_profiles", ok);
                 // Loaded history to plugins (Message Logger keeps deleted messages in it)
                 if let Err(e) = badges::find(&img).and_then(|p| unsafe { history::install(&img, p) }) {
                     log(&format!("history: plugins don't see loaded messages: {e}"));

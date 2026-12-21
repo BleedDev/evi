@@ -9,9 +9,11 @@
 //! - `read_live_quests()`: non-blocking `CacheLock::try_read` snapshot of `Cache + 0x3120`
 //!
 //! All HTTP routes run on Phoenix's own `HttpClient` (`ClientInner + 0x7e0`) and Tokio runtime, so
-//! zero credentials or tokens are ever read or exposed. Our spawned future wrapper sets vtable
-//! `size = 0` so Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place`
-//! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
+//! zero credentials or tokens are ever read or exposed. Route constructors use Rust's ABI returning
+//! `BoxFuture` in `(rax, rdx)` with NO hidden Windows x64 `sret` pointer, so we invoke them through
+//! explicit `core::arch::asm!` trampolines. Our spawned future wrapper sets vtable `size = 0` so
+//! Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place` (which frees
+//! the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
 use super::*;
 use crate::gpui_abi::PhxString;
 use evi_plugin::extensions::stores::{QuestRewardSummary, QuestSummary, QuestTaskSummary};
@@ -217,6 +219,8 @@ impl QuestOpError {
 }
 
 struct QuestOpFuture {
+    op: &'static str,
+    quest_id: u64,
     img_base: usize,
     inner: Option<PhxBoxFuture>,
     layout: RoutePollLayout,
@@ -233,6 +237,7 @@ impl Drop for QuestOpFuture {
             }
         }
         if let Some(tx) = self.tx.take() {
+            crate::log(&format!("quests: {} q={} cancelled on drop", self.op, self.quest_id));
             let _ = tx.try_send(Err(QuestOpError::unavailable("native quest request cancelled")));
         }
     }
@@ -321,6 +326,13 @@ unsafe extern "C" fn quest_op_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
             drop_fn(&mut done);
         }
         if let Some(tx) = fut.tx.take() {
+            match &outcome {
+                Ok(()) => crate::log(&format!("quests: {} q={} ok", fut.op, fut.quest_id)),
+                Err(e) => crate::log(&format!(
+                    "quests: {} q={} err status={:?} code={:?} msg={}",
+                    fut.op, fut.quest_id, e.status, e.code, e.message
+                )),
+            }
             let _ = tx.try_send(outcome);
         }
         0u8 // Poll::Ready(())
@@ -346,13 +358,132 @@ type ClientSpawnFn = unsafe extern "C" fn(
     *const PhxLocation,
 ) -> *mut u8;
 
+// Verified against Phoenix 2.0.101989 call sites: all four quest route constructors return
+// `Pin<Box<dyn Future>>` in `(rax, rdx)` (Rust ABI) with NO hidden Windows x64 `sret` in `rcx`.
+#[inline(never)]
+unsafe fn call_enroll_route(
+    func: usize,
+    http: *const u8,
+    quest_id: u64,
+    loc1: u16,
+    loc2: u16,
+    ad: *const AdDecisionData,
+) -> PhxBoxFuture {
+    let ptr: *mut u8;
+    let vtable: *const PhxRouteVtable;
+    std::arch::asm!(
+        "sub rsp, 0x50",
+        "mov [rsp + 0x20], r11",
+        "mov qword ptr [rsp + 0x28], 0",
+        "mov qword ptr [rsp + 0x30], 0",
+        "mov qword ptr [rsp + 0x38], 0",
+        "mov qword ptr [rsp + 0x40], 0",
+        "call rax",
+        "add rsp, 0x50",
+        inout("rax") func => ptr,
+        in("rcx") http,
+        inout("rdx") quest_id => vtable,
+        in("r8") u64::from(loc1),
+        in("r9") u64::from(loc2),
+        in("r11") ad,
+        clobber_abi("win64"),
+    );
+    PhxBoxFuture { ptr, vtable }
+}
+
+#[inline(never)]
+unsafe fn call_claim_reward_route(
+    func: usize,
+    http: *const u8,
+    quest_id: u64,
+    plat1: u8,
+    plat2: u8,
+    loc1: u16,
+    loc2: u16,
+    ad: *const AdDecisionData,
+) -> PhxBoxFuture {
+    let ptr: *mut u8;
+    let vtable: *const PhxRouteVtable;
+    let locs = u64::from(loc1) | (u64::from(loc2) << 32);
+    std::arch::asm!(
+        "sub rsp, 0x60",
+        "mov [rsp + 0x20], r10",
+        "and qword ptr [rsp + 0x20], 0xffff",
+        "shr r10, 32",
+        "mov [rsp + 0x28], r10",
+        "mov [rsp + 0x30], r11",
+        "mov qword ptr [rsp + 0x38], 0",
+        "mov qword ptr [rsp + 0x40], 0",
+        "mov qword ptr [rsp + 0x48], 0",
+        "mov qword ptr [rsp + 0x50], 0",
+        "call rax",
+        "add rsp, 0x60",
+        inout("rax") func => ptr,
+        in("rcx") http,
+        inout("rdx") quest_id => vtable,
+        in("r8") u64::from(plat1),
+        in("r9") u64::from(plat2),
+        inout("r10") locs => _,
+        in("r11") ad,
+        clobber_abi("win64"),
+    );
+    PhxBoxFuture { ptr, vtable }
+}
+
+#[inline(never)]
+unsafe fn call_heartbeat_route(
+    func: usize,
+    http: *const u8,
+    quest_id: u64,
+    body: *const HeartbeatBody,
+) -> PhxBoxFuture {
+    let ptr: *mut u8;
+    let vtable: *const PhxRouteVtable;
+    std::arch::asm!(
+        "sub rsp, 0x20",
+        "call rax",
+        "add rsp, 0x20",
+        inout("rax") func => ptr,
+        in("rcx") http,
+        inout("rdx") quest_id => vtable,
+        in("r8") body,
+        clobber_abi("win64"),
+    );
+    PhxBoxFuture { ptr, vtable }
+}
+
+#[inline(never)]
+unsafe fn call_video_progress_route(
+    func: usize,
+    http: *const u8,
+    quest_id: u64,
+    timestamp_secs: f64,
+) -> PhxBoxFuture {
+    let ptr: *mut u8;
+    let vtable: *const PhxRouteVtable;
+    std::arch::asm!(
+        "sub rsp, 0x20",
+        "call rax",
+        "add rsp, 0x20",
+        inout("rax") func => ptr,
+        in("rcx") http,
+        inout("rdx") quest_id => vtable,
+        in("xmm2") timestamp_secs,
+        clobber_abi("win64"),
+    );
+    PhxBoxFuture { ptr, vtable }
+}
+
 fn spawn_route(
+    op: &'static str,
+    quest_id: u64,
     layout: RoutePollLayout,
     build: impl FnOnce(usize, *const u8) -> PhxBoxFuture,
 ) -> Result<(), QuestOpError> {
     if cfg!(test) || !available() {
         return Err(QuestOpError::unavailable("native quest ops unavailable"));
     }
+    crate::log(&format!("quests: {op} q={quest_id} start"));
     let (tx, rx) = mpsc::sync_channel::<Result<(), QuestOpError>>(1);
     let spawned = super::history_ops::with_pinned_client(|img_base, client| unsafe {
         let arc_inner = client.read() as usize;
@@ -362,9 +493,12 @@ fn spawn_route(
         let http = (arc_inner + CLIENT_HTTP_OFF) as *const u8;
         let inner = build(img_base, http);
         if inner.ptr.is_null() || inner.vtable.is_null() {
+            crate::log(&format!("quests: {op} q={quest_id} route returned null future"));
             return false;
         }
         let wrapper = Box::new(QuestOpFuture {
+            op,
+            quest_id,
             img_base,
             inner: Some(inner),
             layout,
@@ -377,14 +511,17 @@ fn spawn_route(
     })
     .unwrap_or(false);
     if !spawned {
+        crate::log(&format!("quests: {op} q={quest_id} failed to spawn"));
         return Err(QuestOpError::unavailable("no active Phoenix client observed for confirmed account"));
     }
     match rx.recv_timeout(HTTP_TIMEOUT) {
         Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            crate::log(&format!("quests: {op} q={quest_id} timeout"));
             Err(QuestOpError::unavailable("native quest request timed out"))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            crate::log(&format!("quests: {op} q={quest_id} channel closed"));
             Err(QuestOpError::unavailable("native quest request channel closed"))
         }
     }
@@ -562,19 +699,8 @@ pub(crate) fn enroll_quest(quest_id: u64, location: Option<u16>) -> Result<(), Q
     }
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(
-            *const u8,
-            u64,
-            u16,
-            u16,
-            *const AdDecisionData,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-        ) -> PhxBoxFuture = transmute(img_base + ENROLL_ROUTE_FN);
-        route(http, quest_id, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    let res = spawn_route("enroll", quest_id, RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
+        call_enroll_route(img_base + ENROLL_ROUTE_FN, http, quest_id, loc, loc, &ad)
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -594,21 +720,8 @@ pub(crate) fn claim_quest_reward(
     let plat = platform.unwrap_or(DEFAULT_CLAIM_PLATFORM);
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(
-            *const u8,
-            u64,
-            u8,
-            u8,
-            u16,
-            u16,
-            *const AdDecisionData,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-        ) -> PhxBoxFuture = transmute(img_base + CLAIM_REWARD_ROUTE_FN);
-        route(http, quest_id, plat, plat, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    let res = spawn_route("claim_reward", quest_id, RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
+        call_claim_reward_route(img_base + CLAIM_REWARD_ROUTE_FN, http, quest_id, plat, plat, loc, loc, &ad)
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -621,10 +734,8 @@ pub(crate) fn video_progress_quest(quest_id: u64, timestamp_secs: f64) -> Result
     if quest_id == 0 || !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(&timestamp_secs) {
         return Err(QuestOpError::unavailable("invalid quest video progress arguments"));
     }
-    spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(*const u8, u64, f64) -> PhxBoxFuture =
-            transmute(img_base + VIDEO_PROGRESS_ROUTE_FN);
-        route(http, quest_id, timestamp_secs)
+    spawn_route("video_progress", quest_id, RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
+        call_video_progress_route(img_base + VIDEO_PROGRESS_ROUTE_FN, http, quest_id, timestamp_secs)
     })
 }
 
@@ -648,10 +759,8 @@ pub(crate) fn heartbeat_quest(
         terminal: u8::from(terminal),
         _pad: [0; 7],
     };
-    spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(*const u8, u64, *const HeartbeatBody) -> PhxBoxFuture =
-            transmute(img_base + HEARTBEAT_ROUTE_FN);
-        route(http, quest_id, &body)
+    spawn_route("heartbeat", quest_id, RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
+        call_heartbeat_route(img_base + HEARTBEAT_ROUTE_FN, http, quest_id, &body)
     })
 }
 
@@ -1080,6 +1189,126 @@ mod tests {
             assert_eq!(unenrolled.stream_progress_seconds, 0);
             assert_eq!(unenrolled.target_seconds, 900);
             assert_eq!(unenrolled.expires_at.as_deref(), Some(expires));
+        }
+    }
+
+    #[repr(C)]
+    struct TestAbiCapture {
+        rsp_mod16: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+        xmm2: u64,
+        arg5: u64,
+        arg6: u64,
+        arg7: u64,
+        arg8: u64,
+        arg9: u64,
+        arg10: u64,
+        arg11: u64,
+    }
+
+    static mut TEST_CAP: TestAbiCapture = TestAbiCapture {
+        rsp_mod16: 0, rcx: 0, rdx: 0, r8: 0, r9: 0, xmm2: 0,
+        arg5: 0, arg6: 0, arg7: 0, arg8: 0, arg9: 0, arg10: 0, arg11: 0,
+    };
+
+    // Records entry registers, stack args [rsp+0x28..0x60], and (rsp % 16), then returns
+    // (0x1122334455667788, 0x99aabbccddeeff00) in (rax, rdx) like Phoenix's Rust ABI.
+    std::arch::global_asm!(
+        ".globl evi_test_quest_abi_stub",
+        "evi_test_quest_abi_stub:",
+        "lea r10, [rip + {cap}]",
+        "mov rax, rsp",
+        "and rax, 15",
+        "mov [r10 + 0x00], rax",
+        "mov [r10 + 0x08], rcx",
+        "mov [r10 + 0x10], rdx",
+        "mov [r10 + 0x18], r8",
+        "mov [r10 + 0x20], r9",
+        "movsd [r10 + 0x28], xmm2",
+        "mov rax, [rsp + 0x28]",
+        "mov [r10 + 0x30], rax",
+        "mov rax, [rsp + 0x30]",
+        "mov [r10 + 0x38], rax",
+        "mov rax, [rsp + 0x38]",
+        "mov [r10 + 0x40], rax",
+        "mov rax, [rsp + 0x40]",
+        "mov [r10 + 0x48], rax",
+        "mov rax, [rsp + 0x48]",
+        "mov [r10 + 0x50], rax",
+        "mov rax, [rsp + 0x50]",
+        "mov [r10 + 0x58], rax",
+        "mov rax, [rsp + 0x58]",
+        "mov [r10 + 0x60], rax",
+        "mov rax, 0x1122334455667788",
+        "mov rdx, 0x99aabbccddeeff00",
+        "ret",
+        cap = sym TEST_CAP,
+    );
+
+    #[test]
+    fn route_trampolines_pass_exact_win64_abi_without_sret() {
+        extern "C" {
+            fn evi_test_quest_abi_stub();
+        }
+        let stub = evi_test_quest_abi_stub as *const () as usize;
+        let http = 0x1000_2000usize as *const u8;
+        let ad = AdDecisionData::empty();
+        let ad_ptr = &ad as *const AdDecisionData;
+        let body = HeartbeatBody {
+            application_id_tag: 1,
+            application_id: 42,
+            stream_key: PhxOptString::none(),
+            executable_path: PhxOptString::none(),
+            executable_fingerprint: PhxOptString::none(),
+            terminal: 0,
+            _pad: [0; 7],
+        };
+        let body_ptr = &body as *const HeartbeatBody;
+
+        unsafe {
+            let f = call_enroll_route(stub, http, 99, 11, 12, ad_ptr);
+            assert_eq!(f.ptr as usize, 0x1122_3344_5566_7788);
+            assert_eq!(f.vtable as usize, 0x99aa_bbcc_ddee_ff00);
+            assert_eq!(TEST_CAP.rsp_mod16, 8);
+            assert_eq!(TEST_CAP.rcx, http as u64);
+            assert_eq!(TEST_CAP.rdx, 99);
+            assert_eq!(TEST_CAP.r8, 11);
+            assert_eq!(TEST_CAP.r9, 12);
+            assert_eq!(TEST_CAP.arg5, ad_ptr as u64);
+            assert_eq!((TEST_CAP.arg6, TEST_CAP.arg7, TEST_CAP.arg8, TEST_CAP.arg9), (0, 0, 0, 0));
+
+            let f = call_claim_reward_route(stub, http, 100, 3, 4, 13, 14, ad_ptr);
+            assert_eq!(f.ptr as usize, 0x1122_3344_5566_7788);
+            assert_eq!(f.vtable as usize, 0x99aa_bbcc_ddee_ff00);
+            assert_eq!(TEST_CAP.rsp_mod16, 8);
+            assert_eq!(TEST_CAP.rcx, http as u64);
+            assert_eq!(TEST_CAP.rdx, 100);
+            assert_eq!(TEST_CAP.r8, 3);
+            assert_eq!(TEST_CAP.r9, 4);
+            assert_eq!(TEST_CAP.arg5, 13);
+            assert_eq!(TEST_CAP.arg6, 14);
+            assert_eq!(TEST_CAP.arg7, ad_ptr as u64);
+            assert_eq!((TEST_CAP.arg8, TEST_CAP.arg9, TEST_CAP.arg10, TEST_CAP.arg11), (0, 0, 0, 0));
+
+            let f = call_heartbeat_route(stub, http, 101, body_ptr);
+            assert_eq!(f.ptr as usize, 0x1122_3344_5566_7788);
+            assert_eq!(f.vtable as usize, 0x99aa_bbcc_ddee_ff00);
+            assert_eq!(TEST_CAP.rsp_mod16, 8);
+            assert_eq!(TEST_CAP.rcx, http as u64);
+            assert_eq!(TEST_CAP.rdx, 101);
+            assert_eq!(TEST_CAP.r8, body_ptr as u64);
+
+            let ts = 123.5f64;
+            let f = call_video_progress_route(stub, http, 102, ts);
+            assert_eq!(f.ptr as usize, 0x1122_3344_5566_7788);
+            assert_eq!(f.vtable as usize, 0x99aa_bbcc_ddee_ff00);
+            assert_eq!(TEST_CAP.rsp_mod16, 8);
+            assert_eq!(TEST_CAP.rcx, http as u64);
+            assert_eq!(TEST_CAP.rdx, 102);
+            assert_eq!(TEST_CAP.xmm2, ts.to_bits());
         }
     }
 }

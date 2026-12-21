@@ -9,7 +9,9 @@
 //!
 //! All requests execute on Phoenix's own `HttpClient` and Tokio runtime via `Client::spawn`
 //! (`0x0c29_25e0`) and `RAW_HTTP_BOX_NEW_FN` (`0x0d4f_4818`). Zero tokens or credentials are ever
-//! read or exposed. Cross-allocator safety mirrors `native_ui::quests`: our outer task future sets
+//! read or exposed. `RAW_HTTP_BOX_NEW_FN` returns `BoxFuture` in `(rax, rdx)` (Rust ABI, no hidden
+//! Windows x64 `sret` pointer), so we invoke it via an explicit `core::arch::asm!` trampoline.
+//! Cross-allocator safety mirrors `native_ui::quests`: our outer task future sets
 //! `size = 0` so Tokio delegates deallocation exclusively to our Rust `drop_in_place`, while all
 //! Phoenix-owned buffers (`RequestOptions`, JSON `Map`/`String` body, `inner` `BoxFuture`, and
 //! response `bytes::Bytes`) are allocated and dropped exclusively through Phoenix's own helpers.
@@ -314,10 +316,11 @@ impl Drop for OwnedPhxJsonMap {
 }
 
 struct MessageHttpFuture {
+    method: u8,
     img_base: usize,
     inner: Option<PhxBoxFuture>,
     // Keep borrowed inputs alive until after `BOX_FUTURE_DROP_FN(&mut inner)` runs.
-    _path: String,
+    path: String,
     _opts: OwnedPhxOpts,
     _body: Option<OwnedPhxJsonMap>,
     tx: Option<SyncSender<Result<HttpResponse, HttpOpError>>>,
@@ -333,6 +336,10 @@ impl Drop for MessageHttpFuture {
             }
         }
         if let Some(tx) = self.tx.take() {
+            crate::log(&format!(
+                "messages_http: m={} {} cancelled on drop",
+                self.method, self.path
+            ));
             let _ = tx.try_send(Err(HttpOpError::unavailable("native HTTP request cancelled")));
         }
     }
@@ -452,6 +459,19 @@ unsafe extern "C" fn msg_http_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
             drop_fn(&mut done);
         }
         if let Some(tx) = fut.tx.take() {
+            match &outcome {
+                Ok(resp) => crate::log(&format!(
+                    "messages_http: m={} {} -> {} ({}B)",
+                    fut.method,
+                    fut.path,
+                    resp.status,
+                    resp.body.len()
+                )),
+                Err(e) => crate::log(&format!(
+                    "messages_http: m={} {} err status={:?} code={:?} msg={}",
+                    fut.method, fut.path, e.status, e.code, e.message
+                )),
+            }
             let _ = tx.try_send(outcome);
         }
         0u8 // Poll::Ready(())
@@ -476,6 +496,24 @@ type ClientSpawnFn = unsafe extern "C" fn(
     *const PhxLocation,
 ) -> *mut u8;
 
+// Verified against Phoenix 2.0.101989 (`0x0d4f_485c..0x0d4f_486d`): returns `Pin<Box<dyn Future>>`
+// in `(rax, rdx)` (Rust ABI) with NO hidden Windows x64 `sret` pointer in `rcx`.
+#[inline(never)]
+unsafe fn call_raw_http_box_new(func: usize, input: *mut RawHttpInput) -> PhxBoxFuture {
+    let ptr: *mut u8;
+    let vtable: *const PhxRouteVtable;
+    std::arch::asm!(
+        "sub rsp, 0x20",
+        "call rax",
+        "add rsp, 0x20",
+        inout("rax") func => ptr,
+        in("rcx") input,
+        lateout("rdx") vtable,
+        clobber_abi("win64"),
+    );
+    PhxBoxFuture { ptr, vtable }
+}
+
 fn spawn_raw_http(
     method: u8,
     path: String,
@@ -484,6 +522,7 @@ fn spawn_raw_http(
     if cfg!(test) || !available() {
         return Err(HttpOpError::unavailable("native message HTTP ops unavailable"));
     }
+    crate::log(&format!("messages_http: m={method} {path} start"));
     let content_owned = json_content.map(str::to_owned);
     let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, HttpOpError>>(1);
     let spawned = super::history_ops::with_pinned_client(|img_base, client| unsafe {
@@ -512,16 +551,16 @@ fn spawn_raw_http(
             state: 0,
             _pad_end: [0; 7],
         });
-        let box_new: unsafe extern "C" fn(*mut RawHttpInput) -> PhxBoxFuture =
-            transmute(img_base + RAW_HTTP_BOX_NEW_FN);
-        let inner = box_new(&mut *input);
+        let inner = call_raw_http_box_new(img_base + RAW_HTTP_BOX_NEW_FN, &mut *input);
         if inner.ptr.is_null() || inner.vtable.is_null() {
+            crate::log(&format!("messages_http: m={method} {path} box_new returned null"));
             return false;
         }
         let wrapper = Box::new(MessageHttpFuture {
+            method,
             img_base,
             inner: Some(inner),
-            _path: path,
+            path,
             _opts: opts,
             _body: body,
             tx: Some(tx),
@@ -533,14 +572,17 @@ fn spawn_raw_http(
     })
     .unwrap_or(false);
     if !spawned {
+        crate::log(&format!("messages_http: m={method} failed to spawn"));
         return Err(HttpOpError::unavailable("no active Phoenix client observed for confirmed account"));
     }
     match rx.recv_timeout(HTTP_TIMEOUT) {
         Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            crate::log(&format!("messages_http: m={method} timeout"));
             Err(HttpOpError::unavailable("native message HTTP request timed out"))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            crate::log(&format!("messages_http: m={method} channel closed"));
             Err(HttpOpError::unavailable("native message HTTP channel closed"))
         }
     }
@@ -928,5 +970,42 @@ mod tests {
         assert!(formatted.contains("HTTP 429"));
         assert!(formatted.contains("code=50013"));
         assert!(formatted.contains("retry_after_ms=1500"));
+    }
+
+    #[repr(C)]
+    struct RawHttpAbiCapture {
+        rsp_mod16: u64,
+        rcx: u64,
+    }
+
+    static mut RAW_HTTP_TEST_CAP: RawHttpAbiCapture = RawHttpAbiCapture { rsp_mod16: 0, rcx: 0 };
+
+    std::arch::global_asm!(
+        ".globl evi_test_raw_http_abi_stub",
+        "evi_test_raw_http_abi_stub:",
+        "lea r10, [rip + {cap}]",
+        "mov rax, rsp",
+        "and rax, 15",
+        "mov [r10 + 0x00], rax",
+        "mov [r10 + 0x08], rcx",
+        "mov rax, 0x0102030405060708",
+        "mov rdx, 0x090a0b0c0d0e0f10",
+        "ret",
+        cap = sym RAW_HTTP_TEST_CAP,
+    );
+
+    #[test]
+    fn raw_http_box_new_trampoline_passes_rcx_and_returns_rax_rdx() {
+        extern "C" {
+            fn evi_test_raw_http_abi_stub();
+        }
+        let fake_input = 0xdead_beef_1234_5678usize as *mut RawHttpInput;
+        unsafe {
+            let fut = call_raw_http_box_new(evi_test_raw_http_abi_stub as *const () as usize, fake_input);
+            assert_eq!(RAW_HTTP_TEST_CAP.rsp_mod16, 8);
+            assert_eq!(RAW_HTTP_TEST_CAP.rcx, fake_input as u64);
+            assert_eq!(fut.ptr as usize, 0x0102_0304_0506_0708);
+            assert_eq!(fut.vtable as usize, 0x090a_0b0c_0d0e_0f10);
+        }
     }
 }

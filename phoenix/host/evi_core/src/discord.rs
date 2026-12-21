@@ -293,6 +293,14 @@ struct InChannel {
     guild_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct Logout {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    user: Option<Obj>,
+}
+
 #[derive(Deserialize)]
 struct ThreadSync {
     guild_id: String,
@@ -339,6 +347,30 @@ fn pair(channel: Option<&str>, guild: Option<&str>) {
 fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
     let e = |e: serde_json::Error| e.to_string();
     match event {
+        "LOGOUT" => {
+            let uid = serde_json::from_slice::<Msg<Logout>>(buf)
+                .ok()
+                .and_then(|m| m.d.user_id.or_else(|| m.d.user.map(|u| u.id)));
+            with(|s| {
+                if let Some(ref uid) = uid {
+                    s.users.retain(|x| &x.id != uid);
+                } else {
+                    s.users.clear();
+                }
+                s.online = None;
+                if s.users.is_empty() {
+                    s.guild_of.clear();
+                    s.dm_user.clear();
+                    s.group_dms.clear();
+                }
+            });
+            if let Ok(mut last) = LAST_ME.lock() {
+                if uid.is_none() || *last == uid {
+                    *last = None;
+                }
+            }
+            refresh_panel();
+        }
         "READY" => {
             let r: Msg<Ready> = serde_json::from_slice(buf).map_err(e)?;
             let u = r.d.user;
@@ -480,5 +512,13 @@ mod tests {
         read("READY", br#"{"t":"READY","d":{"user":{"id":"43","username":"y"},"guilds":[]}}"#, 2).unwrap();
         assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 2);
         assert_eq!(guild_of("71").as_deref(), Some("7"));
+        // Logging out a specific account removes only that account; bare LOGOUT clears all
+        read("LOGOUT", br#"{"t":"LOGOUT","d":{"user_id":"43"}}"#, 0).unwrap();
+        assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 1);
+        assert_eq!(me().as_deref(), Some("42"));
+        read("LOGOUT", br#"{"t":"LOGOUT","d":{}}"#, 0).unwrap();
+        assert!(STATE.read().unwrap().as_ref().unwrap().users.is_empty());
+        assert_eq!(me(), None);
+        assert_eq!(confirmed(), None);
     }
 }

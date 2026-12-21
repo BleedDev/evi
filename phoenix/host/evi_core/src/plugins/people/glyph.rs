@@ -1,33 +1,19 @@
 use crate::icons;
 use evi_plugin::extensions::ui::{Glyph, Image};
-use resvg::{
-    tiny_skia::{Pixmap, Transform},
-    usvg,
-};
-use std::{cell::RefCell, sync::Arc};
+use resvg::{tiny_skia::{Pixmap, Transform}, usvg};
+use std::sync::{Arc, Mutex};
 
 type Raster = (String, Option<u32>, Arc<Pixmap>);
-thread_local! {
-    // Only the geometry and resolved colour are shared. Never cache the user’s tooltip here.
-    static IMAGES: RefCell<Vec<Raster>> = const { RefCell::new(Vec::new()) };
-}
+// Only geometry and resolved colour are shared. Never cache user tooltips here.
+static IMAGES: Mutex<Vec<Raster>> = Mutex::new(Vec::new());
 
-pub(crate) struct Mark {
-    pub pixels: Arc<Pixmap>,
-    pub tip: String,
-}
+pub(crate) struct Mark { pub pixels: Arc<Pixmap>, pub tip: String }
 
 impl Mark {
-    pub(crate) fn data_url(&self) -> Option<String> {
-        Self::png(&self.pixels)
-    }
+    pub(crate) fn data_url(&self) -> Option<String> { Self::png(&self.pixels) }
 
     pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
-        let bytes = pixels.encode_png().ok()?;
-        Some(format!(
-            "data:image/png;base64,{}",
-            crate::badges::base64(&bytes)
-        ))
+        Some(format!("data:image/png;base64,{}", crate::badges::base64(&pixels.encode_png().ok()?)))
     }
 
     pub(crate) fn named(name: &str, token: &str, tip: &str) -> Option<Self> {
@@ -43,87 +29,51 @@ impl Mark {
     }
 
     fn from_name(name: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
-        let name = match name {
-            "CircleInformation" => "info",
-            "Microphone" => "mic",
-            n => n,
-        };
-        let (_, even_odd, paths) = icons::ICONS
-            .iter()
-            .find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
-        let mut svg =
-            String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
+        let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
+        let (_, even_odd, paths) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
         let rule = if *even_odd { "evenodd" } else { "nonzero" };
-        for path in *paths {
-            svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#));
-        }
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
+        for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
         svg.push_str("</svg>");
         Self::svg(&svg, Some(tint.unwrap_or(0xffb5bac1)), tip)
     }
 
     pub(crate) fn glyph(glyph: &Glyph, text: &str) -> Option<Self> {
-        let tip = if text.is_empty() {
-            glyph.fallback.as_deref().unwrap_or_default()
-        } else {
-            text
-        };
+        let tip = if text.is_empty() { glyph.fallback.as_deref().unwrap_or_default() } else { text };
         match &glyph.image {
             Image::Named(name) => Self::from_name(name, glyph.argb, tip),
             Image::Svg(svg) => Self::svg(svg, glyph.argb, tip),
-            Image::Frames { .. } | Image::Url(_) => None,
+            _ => None,
         }
     }
 
     fn svg(svg: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
-        if svg.len() > 8192 {
-            return None;
-        }
-        let cached = IMAGES.with(|images| {
-            images
-                .borrow()
-                .iter()
-                .find(|(src, colour, _)| src == svg && *colour == tint)
-                .map(|(_, _, pixels)| Arc::clone(pixels))
+        if svg.len() > 8192 { return None; }
+        let cached = IMAGES.lock().ok().and_then(|images| {
+            images.iter().find(|(src, c, _)| src == svg && *c == tint).map(|(_, _, px)| Arc::clone(px))
         });
         let pixels = match cached {
             Some(pixels) => pixels,
             None => {
                 let pixels = Arc::new(Self::rasterize(svg, tint)?);
-                IMAGES.with(|images| {
-                    let mut images = images.borrow_mut();
-                    if images.len() >= 64 {
-                        images.remove(0);
+                if let Ok(mut images) = IMAGES.lock() {
+                    if let Some((_, _, existing)) = images.iter().find(|(src, c, _)| src == svg && *c == tint) {
+                        return Some(Self { pixels: Arc::clone(existing), tip: tip.chars().filter(|c| !c.is_control()).take(120).collect() });
                     }
+                    if images.len() >= 64 { images.remove(0); }
                     images.push((svg.into(), tint, Arc::clone(&pixels)));
-                });
+                }
                 pixels
             }
         };
-        Some(Self {
-            pixels,
-            tip: tip.chars().filter(|c| !c.is_control()).take(120).collect(),
-        })
+        Some(Self { pixels, tip: tip.chars().filter(|c| !c.is_control()).take(120).collect() })
     }
+
     fn rasterize(svg: &str, tint: Option<u32>) -> Option<Pixmap> {
         let doc = usvg::roxmltree::Document::parse(svg).ok()?;
-        // Only geometry. No external images, nested documents or filter buffers.
         for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
-            if i >= 64
-                || node.ancestors().count() > 12
-                || !matches!(
-                    node.tag_name().name(),
-                    "svg"
-                        | "g"
-                        | "path"
-                        | "circle"
-                        | "ellipse"
-                        | "rect"
-                        | "line"
-                        | "polygon"
-                        | "polyline"
-                        | "title"
-                        | "desc"
-                )
+            if i >= 64 || node.ancestors().count() > 12
+                || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc")
             {
                 return None;
             }
@@ -138,11 +88,8 @@ impl Mark {
         let tree = usvg::Tree::from_xmltree(&doc, &options).ok()?;
         let (w, h) = (tree.size().width(), tree.size().height());
         let scale = 48.0 / w.max(h);
-        if !scale.is_finite() {
-            return None;
-        }
-        let transform = Transform::from_scale(scale, scale)
-            .post_translate((48.0 - w * scale) / 2.0, (48.0 - h * scale) / 2.0);
+        if !scale.is_finite() { return None; }
+        let transform = Transform::from_scale(scale, scale).post_translate((48.0 - w * scale) / 2.0, (48.0 - h * scale) / 2.0);
         let mut pixels = Pixmap::new(48, 48)?;
         resvg::render(&tree, transform, &mut pixels.as_mut());
         if let Some(argb) = tint {
@@ -152,10 +99,7 @@ impl Mark {
                 pixel.copy_from_slice(&[r, g, b, 255].map(|c| (u16::from(c) * alpha / 255) as u8));
             }
         }
-        if !pixels.pixels().iter().any(|p| p.alpha() > 0) {
-            return None;
-        }
-        Some(pixels)
+        pixels.pixels().iter().any(|p| p.alpha() > 0).then_some(pixels)
     }
 }
 
@@ -165,15 +109,8 @@ mod tests {
 
     #[test]
     fn empty_and_external_images_take_no_space() {
-        for doc in [
-            "<svg/>",
-            "<image href='file:///missing.png'/>",
-            "<use href='#x'/>",
-            "<filter/>",
-            "<script/>",
-        ] {
-            let svg =
-                format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">{doc}</svg>"#);
+        for doc in ["<svg/>", "<image href='file:///missing.png'/>", "<use href='#x'/>", "<filter/>", "<script/>"] {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">{doc}</svg>"#);
             assert!(Mark::svg(&svg, None, "").is_none());
         }
         assert!(Mark::named("NotAnIcon", "icon-muted", "").is_none());
@@ -185,19 +122,17 @@ mod tests {
         let a = Mark::from_name("Clock", None, "one").unwrap();
         let b = Mark::from_name("Clock", None, "two").unwrap();
         let c = Mark::from_name("Clock", Some(0xffff0000), "one").unwrap();
-        assert!(Arc::ptr_eq(&a.pixels, &b.pixels));
-        assert_eq!(b.tip, "two");
-        assert!(!Arc::ptr_eq(&a.pixels, &c.pixels));
+        assert!(Arc::ptr_eq(&a.pixels, &b.pixels) && b.tip == "two" && !Arc::ptr_eq(&a.pixels, &c.pixels));
     }
+
     #[test]
     fn tint_is_premultiplied_and_keeps_aspect_ratio() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 6"><rect width="12" height="6"/></svg>"#;
         let mark = Mark::svg(svg, Some(0x80ff0000), "test\nname").unwrap();
         assert_eq!(mark.tip, "testname");
-        let pixels = mark.pixels;
-        assert_eq!(pixels.pixel(24, 11).unwrap().alpha(), 0);
-        let p = pixels.pixel(24, 12).unwrap();
+        let p = mark.pixels.pixel(24, 12).unwrap();
+        assert_eq!(mark.pixels.pixel(24, 11).unwrap().alpha(), 0);
         assert_eq!([p.red(), p.green(), p.blue(), p.alpha()], [128, 0, 0, 128]);
-        assert_eq!(pixels.pixel(24, 36).unwrap().alpha(), 0);
+        assert_eq!(mark.pixels.pixel(24, 36).unwrap().alpha(), 0);
     }
 }

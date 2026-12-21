@@ -20,6 +20,7 @@ mod data;
 mod discord;
 mod frame;
 mod gateway;
+mod gpui_abi;
 mod inject;
 mod media;
 mod menus;
@@ -721,7 +722,7 @@ unsafe fn install() -> Result<(), String> {
 /// (bin/probe.rs maps its exe without running it) to see what still works before anyone updates.
 /// (what it is, the plugin features it brings, the result)
 pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
-    vec![
+    let mut checks = vec![
         ("Evi's settings section", "", locate(img).and_then(|f| evi_sections(img, &f)).map(|_| ())),
         ("Phoenix saying which settings page it shows", "", locate(img).and_then(|f| find_header(img, f.label_fn)).map(|h| log(&format!("settings header: {:#x}", h - img.base)))),
         ("no sub-rows under Evi's rows", "", find_subnav(img).map(|h| log(&format!("sidebar sub-rows: {:#x}", h - img.base)))),
@@ -754,7 +755,9 @@ pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Resul
             log(&format!("history: readers {}", r.join(", ")))
         })),
         ("hiding and ordering Evi's badges", "", badges::find_save(img).map(|(f, o, h)| log(&format!("badges: settings lists {:#x} (order {:#x}, hidden {:#x})", f - img.base, o - img.base, h - img.base)))),
-    ]
+    ];
+    checks.extend(native_ui::check(img));
+    checks
 }
 
 /// Installed by Setup (this DLL in %LOCALAPPDATA%\Evi\phoenix, beside evi_starter.exe): points
@@ -817,14 +820,14 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             log(&format!("evi_core {} loaded", env!("CARGO_PKG_VERSION")));
             // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
             // settings starts the ones switched on, then the gateway reaches them
-            // Install before loading plugins so Feature::NativePersonRows is accurate in new().
+            // Complete deferred native detours and publish capabilities before loading plugins
+            // so Feature::NativePersonRows and scanned native_ui::* are accurate in new().
+            let mut scanned_early = false;
             if let Ok(img) = unsafe { Image::current() } {
-                if let Err(e) = unsafe { native_commands::install(&img) } {
-                    log(&format!("commands: Phoenix catalogue unavailable: {e}"));
-                }
-                match unsafe { native_rows::install(&img) } {
-                    Ok(()) => log("native person rows: chat, members, Friends and DMs ready"),
-                    Err(e) => log(&format!("native person rows unavailable: {e}")),
+                unsafe { native_ui::finalize(&img) };
+                if img.known() {
+                    unsafe { native_ui::install_scanned(&img) };
+                    scanned_early = true;
                 }
             }
             data::Data::load();
@@ -835,14 +838,14 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             notices::start();
             badges::start();
             if let Ok(img) = unsafe { Image::current() } {
-                let ok = unsafe { gateway::install(&img) }.map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
-                host::able("gateway", ok);
+                let gw_ok = unsafe { gateway::install(&img) }.map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
+                host::able("gateway", gw_ok);
                 let ok = unsafe { inject::install(&img) }.map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
                 host::able("dispatch", ok);
                 if let Err(e) = unsafe { stand_in::install(&img) } {
                     log(&format!("stand-in: kept attachments can't stand in: {e}"));
                 }
-                host::able("me", ok);
+                host::able("me", gw_ok);
                 // The rest reads all of Phoenix's code (hundreds of MB): after Phoenix's first
                 // frame, so it never holds up the window (on 2026-12-16, with the PC short on
                 // memory, it held the first frame 2.5 s and Phoenix kept its startup size, the rest
@@ -897,6 +900,9 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 }
                 let ok = unsafe { menus::install(&img) }.map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
                 host::able("menus", ok);
+                if !scanned_early {
+                    unsafe { native_ui::install_scanned(&img) };
+                }
                 if let Err(e) = unsafe { trace::install(&img) } {
                     log(&format!("trace: {e}"));
                 }

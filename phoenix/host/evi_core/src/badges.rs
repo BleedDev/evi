@@ -33,7 +33,7 @@
 //! own, and the whole save with them, so Evi takes its numbers out there and saves them to evi.rest
 //! (PUT /v1/me/badges, as the desktop app does). Which list a call is: its return address.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -49,8 +49,19 @@ use crate::scan::Image;
 static BY_USER: RwLock<Option<HashMap<String, Vec<Value>>>> = RwLock::new(None);
 /// Profiles Evi added badges to, for the log
 static ADDED: AtomicUsize = AtomicUsize::new(0);
-/// The JSON Phoenix read with Evi's badges in it, kept: anything Phoenix borrows from it stays valid
-static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+/// The JSON Phoenix read with Evi's badges in it, kept in a bounded ring:
+/// anything Phoenix borrows during deserialization stays valid without leaking unbounded memory.
+static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
+const MAX_KEPT: usize = 64;
+
+fn keep(buf: Box<[u8]>) {
+    if let Ok(mut k) = KEPT.lock() {
+        while k.len() >= MAX_KEPT {
+            k.pop_front();
+        }
+        k.push_back(buf);
+    }
+}
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
@@ -284,9 +295,7 @@ unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) ->
         if let Some(new) = with_badges(std::slice::from_raw_parts(json, len)) {
             let new = new.into_boxed_slice();
             let (p, n) = (new.as_ptr(), new.len());
-            if let Ok(mut k) = KEPT.lock() {
-                k.push(new);
-            }
+            keep(new);
             if ADDED.fetch_add(1, Ordering::Relaxed) < 3 {
                 log("badges: Evi's badges added to a profile");
             }
@@ -327,8 +336,8 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     let _ = PROFILE_HEAD.set((f, std::ptr::read(f as *const [u8; 0x20])));
     let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(f), read_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = HOOK.set(d);
+    HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     log(&format!("badges: reading profiles at {:#x}", f - img.base));
     if let Err(e) = install_directory(img, f) {
         log(&format!("badges: Evi's badges aren't in Phoenix's badge list: {e}"));
@@ -456,8 +465,8 @@ unsafe fn install_save(img: &Image) -> Result<(), String> {
     ORDER_RET.store(order + 5, Ordering::SeqCst);
     HIDDEN_RET.store(hidden + 5, Ordering::SeqCst);
     let d = GenericDetour::<ListFn>::new(std::mem::transmute::<usize, ListFn>(f), list_entry).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = LIST_HOOK.set(d);
+    LIST_HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     log(&format!("badges: Phoenix's badge settings lists made at {:#x} (order {:#x}, hidden {:#x})", f - img.base, order - img.base, hidden - img.base));
     Ok(())
 }
@@ -715,9 +724,7 @@ unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -
         if let Some(new) = with_directory(std::slice::from_raw_parts(json, len), asked, crate::discord::me(), now_ms()) {
             let new = new.into_boxed_slice();
             let (p, n) = (new.as_ptr(), new.len());
-            if let Ok(mut k) = KEPT.lock() {
-                k.push(new);
-            }
+            keep(new);
             return orig.call(out, p, n);
         }
     }
@@ -830,12 +837,12 @@ unsafe fn install_directory(img: &Image, profile: usize) -> Result<(), String> {
     let readers = find_readers(img, profile)?;
     let path = find_path(img)?;
     let d = GenericDetour::<PathFn>::new(std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
     let _ = PATH_HOOK.set(d);
+    PATH_HOOK.get().ok_or("path hook: not kept")?.enable().map_err(|e| e.to_string())?;
     for (i, &r) in readers.iter().enumerate() {
         let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader hook: {e}"))?;
-        d.enable().map_err(|e| e.to_string())?;
         let _ = READERS[i].set(d);
+        READERS[i].get().ok_or("reader hook: not kept")?.enable().map_err(|e| e.to_string())?;
     }
     let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
     log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", at.join(", "), path - img.base));

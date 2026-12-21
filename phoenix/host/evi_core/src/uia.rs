@@ -970,9 +970,6 @@ unsafe fn open_at(hwnd: HWND, page: &'static str, r: RECT, frame: RECT) -> Optio
     Some(Open { hwnd: hwnd.0 as isize, page, pane: to_client(hwnd, r), frame: to_client(hwnd, frame) })
 }
 
-impl Uia {
-}
-
 pub fn start() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1132,21 +1129,23 @@ pub fn start() {
                 crate::render::wake();
             }
             // Plugins: chat messages they asked to have found, while settings isn't covering it
-            let kept = if crate::plugins::any() && !crate::off("marks") { crate::plugins::watched() } else { Vec::new() };
+            let (kept, tinted, labels, notes) = if crate::plugins::any() {
+                crate::plugins::reported_marks()
+            } else {
+                Default::default()
+            };
+            let kept = if !crate::off("marks") { kept } else { Vec::new() };
             crate::cost::time(&crate::cost::LISTS, || {
-                crate::tint::set(&if crate::plugins::any() { crate::plugins::tinted() } else { Vec::new() });
-                crate::label::set(if crate::plugins::any() { crate::plugins::labels() } else { Vec::new() });
-                crate::label::set_notes(if crate::plugins::any() { crate::plugins::notes() } else { Vec::new() });
+                crate::tint::set(&tinted);
+                crate::label::set(labels);
+                crate::label::set_notes(notes);
             });
             let mut read_at = crate::scroll::FRAMES.load(std::sync::atomic::Ordering::SeqCst);
             *CHAT_WANT.lock().unwrap() = match (window, kept.is_empty() || settings) {
                 (Some(w), false) => Some((w.0 as isize, kept.clone())),
                 _ => None,
             };
-            // Phoenix is drawing: its thread reads the marks with each frame
-            let ui_reads = false;
-            let marks = match (window, kept.is_empty() || settings || ui_reads) {
-                (Some(_), true) if ui_reads && !kept.is_empty() && !settings => MARKS.lock().unwrap().clone(),
+            let marks = match (window, kept.is_empty() || settings) {
                 (Some(w), false) => match {
                     let f0 = crate::scroll::FRAMES.load(std::sync::atomic::Ordering::SeqCst);
                     let t = Instant::now();

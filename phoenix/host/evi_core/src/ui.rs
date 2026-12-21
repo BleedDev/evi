@@ -29,7 +29,7 @@ pub struct Input {
 }
 
 mod extensions;
-mod people;
+pub(crate) mod people;
 
 impl Input {
     pub const fn new() -> Input {
@@ -1329,6 +1329,10 @@ impl Ui {
     pub(crate) fn close_dialog(&mut self) {
         self.command_hints = None;
         self.dialog_open = false;
+        self.mark_bitmaps.sweep();
+        self.anim
+            .retain(|k, _| !k.starts_with("review:") && !k.starts_with("close-image:"));
+        self.text.retain(|k, _| !k.starts_with("out:cmd:"));
     }
 
     pub fn modal(&self) -> bool {
@@ -1338,15 +1342,13 @@ impl Ui {
     /// The open dialog over the whole window, in and out the way Discord's modals move: the
     /// backdrop fades, the dialog fades and grows from 95%.
     pub(crate) fn draw_dialog(&mut self, window: Rect) {
+        self.mark_bitmaps.sweep();
         let Some(d) = self.dialog.clone() else { return };
         let t = self.ease("dialog", self.dialog_open as u8 as f32, 0.2);
         if !self.dialog_open && t <= 0.01 {
             self.dialog = None;
             self.anim.remove("dialog");
             return;
-        }
-        if self.anim.get("dialog").is_some_and(|v| *v == 1.0) && self.dialog_open && t == 1.0 && !self.anim.contains_key("dialog:seen") {
-            self.anim.insert("dialog:seen".into(), 1.0);
         }
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7 * t]));
         if let Dialog::Settings(id) = &d {
@@ -1658,8 +1660,6 @@ impl Ui {
         if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
-        // Rows can change while it's open (Message Logger's counts)
-        crate::render::wake();
     }
 
     /// A setting's label and description, full width; where its control goes under them

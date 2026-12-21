@@ -27,6 +27,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use retour::GenericDetour;
 
@@ -51,7 +52,7 @@ const RUN_COLOR: usize = 0x10;
 /// (tag, value), line_clamp: Option<usize> (two words), a flag): Rust's ABI on x64 Windows, the same
 /// slots as C's
 type ShapeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, f32, *const u8, usize, usize, usize, usize, usize, usize) -> *mut c_void;
-static mut HOOK: Option<GenericDetour<ShapeFn>> = None;
+static HOOK: OnceLock<GenericDetour<ShapeFn>> = OnceLock::new();
 static WARNED: AtomicBool = AtomicBool::new(false);
 /// For the log, once each: the hook runs, and it coloured marked text
 static RAN: AtomicBool = AtomicBool::new(false);
@@ -61,7 +62,7 @@ static COLOURED: AtomicBool = AtomicBool::new(false);
 /// (ptr, len) at 0x10, its text (ptr, len) at one of TEXT_AT (0x50 on 101652, 0x48 on 101989:
 /// the painter reads [args+0x48], [args+0x50] into the call that walks the wrap boundaries there)
 type PaintFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
-static mut PAINT: Option<GenericDetour<PaintFn>> = None;
+static PAINT: OnceLock<GenericDetour<PaintFn>> = OnceLock::new();
 const ARGS_RUNS: usize = 0x10;
 const TEXT_AT: [usize; 2] = [0x48, 0x50];
 /// Where this build's painter has the line's text (set before the hook is enabled)
@@ -234,8 +235,8 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     // shape_text: text shaped with its runs; colour counts as on when the painter is hooked
     match find(img).and_then(|f| {
         let d = GenericDetour::<ShapeFn>::new(std::mem::transmute::<usize, ShapeFn>(f), shape_hook).map_err(|e| format!("hook: {e}"))?;
-        d.enable().map_err(|e| e.to_string())?;
-        HOOK = Some(d);
+        let _ = HOOK.set(d);
+        HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
         Ok(f)
     }) {
         Ok(f) => log(&format!("pages: colouring plugins' text in GPUI's shape_text at {:#x}", f - img.base)),
@@ -244,27 +245,15 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     let (f, at) = find_painter(img)?;
     ARGS_TEXT.store(at, Ordering::Relaxed);
     let d = GenericDetour::<PaintFn>::new(std::mem::transmute::<usize, PaintFn>(f), paint_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
-    PAINT = Some(d);
+    let _ = PAINT.set(d);
+    PAINT.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     log(&format!("pages: colouring plugins' text in GPUI's line painter at {:#x} (text at {at:#x})", f - img.base));
     Ok(())
 }
 
-/// A SharedString's text: a tag byte under 0x18 is its length with the text inline after it; 0x18 a
-/// static str, anything else an Arc<str> (its text 16 bytes in), both (ptr at 8, len at 16)
+/// A SharedString's text via the shared GPUI ABI helper (null-checks Arc before +16).
 unsafe fn shared_str<'a>(s: *const u8) -> Option<&'a [u8]> {
-    if s.is_null() {
-        return None;
-    }
-    let tag = *s;
-    let (ptr, len) = if tag < 0x18 {
-        (s.add(1), tag as usize)
-    } else {
-        let p = *(s.add(8) as *const *const u8);
-        let n = *(s.add(16) as *const usize);
-        (if tag == 0x18 { p } else { p.add(16) }, n)
-    };
-    (!ptr.is_null() && len < 1 << 24).then(|| std::slice::from_raw_parts(ptr, len))
+    crate::gpui_abi::read_smol_bytes(s, (1 << 24) - 1)
 }
 
 fn has_marker(text: &[u8]) -> bool {
@@ -302,29 +291,36 @@ unsafe fn reddened(text: &[u8], runs: *const u8, n: usize) -> Option<Vec<u8>> {
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *const u8, size: f32, runs: *const u8, n: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize) -> *mut c_void {
-    #[allow(static_mut_refs)]
-    let orig = HOOK.as_ref().unwrap();
-    if !RAN.swap(true, Ordering::Relaxed) {
-        log("pages: GPUI is shaping text through Evi");
-    }
-    if let Some(t) = shared_str(text) {
+    let orig = HOOK.get().unwrap();
+    let replacement = std::panic::catch_unwind(|| {
+        if !RAN.swap(true, Ordering::Relaxed) {
+            log("pages: GPUI is shaping text through Evi");
+        }
+        let t = shared_str(text)?;
         crate::trace::drawn("shape_text", t);
-    }
-    if let Some(t) = shared_str(text).filter(|t| has_marker(t)) {
+        if !has_marker(t) {
+            return None;
+        }
         match reddened(t, runs, n) {
-            // GPUI reads the runs during the call only (it copies what it keeps)
             Some(v) => {
                 if !COLOURED.swap(true, Ordering::Relaxed) {
                     log(&format!("pages: coloured marked text red ({n} runs)"));
                 }
-                return orig.call(out, this, text, size, v.as_ptr(), n, a7, a8, a9, a10, a11);
+                Some(v)
             }
             None => {
                 if !WARNED.swap(true, Ordering::Relaxed) {
                     log("pages: marked text left as it is: GPUI's text runs don't look as expected here");
                 }
+                None
             }
         }
+    })
+    .ok()
+    .flatten();
+    if let Some(v) = replacement {
+        // GPUI reads the runs during the call only (it copies what it keeps)
+        return orig.call(out, this, text, size, v.as_ptr(), n, a7, a8, a9, a10, a11);
     }
     orig.call(out, this, text, size, runs, n, a7, a8, a9, a10, a11)
 }
@@ -353,44 +349,52 @@ unsafe fn reddened_paint(text_len: usize, runs: *const u8, n: usize) -> Option<V
 }
 
 unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_void {
-    #[allow(static_mut_refs)]
-    let orig = PAINT.as_ref().unwrap();
-    if !PAINT_RAN.swap(true, Ordering::Relaxed) {
-        log("pages: GPUI is painting lines through Evi");
-    }
-    let at = ARGS_TEXT.load(Ordering::Relaxed);
-    if args.is_null() || at == 0 {
-        return orig.call(window, args);
-    }
-    let text = *(args.add(at) as *const *const u8);
-    let len = *(args.add(at + 8) as *const usize);
-    if !text.is_null() && len < 1 << 24 {
-        crate::trace::drawn("the line painter", std::slice::from_raw_parts(text, len));
-    }
-    if text.is_null() || len < RED.len() || len >= 1 << 24 || !has_marker(std::slice::from_raw_parts(text, len)) {
-        return orig.call(window, args);
-    }
-    let runs = args.add(ARGS_RUNS) as *mut *const u8;
-    let n = *(args.add(ARGS_RUNS + 8) as *const usize);
-    match reddened_paint(len, *runs, n) {
-        Some(v) => {
-            if !PAINTED.swap(true, Ordering::Relaxed) {
-                log(&format!("pages: painted a marked line red ({n} runs)"));
-            }
-            // The painter reads the runs during the call only; the block is the caller's, so it's put back
-            let was = *runs;
-            *runs = v.as_ptr();
-            let r = orig.call(window, args);
-            *runs = was;
-            r
+    let orig = PAINT.get().unwrap();
+    let replacement = std::panic::catch_unwind(|| {
+        if !PAINT_RAN.swap(true, Ordering::Relaxed) {
+            log("pages: GPUI is painting lines through Evi");
         }
-        None => {
-            if !PAINT_WARNED.swap(true, Ordering::Relaxed) {
-                log(&format!("pages: marked line left as it is: its {n} paint runs don't cover its {len} bytes as expected"));
-            }
-            orig.call(window, args)
+        let at = ARGS_TEXT.load(Ordering::Relaxed);
+        if args.is_null() || at == 0 {
+            return None;
         }
+        let text = *(args.add(at) as *const *const u8);
+        let len = *(args.add(at + 8) as *const usize);
+        if !text.is_null() && len < 1 << 24 {
+            crate::trace::drawn("the line painter", std::slice::from_raw_parts(text, len));
+        }
+        if text.is_null() || len < RED.len() || len >= 1 << 24 || !has_marker(std::slice::from_raw_parts(text, len)) {
+            return None;
+        }
+        let runs = *(args.add(ARGS_RUNS) as *const *const u8);
+        let n = *(args.add(ARGS_RUNS + 8) as *const usize);
+        match reddened_paint(len, runs, n) {
+            Some(v) => {
+                if !PAINTED.swap(true, Ordering::Relaxed) {
+                    log(&format!("pages: painted a marked line red ({n} runs)"));
+                }
+                Some(v)
+            }
+            None => {
+                if !PAINT_WARNED.swap(true, Ordering::Relaxed) {
+                    log(&format!("pages: marked line left as it is: its {n} paint runs don't cover its {len} bytes as expected"));
+                }
+                None
+            }
+        }
+    })
+    .ok()
+    .flatten();
+    if let Some(v) = replacement {
+        // The painter reads the runs during the call only; the block is the caller's, so it's put back
+        let runs = args.add(ARGS_RUNS) as *mut *const u8;
+        let was = *runs;
+        *runs = v.as_ptr();
+        let r = orig.call(window, args);
+        *runs = was;
+        return r;
     }
+    orig.call(window, args)
 }
 
 #[cfg(test)]

@@ -1,18 +1,14 @@
 //! Keep the user's Quick CSS last. Dropping a handle never edits enabledThemes.
 use super::*;
 use evi_plugin::extensions::Look;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    RwLock,
-};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, RwLock};
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static FONTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 pub(crate) fn append(to: &mut Vec<String>) {
-    if let Ok(sheets) = ACTIVE.read() {
-        to.extend(sheets.iter().cloned());
-    }
+    if let Ok(sheets) = ACTIVE.read() { to.extend(sheets.iter().cloned()); }
 }
 
 pub(crate) fn changed() {
@@ -21,34 +17,23 @@ pub(crate) fn changed() {
 }
 
 pub(in crate::plugins) fn has_sheet(state: &crate::plugins::people::People) -> bool {
-    state
-        .registry
-        .entries()
-        .any(|(_, _, r)| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_)))
+    state.registry.entries().any(|(_, _, r)| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_)))
 }
 
-// A plugin can change several handles inside one callback. Refresh once, after it returns.
+// Refresh once after a plugin finishes mutating handles.
 pub(crate) fn flush(painter: &mut crate::paint::Painter) {
-    if !DIRTY.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    let mut sheets = vec![];
-    let mut families = None;
-    let mut zoom = None;
-    let mut native_fonts = None;
+    if !DIRTY.swap(false, Ordering::AcqRel) { return; }
+    let (mut sheets, mut families, mut zoom, mut native_fonts) = (Vec::new(), None, None, None);
     {
         let Ok(loaded) = LOADED.read() else { return };
         for plugin in loaded.iter() {
-            let Ok(state) = plugin.ctx.people.lock() else {
-                continue;
-            };
+            let Ok(state) = plugin.ctx.people.lock() else { continue };
+            if !state.current() { continue; }
             for (_, _, r) in state.registry.entries() {
                 match r {
                     Resource::Look(Look::Css(css)) => sheets.push(css.clone()),
-                    Resource::Look(Look::Fonts { main, mono }) => {
-                        families = Some([main.clone(), mono.clone()])
-                    }
-                    Resource::Look(Look::PhoenixFonts{main,mono})=>native_fonts=crate::native_ui::fonts::pair(main,mono),
+                    Resource::Look(Look::Fonts { main, mono }) => families = Some([main.clone(), mono.clone()]),
+                    Resource::Look(Look::PhoenixFonts { main, mono }) => native_fonts = crate::native_ui::fonts::pair(main, mono),
                     Resource::ViewerZoom(z) => zoom = Some(*z),
                     _ => {}
                 }
@@ -58,9 +43,7 @@ pub(crate) fn flush(painter: &mut crate::paint::Painter) {
     crate::native_ui::fonts::configure(native_fonts);
     crate::native_ui::viewer::configure(zoom);
     painter.set_families(families);
-    let Ok(mut active) = ACTIVE.write() else {
-        return;
-    };
+    let Ok(mut active) = ACTIVE.write() else { return };
     if *active != sheets {
         *active = sheets;
         drop(active);
@@ -74,65 +57,44 @@ fn installed(dir: &Path, name: &str) -> Result<String, Error> {
     }
     let path = dir.join(name);
     let meta = std::fs::symlink_metadata(&path).map_err(|_| Error::Missing)?;
-    if !meta.is_file() || meta.len() > 65536 {
-        return Err(Error::Refused);
-    }
+    if !meta.is_file() || meta.len() > 65536 { return Err(Error::Refused); }
     std::fs::read_to_string(path).map_err(|_| Error::Failed("can't read theme".into()))
 }
 
 pub(super) fn prepare(call: &mut Call) -> Result<(), Error> {
-    let (Call::Probe(Resource::Look(look))
-    | Call::Register {
-        resource: Resource::Look(look),
-        ..
-    }
-    | Call::Update {
-        resource: Resource::Look(look),
-        ..
-    }) = call
-    else {
+    let (Call::Probe(Resource::Look(look)) | Call::Register { resource: Resource::Look(look), .. } | Call::Update { resource: Resource::Look(look), .. }) = call else {
         return Ok(());
     };
-    if let Look::PhoenixFonts{main,mono}=look {
-        if !crate::native_ui::fonts::available(){return Err(Error::Unsupported);}
-        if crate::native_ui::fonts::pair(main,mono).is_none(){return Err(Error::Invalid("expected inline installed font families".into()));}
+    if let Look::PhoenixFonts { main, mono } = look {
+        if !crate::native_ui::fonts::available() { return Err(Error::Unsupported); }
+        if crate::native_ui::fonts::pair(main, mono).is_none() {
+            return Err(Error::Invalid("expected inline installed font families".into()));
+        }
     }
-    if let Look::Fonts { main, mono } | Look::PhoenixFonts {main,mono} = look {
+    if let Look::Fonts { main, mono } | Look::PhoenixFonts { main, mono } = look {
         let names = fonts()?;
-        return if names.contains(main) && names.contains(mono) {
-            Ok(())
-        } else {
-            Err(Error::Missing)
-        };
+        return if names.contains(main) && names.contains(mono) { Ok(()) } else { Err(Error::Missing) };
     }
-    if let Look::Theme(name) = look {
-        *look = Look::Css(installed(&crate::data::dir().join("themes"), name)?);
-    }
-    let Look::Css(css) = look else {
-        return Err(Error::Unsupported);
-    };
-    if !crate::colours::plugin_sheet(css) {
-        return Err(Error::Invalid("expected colour variables".into()));
-    }
+    if let Look::Theme(name) = look { *look = Look::Css(installed(&crate::data::dir().join("themes"), name)?); }
+    let Look::Css(css) = look else { return Err(Error::Unsupported) };
+    if !crate::colours::plugin_sheet(css) { return Err(Error::Invalid("expected colour variables".into())); }
     Ok(())
 }
 
 pub(super) fn fonts() -> Result<Vec<String>, Error> {
+    if let Ok(cache) = FONTS.lock() {
+        if let Some(names) = cache.as_ref() { return Ok(names.clone()); }
+    }
     use windows::Win32::Graphics::DirectWrite::*;
     let fail = || Error::Failed("can't list installed fonts".into());
-    let mut names = vec![];
+    let mut names = Vec::new();
     unsafe {
-        let factory: IDWriteFactory =
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|_| fail())?;
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|_| fail())?;
         let mut collection = None;
-        factory
-            .GetSystemFontCollection(&mut collection, false)
-            .map_err(|_| fail())?;
+        factory.GetSystemFontCollection(&mut collection, false).map_err(|_| fail())?;
         let collection = collection.ok_or_else(fail)?;
         for i in 0..collection.GetFontFamilyCount() {
-            let Ok(family) = collection.GetFontFamily(i).and_then(|f| f.GetFamilyNames()) else {
-                continue;
-            };
+            let Ok(family) = collection.GetFontFamily(i).and_then(|f| f.GetFamilyNames()) else { continue };
             let mut buf = [0u16; 256];
             if family.GetString(0, &mut buf).is_ok() {
                 if let Some(len) = buf.iter().position(|&c| c == 0).filter(|&n| n > 0) {
@@ -143,76 +105,44 @@ pub(super) fn fonts() -> Result<Vec<String>, Error> {
     }
     names.sort();
     names.dedup();
+    if let Ok(mut cache) = FONTS.lock() { *cache = Some(names.clone()); }
     Ok(names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn scoped_themes() {
         let ctx = HostCtx::new("colours");
-        let exchange = |call: Call| {
-            serde_json::from_str::<Answer>(&super::exchange(
-                &ctx,
-                &serde_json::to_string(&call).unwrap(),
-            ))
-            .unwrap()
-        };
-        let register = |css: &str| {
-            exchange(Call::Register {
-                tag: 1,
-                resource: Resource::Look(Look::Css(css.into())),
-            })
-        };
+        let call = |c: Call| serde_json::from_str::<Answer>(&super::exchange(&ctx, &serde_json::to_string(&c).unwrap())).unwrap();
+        let register = |css: &str| call(Call::Register { tag: 1, resource: Resource::Look(Look::Css(css.into())) });
         let read = || {
-            let sheets: Vec<_> = ctx
-                .people
-                .lock()
-                .unwrap()
-                .registry
-                .entries()
-                .filter_map(|(_, _, r)| {
-                    if let Resource::Look(Look::Css(css)) = r {
-                        Some(css.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let sheets: Vec<_> = ctx.people.lock().unwrap().registry.entries().filter_map(|(_, _, r)| match r {
+                Resource::Look(Look::Css(css)) => Some(css.clone()),
+                _ => None,
+            }).collect();
             crate::colours::apply_css(&["text-normal".into()], &vec![vec![0]; 4], &sheets).0[0][0]
         };
-        for bad in ["", "@media { :root { --x:red; }}", ":root {--a:var(--a);}"] {
-            assert!(matches!(register(bad), Answer::Error(_)));
-        }
-        for bad in ["../a.css", "C:theme.css", "x.css:alt.css"] {
-            assert_eq!(installed(Path::new("."), bad), Err(Error::Refused));
-        }
-        let Answer::Registered(a) = register(":root {--text-normal: #123456;}") else {
-            panic!()
-        };
-        let Answer::Registered(b) = register(":root {--text-normal: #abcdef;}") else {
-            panic!()
-        };
+        for bad in ["", "@media { :root { --x:red; }}", ":root {--a:var(--a);}"] { assert!(matches!(register(bad), Answer::Error(_))); }
+        for bad in ["../a.css", "C:theme.css", "x.css:alt.css"] { assert_eq!(installed(Path::new("."), bad), Err(Error::Refused)); }
+        let Answer::Registered(a) = register(":root {--text-normal: #123456;}") else { panic!() };
+        let Answer::Registered(b) = register(":root {--text-normal: #abcdef;}") else { panic!() };
         assert_eq!(read(), 0xabcdefff);
-        assert_eq!(exchange(Call::Release(b)), Answer::Ok);
+        assert_eq!(call(Call::Release(b)), Answer::Ok);
         assert_eq!(read(), 0x123456ff);
-        assert_eq!(exchange(Call::Release(a)), Answer::Ok);
+        assert_eq!(call(Call::Release(a)), Answer::Ok);
         assert_eq!(read(), 0);
     }
+
     #[test]
     fn font_list_is_sorted() {
         let names = fonts().unwrap();
         assert!(!names.is_empty());
-        let call = |name: &str| Call::Register {
-            tag: 7,
-            resource: Resource::Look(Look::Fonts {
-                main: name.into(),
-                mono: names[0].clone(),
-            }),
-        };
-        assert_eq!(prepare(&mut call(&names[0])), Ok(()));
-        assert_eq!(prepare(&mut call("")), Err(Error::Missing));
+        let reg = |name: &str| Call::Register { tag: 7, resource: Resource::Look(Look::Fonts { main: name.into(), mono: names[0].clone() }) };
+        assert_eq!(prepare(&mut reg(&names[0])), Ok(()));
+        assert_eq!(prepare(&mut reg("")), Err(Error::Missing));
         assert!(names.windows(2).all(|w| w[0] < w[1]));
     }
 }

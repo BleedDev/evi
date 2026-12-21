@@ -1210,8 +1210,16 @@ fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 pub(crate) fn wic_decode_bounded(bytes: &[u8], max_pixels: u64, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = f.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
@@ -1329,27 +1337,7 @@ fn tag_label(tag: &str) -> String {
 }
 
 fn write_clipboard(text: &str) {
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(13, HANDLE(g.0));
-            } else {
-                let _: HGLOBAL = g;
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = crate::plugins::services::write_clipboard(text, false);
 }
 
 // ---- the page ---------------------------------------------------------------------------------------

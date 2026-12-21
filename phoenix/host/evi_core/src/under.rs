@@ -81,7 +81,9 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
 
 /// The row function's arguments as the entry stub kept them: r9, r8, rdx, rcx
 unsafe extern "win64" fn row_entry(_: u32, _: usize, _: usize, regs: *const usize) {
-    ROW.with(|r| r.set(*regs.add(1)));
+    if !regs.is_null() {
+        ROW.with(|r| r.set(*regs.add(1)));
+    }
 }
 
 unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kind: usize) -> *mut u8 {
@@ -92,16 +94,9 @@ unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kin
         return r;
     }
     if let Ok(Some(text)) = std::panic::catch_unwind(|| line_for(model)) {
-        if text.len() <= 23 {
-            *out = text.len() as u8;
-            std::ptr::copy_nonoverlapping(text.as_ptr(), out.add(1), text.len());
-        } else if crate::native_ui::menu::available() {
-            crate::native_ui::menu::smol(out, &text);
-        } else if let Some(text) = intern(&text) {
-            *out = 0x18;
-            out.add(8).cast::<usize>().write_unaligned(text.as_ptr() as usize);
-            out.add(16).cast::<usize>().write_unaligned(text.len());
-        } else { return r; }
+        if !crate::gpui_abi::write_smol(out, &text, true, |s| crate::gpui_abi::intern_capped(&INTERNED, 512, s, false)) {
+            return r;
+        }
         if !WORKS.swap(true, Ordering::Relaxed) {
             log("under names: Phoenix drew a plugin's line under a name");
         }
@@ -139,30 +134,23 @@ unsafe fn user_of(model: usize) -> Option<u64> {
 
 /// Plugins' lines, asked at most every few seconds per person (Phoenix builds rows every frame)
 static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<String>)>>> = Mutex::new(None);
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-
-fn intern(s: &str) -> Option<&'static str> {
-    let mut g = INTERNED.try_lock().ok()?;
-    let set = g.get_or_insert_with(HashSet::new);
-    if let Some(&k) = set.get(s) {
-        return Some(k);
-    }
-    if set.len() >= 512 { return None; }
-    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
-    set.insert(k);
-    Some(k)
-}
+static INTERNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 unsafe fn line_for(model: usize) -> Option<String> {
     // 2.0.101989: DM row +0x15adb67 saves R8. At +0x15adc65
     // Phoenix reads the channel from that model, independent of its user.
+    let mut fast_user = None;
     if crate::native_ui::sidebar::available() && crate::frame::readable(model, 0x60) {
-        let channel = (model as *const u8).add(0x58).cast::<u64>().read_unaligned();
+        let channel = crate::gpui_abi::rd::<u64>(model as *const u8, 0x58);
         if let Some(name) = crate::native_ui::sidebar::label(channel) {
             return Some(name);
         }
+        fast_user = crate::discord::dm_user(channel);
     }
-    let user = user_of(model)?;
+    let user = match fast_user {
+        Some(u) => u,
+        None => user_of(model)?,
+    };
     let now = std::time::Instant::now();
     if let Some((at, v)) = CACHE.try_lock().ok()?.get_or_insert_with(HashMap::new).get(&user) {
         if now.duration_since(*at).as_secs() < 5 {

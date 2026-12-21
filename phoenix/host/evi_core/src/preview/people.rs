@@ -133,6 +133,6 @@ pub(super) fn check_pixels(
     if painted.contains(&false) {
         return Err("An icon drew no pixels".into());
     }
-    eprintln!("{} icons painted within bounds", icons.len());
+    crate::log(&format!("preview: {} icons painted within bounds", icons.len()));
     Ok(())
 }

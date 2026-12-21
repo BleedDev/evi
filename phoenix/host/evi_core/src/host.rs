@@ -83,20 +83,54 @@ static ABLE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Notes whether a feature (evi_plugin's `Feature::name`) works here
 pub fn able(name: &'static str, ok: bool) {
-    let mut g = ABLE.lock().unwrap();
+    let mut g = ABLE.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|n| *n != name);
     if ok {
         g.push(name);
     }
 }
 
+fn able_has(name: &str) -> bool {
+    ABLE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|n| *n == name)
+}
+
 pub fn has(name: &str) -> bool {
-    // Evi's own: these don't depend on Phoenix
-    matches!(name, "storage" | "fetch" | "timers" | "text_options" | "extensions_v1" | "ext.decorations" | "mark_slots" | "ext.storage" | "ext.settings" | "ext.gateway" | "ext.menus"
-        | "ext.system" | "ext.profiles" | "ext.dms" | "ext.messages" | "ext.shortcuts" | "ext.global_shortcuts" | "ext.sounds" | "ext.voice" | "ext.appearance" | "ext.http" | "ext.commands" | "ext.media" | "ext.views" | "fields_v1" | "toasts")
-        || (name == "messages" && crate::messages::works())
-        || (name == "files" && crate::media::port().is_some())
-        || ABLE.lock().unwrap().iter().any(|n| *n == name)
+    // Evi's own host surfaces (or surfaces registered before post-first-frame scans complete)
+    if matches!(
+        name,
+        "storage"
+            | "fetch"
+            | "timers"
+            | "text_options"
+            | "extensions_v1"
+            | "ext.decorations"
+            | "mark_slots"
+            | "ext.storage"
+            | "ext.settings"
+            | "ext.gateway"
+            | "ext.menus"
+            | "ext.system"
+            | "ext.messages"
+            | "ext.shortcuts"
+            | "ext.global_shortcuts"
+            | "ext.sounds"
+            | "ext.voice"
+            | "ext.appearance"
+            | "ext.http"
+            | "ext.commands"
+            | "ext.media"
+            | "ext.views"
+            | "fields_v1"
+            | "toasts"
+    ) {
+        return true;
+    }
+    match name {
+        "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "messages" => crate::messages::works() || able_has(name),
+        "files" => crate::media::port().is_some() || able_has(name),
+        _ => able_has(name),
+    }
 }
 
 /// Every feature and whether it works (for the log and the build check)

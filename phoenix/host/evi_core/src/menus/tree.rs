@@ -1,23 +1,19 @@
-//! Each native menu owns an immutable binding. The outer Rc and its drop
-//! glue match Phoenix, while the boxed binding and strings stay in this DLL.
-//! No plugin function pointer outlives its registration.
+//! Each native menu owns an immutable binding. The outer Rc and its drop glue match Phoenix,
+//! while the boxed binding and strings stay in this DLL. No plugin fn pointer outlives registration.
 use super::*;
-use evi_plugin::MenuItem;
-use std::{mem::size_of, ops::Deref, panic::catch_unwind};
+use crate::gpui_abi::{self, DynVt, OwnedRc};
+use evi_plugin::{links::Destination, MenuItem};
+use std::{ops::Deref, panic::catch_unwind, sync::OnceLock};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub(crate) item: MenuItem,
     pub(crate) children: Vec<Entry>,
-    pub(crate) navigation: bool,
+    pub(crate) destination: Option<Destination>,
 }
 impl From<MenuItem> for Entry {
     fn from(item: MenuItem) -> Self {
-        Self {
-            item,
-            children: Vec::new(),
-            navigation: false,
-        }
+        Self { item, children: Vec::new(), destination: None }
     }
 }
 impl Deref for Entry {
@@ -28,11 +24,7 @@ impl Deref for Entry {
 }
 impl Entry {
     pub(crate) fn group(item: MenuItem, children: Vec<Entry>) -> Self {
-        Self {
-            item,
-            children,
-            navigation: false,
-        }
+        Self { item, children, destination: None }
     }
 }
 
@@ -53,41 +45,54 @@ struct Binding {
     plugin: String,
     target: String,
     entry: Entry,
-    account: Option<u64>,
-}
-#[repr(C)]
-struct Owner {
-    strong: usize,
-    weak: usize,
-    data: *mut Binding,
+    account: u64,
+    revision: u64,
 }
 
-unsafe extern "C" fn release_binding(data: *mut *mut Binding) {
-    drop(Box::from_raw(*data));
+fn current_binding() -> Option<(u64, u64)> {
+    let revision = crate::discord::revision();
+    if revision % 2 != 0 {
+        return None;
+    }
+    let account = crate::discord::confirmed()?;
+    (crate::discord::revision() == revision).then_some((account, revision))
 }
-// Handler 1 is Fn(&mut Window, &mut App). Compare the call paths in
-// +0x681247f and +0x8c8766c, both reaching +0xa0ebe56. It has no mutable
-// workspace borrow, so it can hand a route back to Phoenix synchronously.
+
+fn binding_matches(account: u64, revision: u64) -> bool {
+    account != 0
+        && revision % 2 == 0
+        && crate::discord::confirmed() == Some(account)
+        && crate::discord::revision() == revision
+}
+
+// Handler 1 is Fn(&mut Window, &mut App) (paths +0x681247f / +0x8c8766c -> +0xa0ebe56):
+// no mutable workspace borrow, so validated destinations can open synchronously.
 unsafe extern "C" fn press(data: *const *const Binding, _window: usize, app: usize) {
     let _ = catch_unwind(|| {
-        let binding = &**data;
-        if !binding.entry.children.is_empty() || binding.account != crate::discord::confirmed() {
+        if data.is_null() || (*data).is_null() {
             return;
         }
-        if binding.entry.navigation {
-            if let Some(destination) = crate::plugins::services::navigation(&binding.plugin, &binding.entry.id, &binding.target) {
-                if binding.account == crate::discord::confirmed() {
-                    crate::native_ui::navigation::open(app, destination);
-                }
-            }
+        let binding = &**data;
+        if !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
+            return;
+        }
+        if let Some(dest) = binding.entry.destination {
+            crate::native_ui::navigation::open(app, dest);
             return;
         }
         let job = binding.clone();
         let _ = std::thread::Builder::new().name("Phoenix menu".into()).spawn(move || {
-            if job.account == crate::discord::confirmed() {
+            if binding_matches(job.account, job.revision) {
                 crate::plugins::menu_pressed(&job.plugin, &job.entry.id, &job.target);
             }
         });
+    });
+}
+
+unsafe extern "C" fn press_once(data: *mut *mut Binding, window: usize, app: usize) {
+    let _ = catch_unwind(|| {
+        press(data as *const *const Binding, window, app);
+        gpui_abi::drop_boxed(data);
     });
 }
 
@@ -99,21 +104,20 @@ struct Rows {
 }
 impl Rows {
     fn empty() -> Self {
-        Self {
-            cap: 0,
-            ptr: std::ptr::NonNull::<u64>::dangling().as_ptr().cast(),
-            len: 0,
-        }
+        Self { cap: 0, ptr: std::ptr::NonNull::<u64>::dangling().as_ptr().cast(), len: 0 }
     }
 }
-/// The submenu is synchronous. Every child already has a validated identity
-/// and label, so hovering it cannot load data or call a plugin.
+
+/// Submenus are synchronous: every child already has a validated identity and label.
 unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app: usize) -> *mut Rows {
     out.write(Rows::empty());
-    let result = catch_unwind(|| {
+    let _ = catch_unwind(|| {
+        if data.is_null() || (*data).is_null() {
+            return None;
+        }
         let binding = &**data;
         let m = MAKE.get()?;
-        if binding.account != crate::discord::confirmed() {
+        if !binding_matches(binding.account, binding.revision) {
             return None;
         }
         let rows = &binding.entry.children;
@@ -127,39 +131,42 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
         (*out).cap = rows.len();
         (*out).ptr = ptr;
         for row in rows {
-            let Some(v) = owned(
-                m,
-                Binding {
-                    plugin: binding.plugin.clone(),
-                    target: binding.target.clone(),
-                    entry: row.clone(),
-                    account: binding.account,
-                },
-            ) else {
-                continue;
+            let child = Binding {
+                plugin: binding.plugin.clone(),
+                target: binding.target.clone(),
+                entry: row.clone(),
+                account: binding.account,
+                revision: binding.revision,
             };
+            let Some(v) = owned(m, child) else { continue };
             std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), ptr.add((*out).len * native::ITEM), native::ITEM);
             (*out).len += 1;
         }
         Some(())
     });
-    // A partially constructed Vec still has a correct length and capacity.
-    let _ = result;
+    out
+}
+
+unsafe extern "C" fn children_once(out: *mut Rows, data: *mut *mut Binding, app: usize) -> *mut Rows {
+    let out = children(out, data as *const *const Binding, app);
+    gpui_abi::drop_boxed(data);
     out
 }
 
 fn table(branch: bool) -> usize {
-    static BRANCH: std::sync::OnceLock<DynVt> = std::sync::OnceLock::new();
-    static ACTION: std::sync::OnceLock<DynVt> = std::sync::OnceLock::new();
+    static BRANCH: OnceLock<DynVt> = OnceLock::new();
+    static ACTION: OnceLock<DynVt> = OnceLock::new();
     let vt = if branch { &BRANCH } else { &ACTION };
     vt.get_or_init(|| {
-        let call = if branch { children as *const () } else { press as *const () } as usize;
-        DynVt([release_binding as *const () as usize, 8, 8, call, call, call])
+        if branch {
+            gpui_abi::make_vtable::<Binding>(children_once as *const () as usize, children as *const () as usize)
+        } else {
+            gpui_abi::make_vtable::<Binding>(press_once as *const () as usize, press as *const () as usize)
+        }
     }) as *const DynVt as usize
 }
 
-/// `MenuItem::Submenu` starts with the no-workspace builder (tag 1),
-/// a None for the optional click action (tag 2), then the same MenuRow.
+/// `MenuItem::Submenu`: no-workspace builder (tag 1), None click action (tag 2), then MenuRow.
 fn branch_layout(item: &mut [u64]) {
     item.copy_within(4..4 + native::ROW / 8, 6);
     item[0] = 1;
@@ -173,13 +180,8 @@ fn branch_layout(item: &mut [u64]) {
 unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let branch = !binding.entry.children.is_empty();
-    let handle = native::allocate(size_of::<Owner>()).cast::<Owner>();
-    if handle.is_null() {
-        return None;
-    }
-    let data = Box::into_raw(Box::new(binding));
-    handle.write(Owner { strong: 1, weak: 1, data });
-    let entry = &(*data).entry;
+    let owner = OwnedRc::new(binding)?;
+    let entry = &owner.data().entry;
     let id = format!("evi:{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
     let mut item = make(
         m,
@@ -189,7 +191,7 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
         entry.subtext.as_deref(),
         entry.danger,
         entry.checked.filter(|_| crate::host::has("checks")),
-        handle as usize,
+        owner.as_ptr() as usize,
         table(branch),
     );
     if branch {
@@ -197,26 +199,24 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
     } else {
         item[1] = 1;
     }
+    let _ = owner.into_raw();
     Some(item)
 }
+
 pub(super) unsafe fn build(m: &Make, plugin: String, entry: Entry, target: String) -> Option<Vec<u64>> {
-    owned(
-        m,
-        Binding {
-            plugin,
-            target,
-            entry,
-            account: crate::discord::confirmed(),
-        },
-    )
+    let (account, revision) = current_binding()?;
+    owned(m, Binding { plugin, target, entry, account, revision })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpui_abi::RcOwner;
+    use std::mem::size_of;
+
     #[test]
     fn submenu_owns_the_same_row_and_a_single_builder() {
-        assert_eq!(size_of::<Owner>(), 24);
+        assert_eq!(size_of::<RcOwner<Binding>>(), 24);
         assert_eq!(size_of::<Rows>(), 24);
         assert_ne!(table(true), table(false));
         let mut item: Vec<u64> = (0..native::ITEM as u64 / 8).collect();

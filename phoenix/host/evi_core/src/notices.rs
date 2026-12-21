@@ -184,6 +184,28 @@ impl Toast {
 }
 
 static PLUGIN_TOASTS: Mutex<VecDeque<Toast>> = Mutex::new(VecDeque::new());
+static PLUGIN_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
+static PLUGIN_CLEARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn clear_plugin(id: &str) {
+    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+        queue.retain(|t| t.from != id);
+    }
+    if let Ok(mut cleared) = PLUGIN_CLEARED.lock() {
+        if cleared.len() < 64 && !cleared.iter().any(|p| p == id) {
+            cleared.push(id.to_owned());
+        }
+    }
+    crate::render::wake();
+}
+
+pub(crate) fn clear_plugin_toasts() {
+    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+        queue.clear();
+    }
+    PLUGIN_CLEAR_GEN.fetch_add(1, Ordering::Release);
+    crate::render::wake();
+}
 
 pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -212,6 +234,7 @@ struct Current {
 pub struct Shown {
     feed_gen: u64,
     pulls_gen: u64,
+    plugin_clear_gen: u64,
     current: Option<Current>,
     queue: Vec<Announcement>,
     toasts: Vec<Toast>,
@@ -228,6 +251,7 @@ impl Default for Shown {
         Shown {
             feed_gen: 0,
             pulls_gen: u64::MAX,
+            plugin_clear_gen: 0,
             current: None,
             queue: Vec::new(),
             toasts: Vec::new(),
@@ -252,6 +276,36 @@ fn ease_in(x: f32) -> f32 {
 impl Ui {
     /// Reads what evi.rest and pulls.rs said since the last frame into the queues
     pub(crate) fn notices_sync(&mut self) {
+        let clear_gen = PLUGIN_CLEAR_GEN.load(Ordering::Acquire);
+        if clear_gen != self.notices.plugin_clear_gen {
+            self.notices.plugin_clear_gen = clear_gen;
+            self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
+            self.notices.toasts.retain(|t| {
+                let keep = !t.key.starts_with("plugin:");
+                if !keep {
+                    self.anim.remove(&format!("toast:{}:h", t.key));
+                    self.anim.remove(&format!("toast:{}:x:h", t.key));
+                }
+                keep
+            });
+        }
+        let cleared = PLUGIN_CLEARED
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        if !cleared.is_empty() {
+            self.notices
+                .waiting
+                .retain(|t| !(t.key.starts_with("plugin:") && cleared.iter().any(|id| id == &t.from)));
+            self.notices.toasts.retain(|t| {
+                let keep = !(t.key.starts_with("plugin:") && cleared.iter().any(|id| id == &t.from));
+                if !keep {
+                    self.anim.remove(&format!("toast:{}:h", t.key));
+                    self.anim.remove(&format!("toast:{}:x:h", t.key));
+                }
+                keep
+            });
+        }
         if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
             let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
             let sticky = self.data.flag("phoenixPluginSticky",true);
@@ -556,7 +610,14 @@ impl Ui {
             }
         }
         // Gone once their exit has played
-        self.notices.toasts.retain(|t| t.closing.is_none_or(|c| now - c < Duration::from_millis(160)));
+        self.notices.toasts.retain(|t| {
+            let keep = t.closing.is_none_or(|c| now - c < Duration::from_millis(160));
+            if !keep {
+                self.anim.remove(&format!("toast:{}:h", t.key));
+                self.anim.remove(&format!("toast:{}:x:h", t.key));
+            }
+            keep
+        });
         let w = 360.0_f32.min(window.w - 32.0);
         let x = window.right() - 16.0 - w;
         let from_s = ts(12.0, 500, self.c.muted, 16.0);

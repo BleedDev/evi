@@ -414,6 +414,33 @@ impl Image {
         })
     }
 
+    /// Every direct call target (E8 rel32) inside `[from, to)` landing in `.text`.
+    pub fn calls_in(&self, from: usize, to: usize) -> Vec<usize> {
+        let (ts, tn) = self.text;
+        let from = from.max(ts);
+        let to = to.min(ts + tn).saturating_sub(5);
+        let b = self.text_bytes();
+        let mut out = Vec::new();
+        for a in from..to {
+            if b[a - ts] == 0xE8 {
+                let t = self.rel32_target(a + 1);
+                if t >= ts && t < ts + tn {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every function containing a `lea/mov [rip+disp]` to any occurrence of `needle` in read-only data.
+    pub fn fns_referencing(&self, needle: &[u8]) -> std::collections::HashSet<usize> {
+        let at = self.find_bytes_anywhere(needle);
+        if at.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        self.find_leas(&at).into_iter().filter_map(|a| self.function_start(a)).collect()
+    }
+
     /// Every direct call site (E8 rel32) to any of `targets`, as (site, target), in one pass
     pub fn calls_to_any(&self, targets: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
         let (ts, _) = self.text;

@@ -6,33 +6,16 @@ use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Hold {
-    Tweak(String),
-    Hide(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Control {
-    Switch {
-        default: bool,
-        hold: Option<Hold>,
-    },
+    Switch { default: bool },
     Multiline(String),
     Number(f64),
-    Slider {
-        default: f64,
-        scale: Scale,
-    },
+    Slider { default: f64, scale: Scale },
     Colour(String),
-    MultiSelect {
-        choices: Vec<(String, String)>,
-        default: Vec<String>,
-    },
+    MultiSelect { choices: Vec<(String, String)>, default: Vec<String> },
     Button(Option<Image>),
-    Notice {
-        danger: bool,
-    },
+    Notice { danger: bool },
     Shortcut(Shortcut),
 }
 
@@ -46,12 +29,7 @@ pub struct Field {
 
 impl Field {
     pub fn new(key: &str, title: &str, control: Control) -> Self {
-        Self {
-            key: key.into(),
-            title: title.into(),
-            description: String::new(),
-            control,
-        }
+        Self { key: key.into(), title: title.into(), description: String::new(), control }
     }
     pub fn description(mut self, text: &str) -> Self {
         self.description = text.into();
@@ -66,15 +44,13 @@ impl Field {
             Control::Slider { scale, .. } => value.as_f64().is_some_and(|n| scale.contains(n)),
             Control::Colour(_) => value.as_str().is_some_and(colour),
             Control::MultiSelect { choices, .. } => {
-                serde_json::from_value::<Vec<String>>(value.clone())
-                    .is_ok_and(|v| choices_valid(choices, v.iter()))
+                serde_json::from_value::<Vec<String>>(value.clone()).is_ok_and(|v| choices_valid(choices, v.iter()))
             }
-            Control::Shortcut(_) => {
-                serde_json::from_value::<Shortcut>(value.clone()).is_ok_and(|s| s.valid())
-            }
+            Control::Shortcut(_) => serde_json::from_value::<Shortcut>(value.clone()).is_ok_and(|s| s.valid()),
             Control::Notice { .. } | Control::Button(_) => false,
         }
     }
+
     pub fn valid(&self) -> bool {
         !self.key.is_empty()
             && !self.key.contains(crate::LABEL_SEP)
@@ -88,57 +64,33 @@ impl Field {
                 _ => true,
             }
     }
+
     pub(crate) fn line(&self, rich: bool, text: bool) -> Option<String> {
-        if !self.valid() {
-            return None;
-        }
+        if !self.valid() { return None; }
         if rich {
             return Some(ui_line(&["field_v1", &serde_json::to_string(self).ok()?]));
         }
         let row = |button, danger| {
-            Row {
-                id: self.key.clone(),
-                title: self.title.clone(),
-                text: self.description.clone(),
-                button,
-                danger,
-                enabled: true,
-            }
-            .line()
+            Row { id: self.key.clone(), title: self.title.clone(), text: self.description.clone(), button, danger, enabled: true }.line()
         };
         let (key, title, desc) = (&self.key, &self.title, &self.description);
         Some(match &self.control {
             Control::Button(_) => row(Some(title.clone()), false),
             Control::Notice { danger } => row(None, *danger),
-            Control::Switch {
-                default,
-                hold: None,
-            } => Opt::switch(key, title, desc, *default).line(),
-            Control::Multiline(s) if text && !s.contains(['\n', '\r']) => {
-                Opt::text(key, title, desc, s, "").line()
-            }
+            Control::Switch { default } => Opt::switch(key, title, desc, *default).line(),
+            Control::Multiline(s) if text && !s.contains(['\n', '\r']) => Opt::text(key, title, desc, s, "").line(),
             Control::Colour(s) if text => Opt::text(key, title, desc, s, "#rrggbb").max(7).line(),
             Control::Slider { default, scale }
-                if [*default, scale.min, scale.max, scale.step]
-                    .iter()
-                    .all(|n| n.fract() == 0. && n.abs() <= i32::MAX as f64) =>
+                if [*default, scale.min, scale.max, scale.step].iter().all(|n| n.fract() == 0. && n.abs() <= i32::MAX as f64) =>
             {
-                Opt::number(
-                    key,
-                    title,
-                    desc,
-                    *default as i64,
-                    scale.min as i64,
-                    scale.max as i64,
-                    scale.step as i64,
-                )
-                .line()
+                Opt::number(key, title, desc, *default as i64, scale.min as i64, scale.max as i64, scale.step as i64).line()
             }
             // Never replace an array with a comma-separated string in someone's settings.
             _ => return None,
         })
     }
 }
+
 fn colour(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }

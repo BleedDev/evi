@@ -16,7 +16,7 @@
 //! (small functions only) to the reader-shaped ones. Only an answer that is a list of messages is
 //! handed on; a reader of anything else that holds messages leaves its JSON as it is.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -29,8 +29,10 @@ use crate::scan::Image;
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
 static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
-/// JSON handed to Phoenix in place of Discord's, kept: anything Phoenix borrows from it stays valid
-static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+/// JSON handed to Phoenix in place of Discord's, kept in a bounded ring:
+/// anything Phoenix borrows during deserialization stays valid without unbounded growth.
+static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
+const MAX_KEPT: usize = 32;
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 static CHANGED: AtomicUsize = AtomicUsize::new(0);
 
@@ -95,7 +97,10 @@ unsafe fn to_plugins(json: *const u8, len: usize) -> Option<(*const u8, usize)> 
     let new = new.into_boxed_slice();
     let at = (new.as_ptr(), new.len());
     if let Ok(mut k) = KEPT.lock() {
-        k.push(new);
+        while k.len() >= MAX_KEPT {
+            k.pop_front();
+        }
+        k.push_back(new);
     }
     Some(at)
 }
@@ -154,8 +159,8 @@ pub unsafe fn install(img: &Image, profile: usize) -> Result<(), String> {
     let readers = find(img, profile)?;
     for (i, &r) in readers.iter().enumerate() {
         let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), HOOKS[i]).map_err(|e| format!("hook: {e}"))?;
-        d.enable().map_err(|e| e.to_string())?;
         let _ = READERS[i].set(d);
+        READERS[i].get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
     }
     let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
     log(&format!("history: Phoenix's loaded messages read at {}", at.join(", ")));

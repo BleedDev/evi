@@ -17,10 +17,26 @@ fn read(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok()
 }
 
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_atomic_locked(p: &Path, text: &str) -> Result<(), String> {
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("tmp-phoenix-{}-{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 fn write_atomic(p: &Path, text: &str) -> Result<(), String> {
-    let tmp = p.with_extension("tmp-phoenix");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_atomic_locked(p, text)
 }
 
 #[derive(Clone, Debug)]
@@ -253,10 +269,11 @@ impl Data {
             return;
         }
         let path = dir().join("settings.json");
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut on_disk = read(&path).and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
         on_disk[key] = value;
         let text = serde_json::to_string_pretty(&on_disk).unwrap_or_default();
-        if let Err(e) = write_atomic(&path, &text) {
+        if let Err(e) = write_atomic_locked(&path, &text) {
             self.error = Some(format!("Couldn't save settings: {e}"));
         }
     }
@@ -294,6 +311,7 @@ pub(crate) fn try_open(p: &Path) -> bool {
 
 // Another window may have saved settings since this panel opened.
 pub(crate) fn save_plugin_changes(path: &Path, changes: &[(String, String, Value)]) -> Result<Value, String> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
@@ -306,6 +324,6 @@ pub(crate) fn save_plugin_changes(path: &Path, changes: &[(String, String, Value
         }
         entry.as_object_mut().ok_or("Invalid plugin settings")?.insert(key.clone(), value.clone());
     }
-    write_atomic(path, &serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)?;
+    write_atomic_locked(path, &serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)?;
     Ok(settings)
 }

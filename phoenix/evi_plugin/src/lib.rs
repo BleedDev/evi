@@ -16,7 +16,7 @@
 //! - `timer`: a timer it set (`Evi::timer`) is due.
 //! - `person`: lines under names and icons beside names, badges and timestamps. See [`Place`]
 //!   for the rows Evi can find and [`Slot`] for where a plugin can put an icon.
-//! - [`data`] works with JSON from existing callbacks. [`pattern`] searches it without host calls.
+//! - [`data`] works with JSON from existing callbacks.
 //! - [`extensions`] covers optional commands, views and other host services. The host has to
 //!   advertise each one. An older host can still use the rest of the plugin.
 //! - `dialog` + `input`: what's in a dialog of its own that it opened (`Evi::show`), and what you
@@ -69,12 +69,11 @@
 //! Calls come from different threads (the gateway's, Evi's renderer), so a plugin is `Send + Sync`
 //! and keeps its state behind a `Mutex`.
 
-/// JSON and pattern matching available to store plugins without their own Cargo manifest.
-pub use {regex, serde_json};
+/// JSON support available to store plugins without their own Cargo manifest.
+pub use serde_json;
 pub mod data;
 pub mod extensions;
 pub mod links;
-pub mod pattern;
 
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -709,6 +708,11 @@ impl Evi {
     pub fn me(&self) -> Option<String> {
         self.strings(std::mem::offset_of!(Host, me), |sink, push| unsafe { ((*self.host).me)((*self.host).ctx, sink, push) }).into_iter().next().filter(|s| !s.is_empty())
     }
+    /// Your confirmed numeric user id, once Discord has said
+    pub fn account_id(self) -> Option<std::num::NonZeroU64> {
+        let s = self.me()?;
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+    }
     /// The open channel and its server, None when no chat is open
     pub fn here(&self) -> Option<Here> {
         let v = self.strings(std::mem::offset_of!(Host, here), |sink, push| unsafe { ((*self.host).here)((*self.host).ctx, sink, push) });
@@ -869,6 +873,10 @@ impl Evi {
     /// `Feature::SystemNotices`, `Feature::Sounds`).
     pub fn notice(&self, n: Notice) -> bool {
         self.host_has(std::mem::offset_of!(Host, notice)) && unsafe { ((*self.host).notice)((*self.host).ctx, Str::new(&n.line())) }
+    }
+    /// Convenience wrapper for a plain Discord toast (`Notice::Toast`)
+    pub fn toast(self, text: impl Into<String>, tone: Tone) -> bool {
+        self.notice(Notice::Toast { text: text.into(), tone, icon: None })
     }
     /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
     /// On hosts that ask first, true means queued for approval, not that the mic changed.
@@ -1661,6 +1669,14 @@ impl Place {
             Place::ProfilePopout => Feature::DecorateProfilePopouts,
         }
     }
+    /// Conventional icon slot for this row kind.
+    pub fn default_slot(self) -> Slot {
+        match self {
+            Place::ChatHeader => Slot::BeforeTimestamp,
+            Place::Profile | Place::ProfilePopout => Slot::ProfileBadges,
+            _ => Slot::AfterName,
+        }
+    }
 }
 
 /// One of Discord's own icons, by the name Phoenix knows it by, drawn by Phoenix at the row's
@@ -2230,9 +2246,13 @@ unsafe extern "C" fn person<P: Plugin>(s: *mut c_void, user: Str, place: Str, si
         let Some(place) = Place::parse(place.get()) else { return };
         let user = user.get();
         let under = (place == Place::DmList).then(|| b.plugin.under_name(user)).flatten().map(Decoration::Line);
+        let mut mark_slots = None;
         for d in under.into_iter().chain(b.plugin.person(user, place)) {
             if let Decoration::At(slot, _) = &d {
-                if !slot.fits(place) || (*slot != Slot::AfterName && !b.evi.has(Feature::MarkSlots)) {
+                if !slot.fits(place)
+                    || (*slot != Slot::AfterName
+                        && !*mark_slots.get_or_insert_with(|| b.evi.has(Feature::MarkSlots)))
+                {
                     continue;
                 }
             }
@@ -2242,7 +2262,9 @@ unsafe extern "C" fn person<P: Plugin>(s: *mut c_void, user: Str, place: Str, si
 }
 
 unsafe extern "C" fn stop<P: Plugin>(s: *mut c_void) {
-    drop(Box::from_raw(s as *mut Boxed<P>));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(Box::from_raw(s as *mut Boxed<P>));
+    }));
 }
 
 #[doc(hidden)]
@@ -2592,8 +2614,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Vtable, api), std::mem::offset_of!(Vtable, person) + 8);
         assert_eq!(std::mem::offset_of!(Host, compose), std::mem::offset_of!(Host, voice) + 8);
         assert_eq!(std::mem::offset_of!(Host, show), std::mem::offset_of!(Host, compose) + 8);
+        assert_eq!(std::mem::offset_of!(Host, extension), std::mem::offset_of!(Host, show) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, dialog), std::mem::offset_of!(Vtable, api) + 16);
         assert_eq!(std::mem::offset_of!(Vtable, input), std::mem::offset_of!(Vtable, dialog) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, extension), std::mem::offset_of!(Vtable, input) + 8);
     }
 
     #[test]

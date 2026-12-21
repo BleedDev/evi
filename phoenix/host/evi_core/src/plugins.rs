@@ -22,6 +22,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub(crate) mod people;
+pub(crate) mod registry;
 pub(crate) mod services;
 
 use crate::host::HostCtx;
@@ -96,17 +97,24 @@ pub fn installed() -> Vec<Installed> {
     out
 }
 
+/// Serializes plugin lifecycle operations (`load`, `unload`, `remove`, `sync`) outside `LOADED`.
+static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Loads a plugin's DLL and starts it
 pub fn load(id: &str, dll: &Path) -> Result<(), String> {
     load_with(id, dll, HostCtx::new(id))
 }
 
 pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
-    let mut g = LOADED.write().unwrap();
-    if g.iter().any(|l| l.id == id) {
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    load_locked(id, dll, ctx)
+}
+
+fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
+    if LOADED.read().unwrap().iter().any(|l| l.id == id) {
         return Ok(());
     }
-    unsafe {
+    let loaded = unsafe {
         let module = LoadLibraryW(&HSTRING::from(dll.as_os_str())).map_err(|e| format!("couldn't load {}: {e}", dll.display()))?;
         let Some(entry) = GetProcAddress(module, PCSTR(b"evi_plugin\0".as_ptr())) else {
             let _ = FreeLibrary(module);
@@ -129,15 +137,33 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
             log(&format!("plugins: {id} may reach {}", hosts.join(", ")));
         }
         let _ = ctx.hosts.set(hosts);
-        g.push(Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: String::new(), _host: host, ctx });
-    }
-    drop(g);
-    // A plugin enabled after READY must receive the already visible account too.
-    if let Ok(loaded) = LOADED.read() {
-        if let Some(plugin) = loaded.iter().find(|p| p.id == id) {
-            services::account(plugin);
+        Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: String::new(), _host: host, ctx }
+    };
+    let raced = {
+        let mut g = LOADED.write().unwrap();
+        if g.iter().any(|l| l.id == id) {
+            Some(loaded)
+        } else {
+            g.push(loaded);
+            None
         }
+    };
+    if let Some(l) = raced {
+        *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
+        let dropped_hotkey = l.ctx.people.lock().ok().and_then(|mut s| s.hotkeys.active.take());
+        drop(dropped_hotkey);
+        unsafe {
+            ((*l.vt).stop)((*l.vt).state);
+            let _ = FreeLibrary(l.module);
+        }
+        return Ok(());
     }
+    // A plugin enabled after READY must receive the already visible account too.
+    let dropped_hotkey = LOADED
+        .read()
+        .ok()
+        .and_then(|loaded| loaded.iter().find(|p| p.id == id).and_then(services::account));
+    drop(dropped_hotkey);
     // Its settings, noted now (they show while it's off too)
     let _ = ui(id);
     log(&format!("plugins: started {id}"));
@@ -147,12 +173,40 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
 
 /// Stops a plugin and unloads its DLL (after any call into it has returned)
 pub fn unload(id: &str) {
-    let mut g = LOADED.write().unwrap();
-    let Some(i) = g.iter().position(|l| l.id == id) else { return };
-    let l = g.remove(i);
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    unload_locked(id);
+}
+
+fn unload_locked(id: &str) {
+    let l = {
+        let mut g = LOADED.write().unwrap();
+        let Some(i) = g.iter().position(|l| l.id == id) else { return };
+        g.remove(i)
+    };
+    let (had_sheet, dropped_hotkey) = l
+        .ctx
+        .people
+        .lock()
+        .map_or((false, None), |mut s| {
+            (services::appearance::has_sheet(&s), s.hotkeys.active.take())
+        });
+    drop(dropped_hotkey);
     services::invalidate_layout();
+    services::native_menu::clear_plugin(id);
     crate::uia::people::invalidate();
-    if l.ctx.people.lock().is_ok_and(|s| services::appearance::has_sheet(&s)) { services::appearance::changed(); }
+    crate::uia::header::invalidate();
+    crate::notices::clear_plugin(id);
+    if had_sheet {
+        services::appearance::changed();
+    }
+    if let Ok(mut g) = HAS_UI.lock() {
+        if let Some(map) = g.as_mut() {
+            map.remove(id);
+        }
+    }
+    if let Ok(mut cache) = UI_CACHE.lock() {
+        cache.remove(id);
+    }
     crate::timers::forget(id);
     // Web answers still on their way stop here (a callback running now finishes first)
     *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
@@ -160,13 +214,13 @@ pub fn unload(id: &str) {
         ((*l.vt).stop)((*l.vt).state);
         let _ = FreeLibrary(l.module);
     }
-    drop(g);
     log(&format!("plugins: stopped {id}"));
     crate::render::wake();
 }
 
 /// Removes an installed plugin: stopped first, since Windows keeps a loaded DLL's file locked
 pub fn remove(id: &str) -> Result<(), String> {
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     if id.is_empty() || id.contains(['/', '\\', '.']) {
         return Err("that isn't a plugin id".into());
     }
@@ -176,7 +230,13 @@ pub fn remove(id: &str) -> Result<(), String> {
     }
     // Without its manifest it isn't installed, so nothing starts it again meanwhile
     let _ = std::fs::remove_file(folder.join("manifest.json"));
-    unload(id);
+    unload_locked(id);
+    if let Ok(mut g) = HAS_UI.lock() {
+        if let Some(map) = g.as_mut() { map.remove(id); }
+    }
+    if let Ok(mut cache) = UI_CACHE.lock() {
+        cache.remove(id);
+    }
     // One rename takes it all away at once, then the leftovers are deleted
     let staging = crate::data::dir().join("store-staging");
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -208,6 +268,7 @@ pub fn resync() {
 /// Follows Evi's settings: starts plugins switched on, stops ones switched off, passes on options.
 /// A plugin evi.rest pulled doesn't run, whatever its switch says (pulls.rs)
 pub fn sync(settings: &Value) {
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     *LAST_SETTINGS.lock().unwrap() = Some(settings.clone());
     let installed = installed();
     let pulled = |p: &Installed| crate::pulls::pull_for(&p.id, &p.version).is_some();
@@ -226,25 +287,39 @@ pub fn sync(settings: &Value) {
     let running: Vec<(String, PathBuf)> = LOADED.read().unwrap().iter().map(|l| (l.id.clone(), l.dll.clone())).collect();
     for (id, dll) in &running {
         if !installed.iter().any(|p| &p.id == id && enabled(p) && &p.dll == dll) {
-            unload(id);
+            unload_locked(id);
         }
     }
     for p in installed.iter().filter(|p| enabled(p)) {
-        if let Err(e) = load(&p.id, &p.dll) {
+        if let Err(e) = load_locked(&p.id, &p.dll, HostCtx::new(&p.id)) {
             log(&format!("plugins: {} didn't start: {e}", p.id));
             crate::pulls::report(&p.id, &p.version, "load", &e);
         }
     }
-    let mut g = LOADED.write().unwrap();
-    for l in g.iter_mut() {
-        // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
-        let json = settings.pointer(&format!("/plugins/{}/settings", l.id)).and_then(|v| v.as_object()).map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
-        if json != l.settings {
-            services::configure(&l.ctx, l.vt, &json);
-            l.settings = json;
+    let mut pending = Vec::new();
+    {
+        let mut g = LOADED.write().unwrap();
+        for l in g.iter_mut() {
+            // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
+            let json = settings
+                .pointer(&format!("/plugins/{}/settings", l.id))
+                .and_then(|v| v.as_object())
+                .map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
+            if json != l.settings {
+                l.settings = json.clone();
+                pending.push((l.id.clone(), json));
+            }
         }
     }
-    drop(g);
+    if !pending.is_empty() {
+        if let Ok(g) = LOADED.read() {
+            for (id, json) in pending {
+                if let Some(l) = g.iter().find(|l| l.id == id) {
+                    services::configure(&l.ctx, l.vt, &json);
+                }
+            }
+        }
+    }
     sweep(&installed);
 }
 
@@ -318,9 +393,10 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     // Automation loop) wouldn't show until the message is drawn for some other reason.
     if told {
         crate::cost::time(&crate::cost::LISTS, || {
-            crate::tint::set(&tinted());
-            crate::label::set(labels());
-            crate::label::set_notes(notes());
+            let (_, tinted, labels, notes) = reported_marks();
+            crate::tint::set(&tinted);
+            crate::label::set(labels);
+            crate::label::set_notes(notes);
         });
     }
     replaced
@@ -376,7 +452,7 @@ pub enum UiItem {
     Review(Box<services::review::Review>),
     Field(evi_plugin::extensions::settings::Field),
     Command(evi_plugin::extensions::commands::Command),
-    Widget { key: std::num::NonZeroU64, node: u32, widget: evi_plugin::extensions::ui::Widget },
+    Widget { key: std::num::NonZeroU64, scope: u64, node: u32, widget: evi_plugin::extensions::ui::Widget },
     Switch { key: String, label: String, description: String, default: bool },
     Number { key: String, label: String, description: String, default: i64, min: i64, max: i64, step: i64 },
     /// One line of text, at most `max` bytes; a secret one shows dots and is kept encrypted (secret.rs)
@@ -420,8 +496,7 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
                     if !field.valid() { return None; }
                     let Field { key, title, description, control } = field;
                     match control {
-                        Control::Switch { default, hold: None } => Some(UiItem::Switch { key, label: title, description, default }),
-                        Control::Switch { .. } => None,
+                        Control::Switch { default } => Some(UiItem::Switch { key, label: title, description, default }),
                         Control::Button(_) | Control::Notice { .. } => Some(UiItem::Row {
                             id: key, title, text: description, button: matches!(control, Control::Button(_)).then(|| "Run".into()),
                             danger: matches!(control, Control::Notice { danger: true }), enabled: true,
@@ -442,6 +517,9 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
 
 /// Plugins with settings or rows of their own, as last asked (`ui`)
 static HAS_UI: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
+/// Last persisted `.options` contents per plugin id, avoiding disk I/O on every settings frame
+static UI_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Whether a plugin has settings or rows of its own, as last asked
 pub fn has_options(id: &str) -> bool {
@@ -466,6 +544,7 @@ pub fn ui(id: &str) -> Vec<UiItem> {
     let mut lines: Vec<String> = Vec::new();
     let mut running = false;
     let mut extra = Vec::new();
+    let mut parsed: Option<Vec<UiItem>> = None;
     if let Ok(g) = LOADED.try_read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             running = true;
@@ -475,23 +554,53 @@ pub fn ui(id: &str) -> Vec<UiItem> {
                     ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id);
                 }
             }
-            let options = parse_ui(&lines).into_iter().filter(|item| match item {
-                UiItem::Switch { .. } => true,
-                UiItem::Select { choices, .. } => choices.len() <= 32,
-                _ => false,
-            }).take(64).collect();
-            if let Ok(mut state) = l.ctx.people.lock() {state.options=options;}
+            let items = parse_ui(&lines);
+            let options = items
+                .iter()
+                .filter(|item| match item {
+                    UiItem::Switch { .. } => true,
+                    UiItem::Select { choices, .. } => choices.len() <= 32,
+                    _ => false,
+                })
+                .take(64)
+                .cloned()
+                .collect();
+            if let Ok(mut state) = l.ctx.people.lock() {
+                state.options = options;
+            }
+            parsed = Some(items);
         }
     }
     if !running {
-        lines = std::fs::read_to_string(ui_cache(id)).map_or(Vec::new(), |s| s.lines().map(String::from).collect());
+        let cached = UI_CACHE.lock().ok().and_then(|c| c.get(id).cloned());
+        let text = cached.unwrap_or_else(|| {
+            let disk = std::fs::read_to_string(ui_cache(id)).unwrap_or_default();
+            if let Ok(mut cache) = UI_CACHE.lock() {
+                cache.insert(id.to_string(), disk.clone());
+            }
+            disk
+        });
+        lines = text.lines().map(String::from).collect();
         return note_ui(id, parse_ui(&lines));
     }
-    let options: String = lines.iter().filter(|l| l.starts_with("opt") || l.starts_with("field_v1")).map(|l| format!("{}\n", l.replace('\n', " "))).collect();
-    if std::fs::read_to_string(ui_cache(id)).ok().as_deref() != Some(options.as_str()) {
-        let _ = std::fs::write(ui_cache(id), &options);
+    let options: String = lines
+        .iter()
+        .filter(|l| l.starts_with("opt") || l.starts_with("field_v1"))
+        .map(|l| format!("{}\n", l.replace('\n', " ")))
+        .collect();
+    let unchanged = UI_CACHE
+        .lock()
+        .ok()
+        .is_some_and(|c| c.get(id).map(String::as_str) == Some(options.as_str()));
+    if !unchanged {
+        if std::fs::read_to_string(ui_cache(id)).ok().as_deref() != Some(options.as_str()) {
+            let _ = std::fs::write(ui_cache(id), &options);
+        }
+        if let Ok(mut cache) = UI_CACHE.lock() {
+            cache.insert(id.to_string(), options);
+        }
     }
-    let mut items = parse_ui(&lines);
+    let mut items = parsed.unwrap_or_else(|| parse_ui(&lines));
     items.extend(extra);
     note_ui(id, items)
 }
@@ -552,7 +661,9 @@ pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
 /// for a plugin being loaded or stopped
 pub fn under_name(user: &str) -> Option<String> {
     let g = LOADED.try_read().ok()?;
-    g.iter().find_map(|l| unsafe { people::subtitle(l.vt, user) })
+    g.iter()
+        .filter(|l| l.ctx.people.try_lock().is_ok_and(|s| s.current()))
+        .find_map(|l| unsafe { people::subtitle(l.vt, user) })
 }
 
 /// A plugin's menu item was clicked
@@ -571,44 +682,70 @@ pub fn menu_pressed(id: &str, item: &str, target: &str) {
     crate::render::wake();
 }
 
+/// All message marks reported by plugins in a single pass:
+/// `(watched, tinted, labels, notes)`
+pub(crate) fn reported_marks() -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<(u64, String, String)>,
+    Vec<(u64, String, String, bool)>,
+) {
+    let mut watched = Vec::new();
+    let mut tinted = Vec::new();
+    let mut labels = Vec::new();
+    let mut notes: Vec<(u64, usize, String, String, bool)> = Vec::new();
+    for s in reported() {
+        if let Some(id) = s.strip_prefix("tint:") {
+            tinted.push(id.to_string());
+        } else if let Some(rest) = s.strip_prefix("label:") {
+            let mut parts = rest.split(evi_plugin::LABEL_SEP);
+            if let (Some(Ok(id)), Some(text)) = (parts.next().map(str::parse), parts.next()) {
+                labels.push((id, text.to_string(), parts.next().unwrap_or("").to_string()));
+            }
+        } else if let Some(rest) = s.strip_prefix("note:") {
+            let mut parts = rest.split(evi_plugin::LABEL_SEP);
+            if let (Some(Ok(id)), Some(Ok(at)), Some(fmt), Some(text)) = (
+                parts.next().map(str::parse),
+                parts.next().map(str::parse),
+                parts.next(),
+                parts.next(),
+            ) {
+                notes.push((
+                    id,
+                    at,
+                    text.to_string(),
+                    parts.next().unwrap_or("").to_string(),
+                    fmt == "1",
+                ));
+            }
+        } else {
+            watched.push(s);
+        }
+    }
+    notes.sort_by_key(|n| (n.0, n.1));
+    let notes = notes.into_iter().map(|(id, _, t, tip, f)| (id, t, tip, f)).collect();
+    (watched, tinted, labels, notes)
+}
+
 /// Chat messages plugins want found on screen
 pub fn watched() -> Vec<String> {
-    reported().into_iter().filter(|s| !s.starts_with("tint:") && !s.starts_with("label:") && !s.starts_with("note:")).collect()
+    reported_marks().0
 }
 
 /// Labels plugins want Phoenix to show after messages' text: (message id, text, tooltip)
 pub fn labels() -> Vec<(u64, String, String)> {
-    reported()
-        .into_iter()
-        .filter_map(|s| {
-            let mut parts = s.strip_prefix("label:")?.split(evi_plugin::LABEL_SEP);
-            let id = parts.next()?.parse().ok()?;
-            Some((id, parts.next()?.to_string(), parts.next().unwrap_or("").to_string()))
-        })
-        .collect()
+    reported_marks().2
 }
 
 /// Lines plugins want Phoenix to show under messages' text: (message id, text, tooltip, formatted),
 /// each message's in order
 pub fn notes() -> Vec<(u64, String, String, bool)> {
-    let mut v: Vec<(u64, usize, String, String, bool)> = reported()
-        .into_iter()
-        .filter_map(|s| {
-            // "note:<id>", its place, 1 if formatted, the text, the tooltip
-            let mut parts = s.strip_prefix("note:")?.split(evi_plugin::LABEL_SEP);
-            let id = parts.next()?.parse().ok()?;
-            let at = parts.next()?.parse().ok()?;
-            let formatted = parts.next()? == "1";
-            Some((id, at, parts.next()?.to_string(), parts.next().unwrap_or("").to_string(), formatted))
-        })
-        .collect();
-    v.sort_by_key(|n| (n.0, n.1));
-    v.into_iter().map(|(id, _, t, tip, f)| (id, t, tip, f)).collect()
+    reported_marks().3
 }
 
 /// Chat messages plugins want tinted (Phoenix draws the tint with the row)
 pub fn tinted() -> Vec<String> {
-    reported().into_iter().filter_map(|s| s.strip_prefix("tint:").map(String::from)).collect()
+    reported_marks().1
 }
 
 pub fn any() -> bool {

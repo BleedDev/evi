@@ -1,98 +1,65 @@
-//! Navigation in the active GPUI app. No shell, OS protocol handler, second
-//! client, credentials, or browser. Only a selected, re-validated menu entry
-//! can supply a numeric destination. Never keep the window or app pointer.
+//! Navigation in the active GPUI app. Found via Phoenix's deep-link strings (scans.rs);
+//! only a validated numeric destination opens synchronously.
 use super::*;
 use evi_plugin::links::Destination;
+use std::collections::HashSet;
+
 static READY: AtomicBool = AtomicBool::new(false);
-const OPEN: usize = 0x08d2_b1e0;
+static OPEN_FN: OnceLock<usize> = OnceLock::new();
+
 pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire)
 }
-pub(super) fn group() -> Group {
-    Group {
-        name: "native_navigation",
-        active: &READY,
-        sites: vec![],
-        data: &[(0x1724d551, b"discord://-")],
-        evidence: &[
-            (
-                0x063bd79c,
-                &[
-                    0x48, 0x8d, 0x50, 8, 0x80, 0x38, 0, 0x74, 0x2b, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xca, 0x49, 0x89, 0xf8, 0xe8, 0xe0, 0xe5,
-                    0xd2, 3,
-                ],
-            ),
-            (
-                0x08c8766c,
-                &[
-                    0x48, 0x8d, 0x50, 8, 0x80, 0x38, 0, 0x74, 0x2b, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xca, 0x49, 0x89, 0xf8, 0xe8, 0x10, 0x47,
-                    0x46, 1,
-                ],
-            ),
-            (
-                0x0681247f,
-                &[
-                    0x48, 0x8d, 0x56, 8, 0x83, 0x3e, 1, 0x75, 0x10, 0x48, 0x89, 0xd1, 0x48, 0x89, 0xfa, 0x49, 0x89, 0xd8, 0xe8, 0xfd, 0x98,
-                    0x8d, 3,
-                ],
-            ),
-            (0x0a0ebd9f, &[0x4c, 0x89, 0xc6, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xcb]),
-            (
-                0x0a0ebe56,
-                &[
-                    0x48, 0x8b, 0xb, 0x48, 0x8b, 0x43, 8, 0x48, 0x8b, 0x50, 0x10, 0x48, 0x8b, 0x40, 0x28, 0x48, 0xff, 0xca, 0x48, 0x83,
-                    0xe2, 0xf0, 0x48, 1, 0xd1, 0x48, 0x83, 0xc1, 0x10, 0x48, 0x89, 0xfa, 0x49, 0x89, 0xf0, 0xff, 0x15, 0x21, 0x53, 0xdd,
-                    0x10,
-                ],
-            ),
-            (0x08d326c8, &[0x4c, 0x89, 0xcb, 0x4c, 0x89, 0x85, 0x48, 1, 0, 0]),
-            (
-                0x08d32776,
-                &[0x48, 0x8b, 0x95, 0x48, 1, 0, 0, 0x49, 0x89, 0xd8, 0xe8, 0xe4, 0xfb, 0xec, 0xff],
-            ),
-            (
-                0x08c023ff,
-                &[
-                    0x4a, 0x8b, 0x4c, 0x37, 8, 0x4a, 0x8b, 0x54, 0x37, 0x10, 0x49, 0x89, 0xf0, 0xe8, 0xcf, 0x8d, 0x12, 0,
-                ],
-            ),
-            (
-                0x08c0215c,
-                &[
-                    0x4a, 0x8b, 0x4c, 0x37, 8, 0x4a, 0x8b, 0x54, 0x37, 0x10, 0x49, 0x89, 0xf0, 0xe8, 0x72, 0x90, 0x12, 0,
-                ],
-            ),
-            (
-                0x08d2b1fd,
-                &[
-                    0x4c, 0x89, 0xc3, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x4c, 0x8d, 0x75, 0xf0, 0x4c, 0x89, 0xf1, 0x4c, 0x89, 0xc2, 0xe8,
-                    0x3b, 0x24, 0, 0,
-                ],
-            ),
-            (
-                0x08d2b23e,
-                &[
-                    0x48, 0x89, 0x5c, 0x24, 0x20, 0x48, 0x89, 0xfa, 0x49, 0x89, 0xf0, 0x45, 0x31, 0xc9, 0xe8, 0x40, 0x4c, 0, 0,
-                ],
-            ),
-            (0x08d2d66b, &[0x48, 0x89, 0xd1, 0xe8, 0x78, 0xc0, 0xbd, 0]),
-            (0x08d2ffc0, &[0x4d, 0x89, 0xf1, 0xe8, 0x68, 0x65, 0x93, 3]),
-            (
-                0x08d3004c,
-                &[
-                    0x48, 0x89, 0xf9, 0x48, 0x89, 0xda, 0x4d, 0x89, 0xf0, 0x49, 0x89, 0xf1, 0xe8, 0x44, 0x2b, 4, 0,
-                ],
-            ),
-            (0x08d72bd4, &[0x4d, 0x89, 0xc8, 0xe8, 0x66, 2, 0, 0]),
-            (
-                0x08d31425,
-                &[
-                    0x48, 0x8d, 0x15, 0x24, 0xc1, 0x51, 0xe, 0x48, 0x8d, 0x4d, 0xe8, 0xe8, 0xb, 0xf1, 0xd6, 2,
-                ],
-            ),
-        ],
+
+pub(crate) fn find(img: &Image) -> Result<usize, String> {
+    let mut err = String::new();
+    let found = img.memo_found(
+        "nav:open1",
+        |f| img.function_start(f) == Some(f),
+        || match scan_open(img) {
+            Ok(f) => vec![f],
+            Err(e) => {
+                err = e;
+                Vec::new()
+            }
+        },
+    );
+    match found[..] {
+        [open] => Ok(open),
+        _ => Err(if err.is_empty() { "deep-link opener not found".into() } else { err }),
     }
 }
+
+fn scan_open(img: &Image) -> Result<usize, String> {
+    let bg = img.fns_referencing(b"a background launch: the app stays as it is");
+    let dl = img.fns_referencing(b"deep link: nothing in the app");
+    if bg.is_empty() || dl.is_empty() {
+        return Err(format!("missing deep-link strings (bg {}, dl {})", bg.len(), dl.len()));
+    }
+    let bg_callees: HashSet<usize> = bg
+        .iter()
+        .filter_map(|&f| img.function_bounds(f))
+        .flat_map(|(s, e)| img.calls_in(s, e))
+        .collect();
+    let dl_callers: HashSet<usize> = dl
+        .iter()
+        .flat_map(|&f| img.find_calls(f))
+        .filter_map(|c| img.function_start(c))
+        .collect();
+    let both: Vec<usize> = bg_callees.intersection(&dl_callers).copied().collect();
+    match both[..] {
+        [open] => Ok(open),
+        _ => Err(format!("deep-link opener ambiguous ({} candidates)", both.len())),
+    }
+}
+
+pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
+    let open = find(img)?;
+    let _ = OPEN_FN.set(open);
+    READY.store(true, Ordering::Release);
+    Ok(())
+}
+
 fn route(d: Destination) -> String {
     let guild = d.guild.map_or_else(|| "@me".to_owned(), |id| id.to_string());
     let mut link = format!("discord://-/channels/{guild}/{}", d.channel);
@@ -101,9 +68,9 @@ fn route(d: Destination) -> String {
     }
     link
 }
-/// Workspace deep_links.rs:127 hands each URL's borrowed bytes, length
-/// and App to +0x8d2b1e0. The parser queues its own copy before returning.
+
 pub(crate) unsafe fn open(app: usize, d: Destination) {
+    let Some(&addr) = OPEN_FN.get() else { return };
     if cfg!(test) || !available() || app == 0 || crate::discord::confirmed().is_none() {
         return;
     }
@@ -112,17 +79,14 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
         return;
     }
     let link = route(d);
-    let go: unsafe extern "C" fn(*const u8, usize, usize) = std::mem::transmute(base() + OPEN);
+    let go: unsafe extern "C" fn(*const u8, usize, usize) = std::mem::transmute(addr);
     go(link.as_ptr(), link.len(), app);
 }
+
 #[test]
 fn paths_only_contain_numeric_components_or_me() {
     use std::num::NonZeroU64 as N;
-    let mut d = Destination {
-        guild: None,
-        channel: N::new(45).unwrap(),
-        message: None,
-    };
+    let mut d = Destination { guild: None, channel: N::new(45).unwrap(), message: None };
     assert_eq!(route(d), "discord://-/channels/@me/45");
     d.guild = N::new(123);
     d.message = N::new(76);

@@ -1,0 +1,8 @@
+{
+    "id": "gif-shelf",
+    "name": "GIF Shelf",
+    "description": "Save public Tenor links from the Phoenix GIF picker and manage them in Channel Actions with Ctrl+Shift+F10.",
+    "version": "0.1.0",
+    "dll": "gif_shelf.dll",
+    "enabledByDefault": false
+}

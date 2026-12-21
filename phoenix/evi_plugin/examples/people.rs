@@ -19,6 +19,7 @@ struct Clients {
     desktop: String,
     mobile: String,
     web: String,
+    console: String,
 }
 
 impl Clients {
@@ -33,6 +34,11 @@ impl Clients {
                 &self.mobile,
                 "Mobile",
                 "M5 1h14v22H5z M7 4v14h10V4z M11 19v2h2v-2z",
+            ),
+            (
+                &self.console,
+                "Console",
+                "M6 5h12l3 3 2 11-2 2-6-5H9l-6 5-2-2L3 8z M6 8v2H4v2h2v2h2v-2h2v-2H8V8z M14 10v2h2v-2z M17 8v2h2V8z",
             ),
             (
                 &self.web,
@@ -284,3 +290,22 @@ impl Plugin for Devices {
 }
 
 evi_plugin::export!(Devices);
+
+#[test]
+fn console_is_separate_from_mobile_and_web() {
+    let mut users = HashMap::new();
+    let event =
+        br#"{"d":{"user":{"id":"42"},"client_status":{"console":"online","mobile":"idle"}}}"#;
+    for change in updates("PRESENCE_UPDATE", event, 1).unwrap() {
+        apply(&mut users, change);
+    }
+    let rendered = users[&42].render();
+    assert_eq!(
+        rendered
+            .pieces
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Mobile", "Console"]
+    );
+}

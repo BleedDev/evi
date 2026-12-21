@@ -1,0 +1,8 @@
+{
+    "id": "pinboard",
+    "name": "Pinboard",
+    "description": "Pin DMs and server channels from their Phoenix menus. Ctrl+Shift+F7 toggles the current conversation.",
+    "version": "0.1.0",
+    "dll": "pinboard.dll",
+    "enabledByDefault": false
+}

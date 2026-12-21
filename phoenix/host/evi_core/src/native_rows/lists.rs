@@ -187,12 +187,43 @@ unsafe fn px(style: *mut u8, at: usize, value: f32) {
     style.add(at).cast::<[u32; 2]>().write([0, value.to_bits()]);
 }
 
+/// Absolute guild marker leaves the rail item's measured size and hit area unchanged.
+pub(crate) unsafe fn pin(parent:*mut u8,priority:usize,guild:bool){
+    if parent.is_null() || !READY.load(Ordering::Acquire) { return; }
+    let arena=Arena::at(BASE.load(Ordering::Acquire));
+    let [_,r,g,b]=pin_color(priority).to_be_bytes();
+    let color=tiles::hsla([r,g,b,255]);
+    if guild {
+        let mut dot=arena.cell(8.,8.);
+        let style=(arena.style)(&mut dot);
+        *style.add(0x275)=1;
+        px(style,0x1c8,1.);
+        px(style,0x1e0,3.);
+        for edge in 0..4 {px(style,0x110+8*edge,4.);}
+        style.add(0x250).cast::<u32>().write(1);
+        style.add(0x254).cast::<[f32;4]>().write(color);
+        arena.child(parent,&mut dot);
+    } else {
+        let pin=[(4,2,8,2),(5,4,6,5),(3,9,10,2),(7,11,2,4)].map(|(x,y,w,h)|tiles::Tile{x,y,w,h,color});
+        arena.glyph(parent,&pin);
+    }
+}
+
 unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> *mut u8 {
     let base = BASE.load(Ordering::Acquire);
     let original: Tag = transmute(base + if dm { DM_TAG } else { FRIEND_TAG } as usize);
     let result = original(out, row, tag);
     if READY.load(Ordering::Acquire) && !result.is_null() {
         let _ = std::panic::catch_unwind(|| {
+            let arena = Arena::at(base);
+            if dm {
+                if let Some(rgb) = crate::native_ui::sidebar::color(key) {
+                    let [_,r,g,b]=rgb.to_be_bytes();
+                    let color=tiles::hsla([r,g,b,255]);
+                    let pin=[(4,2,8,2),(5,4,6,5),(3,9,10,2),(7,11,2,4)].map(|(x,y,w,h)|tiles::Tile{x,y,w,h,color});
+                    arena.glyph(result,&pin);
+                }
+            }
             let (user, place) = if dm {
                 let Some(user) = crate::discord::dm_user(key) else {
                     return;
@@ -201,7 +232,6 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
             } else {
                 (key, Place::FriendsList)
             };
-            let arena = Arena::at(base);
             for (_, art) in marks(user, place) {
                 arena.glyph(result, art.tiles());
             }

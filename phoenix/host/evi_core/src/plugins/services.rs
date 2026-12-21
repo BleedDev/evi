@@ -10,15 +10,23 @@ use serde_json::{json, Value};
 use std::{num::NonZeroU64, path::Path, sync::Arc};
 
 pub(crate) mod appearance;
+pub(super) mod choices;
+mod dms;
+mod native_menu;
+pub(crate) mod gifs;
 pub(crate) mod gestures;
+pub(crate) mod hotkeys;
 mod panel;
 pub(crate) mod review;
+pub(crate) mod sounds;
 pub(crate) mod viewer;
 pub(super) use panel::items;
 pub(crate) use panel::{flush, header_pressed, input, run, run_local, suggest, valid_arguments};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
+        Resource::Sound { name, mode } => sounds::accepts(name, mode),
+        Resource::Look(evi_plugin::extensions::Look::PhoenixFonts{..}) => crate::native_ui::fonts::available(),
         Resource::Look(_) => true,
         Resource::Subscribe { event, .. } => {
             event.len() <= 96
@@ -26,10 +34,11 @@ pub(super) fn supported(resource: &Resource) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
         }
+        Resource::Menu(m) if m.menu==Menu::Gif => crate::native_ui::gifs::available() && !m.conditional && m.children.is_empty() && m.placement.is_none() && valid_choice(&m.row) && !m.row.danger && review::plain(&m.row.label),
         Resource::Menu(m) => {
             matches!(
                 m.menu,
-                Menu::Message | Menu::User | Menu::Channel | Menu::Guild
+                Menu::Message | Menu::User | Menu::Channel | Menu::Guild | Menu::Attach
             ) && m.placement.is_none()
                 && m.children.len() <= 8
                 && valid_choice(&m.row)
@@ -46,14 +55,51 @@ pub(super) fn supported(resource: &Resource) -> bool {
             at: Mount::SettingsPage,
             root,
         } => panel::supported(root),
-        Resource::MessageClick | Resource::DoubleTap(_) => true,
+        Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
+        Resource::ChannelPins(_) => crate::native_ui::channels::available(),
+        Resource::ViewerZoom(_) => crate::native_ui::viewer::available(),
+        Resource::VoiceJoin | Resource::MessageClick | Resource::DoubleTap(_) => true,
         Resource::Shortcut {
             keys,
             global: false,
         } => gestures::supported(keys),
+        Resource::Shortcut { keys, global: true } => hotkeys::supported(keys),
         Resource::Command(c) => c.icon.is_none(),
         _ => false,
     }
+}
+
+/// Describes active registrations, not a security boundary: these are native DLLs.
+pub(crate) fn summary(id: &str) -> Option<String> {
+    let loaded = LOADED.try_read().ok()?;
+    let plugin = loaded.iter().find(|p| p.id == id)?;
+    let state = plugin.ctx.people.try_lock().ok()?;
+    let mut groups = std::collections::BTreeSet::new();
+    if !plugin.events.is_empty() {
+        groups.insert("gateway");
+    }
+    for (_, _, resource) in state.registry.entries() {
+        groups.insert(resource.capability().name().trim_start_matches("ext."));
+    }
+    let mut parts = vec![format!("Native plugin · SDK ABI {}", evi_plugin::ABI)];
+    if !groups.is_empty() {
+        parts.push(format!(
+            "Active services: {}",
+            groups.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if let Some(hosts) = plugin.ctx.hosts.get().filter(|h| !h.is_empty()) {
+        parts.push(format!(
+            "Declared web hosts: {}{}",
+            hosts.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+            if hosts.len() > 6 {
+                format!(" (+{} more)", hosts.len() - 6)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    Some(parts.join("\n"))
 }
 
 /// One launcher per plugin, even if it registers more than one view.
@@ -61,6 +107,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
 pub(crate) struct HeaderIcon {
     pub id: String,
     pub image: Image,
+    scope: super::people::Scope,
     key: NonZeroU64,
 }
 
@@ -82,6 +129,7 @@ pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
                 icons.push(HeaderIcon {
                     id: plugin.id.clone(),
                     image: image.clone(),
+                    scope: state.scope,
                     key,
                 });
                 break;
@@ -142,11 +190,51 @@ pub(crate) fn local_commands() -> Option<Vec<LocalCommand>> {
     Some(out)
 }
 
+fn operation(available: bool) -> Answer {
+    if available {
+        Answer::Ok
+    } else {
+        Answer::Error(Error::Unsupported)
+    }
+}
+fn supports_action(action: &Action) -> bool {
+    match action {
+        Action::ImportSound(name) => choices::enabled() && sounds::supported(name),
+        Action::RecordShortcut => choices::enabled(),
+        Action::Voice(_) | Action::OpenSharePicker | Action::InsertComposer(_)
+        | Action::Choose { .. }
+        | Action::Copy(_)
+        | Action::Notify { picture: None, .. }
+        | Action::Fetch { .. }
+        | Action::OpenUrl(_)
+        | Action::OpenImage(_)
+        | Action::OpenThemesFolder
+        | Action::SetSetting { .. } => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     let call = (request.len() <= 64 * 1024)
         .then(|| serde_json::from_str(request).ok())
         .flatten();
     let answer = match call {
+        Some(Call::ProbeAction(action)) => operation(supports_action(&action)),
+        Some(Call::ProbeQuery(Query::FavoriteGifs))=>operation(crate::native_ui::gifs::available()),
+        Some(Call::ProbeQuery(query)) => operation(matches!(
+            query,
+            Query::Version
+                | Query::LocalOffset(_)
+                | Query::KeysHeld
+                | Query::StorageKeys
+                | Query::Setting(_)
+                | Query::Themes
+                | Query::Fonts
+                | Query::SoundNames
+                | Query::OnlineFriends
+                | Query::DrawnMessage(_)
+                | Query::InlineMarks { .. }
+        )),
         Some(Call::Read(query)) => read(ctx, query).map_or_else(Answer::Error, Answer::Data),
         Some(Call::Perform { tag, action }) => {
             perform(ctx, tag, action).map_or_else(Answer::Error, |_| Answer::Ok)
@@ -156,7 +244,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             Ok(()) => ctx
                 .people
                 .lock()
-                .map_or(Answer::Error(Error::Refused), |mut state| state.apply(call)),
+                .map_or(Answer::Error(Error::Refused), |mut state| {
+                    hotkeys::apply(ctx, &mut state, call)
+                }),
         },
         None => Answer::Error(Error::Protocol),
     };
@@ -165,6 +255,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
 
 fn read(ctx: &HostCtx, query: Query) -> Result<Value, Error> {
     Ok(match query {
+        Query::SoundNames => json!(sounds::names()),
+        Query::FavoriteGifs if crate::native_ui::gifs::available()=>json!(gifs::favorites(ctx)?),
+        Query::KeysHeld => gestures::modifiers()?,
         Query::OnlineFriends => json!(crate::discord::friends::online()),
         Query::Version => json!(env!("CARGO_PKG_VERSION")),
         Query::LocalOffset(ms) => {
@@ -216,7 +309,7 @@ fn read(ctx: &HostCtx, query: Query) -> Result<Value, Error> {
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
-        Action::InsertComposer(_) | Action::Voice(_) => {
+        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => {
             use crate::uia::controls::{request, Control};
             request(ctx, Some(tag), Control::extension(action)?)
         }
@@ -228,6 +321,7 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
         } => crate::notices::plugin(&ctx.id, &title, &body, "info", sticky)
             .then_some(())
             .ok_or(Error::Refused),
+        Action::ImportSound(_) | Action::RecordShortcut => choices::queue(ctx, tag, action),
         Action::Choose { .. }
         | Action::Copy(_)
         | Action::OpenUrl(_)
@@ -239,11 +333,25 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     }
 }
 
-pub(crate) fn complete(ctx: &HostCtx, tag: u32, result: Result<Value, Error>) {
+// No response is delivered to a replacement DLL or to another account,
+// including when the same account returns while a worker is in flight.
+#[derive(Clone, Copy)]
+pub(crate) struct Ticket(super::people::Scope);
+impl Ticket {
+    pub(crate) fn capture(ctx: &HostCtx) -> Result<Self, Error> {
+        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        state.current().then_some(Self(state.scope)).ok_or(Error::Refused)
+    }
+    pub(crate) fn valid(self, ctx: &HostCtx) -> bool {
+        ctx.people.lock().is_ok_and(|s| s.current() && self.0 == s.scope)
+    }
+}
+
+pub(crate) fn complete(ctx: &HostCtx, ticket: Ticket, tag: u32, result: Result<Value, Error>) {
     let Ok(g) = LOADED.read() else { return };
     // A new instance with the same plugin id didn't ask for this answer.
     if let Some(l) = g.iter().find(|l| std::ptr::eq(ctx, &*l.ctx)) {
-        unsafe { send(l.vt, &Event::Completed { tag, result }) };
+        if ticket.valid(ctx) { unsafe { send(l.vt, &Event::Completed { tag, result }) }; }
     }
 }
 
@@ -339,35 +447,139 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
     }
 }
 
-pub(super) fn account(l: &Loaded, current: Option<u64>) {
-    let Some(id) = current else { return };
-    {
-        let Ok(mut state) = l.ctx.people.lock() else {
-            return;
-        };
-        if state.changing_account || state.current_user == Some(id) {
-            return;
+pub(crate) fn panel_changed() {
+    crate::under::refresh();
+    crate::native_ui::voice::reset();
+    invalidate_layout();
+    // Called by the account readers, outside the panel and Discord locks.
+    if let Ok(loaded) = LOADED.read() {
+        for plugin in loaded.iter() {
+            account(plugin);
         }
-        if state.current_user.is_some() {
-            state.review = None;
-            state.viewer = None;
+    }
+}
+
+static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) fn layout_generation() -> u64 {
+    LAYOUT.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn invalidate_layout() {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Snapshot the first active provider in stable plugin/key order. The UI
+/// thread never waits for a DLL, calls into one or reads the filesystem here.
+pub(crate) fn sidebar() -> Option<DmList> {
+    let account = crate::discord::confirmed()?;
+    let loaded = LOADED.try_read().ok()?;
+    let mut providers: Vec<_> = loaded.iter().collect();
+    providers.sort_unstable_by_key(|p| &p.id);
+    for plugin in providers {
+        let state = plugin.ctx.people.try_lock().ok()?;
+        if !state.current() || state.current_user != Some(account) { continue; }
+        let candidate = state.registry.entries().filter_map(|(key, _, resource)| match resource {
+            Resource::DmList(list) if !list.sections.is_empty() => Some((key, list)),
+            _ => None,
+        }).min_by_key(|(key, _)| *key);
+        if let Some((_, list)) = candidate { return Some(list.clone()); }
+    }
+    None
+}
+
+pub(crate) fn channel_pins()->Option<Vec<evi_plugin::links::Destination>> {
+    let account=crate::discord::confirmed()?;
+    let loaded=LOADED.try_read().ok()?;
+    let mut pins=Vec::new();
+    for plugin in loaded.iter(){
+        let state=plugin.ctx.people.try_lock().ok()?;
+        if !state.current() || state.current_user!=Some(account){continue;}
+        for (_,_,r) in state.registry.entries(){
+            if let Resource::ChannelPins(list)=r{pins.extend_from_slice(list);}
         }
-        state.changing_account = true;
+    }
+    Some(pins)
+}
+
+// Called only by the panel readers or on load. Exactly one caller delivers
+// for each DLL. A change during a callback is picked up by that same caller
+// before it releases ownership, even if the user has switched back already.
+pub(super) fn account(l: &Loaded) {
+    let Ok(mut state) = l.ctx.people.lock() else { return };
+    if state.changing_account || state.current() { return; }
+    state.changing_account = true;
+    loop {
+        let (revision, current) = crate::discord::panel_snapshot();
+        state.scope = Default::default();
+        state.review = None;
+        state.request = None;
+        state.viewer = None;
+        if let Some(binding) = state.hotkeys.active.take() {
+            state.apply(Call::Release(binding.key));
+        }
+        state.hotkeys.approval = None;
+        state.sound_picker = None;
+        state.voice_channel = None;
+        state.tiles = Default::default();
+        state.sound = None;
         state.clear_cache();
+        drop(state);
+        unsafe { send(l.vt, &Event::AccountChanged(current.unwrap_or_default())) };
+        state = match l.ctx.people.lock() { Ok(s) => s, Err(_) => return };
+        if revision == crate::discord::revision() {
+            state.current_user = current;
+            state.revision = revision;
+            state.changing_account = false;
+            invalidate_layout();
+            break;
+        }
     }
-    unsafe { send(l.vt, &Event::AccountChanged(id)) };
-    if let Ok(mut state) = l.ctx.people.lock() {
-        state.current_user = Some(id);
-        state.changing_account = false;
-    }
+    drop(state);
+    crate::render::wake();
 }
 
 pub(super) fn listens(ctx: &HostCtx, name: &str) -> bool {
     ctx.people.lock().is_ok_and(|s| {
-        s.registry
-            .entries()
-            .any(|(_, _, r)| matches!(r,Resource::Subscribe{event,..} if event==name))
+        s.registry.entries().any(|(_, _, r)| match r {
+            Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
+            Resource::Subscribe { event, .. } => event == name,
+            _ => false,
+        })
     })
+}
+
+// Derive a narrow join notification only for the confirmed panel account.
+// A mute, stream or camera update in the same channel isn't another join.
+fn voice_join(s: &mut super::people::People, payload: &Payload) -> Option<(u64, Vec<u32>)> {
+    use evi_plugin::data::JsonExt;
+    if payload.event == "LOGOUT" {
+        s.voice_channel = None;
+        return None;
+    }
+    if payload.event != "VOICE_STATE_UPDATE"
+        || s.changing_account
+        || payload.data["user_id"].snowflake()? != s.current_user?
+    {
+        return None;
+    }
+    let channel = payload.data.get("channel_id")?;
+    if channel.is_null() {
+        s.voice_channel = None;
+        return None;
+    }
+    let channel = channel.snowflake().filter(|id| *id != 0)?;
+    if s.voice_channel == Some(channel) {
+        return None;
+    }
+    let tags: Vec<_> = s
+        .registry
+        .entries()
+        .filter_map(|(_, tag, r)| matches!(r, Resource::VoiceJoin).then_some(tag))
+        .collect();
+    if tags.is_empty() {
+        return None;
+    }
+    s.voice_channel = Some(channel);
+    Some((channel, tags))
 }
 
 pub(super) fn deliver(ctx: &HostCtx, vt: *const Vtable, name: &str, bytes: &[u8]) {
@@ -377,10 +589,17 @@ pub(super) fn deliver(ctx: &HostCtx, vt: *const Vtable, name: &str, bytes: &[u8]
     let Some(payload) = Payload::parse(bytes).filter(|p| p.event == name) else {
         return;
     };
-    let tags = {
-        let Ok(s) = ctx.people.lock() else { return };
-        s.registry.subscriptions(&payload).collect::<Vec<_>>()
+    let (tags, join) = {
+        let Ok(mut s) = ctx.people.lock() else { return };
+        if !s.current() { return; }
+        let join = voice_join(&mut s, &payload);
+        (s.registry.subscriptions(&payload).collect::<Vec<_>>(), join)
     };
+    if let Some((channel, listeners)) = join {
+        for tag in listeners {
+            unsafe { send(vt, &Event::VoiceJoin { tag, channel }) };
+        }
+    }
     for tag in tags {
         unsafe {
             send(
@@ -401,6 +620,7 @@ fn target(line: &str) -> Option<(Menu, u64)> {
         MenuKind::Message => (Menu::Message, t.message),
         MenuKind::Guild => (Menu::Guild, t.guild),
         MenuKind::Channel => (Menu::Channel, t.channel),
+        MenuKind::Attach => (Menu::Attach, t.channel),
         _ => return None,
     };
     Some((kind, id?.parse::<NonZeroU64>().ok()?.get()))
@@ -411,7 +631,15 @@ fn valid_choice(choice: &Choice) -> bool {
         && choice.label.len() <= 128
         && !choice.label.contains(char::is_control)
 }
-fn menu_event(vt: *const Vtable, tag: u32, target: &Menu, id: u64, event: MenuEvent) -> Reply {
+fn menu_event(
+    vt: *const Vtable,
+    tag: u32,
+    target: &Menu,
+    id: u64,
+    event: MenuEvent,
+    line: &str,
+) -> Reply {
+    let message = (*target == Menu::Message).then(|| message_ids(id, line));
     unsafe {
         send(
             vt,
@@ -420,101 +648,23 @@ fn menu_event(vt: *const Vtable, tag: u32, target: &Menu, id: u64, event: MenuEv
                 target: target.clone(),
                 id,
                 event,
-                message: None,
+                message,
             },
         )
     }
 }
-fn choices(vt: *const Vtable, tag: u32, m: &MenuEntry, id: u64) -> Option<Vec<Choice>> {
-    if m.conditional {
-        if matches!(
-            menu_event(vt, tag, &m.menu, id, MenuEvent::Visible),
-            Reply::Hidden | Reply::Cancel
-        ) {
-            return None;
-        }
-        if let Reply::Children(rows) = menu_event(vt, tag, &m.menu, id, MenuEvent::Children) {
-            return (!rows.is_empty()).then_some(rows);
+fn message_ids(id: u64, line: &str) -> Value {
+    let target = MenuTarget::parse(line);
+    let mut ids = json!({"id":id.to_string()});
+    for (key, value) in [("channel_id", target.channel), ("guild_id", target.guild)] {
+        if let Some(n) = value.and_then(|s| s.parse::<NonZeroU64>().ok()) {
+            ids[key] = json!(n.to_string());
         }
     }
-    Some(m.children.clone())
+    ids
 }
-
-const PREFIX: &str = "\u{1e}ext:";
-pub(super) fn menu(ctx: &HostCtx, vt: *const Vtable, line: &str) -> Vec<MenuItem> {
-    let Some((kind, id)) = target(line) else {
-        return vec![];
-    };
-    let mut matches = {
-        let Ok(s) = ctx.people.lock() else {
-            return vec![];
-        };
-        s.registry
-            .entries()
-            .filter_map(|(key, tag, r)| match r {
-                Resource::Menu(m) if m.menu == kind => Some((key, tag, m.clone())),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    matches.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.priority));
-    let mut items = vec![];
-    for (key, tag, m) in matches {
-        if items.len() >= 8 {
-            break;
-        }
-        let Some(children) = choices(vt, tag, &m, id) else {
-            continue;
-        };
-        let single = children.is_empty();
-        let rows = if single {
-            std::slice::from_ref(&m.row)
-        } else {
-            children.as_slice()
-        };
-        for (index, choice) in rows.iter().take(8 - items.len()).enumerate() {
-            if !valid_choice(choice) {
-                continue;
-            }
-            let number = if single { 0 } else { index + 1 };
-            let mut item = MenuItem::new(&format!("{PREFIX}{key}:{number}"), &choice.label);
-            if !single {
-                item.subtext = Some(m.row.label.clone());
-            }
-            item.danger = m.row.danger || choice.danger;
-            items.push(item);
-        }
-    }
-    items
-}
-
-pub(super) fn clicked(ctx: &HostCtx, vt: *const Vtable, item: &str, line: &str) -> bool {
-    let Some(raw) = item.strip_prefix(PREFIX) else {
-        return false;
-    };
-    let Some((kind, id)) = target(line) else {
-        return true;
-    };
-    let Some((key, index)) = raw.split_once(':') else {
-        return true;
-    };
-    let (Ok(key), Ok(index)) = (key.parse::<NonZeroU64>(), index.parse::<u32>()) else {
-        return true;
-    };
-    let tag = {
-        let Ok(s) = ctx.people.lock() else {
-            return true;
-        };
-        let result = s.registry.entries().find_map(|(k, tag, r)| {
-            (key == k && matches!(r,Resource::Menu(m) if m.menu==kind)).then_some(tag)
-        });
-        result
-    };
-    if let Some(tag) = tag.filter(|_| index <= 8) {
-        menu_event(vt, tag, &kind, id, MenuEvent::Pressed(index.checked_sub(1)));
-    }
-    true
-}
+pub(super) use native_menu::{menu,clicked};
+pub(crate) use native_menu::navigation;
 
 #[cfg(test)]
 mod tests;

@@ -216,6 +216,7 @@ pub struct Shown {
     queue: Vec<Announcement>,
     toasts: Vec<Toast>,
     waiting: VecDeque<Toast>,
+    last_chime: Option<Instant>,
     inbox_seen: HashSet<String>,
     primed: bool,
     since: Instant,
@@ -231,6 +232,7 @@ impl Default for Shown {
             queue: Vec::new(),
             toasts: Vec::new(),
             waiting: VecDeque::new(),
+            last_chime: None,
             inbox_seen: HashSet::new(),
             primed: false,
             since: Instant::now(),
@@ -251,8 +253,20 @@ impl Ui {
     /// Reads what evi.rest and pulls.rs said since the last frame into the queues
     pub(crate) fn notices_sync(&mut self) {
         if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
-            if self.data.flag("liveToasts", true) {
-                for t in queue.drain(..) {
+            let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
+            let sticky = self.data.flag("phoenixPluginSticky",true);
+            if !alerts {
+                self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
+                self.notices.toasts.retain(|t| !t.key.starts_with("plugin:"));
+            }
+            if !sticky {
+                for t in self.notices.toasts.iter_mut().chain(&mut self.notices.waiting) {
+                    if t.key.starts_with("plugin:") { t.left = t.left.min(TOAST_FOR); }
+                }
+            }
+            if alerts {
+                for mut t in queue.drain(..) {
+                    if !sticky { t.left = t.left.min(TOAST_FOR); }
                     let n = &mut self.notices;
                     if n.waiting.len() < 16 && !n.waiting.iter().chain(&n.toasts).any(|old| old.from == t.from) {
                         n.waiting.push_back(t);
@@ -532,6 +546,11 @@ impl Ui {
         if front {
             while self.notices.toasts.len() < VISIBLE {
                 let Some(mut t) = self.notices.waiting.pop_front() else { break };
+                if t.key.starts_with("plugin:") && !self.data.read_only && self.data.flag("phoenixPluginChime", false)
+                    && self.notices.last_chime.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+                    && crate::plugins::services::sounds::play(&t.from) {
+                    self.notices.last_chime = Some(now);
+                }
                 t.shown = Some(now);
                 self.notices.toasts.push(t);
             }

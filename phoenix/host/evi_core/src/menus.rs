@@ -17,6 +17,9 @@ use retour::GenericDetour;
 
 use crate::log;
 use crate::scan::Image;
+use crate::native_ui::menu as native;
+mod tree;
+pub(crate) use tree::Entry;
 
 type ToLeylineFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> *mut u8;
 static mut HOOK: Option<GenericDetour<ToLeylineFn>> = None;
@@ -94,6 +97,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
                 m.row_new - img.base, m.with_id - img.base, m.with_sub - img.base, m.tone - img.base, m.label, m.id, m.sub
             ));
             let _ = MAKE.set(m);
+            crate::host::able("attach_menu",native::available());
         }
         Err(e) => log(&format!("menus: plugins' menu items are off on this Phoenix: {e}")),
     }
@@ -166,6 +170,8 @@ unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *c
         std::ptr::copy_nonoverlapping(it.as_ptr() as *const u8, b.add((len + 1 + k) * size), size);
     }
     let r = orig.call(out, b, len + 1 + more.len(), prefix, prefix_len);
+    // Only the extra items belong to us. The original Vec is borrowed.
+    tree::release(&more);
     drop(buf);
     r
 }
@@ -297,6 +303,7 @@ unsafe fn add_to_iter(iter: *mut u8) {
     if cap < len + extra {
         let r = std::mem::transmute::<usize, ReserveFn>(reserve)(raw.as_mut_ptr() as *mut u8, len, extra, 8, size);
         if r != usize::MAX || raw[0] < len + extra || raw[1] == 0 {
+            tree::release(&more);
             log(&format!("menus: Phoenix couldn't make room for plugins' items ({r:#x})"));
             return;
         }
@@ -630,10 +637,9 @@ fn label(s: &str) -> &'static str {
     if let Some(l) = g.iter().find(|l| **l == s) {
         return l;
     }
+    if g.len()>=512 {return "…";}
     let l: &'static str = Box::leak(s.to_string().into_boxed_str());
-    if g.len() < 512 {
-        g.push(l);
-    }
+    g.push(l);
     l
 }
 
@@ -644,6 +650,10 @@ unsafe fn put_smol(p: *mut u8, s: &str) {
         *p = s.len() as u8;
         std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(1), s.len());
     } else {
+        if MAKE.get().is_some_and(|m|tree::ready(m,ITEM.load(Ordering::Relaxed))){
+            native::smol(p,s);
+            return;
+        }
         let l = label(s);
         *p = 0x18;
         *(p.add(8) as *mut usize) = l.as_ptr() as usize;
@@ -670,16 +680,36 @@ unsafe fn ids_of(items: *const u8, len: usize, size: usize) -> Vec<(String, *con
 /// What the menu is about, from its items' ids and what their actions hold
 unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuTarget {
     use evi_plugin::{MenuKind, MenuTarget};
+    if let Some(target) = crate::native_ui::targets::identify(items, len, size) {
+        return target;
+    }
     let ids = ids_of(items, len, size);
     let has = |id: &str| ids.iter().any(|(i, _)| i == id);
     // With developer mode, "Copy ... ID" items carry their id
-    let dev: Vec<String> = ids.iter().filter_map(|(i, _)| i.strip_prefix("devmode-copy-id-")).filter(|v| v.bytes().all(|b| b.is_ascii_digit())).map(String::from).collect();
+    let dev: Vec<String> = ids.iter().filter_map(|(i, _)| i.strip_prefix("devmode-copy-id-")).filter(|v| crate::discord::id(v).is_some()).map(String::from).collect();
     let mut t = MenuTarget::default();
-    if has("copy-text") || has("reply") || has("quick-0") {
+    if native::available() && (has("upload-file") || has("upload-text") || has("record-voice-message") || has("use-apps")) {
+        // Phoenix chat/pane_attach_menu.rs:214-299. Only attach to the
+        // composer the user actually opened in a known conversation.
+        t.kind=MenuKind::Attach;
+        t.channel=crate::uia::here().map(|v|v.0);
+        t.guild=t.channel.as_deref().and_then(crate::discord::guild_of).filter(|g|g!="0");
+    } else if has("copy-text") || has("reply") || has("quick-0") {
         t.kind = MenuKind::Message;
-        if let Some(f) = ids.iter().map(|(_, it)| snowflakes(*it)).find(|f| f.len() >= 2) {
-            t.channel = Some(f[0].to_string());
-            t.message = Some(f[1].to_string());
+        // On this build disagreement or a missing current channel is final.
+        // Older menus need an unambiguous pair matching the active channel.
+        if !crate::native_ui::targets::available() {
+            if let Some(channel) = crate::uia::here().and_then(|(id,_)|crate::discord::id(&id)) {
+                let mut candidates=ids.iter().filter(|(_,it)|rd::<u64>(*it,0)==2).filter_map(|(_,it)|{
+                    let f=snowflakes(*it);
+                    match f[..] { [c,m] if c==channel && m!=c => Some(m), _=>None }
+                });
+                if let Some(msg)=candidates.next().filter(|m|candidates.all(|v|v==*m)) {
+                    t.channel=Some(channel.to_string());
+                    t.message=Some(msg.to_string());
+                    t.guild=crate::discord::known_guild(channel).map(|id|id.to_string());
+                }
+            }
         }
     } else if has("user-profile") || has("close-dm") {
         t.kind = MenuKind::User;
@@ -698,8 +728,11 @@ unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuT
                 log(&format!("menus: a user menu without developer mode: user {:?} from its profile item ({} snowflakes there)", t.user, found.len()));
             }
         }
+        if has("close-dm") && t.channel.is_none() {
+            t.channel = t.user.as_deref().and_then(|s| s.parse().ok()).and_then(crate::discord::unique_dm).map(|id| id.to_string());
+        }
     } else {
-        // Channel and server menus: no item ids; their actions hold the channel or the server,
+        // Channel and server menus: often no item ids; their actions hold the channel or the server,
         // told apart by what Discord sent (READY and channel events, discord.rs)
         let mut seen: Vec<u64> = Vec::new();
         for i in 0..len {
@@ -766,15 +799,20 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
     if wanted.is_empty() {
         return Vec::new();
     }
+    if tree::ready(m,size) {
+        return wanted.into_iter().filter_map(|(plugin,entry)|tree::build(m,plugin,entry,line.clone())).collect();
+    }
     let mut g = ENTRIES.lock().unwrap();
     let mut out = Vec::new();
     for (plugin, item) in wanted {
+        if !item.children.is_empty(){continue;}
         let key = (plugin.clone(), item.id.clone(), line.clone());
         let n = match g.iter().position(|e| *e == key) {
             Some(n) => n,
             None => {
                 if g.len() >= MAX_ENTRIES {
-                    g.clear();
+                    // Never retarget a callback Phoenix might still own.
+                    continue;
                 }
                 g.push(key);
                 g.len() - 1

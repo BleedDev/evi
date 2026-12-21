@@ -9,7 +9,8 @@ pub struct Viewer {
 }
 impl PartialEq for Viewer {
     fn eq(&self, other: &Self) -> bool {
-        self.token == other.token && self.pixels.is_some() == other.pixels.is_some()
+        self.token == other.token
+            && self.pixels.is_some() == other.pixels.is_some()
     }
 }
 
@@ -30,9 +31,10 @@ fn decode(bytes: &[u8]) -> Option<Pixmap> {
 }
 
 pub(super) fn start(ctx: &Arc<HostCtx>, tag: u32, token: u64, url: String) -> Result<(), Error> {
+    let ticket = Ticket::capture(ctx)?;
     {
         let mut state = ctx.people.lock().map_err(|_| Error::Refused)?;
-        if state.viewer.is_some() {
+        if !state.current() || ticket.0 != state.scope || state.viewer.is_some() {
             return Err(Error::Refused);
         }
         state.viewer = Some(Viewer {
@@ -64,7 +66,7 @@ pub(super) fn start(ctx: &Arc<HostCtx>, tag: u32, token: u64, url: String) -> Re
                 }
             };
             crate::render::wake();
-            complete(&worker, tag, result);
+            complete(&worker, ticket, tag, result);
         });
     if started.is_err() {
         clear(ctx, token);
@@ -74,7 +76,9 @@ pub(super) fn start(ctx: &Arc<HostCtx>, tag: u32, token: u64, url: String) -> Re
 }
 fn clear(ctx: &HostCtx, token: u64) {
     if let Ok(mut s) = ctx.people.lock() {
-        s.viewer.take_if(|v| v.token == token);
+        if s.viewer.take_if(|v| v.token == token).is_some() {
+            crate::render::wake();
+        }
     }
 }
 pub(crate) fn close(id: &str, token: u64) {

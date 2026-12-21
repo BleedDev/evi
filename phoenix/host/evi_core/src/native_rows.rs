@@ -18,6 +18,13 @@ mod lists;
 mod phoenix;
 mod tiles;
 
+pub(crate) use lists::pin;
+pub(crate) use phoenix::retained_pin;
+
+fn pin_color(priority:usize)->u32 {
+    if priority==0 {0xffc857} else {0x8995ff}
+}
+
 static READY: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 

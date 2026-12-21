@@ -6,7 +6,7 @@
 //! the members line ("{members, plural, =0 {No Members} ...") and the system DM lines
 //! ("SYSTEM_DM_CHANGELOG_STATUS") in it, so it's found by Discord's own strings, on any build.
 //! Evi wraps it: when Phoenix has no line for a 1:1 DM, plugins may give one, handed back as a
-//! static str (tag 0x18, pointer, length), which Phoenix never frees.
+//! Phoenix-owned SmolStr on the verified build. Older clients get bounded static strings.
 //!
 //! Who the row is for: the row's own function (the line's one caller) is seen on entry (its third
 //! argument is the row's model, as Phoenix reads it there), and the model holds the DM's channel
@@ -92,9 +92,16 @@ unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kin
         return r;
     }
     if let Ok(Some(text)) = std::panic::catch_unwind(|| line_for(model)) {
-        *out = 0x18;
-        *(out.add(8) as *mut usize) = text.as_ptr() as usize;
-        *(out.add(16) as *mut usize) = text.len();
+        if text.len() <= 23 {
+            *out = text.len() as u8;
+            std::ptr::copy_nonoverlapping(text.as_ptr(), out.add(1), text.len());
+        } else if crate::native_ui::menu::available() {
+            crate::native_ui::menu::smol(out, &text);
+        } else if let Some(text) = intern(&text) {
+            *out = 0x18;
+            out.add(8).cast::<usize>().write_unaligned(text.as_ptr() as usize);
+            out.add(16).cast::<usize>().write_unaligned(text.len());
+        } else { return r; }
         if !WORKS.swap(true, Ordering::Relaxed) {
             log("under names: Phoenix drew a plugin's line under a name");
         }
@@ -131,31 +138,44 @@ unsafe fn user_of(model: usize) -> Option<u64> {
 }
 
 /// Plugins' lines, asked at most every few seconds per person (Phoenix builds rows every frame)
-static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<&'static str>)>>> = Mutex::new(None);
+static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<String>)>>> = Mutex::new(None);
 static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 
-fn intern(s: &str) -> &'static str {
-    let mut g = INTERNED.lock().unwrap();
+fn intern(s: &str) -> Option<&'static str> {
+    let mut g = INTERNED.try_lock().ok()?;
     let set = g.get_or_insert_with(HashSet::new);
     if let Some(&k) = set.get(s) {
-        return k;
+        return Some(k);
     }
+    if set.len() >= 512 { return None; }
     let k: &'static str = Box::leak(s.to_string().into_boxed_str());
     set.insert(k);
-    k
+    Some(k)
 }
 
-unsafe fn line_for(model: usize) -> Option<&'static str> {
+unsafe fn line_for(model: usize) -> Option<String> {
+    // 2.0.101989: DM row +0x15adb67 saves R8. At +0x15adc65
+    // Phoenix reads the channel from that model, independent of its user.
+    if crate::native_ui::sidebar::available() && crate::frame::readable(model, 0x60) {
+        let channel = (model as *const u8).add(0x58).cast::<u64>().read_unaligned();
+        if let Some(name) = crate::native_ui::sidebar::label(channel) {
+            return Some(name);
+        }
+    }
     let user = user_of(model)?;
     let now = std::time::Instant::now();
     if let Some((at, v)) = CACHE.try_lock().ok()?.get_or_insert_with(HashMap::new).get(&user) {
         if now.duration_since(*at).as_secs() < 5 {
-            return *v;
+            return v.clone();
         }
     }
-    let v = crate::plugins::under_name(&user.to_string()).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| intern(s.trim()));
+    let revision=crate::discord::revision();
+    let v = crate::plugins::under_name(&user.to_string()).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| s.trim().to_owned());
     if let Ok(mut g) = CACHE.try_lock() {
-        g.get_or_insert_with(HashMap::new).insert(user, (now, v));
+        if revision != crate::discord::revision() { return None; }
+        let cache = g.get_or_insert_with(HashMap::new);
+        if cache.len() >= 1024 { cache.clear(); }
+        cache.insert(user, (now, v.clone()));
     }
     v
 }

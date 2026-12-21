@@ -19,6 +19,9 @@ pub(crate) enum Control {
     Draft(String, bool),
     Mute(Option<bool>),
     Deafen,
+    Leave,
+    SharePicker,
+    ChannelActions,
 }
 
 impl Control {
@@ -27,6 +30,8 @@ impl Control {
             Action::InsertComposer(s) => Ok(Self::Draft(s, false)),
             Action::Voice(Voice::ToggleMute) => Ok(Self::Mute(None)),
             Action::Voice(Voice::ToggleDeafen) => Ok(Self::Deafen),
+            Action::Voice(Voice::Leave) => Ok(Self::Leave),
+            Action::OpenSharePicker => Ok(Self::SharePicker),
             _ => Err(Error::Unsupported),
         }
     }
@@ -44,6 +49,9 @@ impl Control {
             Self::Draft(..) => "chat-composer",
             Self::Mute(_) => "user-panel-mute",
             Self::Deafen => "user-panel-deafen",
+            Self::Leave => "rtc-disconnect",
+            Self::SharePicker => "rtc-stream",
+            Self::ChannelActions => "channel-attach",
         }
     }
 }
@@ -70,7 +78,8 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) ->
         }
     }
     let window = foreground().ok_or(Error::Refused)?;
-    let account = crate::discord::me().ok_or(Error::Refused)?;
+    let ticket = crate::plugins::services::Ticket::capture(ctx)?;
+    let account = crate::discord::confirmed().ok_or(Error::Refused)?;
     let channel = match control {
         Control::Draft(..) => Some(here().ok_or(Error::Refused)?.0),
         _ => None,
@@ -91,7 +100,8 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) ->
         .spawn(move || {
             let valid = || {
                 foreground() == Some(window)
-                    && crate::discord::me().as_ref() == Some(&account)
+                    && crate::discord::confirmed() == Some(account)
+                    && ticket.valid(&ctx)
                     && ctx.alive.read().is_ok_and(|alive| *alive)
             };
             let result = unsafe {
@@ -112,6 +122,7 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) ->
             if let Some(tag) = tag {
                 crate::plugins::services::complete(
                     &ctx,
+                    ticket,
                     tag,
                     result.map(|_| serde_json::Value::Null),
                 );
@@ -131,6 +142,7 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, tag: Option<u32>, control: Control) ->
 
 #[derive(Debug, PartialEq)]
 enum Snapshot {
+    Invoke { id: &'static str, name: String },
     Draft {
         before: String,
         after: String,
@@ -276,6 +288,13 @@ unsafe fn read(
             }
             draft(&e, text, *all)?
         }
+        Control::Leave | Control::SharePicker | Control::ChannelActions => {
+            if matches!(control,Control::ChannelActions) && e.CurrentControlType().ok()? != UIA_ButtonControlTypeId {return None;}
+            let name=e.CurrentName().ok()?.to_string();
+            let _:IUIAutomationInvokePattern=e.GetCurrentPatternAs(UIA_InvokePatternId).ok()?;
+            if matches!(control,Control::SharePicker) && !crate::native_ui::voice::can_open(&name){return None;}
+            Snapshot::Invoke{id:control.id(),name}
+        }
         _ => target(control, toggle(&e)?),
     };
     Some((e, snapshot))
@@ -283,6 +302,13 @@ unsafe fn read(
 
 unsafe fn apply(e: &IUIAutomationElement, snapshot: &Snapshot) -> Option<()> {
     match snapshot {
+        Snapshot::Invoke{id,name}=>{
+            let invoke:IUIAutomationInvokePattern=e.GetCurrentPatternAs(UIA_InvokePatternId).ok()?;
+            if e.CurrentAutomationId().ok()?.to_string()!=*id || e.CurrentName().ok()?.to_string()!=*name
+                || !e.CurrentIsEnabled().ok()?.as_bool() || e.CurrentIsOffscreen().ok()?.as_bool()
+                || (*id=="rtc-stream" && !crate::native_ui::voice::can_open(name)) {return None;}
+            invoke.Invoke().ok()
+        }
         Snapshot::Draft { before, after, .. } => {
             let v: IUIAutomationValuePattern = e.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
             if v.CurrentValue()
@@ -311,6 +337,16 @@ unsafe fn apply(e: &IUIAutomationElement, snapshot: &Snapshot) -> Option<()> {
     }
 }
 
+/// Runs only on the UIA thread, after releasing plugin locks. Never select
+/// an attachment action here. The user makes the next selection in Phoenix.
+pub(super) unsafe fn channel_actions(uia:&Uia,window:HWND,account:u64,channel:&str)->bool {
+    let valid=||foreground()==Some(window.0 as isize) && crate::discord::confirmed()==Some(account)
+        && here().is_some_and(|h|h.0==channel);
+    if !valid(){return false;}
+    let Some((button,action))=read(uia,window,&Control::ChannelActions,None) else{return false};
+    valid()&&apply(&button,&action).is_some()
+}
+
 unsafe fn run(
     window: HWND,
     plugin: &str,
@@ -324,6 +360,8 @@ unsafe fn run(
     let uia = Uia::new().map_err(|_| Error::Unsupported)?;
     let (first, snapshot) = read(&uia, window, control, channel).ok_or(Error::Refused)?;
     let question = match (control, &snapshot) {
+        (Control::Leave,Snapshot::Invoke{..})=>"Disconnect from your current voice channel?".into(),
+        (Control::SharePicker,Snapshot::Invoke{..})=>"Open Discord’s screen picker? You choose what to share in Discord.".into(),
         (Control::Draft(text, all), _) => {
             let op = if *all {
                 "Replace the entire draft"
@@ -407,9 +445,8 @@ mod tests {
         );
         assert!(Control::voice("mute\x1f1\x1f0").is_none());
         assert_eq!(
-            Control::extension(Action::Voice(Voice::Leave)),
-            Err(Error::Unsupported)
-        );
+            Control::extension(Action::Voice(Voice::Leave)),Ok(Control::Leave));
+        assert_eq!(Control::extension(Action::OpenSharePicker),Ok(Control::SharePicker));
     }
 }
 
@@ -450,6 +487,16 @@ fn controls_on_desktop() {
             let (e, s) = read(&uia, w, &Control::Mute(Some(on)), None).unwrap();
             apply(&e, &s).unwrap();
             assert_eq!(toggle(&e), Some(on));
+        }
+        for control in [Control::Leave,Control::SharePicker,Control::ChannelActions]{
+            let (e,s)=read(&uia,w,&control,None).unwrap();
+            apply(&e,&s).unwrap();
+            for _ in 0..40 {
+                if !e.CurrentIsEnabled().unwrap().as_bool(){break;}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(apply(&e,&s).is_none());
+            assert!(read(&uia,w,&control,None).is_none());
         }
         drop(uia);
         windows::Win32::System::Com::CoUninitialize();

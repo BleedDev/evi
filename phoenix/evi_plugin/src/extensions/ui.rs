@@ -228,12 +228,65 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 impl Node {
+    pub fn input(tag: u32, value: impl Into<String>, placeholder: impl Into<String>) -> Self {
+        Self::new(
+            tag,
+            Widget::Input {
+                value: value.into(),
+                placeholder: placeholder.into(),
+                search: false,
+                multiline: false,
+            },
+        )
+    }
     pub fn new(tag: u32, widget: Widget) -> Self {
         Self {
             tag,
             widget,
             children: vec![],
         }
+    }
+    /// A vertical group of controls, in display order.
+    pub fn column(tag: u32, children: Vec<Self>) -> Self {
+        Self {
+            tag,
+            widget: Widget::Stack {
+                horizontal: false,
+                gap: 20,
+                align: Align::Stretch,
+                wrap: false,
+            },
+            children,
+        }
+    }
+    pub fn text(tag: u32, value: impl Into<String>) -> Self {
+        Self::new(
+            tag,
+            Widget::Text {
+                value: value.into(),
+                style: TextStyle::Body,
+                rgb: None,
+            },
+        )
+    }
+    pub fn button(tag: u32, label: impl Into<String>) -> Self {
+        Self::new(
+            tag,
+            Widget::Button {
+                label: label.into(),
+                icon: None,
+                style: ButtonStyle::Secondary,
+                active: false,
+                disabled: false,
+                active_rgb: None,
+            },
+        )
+    }
+    pub fn find(&self, tag: u32) -> Option<&Self> {
+        if self.tag == tag {
+            return Some(self);
+        }
+        self.children.iter().find_map(|child| child.find(tag))
     }
     pub fn find_mut(&mut self, tag: u32) -> Option<&mut Self> {
         if self.tag == tag {
@@ -411,6 +464,8 @@ pub enum DialogSize {
 pub enum Menu {
     Message,
     MessageButton,
+    /// Phoenix’s channel actions (+) menu. The target is the open channel.
+    Attach,
     User,
     Channel,
     Guild,
@@ -432,6 +487,29 @@ pub struct MenuEntry {
     pub children: Vec<Choice>,
     pub placement: Option<Placement>,
 }
+impl MenuEntry {
+    /// Ask for rows on open and again on selection. Return `Reply::MenuTree`
+    /// for `MenuEvent::Children`, or `Reply::Hidden` to omit this menu.
+    pub fn dynamic(menu: Menu, label: impl Into<String>) -> Self {
+        Self { conditional: true, ..Self::new(menu, label) }
+    }
+
+    pub fn new(menu: Menu, label: impl Into<String>) -> Self {
+        Self {
+            menu,
+            row: Choice {
+                label: label.into(),
+                icon: None,
+                danger: false,
+            },
+            priority: 0,
+            conditional: false,
+            children: Vec::new(),
+            placement: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shortcut {
     pub key: String,
@@ -500,6 +578,21 @@ pub struct Lens {
     pub inverted: bool,
     pub square: bool,
     pub nearest: bool,
+}
+
+/// Customize Phoenix's own image viewer. `first` is a percentage of the
+/// fitted image and `wheel` scales the wheel delta. Phoenix still decides
+/// whether zoom is allowed and clamps it to the image's effective maximum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerZoom {
+    /// Click, toolbar and first keyboard step, 110–800 percent.
+    pub first: u16,
+    /// 10–500 percent of the normal wheel speed.
+    pub wheel: u16,
+    pub inverted: bool,
+}
+impl Default for ViewerZoom {
+    fn default() -> Self { Self { first: 250, wheel: 100, inverted: false } }
 }
 
 impl Image {

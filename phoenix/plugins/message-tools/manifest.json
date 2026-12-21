@@ -1,0 +1,8 @@
+{
+    "id": "message-tools",
+    "name": "Message Tools",
+    "description": "Message timestamps and local follow-up reminders. Use the message menu or Shift + double-click.",
+    "version": "0.1.0",
+    "dll": "message_tools.dll",
+    "enabledByDefault": false
+}

@@ -39,9 +39,47 @@ struct State {
     guild_of: HashMap<u64, u64>,
     /// A 1:1 DM's channel id -> the person it's with
     dm_user: HashMap<u64, u64>,
+    group_dms: std::collections::HashSet<u64>,
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
+// Renderer callbacks must never wait on READY parsing or start UI Automation.
+// Updated by the panel reader and the READY worker, never by an inferred `me`.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn confirmed() -> Option<u64> {
+    std::num::NonZeroU64::new(SHOWN.load(std::sync::atomic::Ordering::Acquire)).map(|v| v.get())
+}
+
+// The UIA reader and READY worker may race each other. An odd revision
+// means the writer is publishing a transition. Readers on the UI thread
+// simply skip a stale revision, including a quick A -> B -> A switch.
+static PANEL_WRITE: Mutex<()> = Mutex::new(());
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn panel_snapshot() -> (u64, Option<u64>) {
+    let _guard = PANEL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    (revision(), confirmed())
+}
+
+pub(crate) fn refresh_panel() {
+    use std::sync::atomic::Ordering;
+    {
+        let _guard = PANEL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = panel_account();
+        if current == confirmed() { return; }
+        REVISION.fetch_add(1, Ordering::SeqCst);
+        crate::native_ui::labels::reset();
+        SHOWN.store(current.unwrap_or_default(), Ordering::SeqCst);
+        REVISION.fetch_add(1, Ordering::SeqCst);
+    }
+    crate::plugins::services::panel_changed();
+}
+
 static QUEUE: OnceLock<Mutex<Sender<(String, Vec<u8>, u64)>>> = OnceLock::new();
 /// READYs so far, counted as each arrives (before Phoenix gets it)
 pub static READY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -72,11 +110,12 @@ fn panel_user(users: &[User]) -> Option<&User> {
 /// At startup the crash reporter can name each account in turn. Only the panel confirms a switch.
 pub(crate) fn panel_account() -> Option<u64> {
     let g = STATE.read().ok()?;
-    panel_user(&g.as_ref()?.users)?.id.parse().ok()
+    id(&panel_user(&g.as_ref()?.users)?.id)
 }
 
 /// Your user id: the account Phoenix shows, once Discord has said
 pub fn me() -> Option<String> {
+    if let Some(id) = confirmed() { return Some(id.to_string()); }
     let g = STATE.read().ok()?;
     let users = &g.as_ref()?.users;
     match users.len() {
@@ -121,6 +160,25 @@ pub fn is_guild(id: &str) -> bool {
 /// Who a 1:1 DM is with, by its channel id
 pub fn dm_user(channel: u64) -> Option<u64> {
     STATE.read().ok()?.as_ref()?.dm_user.get(&channel).copied()
+}
+
+/// Only use this fallback on a Phoenix `close-dm` menu. Two accounts can
+/// have a different conversation with the same recipient.
+pub(crate) fn unique_dm(user: u64) -> Option<u64> {
+    let state = STATE.try_read().ok()?;
+    let state = state.as_ref()?;
+    let mut ids = state.dm_user.iter().filter_map(|(&id, &u)| (u == user && !state.guild_of.contains_key(&id)).then_some(id));
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
+}
+
+pub(crate) fn private_channel(channel: u64, user: Option<u64>) -> bool {
+    STATE.try_read().is_ok_and(|state| state.as_ref().is_some_and(|s| {
+        channel != 0 && !s.guild_of.contains_key(&channel) && match user {
+            Some(id) => s.dm_user.get(&channel) == Some(&id),
+            None => s.group_dms.contains(&channel) || s.dm_user.contains_key(&channel),
+        }
+    }))
 }
 
 /// Whether `user` is someone you have a 1:1 DM with
@@ -242,8 +300,15 @@ struct ThreadSync {
     threads: Vec<Obj>,
 }
 
-fn id(s: &str) -> Option<u64> {
+pub(crate) fn id(s: &str) -> Option<u64> {
+    if s.starts_with('0') || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
     s.parse().ok()
+}
+
+/// Optional corroboration for an already rendered channel. Never wait for a
+/// READY parse on the UI thread or expose an unobserved channel this way.
+pub(crate) fn known_guild(channel: u64) -> Option<u64> {
+    STATE.try_read().ok()?.as_ref()?.guild_of.get(&channel).copied()
 }
 
 fn add_guild(map: &mut HashMap<u64, u64>, g: &Guild) -> usize {
@@ -287,12 +352,14 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                 for (c, u) in r.d.private_channels.iter().filter_map(Channel::dm) {
                     s.dm_user.insert(c, u);
                 }
+                s.group_dms.extend(r.d.private_channels.iter().filter(|c| c.kind == Some(3) && c.guild_id.is_none()).filter_map(|c| id(&c.id)));
                 // A reconnect's READY replaces its own account's; another account's is added
                 s.online = None;
                 s.users.retain(|x| x.id != u.id);
                 s.users.push(User { id: u.id, seq, names });
                 accounts = s.users.len();
             });
+            refresh_panel();
             let dms = r.d.private_channels.iter().filter_map(Channel::dm).count();
             log(&format!("plugins: READY for account {accounts}: {channels} channels in {} servers, {dms} of {} DMs with one person", r.d.guilds.len(), r.d.private_channels.len()));
         }
@@ -320,8 +387,14 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
             pair(Some(&c.d.id), c.d.guild_id.as_deref());
             if let Some(ch) = id(&c.d.id) {
                 with(|s| {
+                    if event == "CHANNEL_DELETE" || c.d.kind.is_some() || c.d.guild_id.is_some() {
+                        s.group_dms.remove(&ch);
+                    }
                     if event == "CHANNEL_DELETE" {
                         s.dm_user.remove(&ch);
+                    } else if c.d.kind == Some(3) && c.d.guild_id.is_none() {
+                        s.dm_user.remove(&ch);
+                        s.group_dms.insert(ch);
                     } else if let Some((_, user)) = c.d.dm() {
                         s.dm_user.insert(ch, user);
                     } else if c.d.kind.is_some_and(|kind| kind != 1) || c.d.recipient_ids.is_some() || c.d.recipients.is_some() {
@@ -340,11 +413,32 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_accounts() {
+    crate::uia::fixture_panel(None, None);
+    for (name, id) in [("first", 101), ("second", 102)] {
+        let ready = serde_json::json!({"t":"READY", "d":{
+            "user":{"id":id.to_string(), "username":name},
+            "guilds":[{"id":"12","channels":[{"id":"14"},{"id":"16"}]}],
+            "private_channels":[{"id":"19","type":1,"recipient_ids":["42"]},{"id":"20","type":3}]
+        }});
+        read("READY", &serde_json::to_vec(&ready).unwrap(), id).unwrap();
+    }
+    crate::uia::fixture_panel(Some("first"), Some(("14", false)));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn canonical_ids_only() {
+        for bad in ["", "0", "00", "01", "-2", "+1", " 1", "1 ", "18446744073709551616"] { assert_eq!(id(bad), None); }
+        assert_eq!(id("18446744073709551615"), Some(u64::MAX));
+    }
+
+    #[test]
     fn ready_and_after() {
+        crate::uia::fixture_panel(None, None);
         let ready = br#"{"t":"READY","s":1,"op":0,"d":{"v":9,"user":{"id":"42","username":"x"},"guilds":[{"id":"7","channels":[{"id":"70","type":0},{"id":"71"}],"threads":[{"id":"72"}]},{"id":"8","lazy":true,"channel_updates":[{"id":"82","last_message_id":"1"}]}],"private_channels":[{"id":"99"},{"id":"97","type":1,"recipient_ids":["501"]},{"id":"96","type":3,"recipient_ids":["1","2"]}]}}"#;
         read("READY", ready, 1).unwrap();
         assert_eq!(me().as_deref(), Some("42"));
@@ -354,6 +448,14 @@ mod tests {
         assert_eq!(guild_of("99"), None);
         assert_eq!(dm_user(97), Some(501));
         assert_eq!(dm_user(96), None);
+        assert!(private_channel(96, None));
+        assert!(!private_channel(96, Some(501)));
+        assert!(!private_channel(71, None));
+        assert_eq!(unique_dm(501), Some(97));
+        read("CHANNEL_CREATE", br#"{"d":{"id":"95","type":1,"recipient_ids":["501"]}}"#, 0).unwrap();
+        assert_eq!(unique_dm(501), None);
+        read("CHANNEL_DELETE", br#"{"d":{"id":"95"}}"#, 0).unwrap();
+        assert_eq!(unique_dm(501), Some(97));
         read("GUILD_CREATE", br#"{"t":"GUILD_CREATE","d":{"id":"8","channels":[{"id":"80"}]}}"#, 0).unwrap();
         assert_eq!(guild_of("80").as_deref(), Some("8"));
         read("THREAD_CREATE", br#"{"t":"THREAD_CREATE","d":{"id":"81","guild_id":"8","parent_id":"80"}}"#, 0).unwrap();

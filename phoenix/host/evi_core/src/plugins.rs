@@ -132,6 +132,12 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
         g.push(Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: String::new(), _host: host, ctx });
     }
     drop(g);
+    // A plugin enabled after READY must receive the already visible account too.
+    if let Ok(loaded) = LOADED.read() {
+        if let Some(plugin) = loaded.iter().find(|p| p.id == id) {
+            services::account(plugin);
+        }
+    }
     // Its settings, noted now (they show while it's off too)
     let _ = ui(id);
     log(&format!("plugins: started {id}"));
@@ -144,6 +150,7 @@ pub fn unload(id: &str) {
     let mut g = LOADED.write().unwrap();
     let Some(i) = g.iter().position(|l| l.id == id) else { return };
     let l = g.remove(i);
+    services::invalidate_layout();
     crate::uia::people::invalidate();
     if l.ctx.people.lock().is_ok_and(|s| services::appearance::has_sheet(&s)) { services::appearance::changed(); }
     crate::timers::forget(id);
@@ -279,13 +286,11 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut told = false;
-    let account = crate::discord::panel_account();
     // A replacement goes on to the plugins after (as the same event, whatever it says now)
     let mut replaced: Option<Vec<u8>> = None;
     // `message` (host.rs) opens only the messages Discord's own event is about
     let about = crate::host::messages_about(&event, buf);
     crate::host::with_messages(about, || for l in g.iter() {
-        services::account(l, account);
         let legacy = l.events.contains(&event);
         if !legacy && !services::listens(&l.ctx, &event) { continue; }
         let now: &mut [u8] = match replaced.as_mut() {
@@ -470,6 +475,12 @@ pub fn ui(id: &str) -> Vec<UiItem> {
                     ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id);
                 }
             }
+            let options = parse_ui(&lines).into_iter().filter(|item| match item {
+                UiItem::Switch { .. } => true,
+                UiItem::Select { choices, .. } => choices.len() <= 32,
+                _ => false,
+            }).take(64).collect();
+            if let Ok(mut state) = l.ctx.people.lock() {state.options=options;}
         }
     }
     if !running {
@@ -519,9 +530,10 @@ pub fn press(id: &str, row: &str) {
 
 /// Every running plugin's items for a right-click menu on `target` (`MenuTarget::line`):
 /// (plugin, item); never waits for a plugin being loaded or stopped
-pub fn menu_items(target: &str) -> Vec<(String, evi_plugin::MenuItem)> {
+pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
     let mut out = Vec::new();
     let Ok(g) = LOADED.try_read() else { return out };
+    let blocked=services::choices::taken(&g);
     for l in g.iter() {
         let mut lines: Vec<String> = Vec::new();
         unsafe {
@@ -530,8 +542,8 @@ pub fn menu_items(target: &str) -> Vec<(String, evi_plugin::MenuItem)> {
             }
             ((*l.vt).menu)((*l.vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id);
         }
-        let extra = services::menu(&l.ctx, l.vt, target);
-        out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).chain(extra).take(8).map(|i| (l.id.clone(), i)));
+        let extra = services::menu(l, blocked, target);
+        out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).filter(|i|!i.id.starts_with('\u{1e}')).map(crate::menus::Entry::from).take(8).chain(extra).take(16).map(|i| (l.id.clone(), i)));
     }
     out
 }
@@ -548,7 +560,7 @@ pub fn menu_pressed(id: &str, item: &str, target: &str) {
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             unsafe {
-                if services::clicked(&l.ctx, l.vt, item, target) { return; }
+                if services::clicked(l, services::choices::taken(&g), item, target) { return; }
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
                     ((*l.vt).menu_pressed)((*l.vt).state, Str::new(item), Str::new(target));
                 }

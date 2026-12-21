@@ -9,8 +9,8 @@
 //! ids for its rows: it makes them visible and names them. Phoenix then draws the heading
 //! and rows itself, so hover, selection, focus and scrolling are native.
 //!
-//! Nothing is hard-coded to one build: every address is found at startup from strings
-//! and instruction shapes. If any lookup fails, Evi leaves Phoenix untouched and logs why.
+//! Most addresses are discovered from strings and instruction shapes. Native row and UI
+//! adapters also require an exact build and their instruction/layout checks to match.
 
 pub mod scan;
 pub mod scans;
@@ -46,6 +46,7 @@ mod stream;
 mod pulls;
 mod native_commands;
 mod native_rows;
+mod native_ui;
 mod notices;
 mod badges;
 mod history;
@@ -798,6 +799,9 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         let base = unsafe { Image::current() }.map(|img| {
             // Themes first: Phoenix reads its colours early
             unsafe { colours::early(&img) };
+            // These small, versioned UI call sites include hot text layout paths.
+            // Verify and bind them before the launcher lets Phoenix draw a frame.
+            unsafe { native_ui::install(&img) };
             if let Err(e) = unsafe { comp::hook_imports(&img) } {
                 log(&format!("pages: can't draw in Phoenix's windows: {e}"));
             }

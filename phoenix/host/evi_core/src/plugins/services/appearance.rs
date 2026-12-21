@@ -24,7 +24,7 @@ pub(in crate::plugins) fn has_sheet(state: &crate::plugins::people::People) -> b
     state
         .registry
         .entries()
-        .any(|(_, _, r)| matches!(r, Resource::Look(_)))
+        .any(|(_, _, r)| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_)))
 }
 
 // A plugin can change several handles inside one callback. Refresh once, after it returns.
@@ -34,6 +34,8 @@ pub(crate) fn flush(painter: &mut crate::paint::Painter) {
     }
     let mut sheets = vec![];
     let mut families = None;
+    let mut zoom = None;
+    let mut native_fonts = None;
     {
         let Ok(loaded) = LOADED.read() else { return };
         for plugin in loaded.iter() {
@@ -46,11 +48,15 @@ pub(crate) fn flush(painter: &mut crate::paint::Painter) {
                     Resource::Look(Look::Fonts { main, mono }) => {
                         families = Some([main.clone(), mono.clone()])
                     }
+                    Resource::Look(Look::PhoenixFonts{main,mono})=>native_fonts=crate::native_ui::fonts::pair(main,mono),
+                    Resource::ViewerZoom(z) => zoom = Some(*z),
                     _ => {}
                 }
             }
         }
     }
+    crate::native_ui::fonts::configure(native_fonts);
+    crate::native_ui::viewer::configure(zoom);
     painter.set_families(families);
     let Ok(mut active) = ACTIVE.write() else {
         return;
@@ -75,7 +81,8 @@ fn installed(dir: &Path, name: &str) -> Result<String, Error> {
 }
 
 pub(super) fn prepare(call: &mut Call) -> Result<(), Error> {
-    let (Call::Register {
+    let (Call::Probe(Resource::Look(look))
+    | Call::Register {
         resource: Resource::Look(look),
         ..
     }
@@ -86,7 +93,11 @@ pub(super) fn prepare(call: &mut Call) -> Result<(), Error> {
     else {
         return Ok(());
     };
-    if let Look::Fonts { main, mono } = look {
+    if let Look::PhoenixFonts{main,mono}=look {
+        if !crate::native_ui::fonts::available(){return Err(Error::Unsupported);}
+        if crate::native_ui::fonts::pair(main,mono).is_none(){return Err(Error::Invalid("expected inline installed font families".into()));}
+    }
+    if let Look::Fonts { main, mono } | Look::PhoenixFonts {main,mono} = look {
         let names = fonts()?;
         return if names.contains(main) && names.contains(mono) {
             Ok(())

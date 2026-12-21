@@ -93,7 +93,7 @@ pub fn able(name: &'static str, ok: bool) {
 pub fn has(name: &str) -> bool {
     // Evi's own: these don't depend on Phoenix
     matches!(name, "storage" | "fetch" | "timers" | "text_options" | "extensions_v1" | "ext.decorations" | "mark_slots" | "ext.storage" | "ext.settings" | "ext.gateway" | "ext.menus"
-        | "ext.system" | "ext.messages" | "ext.shortcuts" | "ext.appearance" | "ext.http" | "ext.commands" | "ext.media" | "ext.views" | "fields_v1" | "toasts")
+        | "ext.system" | "ext.profiles" | "ext.dms" | "ext.messages" | "ext.shortcuts" | "ext.global_shortcuts" | "ext.sounds" | "ext.voice" | "ext.appearance" | "ext.http" | "ext.commands" | "ext.media" | "ext.views" | "fields_v1" | "toasts")
         || (name == "messages" && crate::messages::works())
         || (name == "files" && crate::media::port().is_some())
         || ABLE.lock().unwrap().iter().any(|n| *n == name)
@@ -141,9 +141,11 @@ unsafe extern "C" fn h_timer(c: *mut c_void, id: Str, after_ms: u64) -> bool {
     !id.is_empty() && crate::timers::set(&ctx(c).id, id, after_ms)
 }
 
-/// No general lookup until we can enforce channel visibility.
-unsafe extern "C" fn h_lookup(_: *mut c_void, _kind: Str, _id: Str, _sink: *mut c_void, _push: Sink) -> bool {
-    false
+/// Only a short-lived label seen on a native row for the confirmed account.
+unsafe extern "C" fn h_lookup(_: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+    let Some(value) = crate::native_ui::labels::lookup(kind.get(), id.get()) else { return false };
+    push(sink, Str::new(&value));
+    true
 }
 unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
     let mut parts = line.get().split(evi_plugin::LABEL_SEP);
@@ -193,6 +195,7 @@ unsafe extern "C" fn h_here(_: *mut c_void, sink: *mut c_void, push: Sink) {
         // A server's channel when the gateway named its server; a DM when Home is selected
         let kind = match (&guild, home) {
             (Some(_), _) => "server",
+            (None, _) if channel.parse().is_ok_and(|id| crate::discord::private_channel(id,None)) => "dm",
             (None, Some(true)) => "dm",
             (None, Some(false)) => "server",
             (None, None) => "",
@@ -518,6 +521,7 @@ unsafe extern "C" fn h_message(c: *mut c_void, channel: Str, id: Str, sink: *mut
 
 pub(crate) fn fetch_extension(ctx: &Arc<HostCtx>, tag: u32, request: evi_plugin::Request, hosts: Vec<String>) -> Result<(), evi_plugin::extensions::Error> {
     use evi_plugin::extensions::Error;
+    let ticket = crate::plugins::services::Ticket::capture(ctx)?;
     let dest = url_host(&request.url).map_err(|_| Error::Refused)?;
     if !allowed(&hosts, &dest) || request.headers.iter().any(|(k, v)| {
         k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || v.contains(['\r','\n','\0'])
@@ -538,7 +542,7 @@ pub(crate) fn fetch_extension(ctx: &Arc<HostCtx>, tag: u32, request: evi_plugin:
             Ok(serde_json::json!({"status":a.status,"headers":headers,"body":a.body}))
         });
         hc.inflight.fetch_sub(1, Ordering::SeqCst);
-        crate::plugins::services::complete(&hc, tag, answer);
+        crate::plugins::services::complete(&hc, ticket, tag, answer);
     });
     job.map(|_| ()).map_err(|e| {
         ctx.inflight.fetch_sub(1, Ordering::SeqCst);

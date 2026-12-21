@@ -588,6 +588,15 @@ pub fn account_texts() -> Vec<String> {
     ACCOUNT.lock().unwrap().clone()
 }
 
+// Unit tests must never start a background reader of a real window.
+#[cfg(test)]
+pub(crate) fn fixture_panel(name: Option<&str>, channel: Option<(&str, bool)>) {
+    HERE_STARTED.call_once(|| {});
+    *HERE.lock().unwrap() = channel.map(|(id, dm)| (id.to_owned(), Some(dm)));
+    *ACCOUNT.lock().unwrap() = name.into_iter().map(str::to_owned).collect();
+    crate::discord::refresh_panel();
+}
+
 fn update_account(names: Vec<String>) {
     // Settings can cover the panel. Keep the last account until we see another.
     if names.is_empty() {
@@ -597,6 +606,7 @@ fn update_account(names: Vec<String>) {
     if *panel != names {
         *panel = names;
         drop(panel);
+        crate::discord::refresh_panel();
         people::invalidate();
     }
 }
@@ -1024,7 +1034,10 @@ pub fn start() {
             };
             toolbar.update(&uia, window.filter(|_| !settings));
             let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
-            crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y));
+            let origin=front.zip(crate::discord::confirmed()).zip(HERE.lock().ok().and_then(|h|h.clone()));
+            if crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y)) {
+                if let Some(((window,account),(channel,_)))=origin { controls::channel_actions(&uia,window,account,&channel); }
+            }
             // Phoenix's panels solid while settings is open (not while one of Evi's file dialogs
             // hides settings from the tree: it's still open under it)
             if DIALOGS.load(std::sync::atomic::Ordering::SeqCst) == 0 {

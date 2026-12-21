@@ -12,12 +12,13 @@ use windows::Win32::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gesture {
+    Global(u64),
     Chord(u16, bool, bool, bool),
     Click(i32, i32),
     Double(i32, i32, bool, bool),
 }
 
-fn vk(key: &str) -> Option<u16> {
+pub(super) fn vk(key: &str) -> Option<u16> {
     let key = key.to_ascii_uppercase();
     match key.as_bytes() {
         [c] if c.is_ascii_alphanumeric() => Some(*c as u16),
@@ -26,6 +27,19 @@ fn vk(key: &str) -> Option<u16> {
             (1..=24).contains(&number).then(|| VK_F1.0 + number - 1)
         }
     }
+}
+
+pub(super) fn modifiers() -> Result<Value, Error> {
+    let main = crate::uia::MAIN
+        .lock()
+        .map_err(|_| Error::Refused)?
+        .ok_or(Error::Refused)?;
+    if main == 0 || unsafe { GetForegroundWindow() }.0 as isize != main {
+        return Err(Error::Refused);
+    }
+    // The caller can be on a worker without a Windows input queue.
+    let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) < 0 };
+    Ok(json!({"ctrl":held(VK_CONTROL),"alt":held(VK_MENU),"shift":held(VK_SHIFT)}))
 }
 
 pub(super) fn supported(keys: &Shortcut) -> bool {
@@ -58,9 +72,30 @@ struct Pending {
     window: isize,
     at: Instant,
     gesture: Gesture,
-    targets: Vec<(Weak<HostCtx>, NonZeroU64)>,
+    targets: Vec<(
+        Weak<HostCtx>,
+        NonZeroU64,
+        Option<crate::plugins::people::Scope>,
+    )>,
 }
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(vec![]);
+
+pub(super) fn global(owner: Weak<HostCtx>, key: NonZeroU64, token: u64) {
+    let Ok(mut jobs) = PENDING.try_lock() else {
+        return;
+    };
+    if jobs.len() >= 16 {
+        return;
+    }
+    jobs.push(Pending {
+        window: 0,
+        at: Instant::now(),
+        gesture: Gesture::Global(token),
+        targets: vec![(owner, key, None)],
+    });
+    drop(jobs);
+    crate::uia::wake_gestures();
+}
 
 pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
     let Ok(plugins) = LOADED.try_read() else {
@@ -71,9 +106,10 @@ pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
         let Ok(state) = l.ctx.people.try_lock() else {
             continue;
         };
+        if !state.current() { continue; }
         for (key, _, resource) in state.registry.entries() {
             if gesture.matches(resource) {
-                targets.push((Arc::downgrade(&l.ctx), key));
+                targets.push((Arc::downgrade(&l.ctx), key, Some(state.scope)));
             }
         }
     }
@@ -122,17 +158,18 @@ pub(crate) unsafe fn observe(hwnd: HWND, msg: u32, key: usize, param: isize) {
     }
 }
 
-pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Option<(u64, u64)>) {
+pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Option<(u64, u64)>) -> bool {
+    let mut open_actions=false;
     let Ok(mut jobs) = PENDING.lock().map(|mut q| std::mem::take(&mut *q)) else {
-        return;
+        return false;
     };
     for job in jobs.drain(..) {
         let stale = || job.at.elapsed() > Duration::from_millis(250);
-        if Some(job.window) != window || stale() {
+        if (!matches!(job.gesture, Gesture::Global(_)) && Some(job.window) != window) || stale() {
             continue;
         }
         let message = match job.gesture {
-            Gesture::Chord(..) => Value::Null,
+            Gesture::Global(_) | Gesture::Chord(..) => Value::Null,
             Gesture::Click(x, y) | Gesture::Double(x, y, ..) => {
                 let Some((channel, id)) = at(x, y) else {
                     continue;
@@ -146,7 +183,7 @@ pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Op
         let Ok(plugins) = LOADED.try_read() else {
             continue;
         };
-        for (ctx, key) in job.targets {
+        for (ctx, key, scope) in job.targets {
             let Some(l) = plugins.iter().find(|l| std::ptr::eq(ctx.as_ptr(), &*l.ctx)) else {
                 continue;
             };
@@ -154,15 +191,25 @@ pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Op
                 let Ok(state) = l.ctx.people.lock() else {
                     continue;
                 };
-                let found = state
-                    .registry
-                    .entries()
-                    .find_map(|(id, tag, r)| (key == id && job.gesture.matches(r)).then_some(tag));
+                if scope.is_some_and(|s| s != state.scope) {
+                    continue;
+                }
+                let found = state.registry.entries().find_map(|(id, tag, r)| {
+                    let valid = match job.gesture {
+                        Gesture::Global(token) => state
+                            .hotkeys
+                            .active
+                            .as_ref()
+                            .is_some_and(|b| b.key == id && b.token == token),
+                        _ => job.gesture.matches(r),
+                    };
+                    (key == id && valid && state.current()).then_some(tag)
+                });
                 found
             };
             let Some(tag) = tag else { continue };
             let event = match job.gesture {
-                Gesture::Chord(..) => Event::Shortcut { tag },
+                Gesture::Global(_) | Gesture::Chord(..) => Event::Shortcut { tag },
                 Gesture::Click(..) => Event::MessageClick {
                     tag,
                     message: message.clone(),
@@ -172,9 +219,14 @@ pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Op
                     message: message.clone(),
                 },
             };
-            unsafe { send(l.vt, &event) };
+            let reply = unsafe { send(l.vt, &event) };
+            if matches!(job.gesture,Gesture::Chord(..)) && reply==Reply::OpenChannelActions && !stale(){
+                open_actions|=l.ctx.people.try_lock().is_ok_and(|s| s.current() && Some(s.scope)==scope && s.current_user.is_some());
+
+            }
         }
     }
+    open_actions
 }
 
 #[cfg(test)]

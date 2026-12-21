@@ -121,7 +121,7 @@ impl Review {
 pub(super) fn queue(ctx: &HostCtx, tag: u32, action: Action) -> Result<(), Error> {
     let review = Review::new(ctx, tag, action)?;
     let mut state = ctx.people.lock().map_err(|_| Error::Refused)?;
-    if state.review.is_some()
+    if !state.current() || state.review.is_some()
         || (state.viewer.is_some() && matches!(review.action, Action::OpenImage(_)))
     {
         return Err(Error::Refused);
@@ -147,6 +147,7 @@ pub(crate) fn answer(id: &str, token: u64, choice: Option<usize>) {
             return;
         };
         // Tags can repeat after reload. The old button doesn't get a vote.
+        if !s.current() { return; }
         s.review.take_if(|r| r.token == token)
     };
     if let Some(r) = request {

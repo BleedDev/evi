@@ -91,6 +91,9 @@ pub(crate) fn header_pressed(
     let plugin = loaded.iter().find(|p| p.id == icon.id)?;
     let (tag, node) = {
         let state = plugin.ctx.people.try_lock().ok()?;
+        if state.scope != icon.scope || !state.current() {
+            return None;
+        }
         let found = state
             .registry
             .entries()
@@ -124,7 +127,7 @@ pub(crate) fn input(id: &str, key: NonZeroU64, node: u32, input: Input) {
     let tag = {
         let Ok(s) = l.ctx.people.lock() else { return };
         let found = s.registry.entries().find_map(|(k, tag, r)| {
-            (k == key && matches!(r, Resource::View { .. })).then_some(tag)
+            (k == key && matches!(r, Resource::View { root, .. } if root.find(node).is_some())).then_some(tag)
         });
         found
     };
@@ -310,6 +313,7 @@ pub(crate) fn run(id: &str, cmd: &Command, text: &str) -> Result<Outcome, String
 }
 
 struct Write {
+    ticket: Ticket,
     ctx: Weak<HostCtx>,
     tag: u32,
     key: String,
@@ -332,6 +336,7 @@ pub(super) fn queue(ctx: &Arc<HostCtx>, tag: u32, key: String, value: Value) -> 
         return Err(Error::Refused);
     }
     jobs.push(Write {
+        ticket: Ticket::capture(ctx)?,
         ctx: Arc::downgrade(ctx),
         tag,
         key,
@@ -376,6 +381,7 @@ fn accepts(items: &[UiItem], key: &str, value: &Value) -> bool {
 
 // Drain once per frame. Saving synchronously in a callback would re-enter plugin sync.
 pub(crate) fn flush(data: &mut crate::data::Data) {
+    choices::flush(data);
     let jobs = match WRITES.lock() {
         Ok(mut g) => std::mem::take(&mut *g),
         Err(_) => return,
@@ -386,6 +392,7 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     }
     let mut replies = vec![];
     for Write {
+        ticket,
         ctx,
         tag,
         key,
@@ -393,9 +400,10 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     } in jobs
     {
         let Some(ctx) = ctx.upgrade() else { continue };
+        if !ticket.valid(&ctx) { continue; }
         let items = crate::plugins::ui(&ctx.id);
         let Ok(g) = LOADED.try_read() else {
-            complete(&ctx, tag, Err(Error::Refused));
+            complete(&ctx, ticket, tag, Err(Error::Refused));
             continue;
         };
         if !g.iter().any(|l| Arc::ptr_eq(&l.ctx, &ctx)) {
@@ -405,7 +413,7 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
         if valid {
             changes.push((ctx.id.clone(), key, value));
         }
-        replies.push((ctx, tag, valid));
+        replies.push((ctx, ticket, tag, valid));
     }
     let mut saved = Ok(Value::Null);
     if !changes.is_empty() {
@@ -422,9 +430,10 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
             }
         }
     }
-    for (ctx, tag, valid) in replies {
+    for (ctx, ticket, tag, valid) in replies {
         complete(
             &ctx,
+            ticket,
             tag,
             if valid {
                 saved.clone()

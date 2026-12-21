@@ -83,6 +83,7 @@ unsafe extern "C" fn exchange(ctx: *mut c_void, request: Str, sink: *mut c_void,
         return;
     };
     let answer = match call {
+        Call::ProbeQuery(Query::Version) | Call::ProbeAction(Action::Copy(_)) => Answer::Ok,
         Call::Read(Query::Version) => Answer::Data(json!("test")),
         Call::Read(Query::KeysHeld) => return,
         Call::Read(Query::LocalOffset(_)) => {
@@ -165,6 +166,22 @@ fn command_through_both_tables_and_unload() {
 }
 
 #[test]
+fn operation_probes_are_not_permissions() {
+    let reg = Mutex::new(Registry::default());
+    let h = host(&reg);
+    let evi = Evi { host: &h };
+    let action = Action::Copy("abc".into());
+    assert_eq!(evi.probe_action(&action), Ok(()));
+    assert_eq!(evi.perform(1, action), Err(Error::Refused));
+    assert_eq!(evi.probe_query(&Query::Version), Ok(()));
+    assert_eq!(
+        evi.probe_query(&Query::FavoriteGifs),
+        Err(Error::Unsupported)
+    );
+    assert!(reg.lock().unwrap().entries().next().is_none());
+}
+
+#[test]
 fn older_tables_never_call_the_extension() {
     let reg = Mutex::new(Registry::default());
     for size in [
@@ -187,6 +204,21 @@ fn older_tables_never_call_the_extension() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].starts_with("opt"));
     unsafe { (v.stop)(v.state) };
+}
+
+#[test]
+fn probing_uses_the_host_without_allocating_or_releasing_a_handle() {
+    let reg = Mutex::new(Registry::default());
+    let h = host(&reg);
+    let evi = Evi { host: &h };
+    assert_eq!(evi.probe(&clock()), Ok(()));
+    assert_eq!(reg.lock().unwrap().entries().count(), 0);
+    let handle = evi.register(1, clock()).unwrap();
+    assert_eq!(evi.probe(&clock()), Err(Error::Taken));
+    assert_eq!(evi.probe(&Resource::MessageClick), Err(Error::Unsupported));
+    drop(handle);
+    assert_eq!(evi.probe(&clock()), Ok(()));
+    assert_eq!(Evi::for_tests().probe(&clock()), Err(Error::Unsupported));
 }
 
 #[test]

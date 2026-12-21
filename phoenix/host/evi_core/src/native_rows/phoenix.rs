@@ -184,6 +184,21 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
     }
 }
 
+pub(crate) unsafe fn retained_pin(div:*mut u8,priority:usize)->*mut u8{
+    use std::sync::{Arc,OnceLock};
+    if div.is_null() || !READY.load(Ordering::Acquire){return div;}
+    static PINS:[OnceLock<Option<Arc<str>>>;2]=[OnceLock::new(),OnceLock::new()];
+    let uri=PINS[usize::from(priority!=0)].get_or_init(||{
+        use evi_plugin::extensions::ui::Glyph;
+        let glyph=Glyph{image:evi_plugin::Icon::PIN.into(),argb:Some(0xff000000|super::pin_color(priority)),fallback:None};
+        let mark=super::Mark::glyph(&glyph,"Pinned")?;
+        super::artwork(&mark).url()
+    });
+    let mut row=div.cast();
+    if let Some(uri)=uri{append_marks(&mut row,std::slice::from_ref(uri),true);}
+    row.cast()
+}
+
 unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64) -> *mut c_void {
     type Member = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     let original: Member = std::mem::transmute(BASE.load(Ordering::Acquire) + MEMBER_NAME as usize);

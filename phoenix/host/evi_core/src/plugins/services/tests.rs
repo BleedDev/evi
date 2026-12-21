@@ -91,12 +91,325 @@ fn toolbar_through_plugin_dll() {
 }
 
 #[test]
+fn message_menus_forward_only_target_ids() {
+    let line = evi_plugin::ui_line(&["message", "12", "13", "14", "15"]);
+    assert_eq!(
+        message_ids(13, &line),
+        json!({"channel_id":"12", "id":"13", "guild_id":"15"})
+    );
+    let bad = evi_plugin::ui_line(&["message", "0", "13", "14", "unknown"]);
+    assert_eq!(message_ids(13, &bad), json!({"id":"13"}));
+}
+
+#[test]
+fn resource_probes_do_not_mount_or_override_the_viewer() {
+    let ctx = HostCtx::new("test");
+    let mut state = ctx.people.lock().unwrap();
+    let lens = Lens {
+        zoom: 2.,
+        size: 120.,
+        speed: 0.5,
+        square: true,
+        nearest: false,
+        inverted: false,
+    };
+    for square in [true, false] {
+        let r=Resource::ImageLens(Lens { square, ..lens });
+        assert_eq!(state.apply(Call::Probe(r.clone())),Answer::Error(Error::Unsupported));
+        assert_eq!(state.apply(Call::Register{tag:1,resource:r}),Answer::Error(Error::Unsupported));
+    }
+    if !crate::native_ui::viewer::available() {
+        assert_eq!(state.apply(Call::Probe(Resource::ViewerZoom(ViewerZoom::default()))),Answer::Error(Error::Unsupported));
+    }
+    assert_eq!(state.registry.entries().count(), 0);
+    let unsupported = Resource::View {
+        at: Mount::AccountActions,
+        root: Node::text(0, "probe"),
+    };
+    assert_eq!(
+        state.apply(Call::Probe(unsupported)),
+        Answer::Error(Error::Unsupported)
+    );
+}
+
+#[test]
+#[ignore = "set EVI_PORT_DLLS to the build directory for phoenix/plugins; use disposable APPDATA"]
+fn native_plugins_through_dlls() {
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("EVI_PORT_DLLS").unwrap());
+    for name in ["fixture_dm_list", "fixture_channel_pins", "fixture_gif_picker", "fixture_viewer_zoom", "fixture_notification", "fixture_phoenix_fonts"] {
+        crate::host::able(name, true);
+    }
+    crate::discord::fixture_accounts();
+    assert_eq!(crate::discord::confirmed(), Some(101));
+    let ids = [
+        "server-card",
+        "bookmarks",
+        "voice-indicator",
+        "quick-look",
+        "platform-indicators",
+        "profile-tools",
+        "pinboard",
+        "call-deck",
+        "gif-shelf",
+        "message-tools",
+    ];
+    for id in ids {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(id)
+            .join("manifest.json");
+        let m: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        assert_eq!(m["id"], id);
+        assert_eq!(m["enabledByDefault"], false);
+        plugins::load(id, &dir.join(m["dll"].as_str().unwrap())).unwrap();
+    }
+    use evi_plugin::{ui_line, Place, Slot, extensions::Gif};
+    use crate::{menus::Entry, uia::fixture_panel};
+    fn find(item: &Entry, name: &str) -> Option<Entry> {
+        if item.label == name { return Some(item.clone()); }
+        item.children.iter().find_map(|e| find(e, name))
+    }
+    fn entry(plugin: &str, target: &str, name: &str) -> Option<Entry> {
+        plugins::menu_items(target).iter().filter(|(p, _)| p == plugin).find_map(|(_,e)| find(e,name))
+    }
+    fn get(plugin: &str, target: &str, name: &str) -> Entry {
+        entry(plugin,target,name).unwrap_or_else(|| panic!("No {name:?} in {plugin}: {:?}",plugins::menu_items(target)))
+    }
+    fn click(plugin: &str, target: &str, name: &str) {
+        plugins::menu_pressed(plugin, &get(plugin,target,name).id, target);
+    }
+    let guild=ui_line(&["guild", "", "", "", "12"]);
+    let user=ui_line(&["user", "", "", "42"]);
+    let me=ui_line(&["user", "", "", "101"]);
+    let plus=ui_line(&["attach", "14", "", "", "12"]);
+    let message=ui_line(&["message", "14", "15", "42", "12"]);
+    let dm=ui_line(&["user","19","","42"]);
+    let channel=|id:&str|ui_line(&["channel",id,"","","12"]);
+    assert!(header_icons().unwrap().is_empty());
+    for id in ids {
+        assert!(!plugins::ui(id).iter().any(|i|matches!(i,UiItem::Review(_)|UiItem::Widget{..})), "unexpected panel in {id}");
+    }
+    // No activation of network, clipboard, voice, file or global hotkey actions.
+    assert!(get("server-card", &guild, "Load public online count").subtext.as_deref().unwrap().contains("discord.com"));
+    assert_eq!(get("profile-tools", &user, "Copy profile link").subtext.as_deref(),Some("https://discord.com/users/42"));
+    let inspector = HostCtx::new("test-inspector");
+    let icons=plugins::people::icons(&inspector,42,Place::Profile).unwrap();
+    assert!(icons.iter().any(|i|i.slot==Slot::ProfileBadges && i.tooltip.contains("Discord member since")));
+    assert!(entry("call-deck", &user, "Call tools").is_none());
+    assert!(get("call-deck", &me, "Disconnect…").danger);
+    assert!(entry("call-deck",&plus,"Choose WAV for this session…").is_some());
+    let chords=get("call-deck",&plus,"Set Windows shortcut");
+    assert!(chords.children.iter().all(|r|r.subtext.as_deref().unwrap().starts_with("call-deck")));
+    for n in [6,7,8,9,10,12]{assert!(find(&chords,&format!("Allow Ctrl+Shift+F{n} globally")).is_none());}
+    assert!(find(&chords,"Allow Ctrl+Shift+F5 globally").is_some());
+    let deck=LOADED.read().unwrap().iter().find(|l|l.id=="call-deck").unwrap().ctx.clone();
+    assert_eq!(perform(&deck,235,Action::RecordShortcut),Ok(()));
+    assert_eq!(perform(&deck,236,Action::RecordShortcut),Err(Error::Refused));
+    let choice=get("call-deck",&plus,"Request from call-deck");
+    assert!(find(&choice,"Decline request").is_some());
+    // The fixture has no foreground Phoenix window. A simulated selection is inert.
+    plugins::menu_pressed("call-deck",&find(&choice,"Allow Ctrl+Shift+F5 globally").unwrap().id,&plus);
+    assert!(deck.people.lock().unwrap().hotkeys.active.is_none());
+    click("call-deck", &plus, "Mute reminder");
+    assert!(summary("call-deck").unwrap().contains("sounds"));
+    click("call-deck", &plus, "Use Windows chime");
+    assert!(!summary("call-deck").unwrap().contains("sounds"));
+    let previous=get("call-deck",&plus,"Remind me after joining voice");
+    assert_eq!(previous.checked,Some(false));
+    plugins::sync_preview("call-deck", r#"{"onJoin":true}"#);
+    assert_eq!(get("call-deck",&plus,"Remind me after joining voice").checked,Some(true));
+    assert_ne!(get("call-deck",&plus,"Remind me after joining voice").id,previous.id);
+    assert_eq!(get("pinboard",&plus,"Recent first").checked,Some(false));
+    assert!(summary("call-deck").unwrap().contains("voice"));
+    plugins::sync_preview("call-deck", r#"{"onJoin":false}"#);
+    assert!(!summary("call-deck").unwrap().contains("voice"));
+    assert!(gestures::queue(7, gestures::Gesture::Chord(0x77,true,false,true)));
+    assert!(gestures::dispatch(Some(7), |_,_|unreachable!()));
+    click("bookmarks",&message,"Bookmark message");
+    assert!(entry("bookmarks",&plus,"Channel 14").is_some());
+    crate::native_ui::labels::fixture();
+    let label=get("bookmarks",&plus,"#main");
+    assert!(label.subtext.as_deref().unwrap().starts_with("Workshop · "));
+    let lookup=crate::native_ui::labels::lookup;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&lookup("user","42").unwrap()).unwrap(),json!({"id":"42","display_name":"Casey"}));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&lookup("channel","19").unwrap()).unwrap(),json!({"id":"19","name":"River","dm":true}));
+    for (kind,id) in [("member","12/42"),("channel","16"),("voice_state","42"),("user","042")] {assert_eq!(lookup(kind,id),None);}
+    let jump=get("bookmarks",&plus,"Jump to message");
+    assert!(jump.navigation);
+    assert_eq!(navigation("bookmarks",&jump.id,&plus).unwrap().link(),"https://discord.com/channels/12/14/15");
+    assert!(navigation("bookmarks",&jump.id,&message).is_none());
+    assert!(gestures::queue(7, gestures::Gesture::Double(10,20,false,true)));
+    assert!(!gestures::dispatch(Some(7),|_,_|Some((14,15))));
+    assert!(entry("message-tools", &plus, "Dismiss reminder").is_some());
+    click("message-tools",&message,"Dismiss reminder");
+    assert!(entry("message-tools", &plus, "Dismiss reminder").is_none());
+    click("message-tools",&message,"Remind me in an hour");
+    click("pinboard",&dm,"Pin to Pinned");
+    let stale=get("pinboard",&dm,"Unpin from Pinned");
+    click("pinboard",&dm,"Move to Later");
+    plugins::menu_pressed("pinboard",&stale.id,&dm);
+    assert_eq!(sidebar().unwrap().sections[2].channels,[19]);
+    click("pinboard",&dm,"Collapse Later (1)");
+    assert!(sidebar().unwrap().sections[2].collapsed);
+    for id in ["14","16"] { click("pinboard",&channel(id),"Pin channel"); }
+    let old=get("pinboard",&guild,"Go to channel");
+    assert_eq!(navigation("pinboard",&old.id,&guild).unwrap().channel.get(),16);
+    click("pinboard",&plus,"Move down");
+    assert!(navigation("pinboard",&old.id,&guild).is_none());
+    assert_eq!(channel_pins().unwrap()[0].channel.get(),14);
+    let gif=Gif{url:"https://tenor.com/view/test-123".to_owned(),src:None,width:140,height:80};
+    assert!(gifs::menu("https://media.tenor.com/example.gif?signature=test").is_empty());
+    gifs::observe_with(true,||Some(gif.clone()));
+    assert!(entry("gif-shelf",&plus,"Recently shown favorites").is_some());
+    let pick=gifs::menu(&gif.url).pop().unwrap();
+    assert_eq!(pick.label(),"Save to GIF shelf");
+    pick.clone().dispatch();
+    assert!(entry("gif-shelf",&plus,"Remove from shelf").is_some());
+    let old_remove=get("bookmarks",&plus,"Remove bookmark");
+    let (ctx,ticket)={
+        let loaded=LOADED.read().unwrap();
+        let ctx=loaded.iter().find(|l|l.id=="pinboard").unwrap().ctx.clone();
+        let ticket=Ticket::capture(&ctx).unwrap();
+        (ctx,ticket)
+    };
+    fixture_panel(Some("unconfirmed"),None);
+    assert_eq!(lookup("user","42"),None);
+    assert!(crate::discord::confirmed().is_none());
+    assert!(sidebar().is_none());
+    assert!(!ticket.valid(&ctx));
+    assert!(deck.people.lock().unwrap().request.is_none());
+    fixture_panel(Some("second"),Some(("14",false)));
+    assert_eq!(lookup("channel","14"),None);
+    assert!(channel_pins().unwrap().is_empty());
+    assert!(sidebar().unwrap().sections.iter().all(|s|s.channels.is_empty()));
+    assert!(entry("bookmarks",&plus,"Remove bookmark").is_none());
+    pick.clone().dispatch();
+    assert!(entry("gif-shelf",&plus,"GIF shelf").is_none());
+    fixture_panel(Some("first"),Some(("14",false)));
+    assert_eq!(lookup("guild","12"),None);
+    assert!(!ticket.valid(&ctx));
+    plugins::menu_pressed("bookmarks",&old_remove.id,&plus);
+    assert!(entry("bookmarks",&plus,"Remove bookmark").is_some());
+    assert!(entry("gif-shelf",&plus,"Remove from shelf").is_some());
+    assert!(entry("message-tools",&plus,"Dismiss reminder").is_none());
+    assert!(sidebar().unwrap().sections[2].collapsed);
+    assert_eq!(channel_pins().unwrap().len(),2);
+    let stale=get("bookmarks",&plus,"Remove bookmark");
+    plugins::unload("bookmarks");
+    plugins::load("bookmarks",&dir.join("bookmarks.dll")).unwrap();
+    plugins::menu_pressed("bookmarks",&stale.id,&plus);
+    click("bookmarks",&plus,"Remove bookmark");
+    assert!(entry("bookmarks",&plus,"Remove bookmark").is_none());
+    let installed=appearance::fonts().unwrap();
+    if ["Segoe UI","Consolas"].iter().all(|name|installed.iter().any(|s|s==name)) {
+        assert_eq!(get("quick-look",&plus,"Segoe UI and Consolas").checked,Some(false));
+        plugins::sync_preview("quick-look",r#"{"type":"windows"}"#);
+        assert_eq!(get("quick-look",&plus,"Segoe UI and Consolas").checked,Some(true));
+        let loaded=LOADED.read().unwrap();
+        let quick=loaded.iter().find(|p|p.id=="quick-look").unwrap();
+        assert!(quick.ctx.people.lock().unwrap().registry.entries().any(|(_,_,r)|matches!(r,Resource::Look(evi_plugin::extensions::Look::PhoenixFonts{main,mono}) if main=="Segoe UI" && mono=="Consolas")));
+    }
+    assert_eq!(get("quick-look",&plus,"250% (default)").checked,Some(true));
+    plugins::sync_preview("quick-look", r#"{"palette":"berry","zoom":"400","wheel":"50","invert":true}"#);
+    assert_eq!(get("quick-look",&plus,"400%").checked,Some(true));
+    assert_eq!(get("quick-look",&plus,"Accent").subtext.as_deref(),Some("Berry"));
+    assert_eq!(get("quick-look",&plus,"Wheel sensitivity").subtext.as_deref(),Some("Half speed"));
+    assert_eq!(get("quick-look",&plus,"Reverse wheel zoom").checked,Some(true));
+    assert!(summary("quick-look").unwrap().contains("media"));
+    {
+        let loaded=LOADED.read().unwrap();
+        let quick=loaded.iter().find(|p| p.id=="quick-look").unwrap();
+        assert!(appearance::has_sheet(&quick.ctx.people.lock().unwrap()));
+    }
+    assert_eq!(read(&deck,Query::SoundNames),Ok(json!(["plugin-alert","message1"])));
+    assert_eq!(sounds::notification(),None);
+    plugins::sync_preview("quick-look",r#"{"tone":"message3","volume":"25"}"#);
+    assert_eq!(get("quick-look",&plus,"Message sound").subtext.as_deref(),Some("Message 3"));
+    assert_eq!(sounds::notification(),Some((evi_plugin::extensions::MessageTone::Message3,25)));
+    assert_eq!(perform(&deck,261,Action::ImportSound("message1".into())),Err(Error::Unsupported));
+    assert!(summary("platform-indicators").unwrap().contains("decorations"));
+    assert!(summary("server-card").unwrap().contains("discord.com"));
+    for id in ids { plugins::unload(id); }
+    assert_eq!(sounds::notification(),None);
+    pick.dispatch();
+    gifs::observe_with(true,||unreachable!());
+    assert!(plugins::menu_items(&guild).is_empty());
+    assert!(plugins::menu_items(&plus).is_empty());
+    assert!(header_icons().unwrap().is_empty());
+    assert!(!gestures::dispatch(Some(7),|_,_|unreachable!()));
+}
+
+#[test]
+fn voice_join_is_scoped_and_deduplicated() {
+    let ctx = HostCtx::new("voice");
+    let event = |user, channel: Option<u64>| {
+        Payload::parse(
+            &serde_json::to_vec(
+                &json!({"t":"VOICE_STATE_UPDATE","d":{"user_id":user,"channel_id":channel}}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let mut s = ctx.people.lock().unwrap();
+    let Answer::Registered(key) = s.apply(Call::Register {
+        tag: 9,
+        resource: Resource::VoiceJoin,
+    }) else {
+        panic!()
+    };
+    assert!(voice_join(&mut s, &event(1, Some(3))).is_none());
+    s.current_user = Some(1);
+    assert!(voice_join(&mut s, &event(2, Some(3))).is_none());
+    assert_eq!(voice_join(&mut s, &event(1, Some(3))), Some((3, vec![9])));
+    assert!(voice_join(&mut s, &event(1, Some(3))).is_none());
+    assert!(voice_join(&mut s, &event(1, None)).is_none());
+    assert_eq!(voice_join(&mut s, &event(1, Some(3))), Some((3, vec![9])));
+    s.apply(Call::Release(key));
+    assert!(s.voice_channel.is_none());
+}
+
+#[test]
+fn action_and_query_probes_never_queue_work() {
+    use evi_plugin::extensions::Voice;
+    let ctx = HostCtx::new("probe");
+    let ask = |call: Call| -> Answer {
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap()
+    };
+    for action in [
+        Action::Copy("no write".into()),
+        Action::RecordShortcut,
+        Action::Voice(Voice::ToggleMute),
+        Action::ImportSound("plugin-alert".into()),
+    ] {
+        assert_eq!(ask(Call::ProbeAction(action)), Answer::Ok);
+    }
+    assert_eq!(ask(Call::ProbeQuery(Query::KeysHeld)), Answer::Ok);
+    assert_eq!(
+        ask(Call::ProbeQuery(Query::FavoriteGifs)),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::Voice(Voice::Leave))),
+        Answer::Ok
+    );
+    assert_eq!(
+        ask(Call::ProbeAction(Action::ImportSound("discord".into()))),
+        Answer::Error(Error::Unsupported)
+    );
+    assert_eq!(read(&ctx, Query::SoundNames), Ok(json!(["plugin-alert"])));
+    let s = ctx.people.lock().unwrap();
+    assert!(s.review.is_none() && s.viewer.is_none() && s.hotkeys.active.is_none());
+}
+
+#[test]
 fn unknown_services_dont_claim_success() {
     let ctx = HostCtx::new("sample");
     assert_eq!(read(&ctx, Query::FavoriteGifs), Err(Error::Unsupported));
     assert_eq!(
         perform(&ctx, 2, Action::OpenSharePicker),
-        Err(Error::Unsupported)
+        Err(Error::Refused)
     );
     assert_eq!(
         exchange(&ctx, "{"),
@@ -239,15 +552,8 @@ fn rows_between_sample_dlls() {
     let provider = "devices";
     plugins::load(provider, &dll).unwrap();
     plugins::people::sample_presence();
-    let identify = |user| {
-        let loaded = LOADED.read().unwrap();
-        account(
-            loaded.iter().find(|l| l.id == provider).unwrap(),
-            Some(user),
-        );
-    };
     // READY is parsed on a worker. Its ID can show up after READY_SUPPLEMENTAL.
-    identify(101);
+    crate::discord::fixture_accounts();
     plugins::load(id, &dll.with_file_name("row.dll")).unwrap();
     let items = plugins::ui(id);
     let cmd = items
@@ -352,7 +658,7 @@ fn rows_between_sample_dlls() {
         "No icons"
     );
     assert!(inspect("place=friends user=42 width=44").contains("Desktop"));
-    identify(102);
+    crate::uia::fixture_panel(Some("second"), Some(("14", false)));
     assert_eq!(inspect("place=friends user=42 width=44"), "No icons");
     plugins::people::sample_presence();
     assert!(inspect("place=friends user=42 width=44").contains("Desktop"));

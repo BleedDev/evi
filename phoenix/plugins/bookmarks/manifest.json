@@ -1,0 +1,8 @@
+{
+    "id": "bookmarks",
+    "name": "Bookmarks",
+    "description": "Save local channel and message links. Open Bookmarks in Channel Actions with Ctrl+Shift+F8.",
+    "version": "0.1.0",
+    "dll": "bookmarks.dll",
+    "enabledByDefault": false
+}

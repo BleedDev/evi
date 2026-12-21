@@ -43,6 +43,9 @@ impl Registry {
     }
     fn change(&mut self, call: Call) -> Answer {
         match call {
+            Call::Probe(resource) => self
+                .check(None, &resource)
+                .map_or_else(Answer::Error, |_| Answer::Ok),
             Call::Register { tag, resource } => {
                 if let Err(e) = self.check(None, &resource) {
                     return Answer::Error(e);

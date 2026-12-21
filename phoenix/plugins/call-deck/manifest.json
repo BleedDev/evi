@@ -1,0 +1,8 @@
+{
+    "id": "call-deck",
+    "name": "Call Deck",
+    "description": "Call tools in Channel Actions and your own user menu. Ctrl+Shift+F9 toggles the break reminder.",
+    "version": "0.1.0",
+    "dll": "call_deck.dll",
+    "enabledByDefault": false
+}

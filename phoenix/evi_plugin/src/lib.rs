@@ -73,6 +73,7 @@
 pub use {regex, serde_json};
 pub mod data;
 pub mod extensions;
+pub mod links;
 pub mod pattern;
 
 use std::ffi::c_void;
@@ -829,12 +830,10 @@ impl Evi {
     pub fn forget_timer(&self, id: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), u64::MAX) }
     }
-    /// What Phoenix knows of a thing, as Discord's JSON, any time: what Discord already sent this
-    /// account, never a request. Kinds: "guild", "channel", "user", "member", "voice_state" (the
-    /// helpers below). Never message text, and nothing of your own account's settings (email,
-    /// phone, tokens): plugins can't read chats or your account through this. None when Phoenix
-    /// doesn't have it, for a kind this Evi doesn't know, or on an Evi without it
-    /// (`Feature::Lookup`).
+    /// A partial JSON description if the host has one (`Feature::Lookup`).
+    /// Windows Phoenix returns only recently rendered labels for the confirmed
+    /// account. It does not fetch data. Treat missing fields and `None` as
+    /// unknown and never use a display label as a permission or an identifier.
     pub fn lookup(&self, kind: &str, id: &str) -> Option<String> {
         let mut found = false;
         let v = self.strings(std::mem::offset_of!(Host, lookup), |sink, push| found = unsafe { ((*self.host).lookup)((*self.host).ctx, Str::new(kind), Str::new(id), sink, push) });
@@ -844,25 +843,23 @@ impl Evi {
             None
         }
     }
-    /// A server: id, name, icon, owner_id, roles, emojis and its channels' ids (not the channels)
+    /// A server. On Windows, `id` and `name` from the server rail.
     pub fn guild(&self, id: &str) -> Option<String> {
         self.lookup("guild", id)
     }
-    /// A channel you can see: id, type, name, guild_id, parent_id, position,
-    /// permission_overwrites; None for one hidden from you
+    /// A conversation. On Windows, `id`, `name`, `dm` and a `guild_id` when known.
     pub fn channel(&self, id: &str) -> Option<String> {
         self.lookup("channel", id)
     }
-    /// Someone's public profile: id, username, global_name, avatar, bot
+    /// On Windows, the Friends row `id` and `display_name`, which may be a nickname.
     pub fn user(&self, id: &str) -> Option<String> {
         self.lookup("user", id)
     }
-    /// Someone in a server: nick, roles, joined_at, avatar
+    /// Member details on supporting hosts. Unavailable on Windows Phoenix.
     pub fn member(&self, guild: &str, user: &str) -> Option<String> {
         self.lookup("member", &format!("{guild}/{user}"))
     }
-    /// Where someone is in voice, as Discord's voice state (guild_id, channel_id, self_mute,
-    /// self_deaf, self_stream, self_video...); None when they aren't in a channel you can see
+    /// Voice state on supporting hosts. Unavailable on Windows Phoenix.
     pub fn voice_state(&self, user: &str) -> Option<String> {
         self.lookup("voice_state", user)
     }

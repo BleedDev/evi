@@ -9,7 +9,7 @@ pub(super) struct Tile {
     pub h: u8,
     pub color: [f32; 4],
 }
-fn hsla([r, g, b, a]: [u8; 4]) -> [f32; 4] {
+pub(super) fn hsla([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     let [r, g, b] = [r, g, b].map(|n| n as f32 / 255.);
     let hi = r.max(g).max(b);
     let lo = r.min(g).min(b);

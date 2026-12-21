@@ -29,17 +29,44 @@ pub(crate) fn set_theme(tokens: &Tokens) {
     }
 }
 
+/// Host-only identity. Registration keys start over on every DLL load, and
+/// returning to the same account must not re-enable a stale click or dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Scope(pub u64);
+impl Default for Scope {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct People {
+    pub(super) scope: Scope,
     pub(super) registry: Registry,
+    pub(super) tiles:super::services::gifs::Tiles,
+    pub(super) request: Option<super::services::choices::Pending>,
+    pub(super) hotkeys: super::services::hotkeys::Hotkeys,
+    pub(super) sound: Option<std::sync::Arc<Vec<u8>>>,
+    pub(super) sound_picker: Option<u64>,
     pub(super) viewer: Option<super::services::viewer::Viewer>,
     pub(super) review: Option<super::services::review::Review>,
     pub(super) settings: serde_json::Value,
+    // Only bounded switches and choices. Text and secret fields never enter a native menu.
+    pub(super) options: Vec<super::UiItem>,
     pub(super) current_user: Option<u64>,
+    pub(super) revision: u64,
+    pub(super) voice_channel: Option<u64>,
     pub(super) changing_account: bool,
 }
 
 impl People {
+    pub(super) fn current(&self) -> bool {
+        !self.changing_account && self.revision == crate::discord::revision()
+            && self.current_user == crate::discord::confirmed()
+    }
+
     pub(super) fn clear_cache(&mut self) {
         self.registry.clear_rendered();
     }
@@ -85,7 +112,10 @@ impl People {
     }
 
     pub(super) fn apply(&mut self, call: Call) -> Answer {
-        if let Call::Register { resource, .. } | Call::Update { resource, .. } = &call {
+        if let Call::Probe(resource)
+        | Call::Register { resource, .. }
+        | Call::Update { resource, .. } = &call
+        {
             let supported = match resource {
                 Resource::Decorator {
                     target: Decorate::Person { place, slot },
@@ -103,6 +133,9 @@ impl People {
                 return Answer::Error(Error::Refused);
             }
         }
+        if let Call::Release(key) = &call {
+            self.hotkeys.release(*key);
+        }
         let removed_marks = match &call {
             Call::Release(key) | Call::Update { id: key, .. } => {
                 self.registry.entries().any(|(id, _, r)| {
@@ -118,19 +151,20 @@ impl People {
             }
             _ => false,
         };
+        let affects_appearance = |r: &Resource| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_));
         let look = match &call {
-            Call::Register {
-                resource: Resource::Look(_),
-                ..
-            }
-            | Call::Update {
-                resource: Resource::Look(_),
-                ..
-            } => true,
-            Call::Release(key) => self
-                .registry
-                .entries()
-                .any(|(id, _, r)| id == *key && matches!(r, Resource::Look(_))),
+            Call::Register { resource, .. } | Call::Update { resource, .. } => affects_appearance(resource),
+            Call::Release(key) => self.registry.entries().any(|(id, _, r)| id == *key && affects_appearance(r)),
+            _ => false,
+        };
+        let layout = match &call {
+            Call::Register {resource,..} | Call::Update {resource,..} => matches!(resource,Resource::DmList(_) | Resource::ChannelPins(_)),
+            Call::Release(key) => self.registry.entries().any(|(k,_,r)| k==*key && matches!(r,Resource::DmList(_) | Resource::ChannelPins(_))),
+            _ => false,
+        };
+        let repaint = layout || match &call {
+            Call::Register { resource, .. } | Call::Update { resource, .. } => matches!(resource, Resource::View { .. }),
+            Call::Release(key) => self.registry.entries().any(|(id, _, r)| id == *key && matches!(r, Resource::View { .. })),
             _ => false,
         };
         let answer = self.registry.apply(call, |cap| {
@@ -142,10 +176,29 @@ impl People {
                     | Capability::Commands
                     | Capability::Messages
                     | Capability::Shortcuts
+                    | Capability::GlobalShortcuts
+                    | Capability::Sounds
+                    | Capability::Voice
                     | Capability::Views
+                    | Capability::Profiles
+                    | Capability::Dms
+                    | Capability::Media
                     | Capability::Appearance
             )
         });
+        if matches!(answer, Answer::Ok)
+            && self.voice_channel.is_some()
+            && !self
+                .registry
+                .entries()
+                .any(|(_, _, r)| matches!(r, Resource::VoiceJoin))
+        {
+            self.voice_channel = None;
+        }
+        if repaint && !matches!(answer, Answer::Error(_)) {
+            if layout { super::services::invalidate_layout(); }
+            crate::render::wake();
+        }
         if removed_marks && !matches!(answer, Answer::Error(_)) {
             crate::uia::people::invalidate();
         }
@@ -160,11 +213,13 @@ impl People {
 struct Lines {
     values: Vec<String>,
     invalid: bool,
+    menu: bool,
 }
 
 unsafe extern "C" fn collect(sink: *mut c_void, line: Str) {
     let lines = &mut *sink.cast::<Lines>();
-    if line.len > 16 * 1024 || lines.values.len() >= 16 {
+    let max=if lines.menu {64*1024} else {16*1024};
+    if line.len > max || lines.values.len() >= 16 {
         lines.invalid = true;
     } else {
         lines.values.push(line.get().to_owned());
@@ -225,7 +280,7 @@ pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     let Ok(json) = serde_json::to_string(event) else {
         return Reply::Pass;
     };
-    let mut result = Lines::default();
+    let mut result = Lines{menu:matches!(event,Event::Menu{..}),..Default::default()};
     ((*vt).extension)(
         (*vt).state,
         Str::new(&json),
@@ -246,25 +301,21 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
     ) {
         return None;
     }
-    let pending = {
-        let state = ctx.people.lock().ok()?;
-        if state.changing_account {
+    let (pending, scope) = {
+        let state = ctx.people.try_lock().ok()?;
+        if !state.current() {
             return None;
         }
         match state.registry.render(id, user).ok()? {
             Render::Cached(value) => return Some(value.clone()),
-            Render::Request(pending) => pending,
+            Render::Request(pending) => (pending, state.scope),
         }
     };
     let Reply::Render(value) = send(vt, &pending.event()) else {
         return None;
     };
-    ctx.people
-        .lock()
-        .ok()?
-        .registry
-        .remember(pending, value.clone())
-        .then_some(value)
+    let mut state = ctx.people.try_lock().ok()?;
+    (state.current() && state.scope == scope && state.registry.remember(pending, value.clone())).then_some(value)
 }
 
 unsafe fn append(
@@ -316,13 +367,11 @@ fn collect_row(
     let _reset = Reset;
     let mut row = InlineRow::new(place);
     if !loaded.is_empty() {
-        let account = crate::discord::panel_account();
         for l in loaded.iter() {
             if caller.is_some_and(|ctx| std::ptr::eq(ctx, &*l.ctx)) {
                 continue;
             }
-            // The user panel can switch before the next gateway event.
-            super::services::account(l, account);
+            if !l.ctx.people.try_lock().is_ok_and(|s| s.current()) { continue; }
             unsafe { append(&mut row, &l.ctx, l.vt, user, place) };
         }
     }

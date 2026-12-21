@@ -1,0 +1,8 @@
+{
+    "id": "quick-look",
+    "name": "Quick Look",
+    "description": "Choose accents, installed fonts, image zoom and message sounds from Quick Look in Channel Actions.",
+    "version": "0.1.0",
+    "dll": "quick_look.dll",
+    "enabledByDefault": false
+}

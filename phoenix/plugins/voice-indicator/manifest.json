@@ -1,0 +1,8 @@
+{
+    "id": "voice-indicator",
+    "name": "Voice Indicator",
+    "description": "Mark people in your current call beside their names. No voice history is saved.",
+    "version": "0.1.0",
+    "dll": "voice_indicator.dll",
+    "enabledByDefault": false
+}

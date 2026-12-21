@@ -31,6 +31,7 @@ use std::{ffi::c_void, num::NonZeroU64};
 use ui::*;
 
 pub mod commands;
+pub mod menus;
 pub mod registry;
 pub mod settings;
 pub mod ui;
@@ -100,7 +101,12 @@ pub enum Resource {
     },
     Menu(MenuEntry),
     UserPanel(Option<UserPanel>),
+    /// Order the active account's existing Phoenix DM rows. Apply `Event::Dms`
+    /// to your model, then update the handle. Other channels keep their order.
     DmList(DmList),
+    /// Locally pinned guild channels in priority order. No messages or DMs.
+    /// The host never changes the server's own channel order or permissions.
+    ChannelPins(Vec<crate::links::Destination>),
     FolderIcon {
         folder: u64,
         image: Image,
@@ -118,7 +124,12 @@ pub enum Resource {
     DoubleTap(Option<Modifier>),
     MessageClick,
     EditedClick,
+    /// A separate, movable magnifier. Probe it independently of viewer zoom.
     ImageLens(Lens),
+    /// Scale Phoenix's existing image-viewer interactions without reading images.
+    ViewerZoom(ViewerZoom),
+    /// First observed voice-state update in a new channel for the confirmed
+    /// account. No other user's state, full payload, or historical snapshot.
     VoiceJoin,
     BeforeSend,
     EmojiPick,
@@ -129,6 +140,9 @@ pub enum Resource {
         filter: Filter,
     },
     Look(Look),
+    /// `plugin-alert` controls this plugin's chime. On supported Phoenix builds
+    /// `message1` customizes the standard message ping the client already plays.
+    /// Probe the exact name and mode. Dropping the handle restores the prior choice.
     Sound {
         name: String,
         mode: SoundMode,
@@ -137,6 +151,25 @@ pub enum Resource {
 }
 
 impl Resource {
+    /// A foreground-only Ctrl+Shift chord. Probe for supported key names.
+    pub fn local_shortcut(key: impl Into<String>) -> Self {
+        Self::Shortcut {
+            keys: Shortcut {
+                key: key.into(),
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+            global: false,
+        }
+    }
+    /// One action in the conversation toolbar. Keep the handle while it is visible.
+    pub fn toolbar(icon: crate::Icon) -> Self {
+        Self::View {
+            at: Mount::HeaderActions,
+            root: Node::new(0, Widget::Icon(icon.into())),
+        }
+    }
     pub fn capability(&self) -> Capability {
         match self {
             Self::View {
@@ -146,7 +179,7 @@ impl Resource {
             Self::View { .. } | Self::UserPanel(_) | Self::FolderIcon { .. } => Capability::Views,
             Self::Decorator { .. } => Capability::Decorations,
             Self::Menu(_) => Capability::Menus,
-            Self::DmList(_) => Capability::Dms,
+            Self::DmList(_) | Self::ChannelPins(_) => Capability::Dms,
             Self::Shortcut { global: true, .. } => Capability::GlobalShortcuts,
             Self::Shortcut { .. } => Capability::Shortcuts,
             Self::Completions(_) | Self::BeforeSend | Self::EmojiPick | Self::StickerPick => {
@@ -155,7 +188,7 @@ impl Resource {
             Self::DoubleTap(_) | Self::MessageClick | Self::EditedClick | Self::Fold { .. } => {
                 Capability::Messages
             }
-            Self::ImageLens(_) => Capability::Media,
+            Self::ImageLens(_) | Self::ViewerZoom(_) => Capability::Media,
             Self::VoiceJoin => Capability::Voice,
             Self::Command(_) => Capability::Commands,
             Self::Subscribe { .. } => Capability::Gateway,
@@ -188,6 +221,13 @@ impl Resource {
             Self::DmList(list) if !list.valid() => Err(Error::Invalid(
                 "duplicate or empty DM section or channel".into(),
             )),
+            Self::ChannelPins(pins) => {
+                let mut channels = std::collections::HashSet::new();
+                if pins.len() > 64 || pins.iter().any(|p| p.guild.is_none() || p.message.is_some() || !channels.insert(p.channel)) {
+                    return Err(Error::Invalid("expected up to 64 distinct guild channels".into()));
+                }
+                Ok(())
+            }
             Self::Command(cmd) => cmd.validate().map_err(Error::Invalid),
             Self::Shortcut { keys, global }
                 if keys.key.trim().is_empty() || (!global && !keys.valid()) =>
@@ -200,6 +240,12 @@ impl Resource {
                 target: Decorate::Person { place, slot },
                 ..
             } if !slot.fits(*place) => Err(Error::Invalid("slot missing from row".into())),
+            Self::Sound{mode:SoundMode::Notification{volume,..},..} if *volume>100 => {
+                Err(Error::Invalid("volume cannot exceed Phoenix's level".into()))
+            }
+            Self::ViewerZoom(z) if !(110..=800).contains(&z.first) || !(10..=500).contains(&z.wheel) => {
+                Err(Error::Invalid("viewer zoom or wheel speed outside bounds".into()))
+            }
             Self::ImageLens(lens)
                 if !(1.0..=50.0).contains(&lens.zoom)
                     || !(50.0..=1000.0).contains(&lens.size)
@@ -231,7 +277,11 @@ impl Resource {
 pub enum Look {
     Theme(String),
     Css(String),
+    /// Host panel typography, retained for existing plugins.
     Fonts { main: String, mono: String },
+    /// Phoenix text and code faces. Use installed family names of at most
+    /// 23 UTF-8 bytes. The host leaves headings, icons and emoji alone.
+    PhoenixFonts { main: String, mono: String },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,8 +294,14 @@ pub enum Face {
 #[serde(rename_all = "snake_case")]
 pub enum SoundMode {
     Mute,
+    /// In-memory PCM imported by the current user for `plugin-alert`.
     Imported,
+    /// Built-in Phoenix message tone at 0–100% of the client's chosen level.
+    Notification { tone: MessageTone, volume: u8 },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum MessageTone { Current, Message2, Message3, Mention2, Mention3, Success }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modifier {
@@ -279,12 +335,17 @@ pub enum Action {
         sticky: bool,
         picture: Option<(String, PictureShape)>,
     },
+    /// Ask the user for a Windows hotkey. On success, deserialize the completion
+    /// as `Shortcut` and register those exact keys with `global: true` immediately.
+    /// The one-use permission expires after five seconds. Drop to unbind.
     RecordShortcut,
     RequestRestart(bool),
     SetSetting {
         key: String,
         value: Value,
     },
+    /// Reviewed Windows sound chooser. The host retains the audio for this
+    /// session. The completion contains no filename or data.
     ImportSound(String),
     OpenThemesFolder,
     ImportFont,
@@ -326,6 +387,7 @@ pub enum PictureShape {
 pub enum Query {
     Version,
     LocalOffset(u64),
+    /// Snapshot of Ctrl, Alt and Shift while Phoenix has focus. No character keys.
     KeysHeld,
     Texts(Vec<(String, String)>),
     StorageKeys,
@@ -335,7 +397,12 @@ pub enum Query {
     SoundNames,
     OnlineFriends,
     DrawnMessage(u64),
-    InlineMarks { user: u64, place: crate::Place },
+    InlineMarks {
+        user: u64,
+        place: crate::Place,
+    },
+    /// Recent public Tenor tiles shown with the native favorite star. Returns
+    /// `Vec<Gif>` for this active account. No private library or network read.
     FavoriteGifs,
 }
 impl Query {
@@ -401,6 +468,7 @@ pub enum MenuEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
+    /// A confirmed account is now visible. Zero clears account-specific state.
     AccountChanged(u64),
     Shortcut {
         tag: u32,
@@ -424,8 +492,21 @@ pub enum Event {
         event: MenuEvent,
         target: Menu,
         id: u64,
+        /// On a message action, only IDs from the clicked target (`id`, and when
+        /// known `channel_id` / `guild_id`), not message content or cache data.
         message: Option<Value>,
     },
+    /// A named command returned by a dynamic Phoenix menu. The host resolves
+    /// the same command again before dispatch. The key is never a row index.
+    MenuCommand {
+        tag: u32,
+        target: Menu,
+        id: u64,
+        command: String,
+        message: Option<Value>,
+    },
+    /// A static Menu::Gif entry was chosen on this public picker result.
+    /// Size may be zero for search results with no matching rendered tile.
     Gif {
         tag: u32,
         gif: Gif,
@@ -454,6 +535,12 @@ pub enum Event {
     Dms {
         tag: u32,
         event: DmEvent,
+    },
+    /// Move to the front of the local list, or remove this pin.
+    ChannelPin {
+        tag: u32,
+        channel: crate::links::Destination,
+        pinned: bool,
     },
     Run {
         tag: u32,
@@ -504,8 +591,14 @@ pub enum Reply {
     EditGesture,
     Render(Rendered),
     Children(Vec<Choice>),
+    /// Nested, lazily drawn Phoenix rows, in response to `MenuEvent::Children`.
+    MenuTree(Vec<menus::Row>),
+    /// Ask Phoenix to open the current channel's + menu. Honored only as
+    /// the immediate response to a foreground local keyboard shortcut.
+    OpenChannelActions,
     Command(Outcome),
     Suggestions(Vec<(String, String)>),
+
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -524,12 +617,31 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Call {
-    Register { tag: u32, resource: Resource },
-    Update { id: NonZeroU64, resource: Resource },
-    Invalidate { id: NonZeroU64, item: Option<u64> },
+    /// Query one concrete registration (including host-specific restrictions)
+    /// without installing it. Older hosts may not implement this operation.
+    Probe(Resource),
+    /// Check operation support without reading data or queuing work. This
+    /// does not grant permission, validate a destination or guarantee success.
+    ProbeAction(Action),
+    ProbeQuery(Query),
+    Register {
+        tag: u32,
+        resource: Resource,
+    },
+    Update {
+        id: NonZeroU64,
+        resource: Resource,
+    },
+    Invalidate {
+        id: NonZeroU64,
+        item: Option<u64>,
+    },
     Release(NonZeroU64),
     Read(Query),
-    Perform { tag: u32, action: Action },
+    Perform {
+        tag: u32,
+        action: Action,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -545,12 +657,12 @@ impl Call {
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::Release(_) => None,
-            Self::Register { resource, .. } | Self::Update { resource, .. } => {
-                Some(resource.capability())
-            }
+            Self::Probe(resource)
+            | Self::Register { resource, .. }
+            | Self::Update { resource, .. } => Some(resource.capability()),
             Self::Invalidate { .. } => Some(Capability::Decorations),
-            Self::Perform { action, .. } => Some(action.capability()),
-            Self::Read(query) => Some(query.capability()),
+            Self::ProbeAction(action) | Self::Perform { action, .. } => Some(action.capability()),
+            Self::ProbeQuery(query) | Self::Read(query) => Some(query.capability()),
         }
     }
 }
@@ -583,6 +695,30 @@ impl Evi {
         match serde_json::from_str(line).map_err(|_| Error::Protocol)? {
             Answer::Error(e) => Err(e),
             answer => Ok(answer),
+        }
+    }
+    /// Check more than `supports`: e.g. a host may offer views but not profile
+    /// tabs. This doesn't reserve capacity or guarantee that a surface is visible.
+    pub fn probe(self, resource: &Resource) -> Result<(), Error> {
+        resource.validate()?;
+        match self.call(Call::Probe(resource.clone()))? {
+            Answer::Ok => Ok(()),
+            _ => Err(Error::Protocol),
+        }
+    }
+    /// Check for the operation, not authorization or runtime availability.
+    /// Unlike `perform`, never opens UI, makes a request or writes a setting.
+    pub fn probe_action(self, action: &Action) -> Result<(), Error> {
+        match self.call(Call::ProbeAction(action.clone()))? {
+            Answer::Ok => Ok(()),
+            _ => Err(Error::Protocol),
+        }
+    }
+    /// Check whether this query exists without reading its result.
+    pub fn probe_query(self, query: &Query) -> Result<(), Error> {
+        match self.call(Call::ProbeQuery(query.clone()))? {
+            Answer::Ok => Ok(()),
+            _ => Err(Error::Protocol),
         }
     }
     pub fn register(self, tag: u32, resource: Resource) -> Result<Handle, Error> {

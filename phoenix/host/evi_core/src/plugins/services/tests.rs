@@ -595,3 +595,16 @@ fn wave4_identify_properties_and_quest_ops_probes() {
         Answer::Ok
     );
 }
+
+#[test]
+fn only_store_calls_keep_the_store() {
+    use evi_plugin::extensions::stores::*;
+    assert!(!uses_stores(&Call::Read(Query::Version)));
+    assert!(!uses_stores(&Call::Read(Query::OnlineFriends)));
+    assert!(!uses_stores(&Call::Probe(Resource::VoiceJoin)));
+    assert!(uses_stores(&Call::Read(Query::StoreSnapshot(StoreKind::Guilds))));
+    assert!(uses_stores(&Call::Register {
+        tag: 1,
+        resource: Resource::StoreSubscribe { store: StoreDomain::Presences, filter: StoreFilter::default() },
+    }));
+}

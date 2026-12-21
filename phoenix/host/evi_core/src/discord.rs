@@ -193,7 +193,7 @@ pub fn guild_of(channel: &str) -> Option<String> {
 
 /// A gateway message on its way to Phoenix (gateway.rs), with its event name
 pub fn seen(event: &str, buf: &[u8]) {
-    if !(people::EXTRA.contains(&event) || friends::EVENTS.contains(&event) || event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
+    if !(people::EXTRA.contains(&event) || friends::wants(event) || event == "READY" || event == "GUILD_CREATE" || event == "THREAD_LIST_SYNC" || CHANNELS.contains(&event) || IN_CHANNEL.contains(&event)) {
         return;
     }
     let seq = if event == "READY" { READY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };

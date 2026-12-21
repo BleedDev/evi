@@ -152,6 +152,8 @@ impl<K: Eq + Hash + Clone> BoundedSet<K> {
 
 pub(super) struct LiveStore {
     pub(super) account: Option<u64>,
+    /// Running plugins that use the store. At 0 nothing is parsed or kept.
+    used_by: usize,
     users: BoundedMap<u64, UserSummary>,
     guilds: BoundedMap<u64, GuildSummary>,
     channels: BoundedMap<u64, ChannelSummary>,
@@ -175,6 +177,7 @@ impl Default for LiveStore {
     fn default() -> Self {
         Self {
             account: None,
+            used_by: 0,
             users: BoundedMap::new(MAX_USERS),
             guilds: BoundedMap::new(MAX_GUILDS),
             channels: BoundedMap::new(MAX_CHANNELS),
@@ -210,6 +213,17 @@ pub(crate) fn reset() {
     }
 }
 
+/// A plugin uses the store from now on (`host::Uses`).
+pub(crate) fn start_use() {
+    let account = crate::discord::confirmed();
+    LIVE.write().unwrap_or_else(|e| e.into_inner()).start_use(account);
+}
+
+/// That plugin stopped.
+pub(crate) fn end_use() {
+    LIVE.write().unwrap_or_else(|e| e.into_inner()).end_use();
+}
+
 /// Observe one raw gateway dispatch frame (`{"t": "...", "d": ...}`) and return coalesced store deltas.
 pub(crate) fn observe(event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
     if !is_tracked_event(event) {
@@ -222,6 +236,9 @@ pub(crate) fn observe(event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, 
     let Ok(mut guard) = LIVE.write() else {
         return Vec::new();
     };
+    if guard.used_by == 0 {
+        return Vec::new();
+    }
     if let Some(active) = confirmed.filter(|&a| guard.account.is_some_and(|cur| cur != a)) {
         guard.reset_for(Some(active));
     }
@@ -325,6 +342,22 @@ impl DeltaCollector {
 }
 
 impl LiveStore {
+    /// The first use starts empty: `cache.sqlite` answers for what came before it.
+    fn start_use(&mut self, account: Option<u64>) {
+        if self.used_by == 0 {
+            self.reset_for(account);
+        }
+        self.used_by += 1;
+    }
+
+    /// After the last use the maps are dropped, not cleared, so their memory goes too.
+    fn end_use(&mut self) {
+        self.used_by = self.used_by.saturating_sub(1);
+        if self.used_by == 0 {
+            *self = Self::default();
+        }
+    }
+
     pub(super) fn reset_for(&mut self, account: Option<u64>) {
         self.clear_all();
         self.account = account;
@@ -1164,5 +1197,25 @@ impl LiveStore {
         }
 
         deltas.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_only_while_a_plugin_uses_it() {
+        let mut s = LiveStore::default();
+        s.start_use(Some(1));
+        s.start_use(Some(1));
+        s.observe_event("USER_UPDATE", br#"{"t":"USER_UPDATE","d":{"id":"1","username":"a"}}"#, Some(1));
+        assert!(s.user(1).is_some());
+        s.end_use();
+        assert!(s.user(1).is_some(), "another plugin still uses it");
+        s.end_use();
+        assert!(s.user(1).is_none() && s.users.entries.capacity() == 0);
+        s.start_use(Some(2));
+        assert_eq!((s.account, s.used_by), (Some(2), 1));
     }
 }

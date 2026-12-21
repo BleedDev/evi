@@ -2,6 +2,7 @@
 use super::{id, Msg, Obj, State, STATE};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) const EVENTS: [&str; 4] = ["READY_SUPPLEMENTAL", "PRESENCE_UPDATE", "RELATIONSHIP_REMOVE", "RELATIONSHIP_ADD"];
 
@@ -16,6 +17,26 @@ struct Presence {
     guild_id: Option<String>,
     #[serde(default)]
     status: Option<String>,
+}
+
+/// Running plugins that could ask for the count. At 0 presences aren't read.
+static USED_BY: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn start_use() {
+    USED_BY.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The count is unknown after the last use, until the next READY_SUPPLEMENTAL someone waits for.
+pub(crate) fn end_use() {
+    if USED_BY.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if let Some(s) = STATE.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.online = None;
+        }
+    }
+}
+
+pub(super) fn wants(event: &str) -> bool {
+    USED_BY.load(Ordering::SeqCst) != 0 && EVENTS.contains(&event)
 }
 
 fn apply(online: &mut HashSet<u64>, p: Presence) {

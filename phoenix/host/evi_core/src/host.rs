@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -27,7 +27,39 @@ pub struct HostCtx {
     pub hosts: OnceLock<Vec<String>>,
     pub(crate) preview_rows: bool,
     pub(crate) people: Mutex<crate::plugins::people::People>,
+    pub(crate) uses: Uses,
     inflight: AtomicUsize,
+}
+
+/// What Evi keeps only for plugins that use it. Each is counted once per plugin, until it stops.
+#[derive(Default)]
+pub(crate) struct Uses {
+    stores: AtomicBool,
+    friends: AtomicBool,
+}
+
+impl Uses {
+    pub(crate) fn stores(&self) {
+        if !self.stores.swap(true, Ordering::SeqCst) {
+            crate::stores::start_use();
+        }
+    }
+    fn friends(&self) {
+        if !self.friends.swap(true, Ordering::SeqCst) {
+            crate::discord::friends::start_use();
+        }
+    }
+}
+
+impl Drop for Uses {
+    fn drop(&mut self) {
+        if *self.stores.get_mut() {
+            crate::stores::end_use();
+        }
+        if *self.friends.get_mut() {
+            crate::discord::friends::end_use();
+        }
+    }
 }
 
 impl HostCtx {
@@ -36,7 +68,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), inflight: AtomicUsize::new(0) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0) })
     }
 }
 
@@ -189,7 +221,8 @@ unsafe extern "C" fn h_timer(c: *mut c_void, id: Str, after_ms: u64) -> bool {
 }
 
 /// Account-scoped lookup backed by native stores (SQLite + live gateway) with row-label fallback.
-unsafe extern "C" fn h_lookup(_: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+unsafe extern "C" fn h_lookup(c: *mut c_void, kind: Str, id: Str, sink: *mut c_void, push: Sink) -> bool {
+    ctx(c).uses.stores();
     let Some(value) = crate::stores::legacy_lookup(kind.get(), id.get()) else { return false };
     push(sink, Str::new(&value));
     true
@@ -210,6 +243,8 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
 }
 
 unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void, push: Sink) {
+    // Any extension call: the online count needs the presences Discord sends at sign-in
+    ctx(c).uses.friends();
     let ptr = c.cast::<HostCtx>();
     Arc::increment_strong_count(ptr);
     let answer = crate::plugins::services::exchange(&Arc::from_raw(ptr), request.get());
@@ -236,6 +271,10 @@ unsafe extern "C" fn h_show(c: *mut c_void, id: Str, open: bool) -> bool {
 
 unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
     let name = name.get();
+    // Asked while a plugin starts, so the store has what READY brings
+    if matches!(name, "stores" | "ext.stores" | "lookup") {
+        ctx(c).uses.stores();
+    }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }
 

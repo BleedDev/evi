@@ -89,6 +89,8 @@ pub(crate) fn observe_gateway(event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Ve
     live::observe(event, bytes)
 }
 
+pub(crate) use live::{end_use, start_use};
+
 /// Clear all live store state on account change / panel switch.
 pub(crate) fn on_account_changed() {
     live::reset();

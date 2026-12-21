@@ -212,12 +212,24 @@ fn supports_action(action: &Action) -> bool {
     }
 }
 
+fn uses_stores(call: &Call) -> bool {
+    use evi_plugin::extensions::Capability::Stores;
+    match call {
+        Call::Read(q) | Call::ProbeQuery(q) => q.capability() == Stores,
+        Call::Probe(r) | Call::Register { resource: r, .. } => r.capability() == Stores,
+        _ => false,
+    }
+}
+
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     let call = parse_call(request);
     if let Some(ref call) = call {
         if !matches!(call, Call::Release(_)) && !ctx.alive.try_read().is_ok_and(|alive| *alive) {
             return serde_json::to_string(&Answer::Error(Error::Refused)).expect("extension answer");
         }
+    }
+    if call.as_ref().is_some_and(uses_stores) {
+        ctx.uses.stores();
     }
     let mut dropped_hotkey = None;
     let answer = match call {

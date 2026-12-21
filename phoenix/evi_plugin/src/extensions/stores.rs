@@ -3,6 +3,11 @@
 //! All queries and subscriptions are scoped strictly to the currently confirmed account.
 //! Missing entities serialize as JSON `null`; snapshots return bounded summaries rather
 //! than raw host memory handles.
+//!
+//! The host only keeps live data while a running plugin uses it. Subscribe, or check
+//! `Feature::Stores`, in `Plugin::new` to have it from sign-in. A plugin that first asks later gets
+//! Phoenix's saved cache plus what changes from then on: voice states, sessions and presences may
+//! be missing until Discord next signs in. Call the host in `new` for `Query::OnlineFriends` too.
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 

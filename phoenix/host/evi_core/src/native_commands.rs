@@ -216,7 +216,21 @@ fn strip_snowflake(raw: &str, prefixes: &[&str]) -> Option<String> {
 }
 
 fn normalize_value(param: &Parameter, value: &str) -> String {
+    if !param.choices.is_empty() {
+        if let Some((label, _)) = param.choices.iter().find(|(label, _)| label.eq_ignore_ascii_case(value)) {
+            return label.clone();
+        }
+    }
     match &param.kind {
+        Kind::Boolean => {
+            if value.eq_ignore_ascii_case("true") {
+                "true".into()
+            } else if value.eq_ignore_ascii_case("false") {
+                "false".into()
+            } else {
+                value.into()
+            }
+        }
         Kind::User => strip_snowflake(value, &["<@!", "<@"]).unwrap_or_else(|| value.into()),
         Kind::Role => strip_snowflake(value, &["<@&"]).unwrap_or_else(|| value.into()),
         Kind::Mentionable => strip_snowflake(value, &["<@&", "<@!", "<@"]).unwrap_or_else(|| value.into()),
@@ -308,7 +322,7 @@ fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
     let rest = line.strip_prefix('/')?;
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     let (name, tail) = rest.split_at(end);
-    let tail = tail.strip_prefix(' ').unwrap_or(tail);
+    let tail = tail.trim_start();
     let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     slots.iter().find(|s| s.command.name == name && is_live(s)).cloned().map(|c| (c, tail))
 }
@@ -316,13 +330,15 @@ fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
 fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
     match result {
         Ok(Outcome::Reply(msg)) => {
-            crate::notices::plugin(
+            if !crate::notices::plugin(
                 &selected.plugin,
                 &format!("/{}", selected.command.name),
                 &msg.chars().take(500).collect::<String>(),
                 "info",
                 false,
-            );
+            ) {
+                log(&format!("commands: /{} reply notice dropped", selected.command.name));
+            }
         }
         Ok(Outcome::Draft(msg)) => {
             let inserted = selected
@@ -354,32 +370,39 @@ fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, Stri
             log(&format!("commands: /{} returned unhandled outcome: {other:?}", selected.command.name));
         }
         Err(msg) => {
-            crate::notices::plugin(
+            log(&format!("commands: /{} error: {msg}", selected.command.name));
+            if !crate::notices::plugin(
                 &selected.plugin,
                 &format!("/{}", selected.command.name),
                 &msg.chars().take(500).collect::<String>(),
                 "failure",
                 false,
-            );
+            ) {
+                log(&format!("commands: /{} failure notice dropped", selected.command.name));
+            }
         }
     }
 }
 
 fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
     if !is_live(&selected) {
+        log(&format!("commands: /{} ignored (stale slot)", selected.command.name));
         return;
     }
     let cmd = &selected.command;
     let Some(args) = arguments(cmd, text) else {
+        log(&format!("commands: /{} invalid arguments (tail_len={})", cmd.name, text.len()));
         crate::notices::plugin(&selected.plugin, "Check the command arguments", &cmd.description, "failure", false);
         return;
     };
     let Some(account) = crate::discord::confirmed() else {
+        log(&format!("commands: /{} skipped: account not ready", cmd.name));
         crate::notices::plugin(&selected.plugin, &format!("/{}", cmd.name), "Account not ready yet", "failure", false);
         return;
     };
     let _ = std::thread::Builder::new().name("evi-command".into()).spawn(move || {
         let result = services::run_local(&selected, &args, &channel.to_string(), account);
+        log(&format!("commands: /{} finished ok={}", selected.command.name, result.is_ok()));
         if !selected.current() {
             if let Err(msg) = result {
                 log(&format!("commands: /{} finished after unload/switch: {msg}", selected.command.name));
@@ -404,6 +427,8 @@ unsafe extern "C" fn classify_passthrough(
     CLASSIFY_HOOK.get().unwrap().call(out, client, channel, data, len)
 }
 
+static SUBMIT_SEEN: AtomicBool = AtomicBool::new(false);
+
 // Variant 3 jumps straight to cleanup and has no payload or drop glue.
 unsafe extern "C" fn classify_submit(
     out: *mut usize,
@@ -413,9 +438,13 @@ unsafe extern "C" fn classify_submit(
     len: usize,
 ) -> *mut usize {
     let handled = catch_unwind(|| {
+        if !SUBMIT_SEEN.swap(true, Ordering::Relaxed) {
+            log(&format!("commands: classify_submit active (ch={channel}, len={len})"));
+        }
         if (READY.load(Ordering::Acquire) || cfg!(test)) && len > 1 && len <= isize::MAX as usize && !data.is_null() && *data == b'/' {
             if let Ok(line) = std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
                 if let Some((selected, tail)) = local(line) {
+                    log(&format!("commands: submit /{} (ch={channel}, tail_len={})", selected.command.name, tail.len()));
                     out.write(3);
                     dispatch(selected, channel, tail);
                     return true;
@@ -554,12 +583,11 @@ fn options(command: &Command) -> Option<(Vec<Descriptor>, Vec<String>)> {
 }
 
 fn descriptor(command: &Command, id: usize, options: &[Descriptor]) -> Descriptor {
-    // Phoenix's built-in table (`0x17f647a8`) sets flag bit 0 (`f = 1`) only for single-line
-    // commands (`gif`, `sticker`, `shrug`, `tts`, `me`, `spoiler`). Multi-option commands (`nick`,
-    // `thread`, `kick`, `ban`, `timeout`, `msg`, `roll-dice`) use `f = 0`.
-    let has_options = matches!(&command.shape, Shape::Options(params) if !params.is_empty());
-    let flag = usize::from(!has_options);
-    [0, 0, command.name.as_ptr() as usize, command.name.len(), KEY.as_ptr() as usize, KEY.len(), command.description.as_ptr() as usize, command.description.len(), options.as_ptr() as usize, options.len(), (id << 8) | flag]
+    // Verified on Phoenix 2.0.101989: `collect` (`0xbf1350b..0xbf13516`) skips any row with
+    // `row[10] & 0xff == 0` when its caller filter flag `*r13 == 1`, while `build_cmd_desc`
+    // (`0xcb9be30`) never reads `cmd+0x50` (only `cmd+0x51` = `id: u8`). Keep bit 0 set (`1`)
+    // so optioned plugin commands are never filtered out of `collect`.
+    [0, 0, command.name.as_ptr() as usize, command.name.len(), KEY.as_ptr() as usize, KEY.len(), command.description.as_ptr() as usize, command.description.len(), options.as_ptr() as usize, options.len(), (id << 8) | 1]
 }
 
 unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
@@ -655,7 +683,7 @@ mod tests {
         assert_eq!(args.iter().map(|row| row[10]).collect::<Vec<_>>(), [0x400000101, 0x500000000, 0x300000000]);
         let desc = descriptor(&command, FIRST_ID, &args);
         assert_eq!(desc[9], 3);
-        assert_eq!(desc[10], FIRST_ID << 8, "optioned commands must use f = 0");
+        assert_eq!(desc[10], (FIRST_ID << 8) | 1, "plugin commands must keep flag bit 0 = 1 so collect never filters them");
         assert_eq!(&args[0][..3], &[1, 1f64.to_bits() as usize, 20f64.to_bits() as usize]);
         assert_eq!(args[2][3], (32usize << 32) | 1);
 
@@ -714,7 +742,7 @@ mod tests {
             std::str::from_utf8(std::slice::from_raw_parts(q_rows[0][8] as *const u8, q_rows[0][9])).unwrap()
         };
         assert_eq!(q_desc, "Action to run (status | fetch | queue-all | stop | open)");
-        assert_eq!(descriptor(&questify, FIRST_ID, &q_rows)[10], FIRST_ID << 8);
+        assert_eq!(descriptor(&questify, FIRST_ID, &q_rows)[10], (FIRST_ID << 8) | 1);
         drop(q_backing);
 
         // Empty options and Shape::Raw keep f = 1.
@@ -868,5 +896,67 @@ mod tests {
         for line in ["/sample", "/sample size:2", "/sample invalid", "/sample\ntext"] {
             assert_eq!(submit(line), [3, 42]);
         }
+    }
+
+    #[test]
+    fn optional_export_style_command_zero_and_optioned_submit() {
+        let export = Command {
+            name: "export_messages".into(),
+            description: "Export recent messages".into(),
+            icon: None,
+            shape: Shape::Options(vec![
+                Parameter {
+                    name: "count".into(),
+                    description: "Number of messages".into(),
+                    required: false,
+                    kind: Kind::Integer { min: Some(1), max: Some(10_000) },
+                    choices: vec![],
+                },
+                Parameter {
+                    name: "format".into(),
+                    description: "Output format".into(),
+                    required: false,
+                    kind: Kind::Text { min: None, max: Some(8), autocomplete: false },
+                    choices: vec![
+                        ("txt".into(), Argument::Text("txt".into())),
+                        ("json".into(), Argument::Text("json".into())),
+                    ],
+                },
+                Parameter {
+                    name: "clipboard".into(),
+                    description: "Copy to clipboard".into(),
+                    required: false,
+                    kind: Kind::Boolean,
+                    choices: vec![],
+                },
+            ]),
+        };
+        let (rows, backing) = options(&export).expect("export_messages options should encode");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().map(|r| r[10]).collect::<Vec<_>>(), [0x400000000, 0x300000000, 0x500000000]);
+        assert_eq!(&rows[0][..3], &[1, 1f64.to_bits() as usize, 10_000f64.to_bits() as usize]);
+        assert_eq!(rows[1][3], (8usize << 32) | 1);
+        let desc = descriptor(&export, FIRST_ID + 1, &rows);
+        assert_eq!(desc[9], 3);
+        assert_eq!(desc[10], ((FIRST_ID + 1) << 8) | 1);
+        drop(backing);
+
+        assert_eq!(arguments(&export, "").as_deref(), Some(""));
+        assert_eq!(arguments(&export, "   ").as_deref(), Some("   "));
+        assert_eq!(arguments(&export, "count: 25").as_deref(), Some("count=25"));
+        assert_eq!(arguments(&export, "format: json").as_deref(), Some("format=json"));
+        assert_eq!(arguments(&export, "format: JSON").as_deref(), Some("format=json"));
+        assert_eq!(arguments(&export, "clipboard: True").as_deref(), Some("clipboard=true"));
+        assert_eq!(
+            arguments(&export, "count:10 format:json clipboard:false").as_deref(),
+            Some("count=10 format=json clipboard=false"),
+        );
+
+        let selected = services::test_command(export);
+        assert!(reserve(&selected).is_some());
+        let (hit, tail) = local("/export_messages   count: 5 format: json").unwrap();
+        assert_eq!(hit.command.name, "export_messages");
+        assert_eq!(tail, "count: 5 format: json");
+        assert_eq!(arguments(&hit.command, tail).as_deref(), Some("count=5 format=json"));
     }
 }

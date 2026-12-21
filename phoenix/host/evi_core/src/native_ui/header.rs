@@ -37,6 +37,15 @@ const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
 const VEC_GROW_DYN_FN: usize = 0x0025_f640;
 const HITBOX_HOVERED: usize = 0x0b92_d7d0;
 const MOUSE_UP_VEC_OFF: usize = 0x1b0;
+const MOUSE_UP_BUTTON_OFF: usize = 0x10;
+const DISPATCH_PHASE_BUBBLE: u8 = 0;
+// Phoenix 2.0.101989 niche-packs `MouseButton::Navigate(Back | Forward)` at 0 | 1,
+// so `Left = 2`, `Right = 3`, `Middle = 4` (`WM_LBUTTONUP` @ 0x0f09_20fe passes `dl = 2`).
+const MOUSE_BUTTON_LEFT: u8 = 2;
+
+fn should_dispatch_mouse_up(phase: u8, button: u8) -> bool {
+    phase == DISPATCH_PHASE_BUBBLE && button == MOUSE_BUTTON_LEFT
+}
 
 pub(super) fn interactivity_ready() -> bool {
     READY.load(Ordering::Acquire)
@@ -118,6 +127,12 @@ pub(super) fn group() -> Group {
             (HITBOX_HOVERED, &[0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x09, 0x83, 0xba, 0x20, 0x1d]),
             // `Interactivity::mouse_up_listeners` layout: +0x1b0 cap, +0x1b8 ptr, +0x1c0 len
             (0x0005_7225, &[0x48, 0x8b, 0x9e, 0xc0, 0x01, 0x00, 0x00, 0x48, 0x3b, 0x9e, 0xb0, 0x01, 0x00, 0x00]),
+            // `WM_LBUTTONUP` passes `dl = 2` (`MouseButton::Left`) into `handle_mouse_up`
+            (0x0f09_20f3, &[0x48, 0x8b, 0x85, 0xc8, 0x6b, 0x00, 0x00, 0x48, 0x8d, 0x48, 0x10, 0xb2, 0x02, 0x4d, 0x89, 0xf0, 0xe8, 0x38, 0x17]),
+            // `handle_mouse_up` stores `MouseButton` (`r13b`) at `MouseUpEvent + 0x10`
+            (0x0f07_39b4, &[0x48, 0x89, 0x45, 0xb8, 0x44, 0x88, 0x6d, 0xc0, 0x44, 0x89, 0x75, 0xc1]),
+            // Bubble dispatch loop passes `r9d = 0` (`DispatchPhase::Bubble`)
+            (0x0b96_849c, &[0x45, 0x31, 0xc9, 0xff, 0x15, 0xfb, 0x8c, 0x55, 0x0f]),
         ],
     }
 }
@@ -157,19 +172,19 @@ unsafe extern "C" fn on_mouse_up(
     _app: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // DispatchPhase::Bubble == 0; MouseButton::Left == 0 at MouseUpEvent + 0x10.
-        if phase != 0 || data.is_null() || event.is_null() || hitbox.is_null() || window.is_null() {
+        if data.is_null() || event.is_null() || hitbox.is_null() || window.is_null() {
             return;
         }
-        if *event.add(0x10) != 0 {
-            return;
-        }
-        let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
-            transmute(base() + HITBOX_HOVERED);
-        if !hovered(hitbox, window) {
+        if !should_dispatch_mouse_up(phase, *event.add(MOUSE_UP_BUTTON_OFF)) {
             return;
         }
         let click = &*data.cast::<IconClick>();
+        let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
+            transmute(base() + HITBOX_HOVERED);
+        if !hovered(hitbox, window) {
+            crate::log(&format!("header: {:?} click {} ignored (not hovered)", click.mount, click.icon.id));
+            return;
+        }
         let hwnd = crate::uia::main_hwnd().unwrap_or(0);
         let mut pt = POINT::default();
         let (x, y) = if hwnd != 0
@@ -188,7 +203,9 @@ unsafe extern "C" fn on_mouse_up(
             right: (x + half).max(0),
             bottom: (y + half).max(0),
         };
-        if matches!(services::mount_icon_pressed(click.mount.as_mount(), &click.icon, anchor), Some(Reply::Pass)) {
+        let reply = services::mount_icon_pressed(click.mount.as_mount(), &click.icon, anchor);
+        crate::log(&format!("header: {:?} click {} -> {:?}", click.mount, click.icon.id, reply.is_some()));
+        if matches!(reply, Some(Reply::Pass)) {
             crate::render::open_plugin_dialog(click.icon.id.clone());
         }
     }));
@@ -313,6 +330,18 @@ unsafe extern "C" fn detour(out: *mut Div, input: *mut Div, ctx: *const c_void) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_up_filter_accepts_only_bubble_left_click() {
+        assert!(should_dispatch_mouse_up(DISPATCH_PHASE_BUBBLE, MOUSE_BUTTON_LEFT));
+        assert!(should_dispatch_mouse_up(0, 2));
+        // Capture phase must be ignored.
+        assert!(!should_dispatch_mouse_up(1, MOUSE_BUTTON_LEFT));
+        // Navigate(Back=0, Forward=1), Right=3, Middle=4 must be ignored.
+        for btn in [0u8, 1, 3, 4] {
+            assert!(!should_dispatch_mouse_up(DISPATCH_PHASE_BUBBLE, btn), "button {btn}");
+        }
+    }
 
     #[test]
     fn header_vtable_has_zero_size_for_safe_cross_allocator_drop() {

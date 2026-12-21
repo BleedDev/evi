@@ -281,19 +281,6 @@ unsafe fn read(
     Some((e, snapshot))
 }
 
-/// A command edit must cover the whole line with the caret still at its end.
-pub(super) unsafe fn command_at_end(uia: &Uia, window: HWND, channel: &str, line: &str) -> bool {
-    let Some((_, snapshot)) = read(
-        uia,
-        window,
-        &Control::Draft(String::new(), false),
-        Some(channel),
-    ) else {
-        return false;
-    };
-    matches!(snapshot, Snapshot::Draft { before, start, end, .. } if before == line && start == line.len() && start == end)
-}
-
 unsafe fn apply(e: &IUIAutomationElement, snapshot: &Snapshot) -> Option<()> {
     match snapshot {
         Snapshot::Draft { before, after, .. } => {

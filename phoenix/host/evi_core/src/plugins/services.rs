@@ -105,6 +105,24 @@ impl PartialEq for LocalCommand {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn invoke_registered_for_test(
+    selected: &LocalCommand,
+    text: &str,
+) -> Result<evi_plugin::extensions::commands::Outcome, String> {
+    panel::invoke(&selected.plugin, &selected.command, text, None, Some(selected))
+}
+
+#[cfg(test)]
+pub(crate) fn test_command(command: evi_plugin::extensions::commands::Command) -> LocalCommand {
+    LocalCommand {
+        plugin: "test".into(),
+        command,
+        key: NonZeroU64::MIN,
+        owner: std::sync::Weak::new(),
+    }
+}
+
 pub(crate) fn local_commands() -> Option<Vec<LocalCommand>> {
     let loaded = LOADED.try_read().ok()?;
     let mut out = Vec::new();

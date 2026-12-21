@@ -529,6 +529,16 @@ fn assemble_row(cave: usize, r: &Row, s: &Slots) -> Result<(Vec<u8>, usize, usiz
     Ok((a.buf, cave_a, cave_b, cave_c))
 }
 
+pub(crate) unsafe fn redirect_call(base: usize, site: usize, target: usize) -> Result<(), String> {
+    let stub = alloc_near(base).ok_or("no space for the call adapter")?;
+    let mut jump = [0u8; 14];
+    jump[..2].copy_from_slice(&[0xff, 0x25]);
+    jump[6..].copy_from_slice(&target.to_le_bytes());
+    std::ptr::copy_nonoverlapping(jump.as_ptr(), stub, jump.len());
+    FlushInstructionCache(GetCurrentProcess(), Some(stub.cast()), jump.len()).map_err(|e| e.to_string())?;
+    recall(site, stub as usize)
+}
+
 /// Points the `call rel32` at `at` to `to`
 pub(crate) unsafe fn recall(at: usize, to: usize) -> Result<(), String> {
     if *(at as *const u8) != 0xe8 {

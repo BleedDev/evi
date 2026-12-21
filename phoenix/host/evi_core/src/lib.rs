@@ -44,6 +44,7 @@ pub mod colours;
 pub mod backdrop;
 mod stream;
 mod pulls;
+mod native_commands;
 mod native_rows;
 mod notices;
 mod badges;
@@ -814,6 +815,9 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             // settings starts the ones switched on, then the gateway reaches them
             // Install before loading plugins so Feature::NativePersonRows is accurate in new().
             if let Ok(img) = unsafe { Image::current() } {
+                if let Err(e) = unsafe { native_commands::install(&img) } {
+                    log(&format!("commands: Phoenix catalogue unavailable: {e}"));
+                }
                 match unsafe { native_rows::install(&img) } {
                     Ok(()) => log("native person rows: chat, members, Friends and DMs ready"),
                     Err(e) => log(&format!("native person rows unavailable: {e}")),

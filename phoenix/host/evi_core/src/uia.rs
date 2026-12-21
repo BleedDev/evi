@@ -6,7 +6,6 @@
 pub(crate) mod controls;
 pub(crate) mod header;
 pub(crate) mod people;
-pub(crate) mod slash;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -1025,7 +1024,6 @@ pub fn start() {
             };
             toolbar.update(&uia, window.filter(|_| !settings));
             let front = window.filter(|w| !settings && *w == windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow());
-            slash::update(&uia, front);
             crate::plugins::services::gestures::dispatch(front.map(|w| w.0 as isize), |x, y| uia.message_at(front?, x, y));
             // Phoenix's panels solid while settings is open (not while one of Evi's file dialogs
             // hides settings from the tree: it's still open under it)

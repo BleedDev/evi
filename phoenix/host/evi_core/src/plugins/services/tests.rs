@@ -447,7 +447,7 @@ fn counter_through_sample_dll() {
         .find(|item| item.plugin == id && item.command == *cmd)
         .unwrap();
     assert!(valid_arguments(cmd, "Count: "));
-    assert!(run_local(&selected, "Count: ", "42", "1").is_err());
+    assert!(run_local(&selected, "Count: ", "42", 1).is_err());
     let count = || run(id, cmd, "Count: ").unwrap();
     let post = |channel: u64| {
         let mut msg = serde_json::to_vec(

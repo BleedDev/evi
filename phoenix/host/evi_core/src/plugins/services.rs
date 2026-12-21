@@ -144,21 +144,25 @@ pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
 pub(crate) struct LocalCommand {
     pub plugin: String,
     pub command: evi_plugin::extensions::commands::Command,
+    scope: super::people::Scope,
     key: NonZeroU64,
     owner: std::sync::Weak<HostCtx>,
 }
 impl PartialEq for LocalCommand {
     fn eq(&self, other: &Self) -> bool {
-        self.owner.ptr_eq(&other.owner) && self.key == other.key && self.command == other.command
+        self.owner.ptr_eq(&other.owner)
+            && self.scope == other.scope
+            && self.key == other.key
+            && self.command == other.command
     }
 }
-
-#[cfg(test)]
-pub(crate) fn invoke_registered_for_test(
-    selected: &LocalCommand,
-    text: &str,
-) -> Result<evi_plugin::extensions::commands::Outcome, String> {
-    panel::invoke(&selected.plugin, &selected.command, text, None, Some(selected))
+impl LocalCommand {
+    // The DLL may finish its callback after the user has switched accounts.
+    pub(crate) fn current(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|ctx| Ticket(self.scope).valid(&ctx))
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +171,7 @@ pub(crate) fn test_command(command: evi_plugin::extensions::commands::Command) -
         plugin: "test".into(),
         command,
         key: NonZeroU64::MIN,
+        scope: Default::default(),
         owner: std::sync::Weak::new(),
     }
 }
@@ -176,11 +181,15 @@ pub(crate) fn local_commands() -> Option<Vec<LocalCommand>> {
     let mut out = Vec::new();
     for l in loaded.iter() {
         let state = l.ctx.people.try_lock().ok()?;
+        if !state.current() {
+            continue;
+        }
         for (key, _, r) in state.registry.entries() {
             if let Resource::Command(command) = r {
                 out.push(LocalCommand {
                     plugin: l.id.clone(),
                     command: command.clone(),
+                    scope: state.scope,
                     key,
                     owner: Arc::downgrade(&l.ctx),
                 });

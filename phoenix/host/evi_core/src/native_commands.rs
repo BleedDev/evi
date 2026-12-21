@@ -113,18 +113,21 @@ fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
         );
         return;
     };
-    let Some(account) = crate::discord::me() else {
+    let Some(account) = crate::discord::confirmed() else {
         return;
     };
     let _ = std::thread::Builder::new()
         .name("evi-command".into())
         .spawn(move || {
             let (msg, tone) =
-                match services::run_local(&selected, &args, &channel.to_string(), &account) {
+                match services::run_local(&selected, &args, &channel.to_string(), account) {
                     Ok(Outcome::Reply(msg)) => (msg, "info"),
                     Ok(Outcome::Draft(msg)) => (format!("Draft: {msg}"), "info"),
                     Err(e) => (e, "failure"),
                 };
+            if !selected.current() {
+                return;
+            }
             crate::notices::plugin(
                 &selected.plugin,
                 &format!("/{}", selected.command.name),
@@ -478,21 +481,40 @@ mod tests {
         let _guard = crate::data::TEST_APPDATA.lock().unwrap();
         let path = std::env::var_os("EVI_PLUGIN").unwrap();
         let id = "counter-example";
+        crate::discord::fixture_accounts();
         crate::plugins::load(id, std::path::Path::new(&path)).unwrap();
         crate::plugins::sync_preview(id, "{}");
-        let command = services::local_commands()
-            .unwrap()
-            .into_iter()
-            .find(|entry| entry.plugin == id)
-            .unwrap();
-        reserve(&command).unwrap();
+        let registered = || {
+            services::local_commands()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.plugin == id)
+                .unwrap()
+        };
+        let slot = reserve(&registered()).unwrap();
         let (entry, tail) = local("/count input: Total: ").unwrap();
         let args = arguments(&entry.command, tail).unwrap();
-        let run = || services::invoke_registered_for_test(&entry, &args);
-        assert_eq!(run().unwrap(), Outcome::Reply("Total: 0".into()));
+        let run = |selection, account| services::run_local(selection, &args, "14", account);
+        assert!(entry.current());
+        assert_eq!(run(&entry, 101).unwrap(), Outcome::Reply("Total: 0".into()));
+
+        // Both accounts can see channel 14. Even a round trip to the same
+        // account invalidates a completion from the previous visit.
+        crate::uia::fixture_panel(Some("second"), Some(("14", false)));
+        assert!(!entry.current());
+        assert!(run(&entry, 102).is_err());
+        crate::uia::fixture_panel(Some("first"), Some(("14", false)));
+        assert!(!entry.current());
+        assert!(run(&entry, 101).is_err());
+
+        assert_eq!(reserve(&registered()), Some(slot));
+        let (fresh, _) = local("/count").unwrap();
+        assert!(fresh.current());
+        assert!(run(&fresh, 101).is_ok());
         crate::plugins::unload(id);
         assert!(local("/count").is_some());
-        assert!(run().is_err());
+        assert!(!fresh.current());
+        assert!(run(&fresh, 101).is_err());
     }
 
     #[test]

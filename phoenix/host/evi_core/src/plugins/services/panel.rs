@@ -301,10 +301,10 @@ pub(crate) fn run_local(
     selected: &LocalCommand,
     text: &str,
     channel: &str,
-    account: &str,
+    account: u64,
 ) -> Result<Outcome, String> {
     let here = here()
-        .filter(|h| h.channel == channel && crate::discord::me().as_deref() == Some(account))
+        .filter(|h| h.channel == channel && crate::discord::confirmed() == Some(account))
         .ok_or("Conversation changed")?;
     invoke(
         &selected.plugin,
@@ -331,7 +331,9 @@ pub(super) fn invoke(
     let l = g.iter().find(|l| l.id == id).ok_or("Plugin stopped")?;
     let state = l.ctx.people.lock().map_err(|_| "Plugin stopped")?;
     if let Some(selected) = selected {
-        if !selected.owner.ptr_eq(&Arc::downgrade(&l.ctx))
+        if !state.current()
+            || state.scope != selected.scope
+            || !selected.owner.ptr_eq(&Arc::downgrade(&l.ctx))
             || !state.registry.entries().any(|(key, _, r)| {
                 key == selected.key && matches!(r,Resource::Command(current) if current==cmd)
             })

@@ -540,6 +540,12 @@ fn run_search_job(
                         page.partial_reason = Some(PartialReason::Truncated);
                     }
                 }
+                // Nothing else to answer with, so an empty page would read as "no messages".
+                Err(err) if query.policy == FetchPolicy::NetworkOnly => {
+                    let result = Err(Error::Failed(err.format_for_plugin()));
+                    let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result });
+                    return;
+                }
                 Err(err) => {
                     page.partial_reason = Some(match err.status {
                         Some(403) => PartialReason::PermissionDenied,

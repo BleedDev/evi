@@ -31,6 +31,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
 const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
+const HTTP_ERR_DROP_FN: usize = 0x0d51_fa9f;
+const HEADER_MAP_DROP_FN: usize = 0x0a37_4950;
 
 const RAW_HTTP_BOX_NEW_FN: usize = 0x0d4f_4818;
 const RAW_HTTP_POLL_FN: usize = 0x0d61_eef0;
@@ -180,14 +182,13 @@ impl HttpOpError {
     pub(crate) fn format_for_plugin(&self) -> String {
         let mut msg = self.message.clone();
         if let Some(status) = self.status {
-            if !msg.contains(&status.to_string()) {
-                msg = format!("HTTP {status}: {msg}");
+            let prefix = format!("HTTP {status}");
+            if !msg.starts_with(&prefix) {
+                msg = format!("{prefix}: {msg}");
             }
         }
         if let Some(code) = self.code {
-            if !msg.contains(&code.to_string()) {
-                msg = format!("{msg} (code={code})");
-            }
+            msg = format!("{msg} (code={code})");
         }
         if let Some(ms) = self.retry_after_ms {
             msg = format!("{msg} (retry_after_ms={ms})");
@@ -315,6 +316,9 @@ impl Drop for OwnedPhxJsonMap {
     }
 }
 
+#[repr(C, align(16))]
+struct RawPollOut([u8; 0x90]);
+
 struct MessageHttpFuture {
     method: u8,
     img_base: usize,
@@ -384,9 +388,11 @@ unsafe fn parse_http_error(err_ptr: *const u8) -> HttpOpError {
                 .unwrap_or_else(|| "rate limited".into());
             HttpOpError { status: Some(429), code: None, retry_after_ms, message }
         }
-        // HTTP Status Error: code at +0x08, message PhxString at +0x10, status u16 at +0x70.
-        3 => {
-            let code = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
+        // HTTP status error, the enum's niche variant (`0x0f00_b107..0x0f00_b118` maps every tag below 2,
+        // and 3, to it). The tag is the `Option` discriminant of Discord's own error code: 1 = the code
+        // is at +0x08, 0 = none. Message PhxString at +0x10, status u16 at +0x70.
+        0 | 1 | 3 => {
+            let code = if tag == 0 { 0 } else { std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64) };
             let status = std::ptr::read_unaligned(err_ptr.add(0x70) as *const u16);
             let message = read_phx_string(err_ptr.add(0x10) as usize)
                 .unwrap_or_else(|| format!("HTTP {status}"));
@@ -401,6 +407,28 @@ unsafe fn parse_http_error(err_ptr: *const u8) -> HttpOpError {
     }
 }
 
+/// What one poll of `RAW_HTTP_BOX_NEW_FN`'s future wrote, as Phoenix's own caller
+/// (`SEARCH_INNER_POLL_FN`) reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawPoll {
+    Pending,
+    /// `Err(HttpError)`, with the error at `out + 8`.
+    Failed,
+    /// `Ok(Response)`, whose header map starts at `out`: its first word is never a niche value.
+    Response,
+}
+
+const RAW_ERR_OFF: usize = 0x08;
+
+fn classify_raw_poll(tag: i64) -> RawPoll {
+    match tag {
+        -2 => RawPoll::Pending,
+        -1 => RawPoll::Failed,
+        _ => RawPoll::Response,
+    }
+}
+
+/// Reads the response's status and body and drops the body. The caller drops the header map.
 unsafe fn read_and_drop_response(out_ptr: *const u8) -> HttpResponse {
     let status = std::ptr::read_unaligned(out_ptr.add(0x60) as *const u16);
     let vt_ptr = std::ptr::read_unaligned(out_ptr.add(0x68) as *const usize) as *const BytesVtable;
@@ -441,17 +469,25 @@ unsafe extern "C" fn msg_http_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
         let Some(inner) = fut.inner else {
             return 0u8;
         };
-        let mut out = [0u8; 0x90];
+        let mut out = RawPollOut([0u8; 0x90]);
+        let out = out.0.as_mut_ptr();
         let vtable = &*inner.vtable;
-        (vtable.poll)(out.as_mut_ptr(), inner.ptr, cx);
-        let tag = std::ptr::read_unaligned(out.as_ptr() as *const i64);
-        if tag == -2 {
-            return 1u8; // Poll::Pending
-        }
-        let outcome = if tag == -1 {
-            Ok(read_and_drop_response(out.as_ptr()))
-        } else {
-            Err(parse_http_error(out.as_ptr()))
+        (vtable.poll)(out, inner.ptr, cx);
+        let outcome = match classify_raw_poll(std::ptr::read_unaligned(out as *const i64)) {
+            RawPoll::Pending => return 1u8, // Poll::Pending
+            RawPoll::Failed => {
+                let err = out.add(RAW_ERR_OFF);
+                let parsed = parse_http_error(err);
+                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(fut.img_base + HTTP_ERR_DROP_FN);
+                drop_fn(err);
+                Err(parsed)
+            }
+            RawPoll::Response => {
+                let resp = read_and_drop_response(out);
+                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(fut.img_base + HEADER_MAP_DROP_FN);
+                drop_fn(out);
+                Ok(resp)
+            }
         };
         if let Some(mut done) = fut.inner.take() {
             let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
@@ -622,6 +658,20 @@ pub(super) fn group() -> Group {
                 ],
             ),
             (
+                HTTP_ERR_DROP_FN,
+                &[
+                    0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7, 0x45,
+                    0xf8, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xca, 0x48, 0x8b, 0x09,
+                ],
+            ),
+            (
+                HEADER_MAP_DROP_FN,
+                &[
+                    0x55, 0x56, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7,
+                    0x45, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0x48, 0x8b,
+                ],
+            ),
+            (
                 RAW_HTTP_BOX_NEW_FN,
                 &[
                     0x55, 0x56, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48,
@@ -752,6 +802,7 @@ pub(super) fn group() -> Group {
 }
 
 /// Deletes a message via `DELETE /channels/{channel_id}/messages/{message_id}`.
+/// An already deleted message comes back as an error with status 404.
 pub(crate) fn delete_message(channel_id: u64, message_id: u64) -> Result<(), HttpOpError> {
     if channel_id == 0 || message_id == 0 {
         return Err(HttpOpError::unavailable("invalid channel or message id"));
@@ -927,7 +978,7 @@ mod tests {
         assert_eq!(g.name, "native_messages_http");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
-        assert_eq!(g.evidence.len(), 21);
+        assert_eq!(g.evidence.len(), 23);
         assert!(g.verify_text(0, 0, &[]).is_err());
         assert!(g.verify_text(BUILD, 0, &[]).is_err());
 
@@ -954,6 +1005,43 @@ mod tests {
         assert!(fetch_messages(1, Some(10), None, None, 50).is_err());
         assert!(search_messages(None, None, "author_id=1").is_err());
         assert!(search_messages(Some(1), None, "author_id=1").is_err());
+    }
+
+    #[test]
+    fn raw_poll_result_reads_success_and_failure_the_way_phoenix_does() {
+        assert_eq!(classify_raw_poll(-2), RawPoll::Pending);
+        assert_eq!(classify_raw_poll(-1), RawPoll::Failed);
+        for header_map_word in [0, 1, 3, 7] {
+            assert_eq!(classify_raw_poll(header_map_word), RawPoll::Response);
+        }
+
+        let body = br#"{"total_results":3}"#;
+        let mut out = RawPollOut([0; 0x90]);
+        out.0[0x60..0x62].copy_from_slice(&200u16.to_le_bytes());
+        out.0[0x70..0x78].copy_from_slice(&(body.as_ptr() as usize).to_le_bytes());
+        out.0[0x78..0x80].copy_from_slice(&body.len().to_le_bytes());
+        let resp = unsafe { read_and_drop_response(out.0.as_ptr()) };
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &body[..]));
+    }
+
+    #[test]
+    fn status_errors_keep_their_status_and_discords_code() {
+        let text = "Missing Access";
+        let mut err = RawPollOut([0; 0x90]);
+        err.0[0x10..0x18].copy_from_slice(&text.len().to_le_bytes());
+        err.0[0x18..0x20].copy_from_slice(&(text.as_ptr() as usize).to_le_bytes());
+        err.0[0x20..0x28].copy_from_slice(&text.len().to_le_bytes());
+        err.0[0x70..0x72].copy_from_slice(&403u16.to_le_bytes());
+        err.0[0x08..0x10].copy_from_slice(&50001u64.to_le_bytes());
+
+        // Tag 0: the code slot is uninitialised, so it isn't read.
+        let parsed = unsafe { parse_http_error(err.0.as_ptr()) };
+        assert_eq!((parsed.status, parsed.code), (Some(403), None));
+        err.0[0] = 1;
+        let parsed = unsafe { parse_http_error(err.0.as_ptr()) };
+        assert_eq!((parsed.status, parsed.code), (Some(403), Some(50001)));
+        assert_eq!(parsed.message, text);
+        assert_eq!(parsed.format_for_plugin(), "HTTP 403: Missing Access (code=50001)");
     }
 
     #[test]

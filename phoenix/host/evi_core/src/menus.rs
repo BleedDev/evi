@@ -811,7 +811,15 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
         return Vec::new();
     }
     if tree::ready(m,size) {
-        return wanted.into_iter().filter_map(|(plugin,entry)|tree::build(m,plugin,entry,line.clone())).collect();
+        let mut places: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        return wanted
+            .into_iter()
+            .filter_map(|(plugin, entry)| {
+                let place = places.entry(plugin.clone()).or_default();
+                let n = std::mem::replace(place, *place + 1);
+                tree::build(m, plugin, n, entry, line.clone())
+            })
+            .collect();
     }
     let mut g = ENTRIES.lock().unwrap();
     let mut out = Vec::new();

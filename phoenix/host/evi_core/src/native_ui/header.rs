@@ -181,8 +181,8 @@ unsafe extern "C" fn on_mouse_up(
         let click = &*data.cast::<IconClick>();
         let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
             transmute(base() + HITBOX_HOVERED);
+        // Every button hears every click in the window.
         if !hovered(hitbox, window) {
-            crate::log(&format!("header: {:?} click {} ignored (not hovered)", click.mount, click.icon.id));
             return;
         }
         let hwnd = crate::uia::main_hwnd().unwrap_or(0);

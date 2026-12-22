@@ -229,6 +229,67 @@ unsafe fn apply(e: &IUIAutomationElement, snapshot: &Snapshot) -> Option<()> {
     }
 }
 
+/// Is `b` on the command bar's row: level with its title and within the message box's width?
+fn on_bar(title: RECT, composer: RECT, b: RECT) -> bool {
+    let mid = (title.top + title.bottom) / 2;
+    let reach = composer.bottom - composer.top;
+    b.top <= mid && b.bottom >= mid && b.left >= title.right && b.right <= composer.right + reach
+}
+
+/// Is `title` the text right above the message box?
+fn above(title: RECT, composer: RECT) -> bool {
+    let reach = composer.bottom - composer.top;
+    title.bottom <= composer.top + reach / 8 && title.bottom > composer.top - reach && title.left < composer.right && title.right > composer.left - reach
+}
+
+/// Empties the message box after a plugin's command was taken from it, as Phoenix does for its own.
+/// Only while it still holds exactly `line`. With option boxes in it Phoenix ignores a new value, so
+/// this presses the Close button of the bar titled `/name`. Call it from a thread of its own.
+pub(crate) fn clear_command(name: &str, line: &str) -> bool {
+    let Some(window) = foreground() else { return false };
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let done = clear(HWND(window as _), name, line).is_some();
+        if initialized { windows::Win32::System::Com::CoUninitialize(); }
+        done
+    }
+}
+
+unsafe fn clear(window: HWND, name: &str, line: &str) -> Option<()> {
+    let uia = Uia::new().ok()?;
+    let root = uia.a.ElementFromHandle(window).ok()?;
+    let find = |property, value: VARIANT| {
+        let found = root.FindAll(TreeScope_Descendants, &uia.a.CreatePropertyCondition(property, &value).ok()?).ok()?;
+        Some((0..found.Length().ok()?).filter_map(|i| found.GetElement(i).ok()).collect::<Vec<_>>())
+    };
+    let composers = find(UIA_AutomationIdPropertyId, VARIANT::from(BSTR::from("chat-composer")))?;
+    let [composer] = composers.as_slice() else { return None };
+    let value: IUIAutomationValuePattern = composer.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+    let holds = || value.CurrentValue().ok().is_some_and(|v| v.to_string().trim() == line.trim());
+    if !holds() { return None; }
+    let at = composer.CurrentBoundingRectangle().ok()?;
+    let title = find(UIA_NamePropertyId, VARIANT::from(BSTR::from(format!("/{name}"))))?
+        .iter()
+        .filter_map(|e| e.CurrentBoundingRectangle().ok())
+        .find(|r| above(*r, at));
+    if let Some(title) = title {
+        let close = find(UIA_ControlTypePropertyId, VARIANT::from(UIA_ButtonControlTypeId.0))?
+            .into_iter()
+            .find(|e| e.CurrentBoundingRectangle().is_ok_and(|r| on_bar(title, at, r)))?;
+        let press: IUIAutomationInvokePattern = close.GetCurrentPatternAs(UIA_InvokePatternId).ok()?;
+        if !holds() { return None; }
+        press.Invoke().ok()?;
+    } else {
+        value.SetValue(&BSTR::new()).ok()?;
+    }
+    // Phoenix takes the press on its next frame
+    for _ in 0..20 {
+        if !holds() { return Some(()); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
 /// Runs only on the UIA thread, after releasing plugin locks.
 pub(super) unsafe fn channel_actions(uia: &Uia, window: HWND, account: u64, channel: &str) -> bool {
     let valid = || foreground() == Some(window.0 as isize) && crate::discord::confirmed() == Some(account) && here().is_some_and(|h| h.0 == channel);
@@ -324,6 +385,19 @@ mod tests {
         }
         let short = draft_preview("Replace the entire draft", "hello");
         assert!(short.ends_with("hello"));
+    }
+
+    #[test]
+    fn the_command_bars_close_button_is_told_from_its_neighbours() {
+        let r = |left, top, w, h| RECT { left, top, right: left + w, bottom: top + h };
+        // Measured on 2.0.101989 with `/exportmessages count:25 clipboard:False` typed
+        let (composer, title) = (r(-1362, 938, 1005, 70), r(-1420, 902, 150, 25));
+        assert!(above(title, composer));
+        assert!(on_bar(title, composer, r(-392, 896, 50, 40)));
+        assert!(!above(r(-1420, 700, 150, 25), composer), "a message with the same text");
+        assert!(!above(r(-1420, 958, 150, 25), composer), "text in the box itself");
+        assert!(!on_bar(title, composer, r(-310, 896, 50, 40)), "the member list");
+        assert!(!on_bar(title, composer, r(-392, 960, 50, 40)), "the box's own buttons");
     }
 
     #[test]

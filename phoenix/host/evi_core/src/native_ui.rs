@@ -307,6 +307,7 @@ pub(crate) unsafe fn install_scanned(img: &Image) {
 pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
     let mut out = vec![
         ("native_commands", "native_commands", crate::native_commands::find(img).map(|f| crate::log(&format!("commands: table {:#x} ({}), collect {:#x}, classify {:#x}, submit {:#x}", f.table - img.base, f.builtins, f.collect - img.base, f.classify - img.base, f.submit_site - img.base)))),
+        ("native_command_options", "", crate::native_commands::find(img).and_then(|f| crate::native_commands::find_resolver(img, f.table)).map(|r| crate::log(&format!("commands: resolve {:#x}", r.resolve - img.base)))),
         ("native_font_families", "native_font_families", fonts::find(img).map(|(l, s)| crate::log(&format!("fonts: local {:#x}, shared {:#x}", l - img.base, s - img.base)))),
         ("native_message_sound", "native_message_sound", notifications::find(img).map(|f| crate::log(&format!("notifications: submit {:#x}", f - img.base)))),
         ("native_share_picker", "", voice::find(img).map(|f| crate::log(&format!("voice: stream label {:#x}", f - img.base)))),

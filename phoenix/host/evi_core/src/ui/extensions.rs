@@ -91,6 +91,8 @@ impl Ui {
             },
             UiItem::Viewer(v) => if v.pixels.is_some() { 328. } else { 68. },
             UiItem::Review(p) => heading(&p.title, &p.body) + (p.choices.len() + 1) as f32 * 40.,
+            // Used from the message box: only named here
+            UiItem::Command(c) if crate::native_commands::available() => heading(&format!("/{}", c.name), &c.description) - 8.,
             UiItem::Command(c) => heading(&c.name, &c.description) + 92.,
             UiItem::Widget { widget, .. } => match widget {
                 Widget::Text { value, .. } => self.p.layout(value, &ts(16., 600, self.c.strong, 20.), w, true).2,
@@ -152,6 +154,7 @@ impl Ui {
                     services::review::answer(id, request.token, None);
                 }
             }
+            UiItem::Command(c) if crate::native_commands::available() => { self.heading(&format!("/{}", c.name), &c.description, r); }
             UiItem::Command(command) => self.local_command(id, command, r),
             _ => (),
         }

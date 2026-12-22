@@ -22,19 +22,39 @@ const CLASSIFY_PAT: &str = "49 83 ff ff 74 0a 48 8d 4c 24 ?? e8 ?? ?? ?? ?? 49 8
 /// `lea rcx, [rax-3]; cmp rcx, 4` confirming variant 3 jumps straight to cleanup on submit.
 const SUBMIT_DISPATCH: &[u8] = &[0x48, 0x8d, 0x48, 0xfd, 0x48, 0x83, 0xf9, 0x04];
 
+/// The end of the composer's own `text -> command` lookup: describe the matched row, name its
+/// section, then store both with the rest of the text.
+const RESOLVE_PAT: &str = "e8 ?? ?? ?? ?? 90 48 c7 44 24 28 00 00 00 00 48 c7 44 24 20 08 00 00 00 4c 8d 0d ?? ?? ?? ?? 48 8d 8d ?? ?? ?? ?? 48 89 ?? 49 89 ?? e8 ?? ?? ?? ??";
+/// `mov byte ptr [rdi+0xb8], 0` in the same function.
+const RESOLVE_STORE: &[u8] = &[0xc6, 0x87, 0xb8, 0, 0, 0, 0];
+/// A described command (`DESC`), its section's name, a zero byte and the text after the name.
+const DESC: usize = 0xa0 / size_of::<usize>();
+
 type Descriptor = [usize; 11];
 type Iter = [usize; 2];
 type Collect = unsafe extern "C" fn(*mut usize, *mut Iter) -> *mut usize;
 type Classify = unsafe extern "C" fn(*mut usize, *const u8, u64, *const u8, usize) -> *mut usize;
 
+/// (out, state, channel, text after `/`, its length, two access arguments, two locale arguments)
+type Resolve = unsafe extern "C" fn(*mut usize, usize, u64, *const u8, usize, usize, usize, usize, usize) -> *mut usize;
+type Describe = unsafe extern "C" fn(*mut usize, usize, *const Descriptor, usize, usize) -> *mut usize;
+type SectionName = unsafe extern "C" fn(*mut usize, usize, usize, usize, usize, usize) -> *mut usize;
+
 static COLLECT_HOOK: OnceLock<GenericDetour<Collect>> = OnceLock::new();
 static CLASSIFY_HOOK: OnceLock<GenericDetour<Classify>> = OnceLock::new();
+static RESOLVE_HOOK: OnceLock<GenericDetour<Resolve>> = OnceLock::new();
+static RESOLVER: OnceLock<Resolver> = OnceLock::new();
 static TABLE_INFO: OnceLock<(usize, usize)> = OnceLock::new();
 static SUBMIT_RET: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_ORIGINAL: OnceLock<Classify> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether plugin commands can be used from the message box.
+pub(crate) fn available() -> bool {
+    READY.load(Ordering::Acquire)
+}
 static SLOTS: Mutex<Vec<services::LocalCommand>> = Mutex::new(Vec::new());
 
 pub(crate) struct Found {
@@ -43,6 +63,15 @@ pub(crate) struct Found {
     pub(crate) collect: usize,
     pub(crate) classify: usize,
     pub(crate) submit_site: usize,
+}
+
+/// Where Phoenix turns typed text into a command whose options it lists above the message box.
+#[derive(Clone, Copy)]
+pub(crate) struct Resolver {
+    pub(crate) resolve: usize,
+    describe: usize,
+    section_name: usize,
+    section_key: usize,
 }
 
 unsafe fn valid_row(img: &Image, addr: usize) -> Option<&'static [u8]> {
@@ -196,6 +225,48 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
     })
 }
 
+pub(crate) fn find_resolver(img: &Image, table: usize) -> Result<Resolver, String> {
+    const LEN: usize = 49;
+    let base = img.base;
+    let mut found = 0;
+    let vals = crate::scans::get(
+        img.id,
+        "cmd:resolve1",
+        |v| {
+            let [resolve, site] = v[..] else { return false };
+            let (resolve, site) = (base + resolve as usize, base + site as usize);
+            img.function_start(site) == Some(resolve)
+                && img.contains(site + LEN)
+                && unsafe { *(site as *const u8) == 0xe8 && *((site + 44) as *const u8) == 0xe8 }
+        },
+        || {
+            let sites: Vec<(usize, usize)> = img
+                .find_text_hex(RESOLVE_PAT)
+                .into_iter()
+                .filter_map(|site| {
+                    let (start, end) = img.function_bounds(site)?;
+                    let body = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+                    (body.windows(RESOLVE_STORE.len()).any(|w| w == RESOLVE_STORE) && img.find_lea_in(table, start, end).is_some())
+                        .then_some((start, site))
+                })
+                .collect();
+            found = sites.len();
+            match sites[..] {
+                [(start, site)] => vec![(start - base) as u64, (site - base) as u64],
+                _ => Vec::new(),
+            }
+        },
+    );
+    let [resolve, site] = vals[..] else { return Err(format!("command option lookup ambiguous ({found} candidates)")) };
+    let site = base + site as usize;
+    Ok(Resolver {
+        resolve: base + resolve as usize,
+        describe: img.rel32_target(site + 1),
+        section_key: img.rel32_target(site + 27),
+        section_name: img.rel32_target(site + 45),
+    })
+}
+
 fn is_live(c: &services::LocalCommand) -> bool {
     c.current() || (cfg!(test) && c.plugin == "test")
 }
@@ -259,17 +330,18 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
         return Some(text.into());
     }
     let mut fields = Vec::new();
-    let mut words = text.split_whitespace();
+    // Each word with where it starts, so a text value keeps the spacing it was typed with
+    let mut words = text.split_whitespace().map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w)).peekable();
     let params: &[Parameter] = match &command.shape {
         Shape::Options(params) => params,
         Shape::Branches(branches) => {
-            let branch_name = words.next()?;
+            let (_, branch_name) = words.next()?;
             let branch = branches.iter().find(|b| b.name == branch_name)?;
             fields.push(branch_name.to_string());
             match &branch.children {
                 Children::Options(params) => params,
                 Children::Group(group) => {
-                    let sub_name = words.next()?;
+                    let (_, sub_name) = words.next()?;
                     let sub = group.iter().find(|s| s.name == sub_name)?;
                     fields.push(sub_name.to_string());
                     &sub.options
@@ -279,20 +351,36 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
         }
         _ => return None,
     };
+    let named = |word: &str| {
+        let (key, _) = word.split_once([':', '='])?;
+        params.iter().find(|p| p.name == key)
+    };
     let mut positional = 0usize;
-    while let Some(word) = words.next() {
-        let named = word.split_once([':', '=']).filter(|(key, _)| params.iter().any(|p| p.name == *key));
-        let (param, value) = match named {
-            Some((key, "")) => (params.iter().find(|p| p.name == key)?, words.next()?),
-            Some((key, value)) => (params.iter().find(|p| p.name == key)?, value),
-            None => {
-                let param = params.get(positional)?;
-                (param, word)
-            }
+    while let Some((at, word)) = words.next() {
+        let (param, mut start) = match named(word) {
+            Some(param) => (param, at + param.name.len() + 1),
+            None => (params.get(positional)?, at),
         };
         positional += 1;
-        let normalized = normalize_value(param, value);
-        fields.push(format!("{}={normalized}", param.name));
+        let mut end = at + word.len();
+        if start == end {
+            let (next, word) = words.next_if(|(_, w)| named(w).is_none())?;
+            (start, end) = (next, next + word.len());
+        }
+        let free_text = matches!(param.kind, Kind::Text { .. }) && param.choices.is_empty();
+        if free_text {
+            while let Some((next, word)) = words.next_if(|(_, w)| named(w).is_none()) {
+                end = next + word.len();
+            }
+        }
+        let value = &text[start..end];
+        let value = if free_text {
+            let bare = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+            serde_json::to_string(bare).ok()?
+        } else {
+            normalize_value(param, value)
+        };
+        fields.push(format!("{}={value}", param.name));
     }
     let text = fields.join(" ");
     services::valid_arguments(command, &text).then_some(text)
@@ -324,7 +412,7 @@ fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
     let (name, tail) = rest.split_at(end);
     let tail = tail.trim_start();
     let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    slots.iter().find(|s| s.command.name == name && is_live(s)).cloned().map(|c| (c, tail))
+    slots.iter().find(|s| s.command.name.eq_ignore_ascii_case(name) && is_live(s)).cloned().map(|c| (c, tail))
 }
 
 fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
@@ -384,7 +472,7 @@ fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, Stri
     }
 }
 
-fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
+fn dispatch(selected: services::LocalCommand, channel: u64, line: &str, text: &str) {
     if !is_live(&selected) {
         log(&format!("commands: /{} ignored (stale slot)", selected.command.name));
         return;
@@ -400,7 +488,12 @@ fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
         crate::notices::plugin(&selected.plugin, &format!("/{}", cmd.name), "Account not ready yet", "failure", false);
         return;
     };
+    let line = line.to_owned();
     let _ = std::thread::Builder::new().name("evi-command".into()).spawn(move || {
+        // Before it runs: a command may put its own draft in the box
+        if !cfg!(test) && !crate::uia::controls::clear_command(&selected.command.name, &line) {
+            log(&format!("commands: /{} stays in the message box", selected.command.name));
+        }
         let result = services::run_local(&selected, &args, &channel.to_string(), account);
         log(&format!("commands: /{} finished ok={}", selected.command.name, result.is_ok()));
         if !selected.current() {
@@ -446,7 +539,7 @@ unsafe extern "C" fn classify_submit(
                 if let Some((selected, tail)) = local(line) {
                     log(&format!("commands: submit /{} (ch={channel}, tail_len={})", selected.command.name, tail.len()));
                     out.write(3);
-                    dispatch(selected, channel, tail);
+                    dispatch(selected, channel, line, tail);
                     return true;
                 }
             }
@@ -634,6 +727,75 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
     result
 }
 
+/// Splits typed text (without its `/`) into a command name and the rest, as Phoenix does: the rest
+/// keeps its leading space and stays inside `text`.
+fn split_name(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()))
+}
+
+/// Phoenix looks a typed command up in its own table only, so a plugin's command had no option
+/// list. When Phoenix finds nothing, its own describer is run on the plugin's row instead.
+unsafe extern "C" fn resolve(
+    out: *mut usize,
+    state: usize,
+    channel: u64,
+    text: *const u8,
+    len: usize,
+    access: usize,
+    access_flag: usize,
+    locale: usize,
+    locale_vt: usize,
+) -> *mut usize {
+    let result = RESOLVE_HOOK.get().unwrap().call(out, state, channel, text, len, access, access_flag, locale, locale_vt);
+    if *out != usize::MAX || text.is_null() || len == 0 || len > 8192 {
+        return result;
+    }
+    let (Some(r), Some(&(start, builtins))) = (RESOLVER.get(), TABLE_INFO.get()) else { return result };
+    let built = catch_unwind(|| {
+        let line = std::str::from_utf8(std::slice::from_raw_parts(text, len)).ok()?;
+        let (name, tail) = split_name(line);
+        let native = std::slice::from_raw_parts(start as *const Descriptor, builtins);
+        if name.is_empty() || native.iter().any(|i| std::slice::from_raw_parts(i[2] as *const u8, i[3]).eq_ignore_ascii_case(name.as_bytes())) {
+            return None;
+        }
+        let command = services::local_commands()?.into_iter().find(|c| c.command.name.eq_ignore_ascii_case(name))?;
+        let (params, backing) = options(&command.command)?;
+        let id = reserve(&command)?;
+        Some((command, params, backing, id, tail))
+    })
+    .ok()
+    .flatten();
+    let Some((command, params, _backing, id, tail)) = built else { return result };
+    let row = descriptor(&command.command, id, &params);
+    let mut desc = [0usize; DESC];
+    std::mem::transmute::<usize, Describe>(r.describe)(desc.as_mut_ptr(), state, &row, locale, locale_vt);
+    if desc[0] == usize::MAX {
+        return result;
+    }
+    let mut section = [0usize; 3];
+    std::mem::transmute::<usize, SectionName>(r.section_name)(section.as_mut_ptr(), locale, locale_vt, r.section_key, 8, 0);
+    std::ptr::copy_nonoverlapping(desc.as_ptr(), out, DESC);
+    std::ptr::copy_nonoverlapping(section.as_ptr(), out.add(DESC), 3);
+    out.add(DESC + 3).cast::<u8>().write(0);
+    out.add(DESC + 4).write(tail.as_ptr() as usize);
+    out.add(DESC + 5).write(tail.len());
+    static RESOLVED: AtomicBool = AtomicBool::new(false);
+    if !RESOLVED.swap(true, Ordering::Relaxed) {
+        log(&format!("commands: Phoenix lists the options of /{} ({})", command.command.name, params.len()));
+    }
+    result
+}
+
+/// Without this, plugin commands still run; Phoenix just doesn't list their options.
+unsafe fn install_resolver(img: &Image, table: usize) -> Result<(), String> {
+    let r = find_resolver(img, table)?;
+    let hook = GenericDetour::<Resolve>::new(std::mem::transmute::<usize, Resolve>(r.resolve), resolve).map_err(|e| e.to_string())?;
+    RESOLVER.set(r).map_err(|_| "already installed")?;
+    RESOLVE_HOOK.set(hook).map_err(|_| "already installed")?;
+    RESOLVE_HOOK.get().unwrap().enable().map_err(|e| e.to_string())
+}
+
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     let collect_hook = GenericDetour::<Collect>::new(std::mem::transmute::<usize, Collect>(f.collect), collect)
@@ -650,6 +812,9 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
         return Err(e.to_string());
     }
     READY.store(true, Ordering::Release);
+    if let Err(e) = install_resolver(img, f.table) {
+        log(&format!("commands: option lists off ({e})"));
+    }
     log(&format!("commands: Phoenix built-in catalogue ready ({} built-ins)", f.builtins));
     Ok(())
 }
@@ -831,6 +996,16 @@ mod tests {
         }
         let quoted = r#"size=1 label="a b""#;
         assert_eq!(arguments(&cmd, quoted).as_deref(), Some(quoted));
+        for (input, want) in [
+            ("size:1 label:two words", r#"size=1 label="two words""#),
+            ("label:two  words size:1", r#"label="two  words" size=1"#),
+            ("label: \"a b\" size:1", r#"label="a b" size=1"#),
+            ("size:1 label:say \"hi\" now", r#"size=1 label="say \"hi\" now""#),
+            ("size:1 label:see http://a.b/c", r#"size=1 label="see http://a.b/c""#),
+        ] {
+            assert_eq!(arguments(&cmd, input).as_deref(), Some(want), "{input}");
+        }
+        assert!(arguments(&cmd, "label: size:1").is_none());
         for input in ["", "size:21", "1 true\nhello", "1 other", "size:1 size:2", "size:"] {
             assert!(arguments(&cmd, input).is_none(), "{input}");
         }
@@ -874,6 +1049,16 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_name_splits_like_phoenix_splits_it() {
+        assert_eq!(split_name("sample"), ("sample", ""));
+        assert_eq!(split_name("sample "), ("sample", " "));
+        assert_eq!(split_name("  Sample  size: 2"), ("Sample", "  size: 2"));
+        assert_eq!(split_name(""), ("", ""));
+        let text = "sample size:2";
+        assert_eq!(split_name(text).1.as_ptr() as usize, text.as_ptr() as usize + 6);
+    }
+
+    #[test]
     fn submit_only_consumes_registered_names() {
         unsafe extern "C" fn ordinary(out: *mut usize, _: *const u8, _: u64, _: *const u8, _: usize) -> *mut usize {
             out.write(99);
@@ -893,7 +1078,7 @@ mod tests {
         for line in ["text", "see /sample", "//sample", "/sam", "/sample2", "/shrug"] {
             assert_eq!(submit(line), [99, 42]);
         }
-        for line in ["/sample", "/sample size:2", "/sample invalid", "/sample\ntext"] {
+        for line in ["/sample", "/Sample size:2", "/sample size:2", "/sample invalid", "/sample\ntext"] {
             assert_eq!(submit(line), [3, 42]);
         }
     }

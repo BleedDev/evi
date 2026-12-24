@@ -1,9 +1,12 @@
 //! Evi for Phoenix updates itself. A few seconds after Phoenix starts (and every 6 hours while it
-//! runs), it asks for Evi's GitHub releases (evi.rest's mirror first, then GitHub), takes the newest
-//! `phoenix-v<version>` one above this Evi, downloads its `Evi-for-Phoenix-Setup-<version>.exe`, checks
+//! runs; sooner after a check that failed), it asks for Evi's GitHub releases (evi.rest's mirror
+//! first, then GitHub), takes the newest `phoenix-v<version>` one above this Evi, downloads its
+//! `Evi-for-Phoenix-Setup-<version>.exe`, checks
 //! it against the release's `.sha256` file and runs it with `--quiet`. Setup puts the new files in
 //! place (a DLL Phoenix has loaded is moved aside, swept later), so the new Evi starts with Discord
 //! next time. Releases of Evi for Discord's desktop app (plain version tags) are never picked.
+//! The starter has this file too, for when Evi crashes Discord before it gets here (evi_chain's
+//! guard.rs).
 //!
 //! Off when "Check for updates when Discord starts" is (`checkEviUpdates` in settings.json, on by
 //! default); betas ("0.2.0-beta.1") only with "Get beta versions" (`betaUpdates`). Every Evi for Phoenix
@@ -169,29 +172,41 @@ fn sweep(dir: &Path, keep: Option<&Path>) {
 
 /// One check: installs a newer Evi for Phoenix when there is one. Returns what it did, for the log.
 pub fn once(current: &str) -> String {
+    check(current).unwrap_or_else(|e| e)
+}
+
+/// `once`, with a check that failed as an error
+pub fn check(current: &str) -> Result<String, String> {
     let s = settings();
     if !flag(&s, "checkEviUpdates", true) {
-        return "off (Check for updates when Discord starts is off)".into();
+        return Ok("off (Check for updates when Discord starts is off)".into());
     }
-    install_newest(current, flag(&s, "betaUpdates", false))
+    newest(current, flag(&s, "betaUpdates", false))
 }
 
 /// Downloads, checks and starts the newest Setup above `current` (the General tab's Install too)
 pub fn install_newest(current: &str, beta: bool) -> String {
-    let list = match releases() {
-        Ok(l) => l,
-        Err(e) => return format!("can't reach GitHub: {e}"),
-    };
-    let Some(found) = pick(&list, current, beta) else { return format!("{current} is the newest") };
+    newest(current, beta).unwrap_or_else(|e| e)
+}
+
+fn newest(current: &str, beta: bool) -> Result<String, String> {
+    let list = releases().map_err(|e| format!("can't reach GitHub: {e}"))?;
+    let Some(found) = pick(&list, current, beta) else { return Ok(format!("{current} is the newest")) };
     let dir = updates_dir();
-    let setup = match fetch(&found, &dir) {
-        Ok(p) => p,
-        Err(e) => return format!("{} is out, but {e}", found.version),
-    };
+    let setup = fetch(&found, &dir).map_err(|e| format!("{} is out, but {e}", found.version))?;
     sweep(&dir, Some(&setup));
     match std::process::Command::new(&setup).arg("--quiet").spawn() {
-        Ok(_) => format!("{} downloaded and checked; installing it (it starts with Discord next time)", found.version),
-        Err(e) => format!("{} downloaded, but Setup didn't start: {e}", found.version),
+        Ok(_) => Ok(format!("{} downloaded and checked; installing it (it starts with Discord next time)", found.version)),
+        Err(e) => Err(format!("{} downloaded, but Setup didn't start: {e}", found.version)),
+    }
+}
+
+/// How long until the next check, after this many in a row failed (often the PC's network isn't up
+/// yet at sign-in): 5 minutes, then longer, up to an hour
+pub fn wait(failed: u32) -> Duration {
+    match failed {
+        0 => Duration::from_secs(6 * 3600),
+        n => Duration::from_secs((300 << (n - 1).min(4)).min(3600)),
     }
 }
 
@@ -201,15 +216,18 @@ pub fn run() {
     sweep(&updates_dir(), None);
     std::thread::sleep(Duration::from_secs(10));
     let mut installed: Option<String> = None;
+    let mut failed = 0;
     loop {
         if installed.is_none() {
-            let r = once(installed.as_deref().unwrap_or(current));
+            let r = check(installed.as_deref().unwrap_or(current));
+            failed = if r.is_ok() { 0 } else { failed + 1 };
+            let r = r.unwrap_or_else(|e| e);
             log(&format!("updates: {r}"));
             if r.contains("installing it") {
                 installed = r.split_whitespace().next().map(String::from);
             }
         }
-        std::thread::sleep(Duration::from_secs(6 * 3600));
+        std::thread::sleep(wait(failed));
     }
 }
 
@@ -238,6 +256,13 @@ mod tests {
         assert_eq!(compare("0.2.0-beta.1", "0.2.0"), Ordering::Less);
         assert_eq!(compare("0.2.0-beta.1", "0.1.0"), Ordering::Greater);
         assert_eq!(compare("1.0.0", "1.0.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn a_failed_check_is_repeated_soon() {
+        let minutes: Vec<u64> = (0..8).map(|n| wait(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [360, 5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(wait(u32::MAX).as_secs(), 3600);
     }
 
     /// Only Evi for Phoenix's own releases, above this one, finished, with both files

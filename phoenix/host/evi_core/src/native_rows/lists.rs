@@ -1,6 +1,6 @@
 //! Arena-owned GPUI Div and Img helpers shared by Friends/DM lists and the native channel toolbar.
 use super::*;
-use crate::{gpui_abi, native_ui::base};
+use crate::{gpui_abi, native_ui::at};
 use std::mem::{transmute, MaybeUninit};
 
 pub(super) const FRIEND_SITE: usize = 0x02a8_70f9;
@@ -15,6 +15,10 @@ pub(crate) const SHARED_STR_NEW: usize = 0x0dce_5663;
 pub(crate) const IMG_NEW: usize = 0x0dcb_37a0;
 pub(crate) const IMG_SIZE_FULL: usize = 0x0b52_4090;
 pub(crate) const IMG_INTO_ANY: usize = 0x0d26_0f52;
+/// Where one function of Phoenix's calls the three of them, one after the other, for one image
+pub(super) const IMG_NEW_CALL: usize = 0x0aa1_096f;
+pub(super) const IMG_SIZE_FULL_CALL: usize = 0x0aa1_0998;
+pub(super) const IMG_INTO_ANY_CALL: usize = 0x0aa1_09a9;
 
 #[repr(C, align(8))]
 pub(crate) struct Div([MaybeUninit<u8>; 0x88]);
@@ -53,16 +57,16 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
-    pub(crate) unsafe fn at(img_base: usize) -> Self {
+    pub(crate) unsafe fn get() -> Self {
         Self {
-            new: transmute::<usize, New>(img_base + NEW),
-            style: transmute::<usize, Style>(img_base + STYLE),
-            any_div: transmute::<usize, AnyDiv>(img_base + INTO_ANY),
-            push: transmute::<usize, Push>(img_base + PUSH),
-            shared_str: transmute::<usize, SharedStrNew>(img_base + SHARED_STR_NEW),
-            img_new: transmute::<usize, ImgNew>(img_base + IMG_NEW),
-            img_size_full: transmute::<usize, ImgSizeFull>(img_base + IMG_SIZE_FULL),
-            img_any: transmute::<usize, ImgIntoAny>(img_base + IMG_INTO_ANY),
+            new: transmute::<usize, New>(at(NEW)),
+            style: transmute::<usize, Style>(at(STYLE)),
+            any_div: transmute::<usize, AnyDiv>(at(INTO_ANY)),
+            push: transmute::<usize, Push>(at(PUSH)),
+            shared_str: transmute::<usize, SharedStrNew>(at(SHARED_STR_NEW)),
+            img_new: transmute::<usize, ImgNew>(at(IMG_NEW)),
+            img_size_full: transmute::<usize, ImgSizeFull>(at(IMG_SIZE_FULL)),
+            img_any: transmute::<usize, ImgIntoAny>(at(IMG_INTO_ANY)),
         }
     }
 
@@ -139,23 +143,22 @@ pub(crate) unsafe fn pin(parent: *mut u8, priority: usize, guild: bool) {
     if parent.is_null() || !READY.load(Ordering::Acquire) {
         return;
     }
-    let _ = std::panic::catch_unwind(|| {
-        let arena = Arena::at(base());
+    let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
+        let arena = Arena::get();
         if guild {
             arena.positioned_box(parent, 3.0, 1.0, 8.0, 8.0, 4.0, rgb_color(pin_color(priority)));
         } else if let Some(url) = pin_url(priority) {
             arena.image_box(parent, &url, 16.0, 3.0);
         }
-    });
+    }));
 }
 
 unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> *mut u8 {
-    let img_base = base();
-    let original: Tag = transmute(img_base + if dm { DM_TAG } else { FRIEND_TAG });
+    let original: Tag = transmute(at(if dm { DM_TAG } else { FRIEND_TAG }));
     let result = original(out, row, tag);
     if READY.load(Ordering::Acquire) && !result.is_null() && key != 0 {
-        let _ = std::panic::catch_unwind(|| {
-            let arena = Arena::at(img_base);
+        let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
+            let arena = Arena::get();
             if dm {
                 if let Some(rgb) = crate::native_ui::sidebar::color(key) {
                     let priority = usize::from(rgb != pin_color(0));
@@ -175,14 +178,12 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
                     arena.image_box(result, &url, 16.0, 3.0);
                 }
             }
-        });
+        }));
     }
     result
 }
 
-pub(super) unsafe extern "C" fn friend(out: *mut u8, row: *mut u8, tag: *mut u8) -> *mut u8 {
-    // Output at frame + 0x27c0; friend ID is still live at +0x3988.
-    let user = if out.is_null() { 0 } else { out.wrapping_add(0x3988 - 0x27c0).cast::<u64>().read_unaligned() };
+pub(super) unsafe extern "C" fn friend(out: *mut u8, row: *mut u8, tag: *mut u8, user: u64) -> *mut u8 {
     name(out, row, tag, user, false)
 }
 

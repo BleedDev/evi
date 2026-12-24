@@ -6,9 +6,9 @@
 //! - `claim_quest_reward(...)`: native `POST /quests/{id}/claim-reward` (`0x0d667f1a`) via `Client::spawn`
 //! - `heartbeat_quest(...)`: native `POST /quests/{id}/heartbeat` (`0x0d667bb9`) via `Client::spawn`
 //! - `video_progress_quest(...)`: native `POST /quests/{id}/video-progress` (`0x0d669059`) via `Client::spawn`
-//! - `read_live_quests()`: non-blocking `CacheLock::try_read` snapshot of `Cache + 0x3120`
+//! - `read_live_quests()`: non-blocking `CacheLock::try_read` snapshot of the cache's `Quests`
 //!
-//! All HTTP routes run on Phoenix's own `HttpClient` (`ClientInner + 0x7e0`) and Tokio runtime, so
+//! All HTTP routes run on Phoenix's own `HttpClient` (inside `ClientInner`) and Tokio runtime, so
 //! zero credentials or tokens are ever read or exposed. Our spawned future wrapper sets vtable
 //! `size = 0` so Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place`
 //! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
@@ -24,6 +24,30 @@ use std::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
+/// Phoenix builds whose quest code is known to be as below, and where they keep the cache's `Quests`
+/// and the client's `HttpClient`: 2.0.101989, which this was read from, 2.0.102170 and 2.0.102203.
+/// Everything else Evi reads and calls there is the same in all three. Another build's quests stay
+/// off until it's here: the evidence below doesn't show every offset (2.0.101652 keeps some elsewhere).
+const CHECKED: [(u64, usize, usize); 3] = [
+    (BUILD, 0x3120, 0x7e0),
+    (0x078b_3d54_9525_5e1e, 0x3120, 0x7e0),
+    (0xfcb9_1b92_87e7_3fd6, 0x1c20, 0x848),
+];
+
+/// Where a build keeps the cache's `Quests` and the client's `HttpClient`, if it's been checked
+pub(super) fn fields(build: u64) -> Option<(usize, usize)> {
+    CHECKED.iter().find(|c| c.0 == build).map(|c| (c.1, c.2))
+}
+
+/// `fields` of the Phoenix that's running, set before the group is on
+static FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
+
+unsafe fn ready(img: &Image) -> Result<(), String> {
+    let found = fields(img.id).ok_or("it hasn't been checked on this Phoenix yet")?;
+    FIELDS.get_or_init(|| found);
+    Ok(())
+}
+
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
 const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
@@ -35,16 +59,14 @@ const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const ENROLL_ROUTE_FN: usize = 0x0d66_6f1a;
 const CLAIM_REWARD_ROUTE_FN: usize = 0x0d66_7f1a;
 const HEARTBEAT_ROUTE_FN: usize = 0x0d66_7bb9;
+/// The only call to it. Its own code changed too much in 2.0.102203 to be sure of it any other way.
+const HEARTBEAT_ROUTE_CALL: usize = 0x10bc_752b;
 const VIDEO_PROGRESS_ROUTE_FN: usize = 0x0d66_9059;
 const HEARTBEAT_SER_FN: usize = 0x0d55_4728;
 const AD_DECISION_SER_FN: usize = 0x0d54_61ad;
 const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
 
-// Verified `ArcInner<ClientInner>` offset for `HttpClient`.
-const CLIENT_HTTP_OFF: usize = 0x7e0;
-
-// Verified `Cache` + `Quests` + `Quest` (`0x428` bytes) offsets.
-const CACHE_QUESTS_OFF: usize = 0x3120;
+// Verified `Quests` + `Quest` (`0x428` bytes) offsets.
 const QUESTS_VEC_PTR_OFF: usize = 0x18;
 const QUESTS_VEC_LEN_OFF: usize = 0x20;
 const QUEST_STRIDE: usize = 0x428;
@@ -186,6 +208,58 @@ struct PhxBoxFuture {
 }
 unsafe impl Send for PhxBoxFuture {}
 
+/// As many arguments as a route takes (claim)
+const ROUTE_ARGS: usize = 11;
+
+/// Calls one of Phoenix's routes with `args`, a word each (a number that isn't whole by its bits).
+/// Phoenix returns the future's two words in rax and rdx. Declared `extern "C"`, a function returning
+/// both would get a place for them as its first argument and every other argument one further on.
+unsafe fn call_route<const N: usize>(route: usize, args: [u64; N]) -> PhxBoxFuture {
+    let mut all = [0u64; ROUTE_ARGS];
+    all[..N].copy_from_slice(&args);
+    let mut future = PhxBoxFuture { ptr: std::ptr::null_mut(), vtable: std::ptr::null() };
+    route_entry(route, &all, &mut future);
+    future
+}
+
+/// The first four arguments go in rcx, rdx, r8 (and xmm2, where a route takes a number that isn't
+/// whole) and r9, the others on the stack after the 32 bytes that are the function's own.
+#[unsafe(naked)]
+unsafe extern "C" fn route_entry(_route: usize, _args: *const [u64; ROUTE_ARGS], _future: *mut PhxBoxFuture) {
+    std::arch::naked_asm!(
+        ".seh_proc {me}",
+        "push rbx",
+        ".seh_pushreg rbx",
+        "sub rsp, 96",
+        ".seh_stackalloc 96",
+        ".seh_endprologue",
+        "mov rbx, r8",
+        "mov rax, rcx",
+        "mov r10, rdx",
+        "movups xmm0, [r10 + 32]",
+        "movups [rsp + 32], xmm0",
+        "movups xmm0, [r10 + 48]",
+        "movups [rsp + 48], xmm0",
+        "movups xmm0, [r10 + 64]",
+        "movups [rsp + 64], xmm0",
+        "mov rcx, [r10 + 80]",
+        "mov [rsp + 80], rcx",
+        "mov rcx, [r10]",
+        "mov rdx, [r10 + 8]",
+        "mov r8, [r10 + 16]",
+        "movsd xmm2, [r10 + 16]",
+        "mov r9, [r10 + 24]",
+        "call rax",
+        "mov [rbx], rax",
+        "mov [rbx + 8], rdx",
+        "add rsp, 96",
+        "pop rbx",
+        "ret",
+        ".seh_endproc",
+        me = sym route_entry,
+    )
+}
+
 #[repr(C)]
 struct TaskFutVtable {
     drop_in_place: Option<unsafe extern "C" fn(*mut u8)>,
@@ -216,9 +290,30 @@ impl QuestOpError {
     }
 }
 
+/// Phoenix's client, kept as Phoenix's own requests keep it: the future uses the client's
+/// `HttpClient` until it's done. If Phoenix has let go of it by then, it's left where it is, as only
+/// Phoenix can free it.
+struct KeptClient(*const AtomicUsize);
+unsafe impl Send for KeptClient {}
+
+impl KeptClient {
+    /// `arc_inner`: a client that's pinned right now
+    unsafe fn new(arc_inner: usize) -> Self {
+        let strong = arc_inner as *const AtomicUsize;
+        (*strong).fetch_add(1, Ordering::Relaxed);
+        Self(strong)
+    }
+}
+
+impl Drop for KeptClient {
+    fn drop(&mut self) {
+        unsafe { (*self.0).fetch_sub(1, Ordering::Release) };
+    }
+}
+
 struct QuestOpFuture {
-    img_base: usize,
     inner: Option<PhxBoxFuture>,
+    _client: KeptClient,
     layout: RoutePollLayout,
     tx: Option<SyncSender<Result<(), QuestOpError>>>,
 }
@@ -228,7 +323,7 @@ impl Drop for QuestOpFuture {
         if let Some(mut inner) = self.inner.take() {
             unsafe {
                 let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                    transmute(self.img_base + BOX_FUTURE_DROP_FN);
+                    transmute(at(BOX_FUTURE_DROP_FN));
                 drop_fn(&mut inner);
             }
         }
@@ -317,7 +412,7 @@ unsafe extern "C" fn quest_op_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
         };
         if let Some(mut done) = fut.inner.take() {
             let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                transmute(fut.img_base + BOX_FUTURE_DROP_FN);
+                transmute(at(BOX_FUTURE_DROP_FN));
             drop_fn(&mut done);
         }
         if let Some(tx) = fut.tx.take() {
@@ -348,30 +443,31 @@ type ClientSpawnFn = unsafe extern "C" fn(
 
 fn spawn_route(
     layout: RoutePollLayout,
-    build: impl FnOnce(usize, *const u8) -> PhxBoxFuture,
+    build: impl FnOnce(*const u8) -> PhxBoxFuture,
 ) -> Result<(), QuestOpError> {
-    if cfg!(test) || !available() {
-        return Err(QuestOpError::unavailable("native quest ops unavailable"));
-    }
+    let http_off = match FIELDS.get() {
+        Some(&(_, http)) if !cfg!(test) && available() => http,
+        _ => return Err(QuestOpError::unavailable("native quest ops unavailable")),
+    };
     let (tx, rx) = mpsc::sync_channel::<Result<(), QuestOpError>>(1);
-    let spawned = super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    let spawned = super::history_ops::with_pinned_client(|client| unsafe {
         let arc_inner = client.read() as usize;
-        if arc_inner == 0 || !crate::frame::readable(arc_inner + CLIENT_HTTP_OFF, 8) {
+        if arc_inner == 0 || !crate::frame::readable(arc_inner + http_off, 8) {
             return false;
         }
-        let http = (arc_inner + CLIENT_HTTP_OFF) as *const u8;
-        let inner = build(img_base, http);
+        let http = (arc_inner + http_off) as *const u8;
+        let inner = build(http);
         if inner.ptr.is_null() || inner.vtable.is_null() {
             return false;
         }
         let wrapper = Box::new(QuestOpFuture {
-            img_base,
             inner: Some(inner),
+            _client: KeptClient::new(arc_inner),
             layout,
             tx: Some(tx),
         });
         let raw = Box::into_raw(wrapper) as *mut u8;
-        let spawn: ClientSpawnFn = transmute(img_base + CLIENT_SPAWN_FN);
+        let spawn: ClientSpawnFn = transmute(at(CLIENT_SPAWN_FN));
         let _task = spawn(client, 0, raw, &QUEST_OP_VTABLE, 0, &EVI_LOCATION);
         true
     })
@@ -398,10 +494,15 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_quests",
         active: &READY,
+        layout: Layout { moves: &[&[0x0c84_5b92], &[0x0c84_5bb1], &[0x0c84_5bbe]], leads: &[(HEARTBEAT_ROUTE_CALL, HEARTBEAT_ROUTE_FN)], ..Default::default() },
+        uses: &[REFRESH_QUESTS_FN, QUEST_HEARTBEAT_FN, VIDEO_PROGRESS_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN, ENROLL_ROUTE_FN, CLAIM_REWARD_ROUTE_FN, HEARTBEAT_ROUTE_FN, VIDEO_PROGRESS_ROUTE_FN],
         sites: vec![],
-        hook: None,
+        hook: Some(ready),
         data: &[],
         evidence: &[
+            // `state_access::self_user_id`: whose client it is, read at the offsets it uses (history_ops.rs)
+            (0x0c84_5b8f, &[0x48, 0x8b, 0x02, 0x48, 0x8b, 0x90, 0xe8, 0x07, 0x00, 0x00, 0x48, 0x83, 0xc2, 0x10]),
+            (0x0c84_5bb1, &[0x4c, 0x8b, 0xb9, 0x80, 0x38, 0x00, 0x00, 0x49, 0x83, 0xff, 0x02, 0x74, 0x07, 0x4c, 0x8b, 0xb1, 0xa8, 0x38, 0x00, 0x00]),
             // `ops_quests` force-refresh (`extern "C" fn(&Client)`)
             (
                 REFRESH_QUESTS_FN,
@@ -474,6 +575,8 @@ pub(super) fn group() -> Group {
                     0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x03,
                 ],
             ),
+            // Its caller: `add rcx, [rax]` (the client's `HttpClient`), `mov r8, rbx` (the body), the call
+            (0x10bc_7525, &[0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8, 0x89, 0x06, 0xaa, 0xfc]),
             // `POST /quests/{id}/video-progress` (`0x0d66_9059`)
             (
                 VIDEO_PROGRESS_ROUTE_FN,
@@ -547,8 +650,8 @@ pub(crate) fn refresh_quests() -> bool {
     if cfg!(test) || !available() {
         return false;
     }
-    super::history_ops::with_pinned_client(|img_base, client| unsafe {
-        let refresh: unsafe extern "C" fn(*const *const u8) = transmute(img_base + REFRESH_QUESTS_FN);
+    super::history_ops::with_pinned_client(|client| unsafe {
+        let refresh: unsafe extern "C" fn(*const *const u8) = transmute(at(REFRESH_QUESTS_FN));
         refresh(client);
         true
     })
@@ -562,19 +665,9 @@ pub(crate) fn enroll_quest(quest_id: u64, location: Option<u16>) -> Result<(), Q
     }
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(
-            *const u8,
-            u64,
-            u16,
-            u16,
-            *const AdDecisionData,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-        ) -> PhxBoxFuture = transmute(img_base + ENROLL_ROUTE_FN);
-        route(http, quest_id, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
+        // (http, quest id, location twice, ad, two texts that aren't there)
+        call_route(at(ENROLL_ROUTE_FN), [http as u64, quest_id, loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -594,21 +687,9 @@ pub(crate) fn claim_quest_reward(
     let plat = platform.unwrap_or(DEFAULT_CLAIM_PLATFORM);
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(
-            *const u8,
-            u64,
-            u8,
-            u8,
-            u16,
-            u16,
-            *const AdDecisionData,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-        ) -> PhxBoxFuture = transmute(img_base + CLAIM_REWARD_ROUTE_FN);
-        route(http, quest_id, plat, plat, loc, loc, &ad, std::ptr::null(), 0, std::ptr::null(), 0)
+    let res = spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
+        // (http, quest id, platform twice, location twice, ad, two texts that aren't there)
+        call_route(at(CLAIM_REWARD_ROUTE_FN), [http as u64, quest_id, plat.into(), plat.into(), loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -621,10 +702,8 @@ pub(crate) fn video_progress_quest(quest_id: u64, timestamp_secs: f64) -> Result
     if quest_id == 0 || !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(&timestamp_secs) {
         return Err(QuestOpError::unavailable("invalid quest video progress arguments"));
     }
-    spawn_route(RoutePollLayout::ClaimOrVideo, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(*const u8, u64, f64) -> PhxBoxFuture =
-            transmute(img_base + VIDEO_PROGRESS_ROUTE_FN);
-        route(http, quest_id, timestamp_secs)
+    spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
+        call_route(at(VIDEO_PROGRESS_ROUTE_FN), [http as u64, quest_id, timestamp_secs.to_bits()])
     })
 }
 
@@ -648,10 +727,8 @@ pub(crate) fn heartbeat_quest(
         terminal: u8::from(terminal),
         _pad: [0; 7],
     };
-    spawn_route(RoutePollLayout::EnrollOrHeartbeat, |img_base, http| unsafe {
-        let route: unsafe extern "C" fn(*const u8, u64, *const HeartbeatBody) -> PhxBoxFuture =
-            transmute(img_base + HEARTBEAT_ROUTE_FN);
-        route(http, quest_id, &body)
+    spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
+        call_route(at(HEARTBEAT_ROUTE_FN), [http as u64, quest_id, &raw const body as u64])
     })
 }
 
@@ -666,13 +743,13 @@ pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
     {
         return false;
     }
-    super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    super::history_ops::with_pinned_client(|client| unsafe {
         let arc_inner = client.read() as usize;
         let mut stub = [0u64; VIDEO_STUB_LEN];
         stub[VIDEO_STUB_CLIENT_IDX] = arc_inner as u64;
         stub[VIDEO_STUB_QUEST_ID_IDX] = quest_id;
         stub[VIDEO_STUB_GUARD_IDX] = 0;
-        let report: unsafe extern "C" fn(*const u64, f64) = transmute(img_base + VIDEO_PROGRESS_FN);
+        let report: unsafe extern "C" fn(*const u64, f64) = transmute(at(VIDEO_PROGRESS_FN));
         report(stub.as_ptr(), timestamp_secs);
         true
     })
@@ -685,9 +762,9 @@ pub(crate) fn heartbeat(quest_id: u64) -> bool {
     if cfg!(test) || !available() || quest_id == 0 {
         return false;
     }
-    super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    super::history_ops::with_pinned_client(|client| unsafe {
         let beat: unsafe extern "C" fn(*const *const u8, u64) =
-            transmute(img_base + QUEST_HEARTBEAT_FN);
+            transmute(at(QUEST_HEARTBEAT_FN));
         beat(client, quest_id);
         true
     })
@@ -881,7 +958,7 @@ unsafe fn parse_quest_entry(quest_addr: usize) -> Option<QuestSummary> {
 }
 
 unsafe fn read_quests_locked(lock_ptr: usize) -> Option<Vec<QuestSummary>> {
-    let quests_base = lock_ptr.checked_add(CACHE_QUESTS_OFF)?;
+    let quests_base = lock_ptr.checked_add(FIELDS.get()?.0)?;
     if !crate::frame::readable(quests_base, QUESTS_VEC_LEN_OFF + 8) {
         return None;
     }
@@ -904,14 +981,14 @@ unsafe fn read_quests_locked(lock_ptr: usize) -> Option<Vec<QuestSummary>> {
     Some(out)
 }
 
-/// Reads the confirmed account's live in-memory `Quests` store (`Cache + 0x3120`) without blocking.
+/// Reads the confirmed account's live in-memory `Quests` store without blocking.
 pub(crate) fn read_live_quests() -> Option<Vec<QuestSummary>> {
     if cfg!(test) || !available() {
         return None;
     }
-    super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    super::history_ops::with_pinned_client(|client| unsafe {
         let arc_inner = client.read() as usize;
-        super::history_ops::try_read_cache(img_base, arc_inner, |lock_ptr| {
+        super::history_ops::try_read_cache(arc_inner, |lock_ptr| {
             read_quests_locked(lock_ptr)
         })
         .flatten()
@@ -922,16 +999,14 @@ pub(crate) fn read_live_quests() -> Option<Vec<QuestSummary>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
-    fn group_structure_offsets_and_version_gate() {
+    fn group_structure_and_offsets() {
         let g = group();
         assert_eq!(g.name, "native_quests");
         assert!(g.sites.is_empty());
-        assert!(g.hook.is_none());
-        assert_eq!(g.evidence.len(), 17);
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
+        assert_eq!(g.evidence.len(), 20);
 
         // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
         assert_eq!(std::mem::size_of::<HeartbeatBody>(), 0x60);
@@ -955,6 +1030,75 @@ mod tests {
         assert!(heartbeat_quest(0, None, None, false, None).is_err());
         assert!(heartbeat_quest(123, Some(456), None, false, None).is_err());
         assert!(read_live_quests().is_none());
+    }
+
+    #[test]
+    fn only_checked_builds_have_quests() {
+        assert_eq!(fields(BUILD), Some((0x3120, 0x7e0)));
+        assert_eq!(fields(0xfcb9_1b92_87e7_3fd6), Some((0x1c20, 0x848)));
+        assert_eq!(fields(0), None);
+        // The process running the tests isn't Phoenix
+        assert!(unsafe { ready(&Image::current().unwrap()) }.is_err());
+        assert!(FIELDS.get().is_none());
+    }
+
+    /// What `like_a_route` was called with: rcx, rdx, r8, r9, xmm2, then seven words from the stack
+    static SEEN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+    /// Takes its arguments and returns two words where Phoenix's routes do
+    #[unsafe(naked)]
+    unsafe extern "C" fn like_a_route() {
+        std::arch::naked_asm!(
+            "lea rax, [rip + {seen}]",
+            "mov [rax], rcx",
+            "mov [rax + 8], rdx",
+            "mov [rax + 16], r8",
+            "mov [rax + 24], r9",
+            "movsd [rax + 32], xmm2",
+            "movups xmm0, [rsp + 40]",
+            "movups [rax + 40], xmm0",
+            "movups xmm0, [rsp + 56]",
+            "movups [rax + 56], xmm0",
+            "movups xmm0, [rsp + 72]",
+            "movups [rax + 72], xmm0",
+            "mov rcx, [rsp + 88]",
+            "mov [rax + 88], rcx",
+            "mov eax, 0x1110",
+            "mov edx, 0x2220",
+            "ret",
+            seen = sym SEEN,
+        )
+    }
+
+    #[test]
+    fn routes_get_their_arguments_where_phoenix_reads_them() {
+        let route = like_a_route as *const () as usize;
+        let seen = || SEEN.each_ref().map(|s| s.load(Ordering::Relaxed));
+        unsafe {
+            let f = call_route(route, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!((f.ptr as usize, f.vtable as usize), (0x1110, 0x2220));
+            assert_eq!(seen(), [1, 2, 3, 4, 3, 5, 6, 7, 8, 9, 10, 11]);
+
+            let f = call_route(route, [21, 22, 12.5f64.to_bits()]);
+            assert_eq!((f.ptr as usize, f.vtable as usize), (0x1110, 0x2220));
+            assert_eq!(seen(), [21, 22, 12.5f64.to_bits(), 0, 12.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]);
+
+            // Why they aren't called as `extern "C"` functions returning the future: rcx has where Rust
+            // wants it, and the client and the quest id are in the registers after theirs
+            let direct: unsafe extern "C" fn(u64, u64, u64) -> std::mem::MaybeUninit<PhxBoxFuture> = transmute(route);
+            let _ = direct(31, 32, 33);
+            assert_ne!(seen()[0], 31);
+            assert_eq!(seen()[1..4], [31, 32, 33]);
+        }
+    }
+
+    #[test]
+    fn a_request_keeps_its_client() {
+        let strong = AtomicUsize::new(2);
+        let kept = unsafe { KeptClient::new(&strong as *const AtomicUsize as usize) };
+        assert_eq!(strong.load(Ordering::Relaxed), 3);
+        drop(kept);
+        assert_eq!(strong.load(Ordering::Relaxed), 2);
     }
 
     #[test]

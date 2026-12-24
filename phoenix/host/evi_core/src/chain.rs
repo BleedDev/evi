@@ -20,7 +20,11 @@ use windows::Win32::System::Threading::{
 
 #[path = "../../evi_chain/src/inject.rs"]
 #[allow(dead_code)]
-mod inject;
+pub(crate) mod inject;
+/// Not `evi_core.dll` where it just crashed twice in a row
+#[path = "../../evi_chain/src/guard.rs"]
+#[allow(dead_code)]
+mod guard;
 
 type CreateFn = unsafe extern "system" fn(
     HANDLE,
@@ -98,7 +102,8 @@ unsafe extern "system" fn create(
             _ => None,
         };
         if let Some((label, dll)) = what {
-            match inject::queue_dll(p.hProcess, p.hThread, dll) {
+            let put = if *dll == paths.core { guard::load(p, dll, &exe) } else { inject::queue_dll(p.hProcess, p.hThread, dll) };
+            match put {
                 Ok(()) => inject::log(&format!(
                     "starter: {} starts {} (pid {}) with {label}",
                     paths.self_name,

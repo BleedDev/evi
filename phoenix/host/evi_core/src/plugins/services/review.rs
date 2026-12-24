@@ -87,6 +87,7 @@ pub(crate) struct ConfirmGuard {
 }
 
 impl ConfirmGuard {
+    #[cfg(test)]
     pub(crate) fn wait(&self, timeout: Duration, valid: impl Fn() -> bool) -> bool {
         self.answer(timeout, valid) == Some(true)
     }

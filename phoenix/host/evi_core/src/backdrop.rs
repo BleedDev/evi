@@ -94,6 +94,14 @@ pub fn wall_from(settings: &Value) -> Option<Wall> {
     })
 }
 
+/// Whether a wallpaper was on when Phoenix started. Only then is Phoenix's window made see-through,
+/// with a layer under it: done for everyone (until 2026-12-22), Windows blended two full windows for
+/// each frame, with no wallpaper to show. Turning the first one on takes a restart of Discord.
+pub fn on_at_start() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wall().is_some())
+}
+
 pub fn wall() -> Option<Wall> {
     let s: Value = std::fs::read_to_string(crate::data::dir().join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     wall_from(&s)

@@ -11,6 +11,12 @@
 //! A plugin's Phoenix part that won't load (made for another plugin API, not an Evi plugin, Windows
 //! refusing the DLL) is reported once per run: its id, version, Phoenix's build and the error with
 //! paths blanked. Nothing else.
+//!
+//! evi.rest can also turn off one of Evi's own hooks (`hooks` beside `pulled`: which, on which
+//! Phoenix builds, in which Evi versions and why), when one turns out to break Phoenix. A hook that's
+//! in stays in, so the list is kept on disk and read before the hooks go in at the next start. What
+//! didn't find its place in this Phoenix is reported once per run, by name: the hooks, Evi's version
+//! and Phoenix's build. Nothing else.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -44,6 +50,34 @@ const EVERY: Duration = Duration::from_secs(30 * 60);
 /// Reports sent this run: (plugin, version, kind)
 static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
+/// One of Evi's hooks turned off by evi.rest
+#[derive(Clone, Debug, PartialEq)]
+struct Off {
+    /// As `hook` is asked for it, with `-` for `_`
+    id: String,
+    /// Phoenix builds, by id (`078b3d5495255e1e`) or version (`2.0.102170`); None: every build
+    builds: Option<Vec<String>>,
+    /// Evi versions; None: every one
+    evi: Option<Vec<String>>,
+    reason: String,
+}
+
+impl Off {
+    fn applies(&self, id: &str, build: &str, phoenix: &str, evi: &str) -> bool {
+        let among = |l: &Option<Vec<String>>, any: &[&str]| l.as_ref().is_none_or(|l| l.iter().any(|x| any.contains(&x.as_str())));
+        self.id == id.replace('_', "-") && among(&self.builds, &[build, phoenix]) && among(&self.evi, &[evi])
+    }
+}
+
+/// The hooks turned off when this Phoenix started
+static OFF: Mutex<Option<&'static [Off]>> = Mutex::new(None);
+/// The hooks evi.rest last said are off, for the next start
+static OFF_NEXT: Mutex<Option<Vec<Off>>> = Mutex::new(None);
+/// Hooks left out this run because evi.rest turned them off, which look for their places (scans.rs)
+static LEFT_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Hooks that didn't go in this run
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn cache_path() -> PathBuf {
     crate::data::dir().join("phoenix-pulled.json")
 }
@@ -71,12 +105,109 @@ pub fn parse(v: &Value) -> HashMap<String, Pull> {
     out
 }
 
+/// `hooks` from GET /v1/phoenix/health (or its copy on disk). Anything malformed is left out: a
+/// list Evi can't read turns nothing off.
+fn parse_hooks(v: &Value) -> Vec<Off> {
+    // "all" or a list of names; None: neither
+    let some = |v: Option<&Value>| match v {
+        Some(Value::String(s)) if s == "all" => Some(None),
+        Some(Value::Array(a)) => {
+            let list: Vec<String> = a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 40).take(100).map(String::from).collect();
+            (!list.is_empty()).then_some(Some(list))
+        }
+        _ => None,
+    };
+    let list = v.get("hooks").and_then(Value::as_array).into_iter().flatten().take(200);
+    list.filter_map(|h| {
+        let id = h.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64)?;
+        let reason = h.get("reason").and_then(Value::as_str).unwrap_or_default().trim();
+        Some(Off { id: id.replace('_', "-"), builds: some(h.get("builds"))?, evi: some(h.get("evi"))?, reason: reason.chars().take(300).collect() })
+    })
+    .collect()
+}
+
+fn saved() -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(cache_path()).ok()?).ok()
+}
+
+/// What turned a hook off for this Phoenix build and Evi version, if anything did
+fn turned_off(build: u64, id: &str) -> Option<&'static Off> {
+    let off = *OFF.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| saved().map(|v| parse_hooks(&v)).unwrap_or_default().leak());
+    if off.is_empty() {
+        return None;
+    }
+    let (build, phoenix) = (format!("{build:016x}"), phoenix_build());
+    off.iter().find(|o| o.applies(id, &build, &phoenix, env!("CARGO_PKG_VERSION")))
+}
+
+pub fn is_off(build: u64, id: &str) -> bool {
+    turned_off(build, id).is_some()
+}
+
+/// Puts one of Evi's hooks (or a few that belong together) in, unless evi.rest turned it off for
+/// this Phoenix build and Evi version
+pub fn hook<T>(img: &crate::scan::Image, id: &str, install: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if is_off(img.id, id) {
+        LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).push(id.replace('_', "-"));
+    }
+    placed(img, id, install)
+}
+
+/// The same for a hook whose places aren't among the scan answers (places/ finds them all at once)
+pub fn placed<T>(img: &crate::scan::Image, id: &str, install: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if let Some(o) = turned_off(img.id, id) {
+        log(&format!("hooks: {id} is turned off by Evi on this Phoenix ({})", o.reason));
+        return Err("turned off by Evi".into());
+    }
+    install().inspect_err(|_| FAILED.lock().unwrap_or_else(|e| e.into_inner()).push(id.replace('_', "-")))
+}
+
+/// The hooks left out: what they look for in Phoenix wasn't looked for
+pub fn left_out() -> Vec<String> {
+    let mut l = LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    l.sort_unstable();
+    l.dedup();
+    l
+}
+
+/// As if evi.rest had turned `id` off on `build` before this start
+#[cfg(test)]
+pub fn turn_off(id: &str, build: u64) {
+    let off = Off { id: id.into(), builds: Some(vec![format!("{build:016x}")]), evi: None, reason: "test".into() };
+    *OFF.lock().unwrap() = Some(vec![off].leak());
+}
+
+/// The hooks in `failed`, as a report's lines (at most 8, of at most 300 characters)
+fn hook_lines(failed: &[String]) -> Vec<String> {
+    let (own, rest) = failed.split_at(failed.len().min(7));
+    let mut lines: Vec<String> = own.iter().map(|h| format!("{h}: off")).collect();
+    if !rest.is_empty() {
+        lines.push(format!("{}: off", rest.join(", ")).chars().take(300).collect());
+    }
+    lines
+}
+
+/// Tells evi.rest which of Evi's hooks didn't go in on this Phoenix, once per run
+pub fn tell_hooks() {
+    let mut failed = std::mem::take(&mut *FAILED.lock().unwrap_or_else(|e| e.into_inner()));
+    if failed.is_empty() {
+        return;
+    }
+    failed.sort_unstable();
+    failed.dedup();
+    let body = json!({ "plugin": "evi-hooks", "version": env!("CARGO_PKG_VERSION"), "phoenixBuild": phoenix_build(), "kind": "load", "detail": hook_lines(&failed) });
+    std::thread::spawn(move || match crate::tabs::store::api_request("POST", "/phoenix/health/reports", Some(body)) {
+        Ok(_) => log(&format!("hooks: told evi.rest what isn't in on this Phoenix ({})", failed.join(", "))),
+        Err(e) => log(&format!("hooks: couldn't tell evi.rest what isn't in on this Phoenix: {e}")),
+    });
+}
+
 fn pulled() -> HashMap<String, Pull> {
     if let Some(m) = PULLED.read().unwrap().as_ref() {
         return m.clone();
     }
     // First ask: the copy from last time, so a pulled plugin doesn't start before evi.rest answers
-    let saved = std::fs::read_to_string(cache_path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| parse(&v)).unwrap_or_default();
+    let saved = saved().map(|v| parse(&v)).unwrap_or_default();
     let mut g = PULLED.write().unwrap();
     if g.is_none() {
         GEN.fetch_add(1, Ordering::SeqCst);
@@ -99,10 +230,24 @@ fn refresh() -> Result<(), String> {
     let v = crate::tabs::store::api_request("GET", "/phoenix/health", None)?;
     let now = parse(&v);
     let before = pulled();
+    let hooks = parse_hooks(&v);
+    let same_hooks = {
+        let mut g = OFF_NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let known = g.replace(hooks.clone()).unwrap_or_else(|| saved().map(|v| parse_hooks(&v)).unwrap_or_default());
+        known == hooks
+    };
+    if now == before && same_hooks {
+        return Ok(());
+    }
+    let empty = |k: &str, none: Value| v.get(k).cloned().unwrap_or(none);
+    let _ = std::fs::write(cache_path(), json!({ "pulled": empty("pulled", json!({})), "hooks": empty("hooks", json!([])) }).to_string());
+    if !same_hooks {
+        let ids: Vec<&str> = hooks.iter().map(|h| h.id.as_str()).collect();
+        log(&format!("hooks: evi.rest's list of hooks turned off is now [{}]; it counts from the next time Discord starts", ids.join(", ")));
+    }
     if now == before {
         return Ok(());
     }
-    let _ = std::fs::write(cache_path(), json!({ "pulled": v.get("pulled").cloned().unwrap_or(json!({})) }).to_string());
     for (id, p) in &now {
         if before.get(id) != Some(p) {
             log(&format!("pulls: evi.rest turned {id} off on Phoenix ({})", p.versions.as_ref().map_or("every version".to_string(), |v| v.join(", "))));
@@ -168,7 +313,7 @@ pub fn report(id: &str, version: &str, kind: &'static str, detail: &str) {
     let body = json!({ "plugin": id, "version": version, "phoenixBuild": phoenix_build(), "kind": kind, "detail": [blank(detail)] });
     let id = id.to_string();
     std::thread::spawn(move || match crate::tabs::store::api_request("POST", "/phoenix/health/reports", Some(body)) {
-        Ok(_) => log(&format!("pulls: told evi.rest {id} didn't {kind}")),
+        Ok(_) => log(&format!("pulls: told evi.rest about {id} ({kind})")),
         // A plugin that isn't in the store (one being made) is refused: nothing to tell
         Err(e) => log(&format!("pulls: couldn't tell evi.rest about {id}: {e}")),
     });
@@ -192,6 +337,41 @@ mod tests {
         assert_eq!(m["a"].versions, None);
         assert_eq!(m["b"].versions, Some(vec!["1.0.0".to_string()]));
         assert_eq!(m["b"].reason, "Leaks");
+    }
+
+    #[test]
+    fn hooks_turned_off() {
+        let v = json!({ "pulled": {}, "hooks": [
+            { "id": "native_menu_tree", "builds": "all", "evi": ["0.4.0"], "reason": "Menus crash", "at": 5.0 },
+            { "id": "tint", "builds": ["078b3d5495255e1e", "2.0.101989"], "evi": "all", "reason": "x" },
+            { "id": "bars", "builds": [], "evi": "all", "reason": "x" },
+            { "id": "bars", "builds": "some", "evi": "all", "reason": "x" },
+            { "id": "bars", "reason": "x" },
+            { "builds": "all", "evi": "all" },
+            "bars", 5, null,
+        ] });
+        let off = parse_hooks(&v);
+        assert_eq!(off.len(), 2);
+        let is = |id: &str, build: &str, phoenix: &str, evi: &str| off.iter().any(|o| o.applies(id, build, phoenix, evi));
+        assert!(is("native_menu_tree", "aa", "unknown", "0.4.0"));
+        assert!(!is("native_menu_tree", "aa", "unknown", "0.4.1"));
+        assert!(is("tint", "078b3d5495255e1e", "2.0.102170", "1.0.0"));
+        assert!(is("tint", "12b90a00ca396af2", "2.0.101989", "1.0.0"));
+        assert!(!is("tint", "12b90a00ca396af2", "2.0.101990", "1.0.0"));
+        assert!(!is("bars", "aa", "2.0.101989", "1.0.0"));
+        // What Evi can't read turns nothing off
+        for v in [json!({}), json!({ "hooks": "all" }), json!({ "hooks": { "tint": true } }), json!([]), json!(null)] {
+            assert!(parse_hooks(&v).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hook_report_fits() {
+        let many: Vec<String> = (0..40).map(|i| format!("native-hook-number-{i}")).collect();
+        let lines = hook_lines(&many);
+        assert_eq!((lines.len(), lines[0].as_str()), (8, "native-hook-number-0: off"));
+        assert!(lines.iter().all(|l| l.len() <= 300));
+        assert_eq!(hook_lines(&many[..1]), ["native-hook-number-0: off"]);
     }
 
     #[test]

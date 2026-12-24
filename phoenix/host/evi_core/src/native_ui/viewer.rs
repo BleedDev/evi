@@ -21,6 +21,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_viewer_zoom",
         active: &READY,
+        layout: Layout { moves: &[&[0x0547_0a5b, 0x0548_7dbd, 0x0549_1ebc, 0x0549_1edb, 0x0549_7698], &[0x0549_754a]], ..Default::default() },
+        uses: &[],
         sites: vec![
             Site::new(0x0546_f69d, ZOOM, click as *const ()),
             Site::new(0x0547_0365, TOGGLE, toggle as *const ()),
@@ -89,10 +91,10 @@ fn delta(z: ViewerZoom, input: f32) -> f32 {
 
 type SetZoom = unsafe extern "C" fn(*mut u8, f32, *const u8, *mut u8);
 unsafe fn zoom() -> SetZoom {
-    std::mem::transmute(base() + ZOOM)
+    std::mem::transmute(at(ZOOM))
 }
 unsafe fn current(viewer: *const u8) -> f32 {
-    if viewer.is_null() { 1.0 } else { viewer.add(0x55c).cast::<f32>().read_unaligned() }
+    if viewer.is_null() { 1.0 } else { viewer.add(offset(0x0547_0a5b, 0x55c) as usize).cast::<f32>().read_unaligned() }
 }
 
 unsafe extern "C" fn click(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
@@ -103,7 +105,7 @@ unsafe extern "C" fn toggle(viewer: *mut u8, cursor: *const u8, cx: *mut u8) {
     if let Ok(Some(factor)) = std::panic::catch_unwind(|| policy().filter(|_| !viewer.is_null() && current(viewer) <= 1.001).map(first)) {
         return zoom()(viewer, factor, cursor, cx);
     }
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *mut u8) = std::mem::transmute(base() + TOGGLE);
+    let original: unsafe extern "C" fn(*mut u8, *const u8, *mut u8) = std::mem::transmute(at(TOGGLE));
     original(viewer, cursor, cx);
 }
 unsafe extern "C" fn keyboard(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
@@ -114,11 +116,11 @@ unsafe extern "C" fn minus(current: f32) -> f32 {
     if let Ok(Some(next)) = std::panic::catch_unwind(|| policy().filter(|z| z.first != 250 && current.is_finite()).map(|z| step_down(z, current))) {
         return next;
     }
-    let original: unsafe extern "C" fn(f32) -> f32 = std::mem::transmute(base() + MINUS);
+    let original: unsafe extern "C" fn(f32) -> f32 = std::mem::transmute(at(MINUS));
     original(current)
 }
 unsafe extern "C" fn wheel(current: f32, input: f32) -> f32 {
-    let original: unsafe extern "C" fn(f32, f32) -> f32 = std::mem::transmute(base() + WHEEL);
+    let original: unsafe extern "C" fn(f32, f32) -> f32 = std::mem::transmute(at(WHEEL));
     let adjusted = std::panic::catch_unwind(|| policy().map_or(input, |z| delta(z, input))).unwrap_or(input);
     original(current, adjusted)
 }

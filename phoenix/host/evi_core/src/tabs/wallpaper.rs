@@ -265,7 +265,6 @@ fn wallpaper_pick_path(owner: isize) -> Result<Option<std::path::PathBuf>, Strin
         let _ = dialog.SetFileTypes(&spec);
         let opts = dialog.GetOptions().unwrap_or_default();
         let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        let _held = crate::uia::Dialog::open();
         if let Err(err) = dialog.Show(HWND(owner as *mut _)) {
             // ERROR_CANCELLED
             if err.code().0 as u32 == 0x8007_04C7 {

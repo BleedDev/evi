@@ -16,6 +16,8 @@
 //! Finding it in each Phoenix build: the text "struct UserProfile with " (serde's message for a
 //! profile with too few fields) is used by UserProfile's map visitor, through a &str in a table;
 //! the visitor's one caller is the deserializer over text, whose one caller is the function hooked.
+//! Phoenix 2.0.102203 has no such function any more, for profiles or anything else: one function
+//! reads every answer, and Evi hooks that (seeds.rs).
 //!
 //! Phoenix's badge directory ("Your badges", with levels and progress) is another request,
 //! GET /users/{id}/badges?with_progress (or /users/@me/badges), read by a function of the same shape
@@ -45,6 +47,9 @@ use serde_json::{json, Value};
 use crate::log;
 use crate::scan::Image;
 
+mod seeds;
+pub use seeds::{Kind, Seeds};
+
 /// Each person's badges, as Phoenix's JSON wants them, keyed by Discord id
 static BY_USER: RwLock<Option<HashMap<String, Vec<Value>>>> = RwLock::new(None);
 /// Profiles Evi added badges to, for the log
@@ -54,14 +59,23 @@ static ADDED: AtomicUsize = AtomicUsize::new(0);
 static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
 const MAX_KEPT: usize = 64;
 
-fn keep(buf: Box<[u8]>) {
-    if let Ok(mut k) = KEPT.lock() {
-        while k.len() >= MAX_KEPT {
-            k.pop_front();
-        }
-        k.push_back(buf);
+/// Keeps `new`, and says where it is
+fn keep(new: Vec<u8>) -> (*const u8, usize) {
+    let new = new.into_boxed_slice();
+    let at = (new.as_ptr(), new.len());
+    let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    while k.len() >= MAX_KEPT {
+        k.pop_front();
     }
+    k.push_back(new);
+    at
 }
+
+/// The JSON Phoenix reads: what `change` makes of it, or the one that came (also when Evi panics)
+pub(crate) fn instead(json: *const u8, len: usize, change: impl FnOnce() -> Option<(*const u8, usize)>) -> (*const u8, usize) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(change)).ok().flatten().unwrap_or((json, len))
+}
+
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
@@ -289,24 +303,59 @@ fn merge_badges(v: &mut Value, ours: Vec<Value>, extra: Vec<Value>) -> Option<()
     Some(())
 }
 
+/// A profile's JSON with the person's Evi badges in it, when there are any
+unsafe fn profile_text(json: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    if json.is_null() || len == 0 || len >= 16 * 1024 * 1024 {
+        return None;
+    }
+    let new = with_badges(std::slice::from_raw_parts(json, len))?;
+    if ADDED.fetch_add(1, Ordering::Relaxed) < 3 {
+        log("badges: Evi's badges added to a profile");
+    }
+    Some(keep(new))
+}
+
 unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let orig = HOOK.get().unwrap();
-    if !json.is_null() && len > 0 && len < 16 * 1024 * 1024 {
-        if let Some(new) = with_badges(std::slice::from_raw_parts(json, len)) {
-            let new = new.into_boxed_slice();
-            let (p, n) = (new.as_ptr(), new.len());
-            keep(new);
-            if ADDED.fetch_add(1, Ordering::Relaxed) < 3 {
-                log("badges: Evi's badges added to a profile");
-            }
-            return orig.call(out, p, n);
+    let (json, len) = instead(json, len, || profile_text(json, len));
+    HOOK.get().unwrap().call(out, json, len)
+}
+
+/// How this Phoenix reads its answers' JSON
+pub enum Way {
+    /// A function for each type; this is the profile's
+    Readers(usize),
+    /// One function for every type (from 2.0.102203 on)
+    Seeds(Seeds),
+}
+
+impl Way {
+    /// Where profiles are read
+    pub fn profiles(&self) -> Result<Vec<usize>, String> {
+        match self {
+            Way::Readers(f) => Ok(vec![*f]),
+            Way::Seeds(s) => s.of(Kind::Profile),
         }
     }
-    orig.call(out, json, len)
+
+    /// Where the badge directory and single badges are read
+    pub fn badges(&self, img: &Image) -> Result<Vec<usize>, String> {
+        match self {
+            Way::Readers(f) => find_readers(img, *f),
+            Way::Seeds(s) => s.of(Kind::Badges),
+        }
+    }
+}
+
+/// The older way first: the other is looked for only where there's no profile reader
+pub fn find(img: &Image) -> Result<Way, String> {
+    match find_reader(img) {
+        Ok(f) => Ok(Way::Readers(f)),
+        Err(old) => seeds::find(img).map(Way::Seeds).map_err(|e| format!("{old}; {e}")),
+    }
 }
 
 /// The function Phoenix reads a profile's JSON with
-pub fn find(img: &Image) -> Result<usize, String> {
+fn find_reader(img: &Image) -> Result<usize, String> {
     let s = img.find_rdata(NEEDLE).ok_or("no \"struct UserProfile with\" text")?;
     // A &str to it: (ptr, len) in a table
     let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(NEEDLE.len()) < 16).collect();
@@ -326,25 +375,41 @@ pub fn find(img: &Image) -> Result<usize, String> {
     if end - start > 0x100 {
         return Err(format!("the profile reader is {} bytes, not a small one", end - start));
     }
-    Ok(read)
+    reader_shape(img, read).map(|_| read)
 }
 
 /// The profile reader's first bytes before Evi's hook replaced them (`reader_shape` compares with them)
 static PROFILE_HEAD: OnceLock<(usize, [u8; 0x20])> = OnceLock::new();
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
-    let f = find(img)?;
-    let _ = PROFILE_HEAD.set((f, std::ptr::read(f as *const [u8; 0x20])));
-    let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(f), read_hook).map_err(|e| format!("hook: {e}"))?;
-    let _ = HOOK.set(d);
-    HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
-    log(&format!("badges: reading profiles at {:#x}", f - img.base));
-    if let Err(e) = install_directory(img, f) {
-        log(&format!("badges: Evi's badges aren't in Phoenix's badge list: {e}"));
-    } else if let Err(e) = install_save(img) {
+    // On its own: the list Phoenix has kept can hold Evi's badges even when Evi can't add them now,
+    // and Discord refuses a save with their numbers in it
+    if let Err(e) = install_save(img) {
         log(&format!("badges: hiding and ordering Evi's badges isn't saved: {e}"));
     }
+    let way = find(img)?;
+    let profiles = install_profiles(img, &way);
+    if let Err(e) = install_directory(img, &way) {
+        log(&format!("badges: Evi's badges aren't in Phoenix's badge list: {e}"));
+    }
+    profiles
+}
+
+unsafe fn install_profiles(img: &Image, way: &Way) -> Result<(), String> {
+    match way {
+        Way::Readers(f) => {
+            let _ = PROFILE_HEAD.set((*f, std::ptr::read(*f as *const [u8; 0x20])));
+            crate::hook::install(&HOOK, std::mem::transmute::<usize, ReadFn>(*f), read_hook)?;
+        }
+        Way::Seeds(s) => s.install(Kind::Profile)?,
+    }
+    log(&format!("badges: reading profiles at {}", offsets(img, &way.profiles()?)));
     Ok(())
+}
+
+/// Places in Phoenix, for the log
+pub fn offsets(img: &Image, at: &[usize]) -> String {
+    at.iter().map(|a| format!("{:#x}", a - img.base)).collect::<Vec<_>>().join(", ")
 }
 
 // ---- Saving the directory's order and hidden badges
@@ -380,6 +445,11 @@ fn to_prefs(list: &[u32], hidden: bool, keys: &HashMap<u64, String>) -> Vec<Valu
     }).collect()
 }
 
+/// Whether a saved list has one of Evi's badges: those go by their key, Discord's by their number
+fn names_ours(list: &Option<Vec<Value>>) -> bool {
+    list.iter().flatten().any(Value::is_string)
+}
+
 /// After the save: one PUT with what it held (both lists come in the same moment)
 fn send_soon() {
     if SENDING.swap(1, Ordering::SeqCst) != 0 {
@@ -389,6 +459,10 @@ fn send_soon() {
         std::thread::sleep(Duration::from_millis(400));
         let (order, hidden) = std::mem::take(&mut *PENDING.lock().unwrap());
         SENDING.store(0, Ordering::SeqCst);
+        // A list that didn't have Evi's badges says nothing about them: what evi.rest has stays
+        if !names_ours(&order) && !names_ours(&hidden) {
+            return;
+        }
         let Some(me) = crate::discord::me() else { return };
         let mut body = json!({ "userId": me });
         if let Some(o) = &order {
@@ -717,18 +791,18 @@ fn with_directory(json: &[u8], asked: u64, me: Option<String>, now: u64) -> Opti
     serde_json::to_vec(&v).ok()
 }
 
-unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let orig = READERS[slot].get().unwrap();
-    if !json.is_null() && len > 0 && len < 16 * 1024 * 1024 {
-        let asked = ASKED.load(Ordering::SeqCst);
-        if let Some(new) = with_directory(std::slice::from_raw_parts(json, len), asked, crate::discord::me(), now_ms()) {
-            let new = new.into_boxed_slice();
-            let (p, n) = (new.as_ptr(), new.len());
-            keep(new);
-            return orig.call(out, p, n);
-        }
+/// The badge directory's JSON with Evi's badges in it, when there are any
+unsafe fn directory_text(json: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    if json.is_null() || len == 0 || len >= 16 * 1024 * 1024 {
+        return None;
     }
-    orig.call(out, json, len)
+    let asked = ASKED.load(Ordering::SeqCst);
+    with_directory(std::slice::from_raw_parts(json, len), asked, crate::discord::me(), now_ms()).map(keep)
+}
+
+unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
+    let (json, len) = instead(json, len, || directory_text(json, len));
+    READERS[slot].get().unwrap().call(out, json, len)
 }
 
 macro_rules! reader_hooks {
@@ -759,7 +833,7 @@ pub fn find_path(img: &Image) -> Result<usize, String> {
 
 /// Phoenix's readers of badge JSON (the directory's list and a single badge): functions shaped as the
 /// profile reader `profile` is, up Badge's visitor's callers
-pub fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
+fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
     let s = img.find_rdata(BADGE_NEEDLE).ok_or("no \"struct Badge with\" text")?;
     let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(BADGE_NEEDLE.len()) < 16).collect();
     let mut visitors: Vec<usize> = entries.iter().filter_map(|&e| img.find_lea(e)).filter_map(|at| img.function_start(at)).collect();
@@ -819,7 +893,7 @@ pub fn text_reader(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool
     })
 }
 
-pub fn reader_shape(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool + '_, String> {
+fn reader_shape(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool + '_, String> {
     // Once hooked, its first bytes are a jump to Evi: the ones from before
     let shape: [u8; 0x20] = match PROFILE_HEAD.get() {
         Some((at, head)) if *at == profile => *head,
@@ -833,19 +907,19 @@ pub fn reader_shape(img: &Image, profile: usize) -> Result<impl Fn(usize) -> boo
     })
 }
 
-unsafe fn install_directory(img: &Image, profile: usize) -> Result<(), String> {
-    let readers = find_readers(img, profile)?;
+unsafe fn install_directory(img: &Image, way: &Way) -> Result<(), String> {
+    let readers = way.badges(img)?;
     let path = find_path(img)?;
-    let d = GenericDetour::<PathFn>::new(std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path hook: {e}"))?;
-    let _ = PATH_HOOK.set(d);
-    PATH_HOOK.get().ok_or("path hook: not kept")?.enable().map_err(|e| e.to_string())?;
-    for (i, &r) in readers.iter().enumerate() {
-        let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader hook: {e}"))?;
-        let _ = READERS[i].set(d);
-        READERS[i].get().ok_or("reader hook: not kept")?.enable().map_err(|e| e.to_string())?;
+    crate::hook::install(&PATH_HOOK, std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path {e}"))?;
+    match way {
+        Way::Readers(_) => {
+            for (i, &r) in readers.iter().enumerate() {
+                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader {e}"))?;
+            }
+        }
+        Way::Seeds(s) => s.install(Kind::Badges)?,
     }
-    let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
-    log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", at.join(", "), path - img.base));
+    log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", offsets(img, &readers), path - img.base));
     Ok(())
 }
 
@@ -858,6 +932,15 @@ mod tests {
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"M"), "TQ==");
+    }
+
+    #[test]
+    fn a_list_without_ours_is_not_saved() {
+        let keys = HashMap::from([(FIRST_ID as u64, "developer".to_string())]);
+        let list = |l: &[u32], hidden| Some(to_prefs(l, hidden, &keys));
+        assert!(names_ours(&list(&[3, FIRST_ID, 5], false)));
+        assert!(names_ours(&list(&[FIRST_ID], true)));
+        assert!(!names_ours(&list(&[3, 5], false)) && !names_ours(&list(&[], true)) && !names_ours(&None));
     }
 
     #[test]
@@ -879,7 +962,7 @@ mod tests {
         assert_eq!(by["405352176098213888"][0]["icon_src"], "data:image/png;base64,pa.png");
     }
 
-    fn doc() -> Value {
+    pub fn doc() -> Value {
         json!({
             "badges": {
                 "developer": {"name": "Evi Developer", "description": "Makes Evi", "icon": "https://evi.rest/badges/developer.png"},

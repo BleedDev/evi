@@ -26,6 +26,18 @@ pub struct Image {
     pub id: u64,
 }
 
+/// Searches of Phoenix's whole code or data this run: 0 on a build Evi knows (scans.rs)
+static WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn walks() -> usize {
+    WALKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts a search of the whole image (menus.rs and bars.rs have their own)
+pub(crate) fn walk() {
+    WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut i = 0;
@@ -99,18 +111,19 @@ impl Image {
         if self.contains(a) { format!("{:x}", a - self.base) } else { format!("!{a:x}") }
     }
 
-    /// `memo_addrs`, but an empty answer is never taken as found (it's searched for again)
+    /// `memo_addrs`: an empty answer counts only when this Evi version searched for it (scans.rs)
     pub fn memo_found(&self, key: &str, ok: impl Fn(usize) -> bool, find: impl FnOnce() -> Vec<usize>) -> Vec<usize> {
-        let base = self.base;
-        crate::scans::get(
-            self.id,
-            key,
-            |v| !v.is_empty() && v.iter().all(|&o| (o as usize) < self.size && ok(base + o as usize)),
-            || find().into_iter().map(|a| (a - base) as u64).collect(),
-        )
-        .into_iter()
-        .map(|o| base + o as usize)
-        .collect()
+        self.memo_addrs(key, ok, find)
+    }
+
+    /// `memo_addrs` for one address (`what`), saying why there's none
+    pub fn memo_one(&self, key: &str, what: &str, ok: impl Fn(usize) -> bool, find: impl FnOnce() -> Result<usize, String>) -> Result<usize, String> {
+        let mut err = format!("{what} wasn't found");
+        let found = self.memo_addrs(key, ok, || find().map_err(|e| err = e).into_iter().collect());
+        match found[..] {
+            [f] => Ok(f),
+            _ => Err(err),
+        }
     }
 
     /// A whole-image search, through scans.rs: addresses kept as offsets, each checked with `ok`
@@ -150,17 +163,13 @@ impl Image {
         self.memo_addrs(&key, |a| unsafe { self.bytes_at(a, needle.len()) } == Some(needle), || self.find_rdata_scan(needle).into_iter().collect()).first().copied()
     }
 
-    /// `find_rdata` without the remembered answers (from DllMain, before anything else is up)
-    pub fn find_rdata_raw(&self, needle: &[u8]) -> Option<usize> {
-        self.find_rdata_scan(needle)
-    }
-
     /// Bytes from `at` to the end of its read-only data section
     pub fn rdata_left(&self, at: usize) -> usize {
         self.data.iter().find(|&&(s, n)| at >= s && at < s + n).map_or(0, |&(s, n)| s + n - at)
     }
 
     fn find_rdata_scan(&self, needle: &[u8]) -> Option<usize> {
+        walk();
         for &(s, n) in &self.data {
             let hay = unsafe { std::slice::from_raw_parts(s as *const u8, n) };
             if let Some(i) = find(hay, needle) {
@@ -177,6 +186,7 @@ impl Image {
     }
 
     fn find_qwords_scan(&self, v: u64) -> Vec<usize> {
+        walk();
         let mut out = Vec::new();
         for &(s, n) in &self.data {
             let mut a = (s + 7) & !7;
@@ -208,6 +218,7 @@ impl Image {
     }
 
     fn find_bytes_scan_at(&self, needle: &[u8], align: usize) -> Vec<usize> {
+        walk();
         let mut out = Vec::new();
         if needle.is_empty() {
             return out;
@@ -234,6 +245,7 @@ impl Image {
     }
 
     fn find_text_hex_scan(&self, pat: &str) -> Vec<usize> {
+        walk();
         let pat: Vec<Option<u8>> = pat.split_whitespace().map(|t| u8::from_str_radix(t, 16).ok()).collect();
         // The longest run of known bytes is searched for; the rest is checked around it
         let (mut best, mut run) = ((0, 0), (0, 0));
@@ -267,10 +279,24 @@ impl Image {
     /// in the order its themes' colour tables use)
     pub unsafe fn token_index(&self, name: &[u8]) -> Option<usize> {
         let key = format!("tok:{}", crate::scans::hex(name));
-        crate::scans::get(self.id, &key, |_| true, || self.token_index_scan(name).map(|i| i as u64).into_iter().collect()).first().map(|&i| i as usize)
+        // Kept with where the table starts, so the name at that index can be checked (older Evis
+        // kept, and read, just the index)
+        let ok = |v: &[u64]| match *v {
+            [] => true,
+            [i, table] => (|| {
+                let e = self.bytes_at((self.base + table as usize).checked_add((i as usize).checked_mul(16)?)?, 16)?;
+                let word = |o: usize| usize::from_le_bytes(e[o..o + 8].try_into().unwrap());
+                Some(word(8) == name.len() && self.bytes_at(word(0), name.len())? == name)
+            })()
+            .unwrap_or(false),
+            _ => false,
+        };
+        crate::scans::get(self.id, &key, ok, || self.token_index_scan(name).map(|(i, table)| [i as u64, (table - self.base) as u64]).into_iter().flatten().collect()).first().map(|&i| i as usize)
     }
 
-    unsafe fn token_index_scan(&self, name: &[u8]) -> Option<usize> {
+    /// Its index and the table's address
+    unsafe fn token_index_scan(&self, name: &[u8]) -> Option<(usize, usize)> {
+        walk();
         let plausible = |a: usize| {
             let (p, l) = (std::ptr::read(a as *const usize), std::ptr::read((a + 8) as *const usize));
             self.contains(p) && l > 0 && l < 96
@@ -290,7 +316,7 @@ impl Image {
                         start -= 16;
                     }
                     if start + 16 * 100 < e {
-                        return Some((e - start) / 16);
+                        return Some(((e - start) / 16, start));
                     }
                 }
             }
@@ -300,7 +326,12 @@ impl Image {
 
     pub fn find_text_pattern(&self, pat: &[u8]) -> Option<usize> {
         let key = format!("tpat:{}", crate::scans::hex(pat));
-        self.memo_addrs(&key, |a| unsafe { self.bytes_at(a, pat.len()) } == Some(pat), || find(self.text_bytes(), pat).map(|i| self.text.0 + i).into_iter().collect()).first().copied()
+        self.memo_addrs(&key, |a| unsafe { self.bytes_at(a, pat.len()) } == Some(pat), || {
+            walk();
+            find(self.text_bytes(), pat).map(|i| self.text.0 + i).into_iter().collect()
+        })
+        .first()
+        .copied()
     }
 
     pub fn rel32_target(&self, at: usize) -> usize {
@@ -332,7 +363,12 @@ impl Image {
 
     pub fn find_lea(&self, target: usize) -> Option<usize> {
         let key = format!("lea:{}", self.key_addr(target));
-        self.memo_addrs(&key, |a| self.find_lea_in(target, a, a + 8) == Some(a), || self.find_lea_in(target, self.text.0, self.text.0 + self.text.1).into_iter().collect()).first().copied()
+        self.memo_addrs(&key, |a| self.find_lea_in(target, a, a + 8) == Some(a), || {
+            walk();
+            self.find_lea_in(target, self.text.0, self.text.0 + self.text.1).into_iter().collect()
+        })
+        .first()
+        .copied()
     }
 
     /// Every `lea/mov reg, [rip+disp]` that points at any of `targets`, in one pass over the code.
@@ -342,6 +378,7 @@ impl Image {
     }
 
     fn find_leas_scan(&self, targets: &[usize]) -> Vec<usize> {
+        walk();
         let (ts, _) = self.text;
         let b = self.text_bytes();
         let mut out = Vec::new();
@@ -368,6 +405,7 @@ impl Image {
     }
 
     fn panic_locations_scan(&self, suffix: &[u8]) -> Vec<(usize, u32)> {
+        walk();
         let mut ends = Vec::new();
         for &(s, n) in &self.data {
             let hay = unsafe { std::slice::from_raw_parts(s as *const u8, n) };
@@ -442,7 +480,9 @@ impl Image {
     }
 
     /// Every direct call site (E8 rel32) to any of `targets`, as (site, target), in one pass
+    /// (not kept: whoever asks keeps what it was for)
     pub fn calls_to_any(&self, targets: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
+        walk();
         let (ts, _) = self.text;
         let b = self.text_bytes();
         let mut out = Vec::new();
@@ -458,7 +498,8 @@ impl Image {
         out
     }
 
-    /// Every direct call site (E8 rel32) to `target`.
+    /// Every direct call site (E8 rel32) to `target`. Of a function called all over, only the first
+    /// scans::MOST or so: nothing Evi looks for has that many, and such a list isn't kept.
     pub fn find_calls(&self, target: usize) -> Vec<usize> {
         let key = format!("calls:{}", self.key_addr(target));
         let ok = |a: usize| unsafe { self.bytes_at(a, 5) }.is_some_and(|b| b[0] == 0xE8 && self.rel32_target(a + 1) == target);
@@ -466,6 +507,7 @@ impl Image {
     }
 
     fn find_calls_scan(&self, target: usize) -> Vec<usize> {
+        walk();
         let (ts, _) = self.text;
         let b = self.text_bytes();
         let mut out = Vec::new();
@@ -474,6 +516,9 @@ impl Image {
                 let d = i32::from_le_bytes([b[i + 1], b[i + 2], b[i + 3], b[i + 4]]);
                 if (ts as isize + i as isize + 5 + d as isize) as usize == target {
                     out.push(ts + i);
+                    if out.len() > crate::scans::MOST {
+                        break;
+                    }
                 }
             }
         }

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -91,7 +92,31 @@ impl Tokens {
     }
 }
 
-/// Phoenix's appearance as it synced it: the theme its dark mode uses, and its zoom.
+/// The theme Phoenix draws its settings in (frame.rs saw it): its place in `mana::THEME_IDS`, plus 1
+static DRAWN: AtomicUsize = AtomicUsize::new(0);
+/// The colours of Evi's pages are to be read again
+static STALE: AtomicBool = AtomicBool::new(false);
+
+/// Phoenix draws its settings in this theme (its place in `mana::THEME_IDS`)
+pub fn theme_drawn(theme: usize) {
+    if DRAWN.swap(theme + 1, Ordering::AcqRel) != theme + 1 {
+        recolour();
+    }
+}
+pub fn drawn_theme() -> Option<usize> {
+    DRAWN.load(Ordering::Acquire).checked_sub(1)
+}
+/// Phoenix's theme or its colours changed: Evi's pages take them with their next frame
+pub fn recolour() {
+    STALE.store(true, Ordering::Release);
+    crate::render::wake();
+}
+pub fn stale() -> bool {
+    STALE.swap(false, Ordering::AcqRel)
+}
+
+/// Phoenix's appearance: its theme, as it draws it (`theme_drawn`) or, until settings was open once,
+/// as it synced it for its dark mode (which isn't always the one it shows), and its zoom.
 pub fn appearance() -> (String, f32) {
     // Phoenix's settings are in its data folder (`Discord-PhoenixData` for %LOCALAPPDATA%\Discord),
     // as Message Logger's cache is; older builds kept them in `Discord\phoenix`. Without them Evi
@@ -108,8 +133,8 @@ pub fn appearance() -> (String, f32) {
         .and_then(|s| s.find("\"dark\":\"").map(|i| &s[i + 8..]))
         .and_then(|s| s.split('"').next())
         .filter(|t| mana::THEME_IDS.contains(t))
-        .unwrap_or("dark")
-        .to_string();
+        .unwrap_or("dark");
+    let theme = drawn_theme().map_or(theme, |t| mana::THEME_IDS[t]).to_string();
     let zoom = after("appearance.zoom\":")
         .map(|s| s.trim_start_matches([' ', '"']))
         .and_then(|s| s.split(|c: char| !c.is_ascii_digit() && c != '.').next())

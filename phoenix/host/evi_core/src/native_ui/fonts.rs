@@ -102,16 +102,10 @@ fn scan_resolvers(img: &Image) -> Result<(usize, usize), String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let (local_addr, shared_addr) = find(img)?;
-    let local_hook = GenericDetour::<ResolveFn>::new(std::mem::transmute::<usize, ResolveFn>(local_addr), local)
-        .map_err(|e| format!("local font hook: {e}"))?;
-    let shared_hook = GenericDetour::<ResolveFn>::new(std::mem::transmute::<usize, ResolveFn>(shared_addr), shared)
-        .map_err(|e| format!("shared font hook: {e}"))?;
-    LOCAL_HOOK.set(local_hook).map_err(|_| "local font hook already installed")?;
-    SHARED_HOOK.set(shared_hook).map_err(|_| "shared font hook already installed")?;
-    LOCAL_HOOK.get().unwrap().enable().map_err(|e| e.to_string())?;
-    if let Err(e) = SHARED_HOOK.get().unwrap().enable() {
+    crate::hook::install(&LOCAL_HOOK, std::mem::transmute::<usize, ResolveFn>(local_addr), local as ResolveFn).map_err(|e| format!("local font {e}"))?;
+    if let Err(e) = crate::hook::install(&SHARED_HOOK, std::mem::transmute::<usize, ResolveFn>(shared_addr), shared as ResolveFn) {
         let _ = LOCAL_HOOK.get().unwrap().disable();
-        return Err(e.to_string());
+        return Err(format!("shared font {e}"));
     }
     READY.store(true, Ordering::Release);
     if ACTIVE.load(Ordering::Acquire) {

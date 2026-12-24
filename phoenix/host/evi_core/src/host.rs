@@ -29,6 +29,8 @@ pub struct HostCtx {
     pub(crate) people: Mutex<crate::plugins::people::People>,
     pub(crate) uses: Uses,
     inflight: AtomicUsize,
+    /// It saved something on Phoenix's UI thread, said once
+    said_slow: AtomicBool,
 }
 
 /// What Evi keeps only for plugins that use it. Each is counted once per plugin, until it stops.
@@ -68,7 +70,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -146,7 +148,6 @@ pub fn has(name: &str) -> bool {
             | "ext.shortcuts"
             | "ext.global_shortcuts"
             | "ext.sounds"
-            | "ext.voice"
             | "ext.appearance"
             | "ext.http"
             | "ext.commands"
@@ -187,10 +188,16 @@ pub fn features() -> Vec<(&'static str, bool)> {
 
 unsafe extern "C" fn h_log(c: *mut c_void, line: Str) {
     log(&format!("{}: {}", ctx(c).id, line.get()));
+    if crate::plugins::says_crashed(line.get()) {
+        crate::plugins::has_crashed(&ctx(c).id);
+    }
 }
 
 unsafe extern "C" fn h_refresh(_: *mut c_void) {
+    crate::plugins::changed();
     crate::render::wake();
+    // It hands the chat's marks to Phoenix
+    crate::pages::wake();
 }
 
 fn minutes(t: windows::Win32::Foundation::SYSTEMTIME) -> i32 {
@@ -254,16 +261,13 @@ unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void
 unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
     false
 }
-unsafe fn control(c: *mut c_void, action: crate::uia::controls::Control) -> bool {
-    let ptr = c.cast::<HostCtx>();
-    Arc::increment_strong_count(ptr);
-    crate::uia::controls::request(&Arc::from_raw(ptr), None, action).is_ok()
+// Evi doesn't mute you or write in the message box yet: both went through Phoenix's accessibility
+// tree, which costs every frame once it's asked for (pages.rs)
+unsafe extern "C" fn h_voice(_: *mut c_void, _line: Str) -> bool {
+    false
 }
-unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
-    crate::uia::controls::Control::voice(line.get()).is_some_and(|v| control(c, v))
-}
-unsafe extern "C" fn h_compose(c: *mut c_void, text: Str, all: bool) -> bool {
-    control(c, crate::uia::controls::Control::Draft(text.get().into(), all))
+unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
+    false
 }
 unsafe extern "C" fn h_show(c: *mut c_void, id: Str, open: bool) -> bool {
     crate::ui::dialogs::show(&ctx(c).id, id.get(), open)
@@ -275,6 +279,9 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
     if matches!(name, "stores" | "ext.stores" | "lookup") {
         ctx(c).uses.stores();
     }
+    if name == "identify_properties" {
+        crate::native_ui::asked(&ctx(c).id, "native_identify");
+    }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }
 
@@ -285,7 +292,7 @@ unsafe extern "C" fn h_me(_: *mut c_void, sink: *mut c_void, push: Sink) {
 }
 
 unsafe extern "C" fn h_here(_: *mut c_void, sink: *mut c_void, push: Sink) {
-    if let Some((channel, home)) = crate::uia::here() {
+    if let Some((channel, home)) = crate::pages::here() {
         let guild = crate::discord::guild_of(&channel);
         // A server's channel when the gateway named its server; a DM when Home is selected
         let kind = match (&guild, home) {
@@ -332,8 +339,16 @@ unsafe extern "C" fn h_dispatch(c: *mut c_void, json: Str) -> bool {
     }
 }
 
+/// A file written while Phoenix draws holds up the chat: said once per plugin, for its author
+fn saving(c: &HostCtx) {
+    if crate::cost::on_ui_thread() && !c.said_slow.swap(true, Ordering::Relaxed) {
+        log(&format!("{}: saves on Phoenix's UI thread, so the chat waits for the disk; a timer wouldn't", c.id));
+    }
+}
+
 unsafe extern "C" fn h_keep_file(c: *mut c_void, name: Str, data: Bytes) -> bool {
     let c = ctx(c);
+    saving(c);
     let data = if data.ptr.is_null() { None } else { Some(data.get()) };
     match crate::media::keep(&c.id, name.get(), data) {
         Ok(()) => true,
@@ -423,6 +438,7 @@ unsafe extern "C" fn h_load(c: *mut c_void, key: Str, sink: *mut c_void, push: S
 
 unsafe extern "C" fn h_save(c: *mut c_void, key: Str, value: Str) -> bool {
     let c = ctx(c);
+    saving(c);
     let value = if value.ptr.is_null() { None } else { Some(value.get()) };
     match save(&c.id, key.get(), value) {
         Ok(()) => true,
@@ -594,7 +610,7 @@ pub fn messages_about(event: &str, buf: &[u8]) -> Vec<(String, String)> {
 /// Runs `f` (plugins getting one gateway event) with `message` open to the messages it's about
 pub fn with_messages<R>(about: Vec<(String, String)>, f: impl FnOnce() -> R) -> R {
     ABOUT.with(|a| *a.borrow_mut() = about);
-    let r = f();
+    let r = crate::messages::together(f);
     ABOUT.with(|a| a.borrow_mut().clear());
     r
 }
@@ -682,7 +698,7 @@ unsafe extern "C" fn h_fetch(c: *mut c_void, req: *const RawRequest, user: *mut 
             };
             let alive = hc.alive.read().unwrap_or_else(|e| e.into_inner());
             if *alive {
-                done(user as *mut c_void, &raw);
+                crate::plugins::answered(&hc.id, || done(user as *mut c_void, &raw));
             }
             drop(alive);
             hc.inflight.fetch_sub(1, Ordering::SeqCst);

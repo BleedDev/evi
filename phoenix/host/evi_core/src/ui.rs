@@ -193,7 +193,6 @@ pub struct Ui {
     pub(crate) hand: bool,
     pub(crate) focus: Option<String>,
     pub(crate) text: HashMap<String, String>,
-    command_hints: Option<extensions::Hints>,
     mark_hover: people::Hover,
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
@@ -255,7 +254,6 @@ impl Ui {
             hand: false,
             focus: None,
             text: HashMap::new(),
-            command_hints: None,
             mark_hover: None,
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
@@ -284,6 +282,11 @@ impl Ui {
             dialog_open: false,
             notices: Default::default(),
         }
+    }
+
+    /// Phoenix's theme or colours changed
+    pub(crate) fn set_tokens(&mut self, tokens: &Tokens) {
+        self.c = Dl::new(tokens);
     }
 
     /// For previews: opens `page` on its `tab`, and never writes Evi's settings
@@ -1180,8 +1183,10 @@ impl Ui {
         y += 38.0 + 8.0;
 
         // Description, two lines at most
+        let crashed = on && pull.is_none() && crate::plugins::crashed(&pl.id);
         match &pull {
             Some(p) => self.p.text_lines(&p.reason, ix, y, iw, &ts(14.0, 400, self.c.critical, 18.0), 2),
+            None if crashed => self.p.text_lines("Stopped after a crash. Discord and your other plugins keep working.", ix, y, iw, &ts(14.0, 400, self.c.subtle, 18.0), 2),
             None => self.p.text_lines(&pl.description, ix, y, iw, &ts(14.0, 400, self.c.subtle, 18.0), 2),
         };
         y += 36.0 + 8.0;
@@ -1189,6 +1194,9 @@ impl Ui {
         // Foot: actions at the right end
         self.p.fill(Rect::new(ix, y, iw, 1.0), 0.0, self.c.divider);
         y += 1.0 + 8.0;
+        if crashed && self.button(&format!("pl:{}:restart", pl.id), "Restart", None, ix, y - 1.0, false, false) {
+            crate::plugins::restart(&pl.id);
+        }
         let mut bx = ix + iw - 32.0;
         if self.icon_button(&format!("pl:{}:rm", pl.id), "trash", bx, y) {
             self.open_dialog(Dialog::Remove(pl.id.clone()));
@@ -1290,12 +1298,10 @@ impl Ui {
         if matches!(self.dialog, Some(Dialog::Plugin)) {
             dialogs::close_from_ui();
         }
-        self.command_hints = None;
         self.dialog_open = false;
         self.mark_bitmaps.sweep();
         self.anim
             .retain(|k, _| !k.starts_with("review:") && !k.starts_with("close-image:"));
-        self.text.retain(|k, _| !k.starts_with("out:cmd:"));
     }
 
     pub fn modal(&self) -> bool {
@@ -1450,7 +1456,7 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
-                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => self.extension_height(it, inner),
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
@@ -1513,7 +1519,7 @@ impl Ui {
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
-                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
                     changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
                 }
                 UiItem::Switch { key, label, description, default } => {

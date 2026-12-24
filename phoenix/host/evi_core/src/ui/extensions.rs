@@ -2,7 +2,6 @@
 use super::{ts, Colour, Rect, Ui};
 use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{
-    commands::{Command, Outcome, Shape},
     settings::{Control, Field},
     ui::{ButtonStyle, Image, Scale, Shortcut, TextStyle, Widget},
     Input,
@@ -75,8 +74,6 @@ fn chord(s: &Shortcut) -> String {
     format!("{}{}{}{}", if s.ctrl { "Ctrl+" } else { "" }, if s.alt { "Alt+" } else { "" }, if s.shift { "Shift+" } else { "" }, s.key)
 }
 
-pub(super) struct Hints { field: String, text: String, items: Vec<(String, String)> }
-
 impl Ui {
     pub(super) fn extension_height(&self, item: &UiItem, w: f32) -> f32 {
         let heading = |title: &str, desc: &str| {
@@ -91,7 +88,6 @@ impl Ui {
             },
             UiItem::Viewer(v) => if v.pixels.is_some() { 328. } else { 68. },
             UiItem::Review(p) => heading(&p.title, &p.body) + (p.choices.len() + 1) as f32 * 40.,
-            UiItem::Command(c) => heading(&c.name, &c.description) + 92.,
             UiItem::Widget { widget, .. } => match widget {
                 Widget::Text { value, .. } => self.p.layout(value, &ts(16., 600, self.c.strong, 20.), w, true).2,
                 Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => self.switch_row_h(label, "", w),
@@ -152,7 +148,6 @@ impl Ui {
                     services::review::answer(id, request.token, None);
                 }
             }
-            UiItem::Command(command) => self.local_command(id, command, r),
             _ => (),
         }
         self.mouse = mouse;
@@ -161,58 +156,6 @@ impl Ui {
 
     fn heading(&mut self, title: &str, desc: &str, r: Rect) -> f32 {
         self.option_heading(title, desc, r.x, r.y, r.w, &ts(16., 500, self.c.strong, 20.), &ts(14., 400, self.c.subtle, 18.))
-    }
-
-    fn local_command(&mut self, id: &str, cmd: &Command, r: Rect) {
-        let y = self.heading(&cmd.name, &cmd.description, r);
-        let fid = format!("cmd:{id}:{}", cmd.name);
-        let reply = format!("out:{fid}");
-        let hint = match cmd.shape {
-            Shape::Raw => "Arguments",
-            Shape::Branches(_) => "subcommand name=value",
-            _ => "name=value",
-        };
-        let w = self.button_w("Run", None);
-        self.field(&fid, hint, Rect::new(r.x, y, r.w - w - 8., 40.), None);
-        let text = self.text.get(&fid).cloned().unwrap_or_default();
-        if self.focus.as_ref() == Some(&fid) && !matches!(cmd.shape, Shape::Raw)
-            && !self.command_hints.as_ref().is_some_and(|h| h.field == fid && h.text == text)
-        {
-            let items = services::suggest(id, cmd, &text);
-            self.command_hints = Some(Hints { field: fid.clone(), text: text.clone(), items });
-            self.text.remove(&reply);
-        }
-        if self.button(&format!("run:{fid}"), "Run", None, r.right() - w, y + 3., true, false) {
-            let value = self.text.get(&fid).map_or("", String::as_str);
-            let result = match services::run(id, cmd, value) {
-                Ok(Outcome::Reply(text)) => text,
-                Ok(Outcome::Draft(text)) => {
-                    let queued = crate::plugins::ctx_of(id).is_some_and(|ctx| {
-                        crate::uia::controls::request(&ctx, None, crate::uia::controls::Control::Draft(text.clone(), false)).is_ok()
-                    });
-                    if queued { String::new() } else { format!("Draft: {text}") }
-                }
-                Ok(Outcome::View { title, root }) => match crate::ui::dialogs::open_view(id, title, root) {
-                    Ok(()) => String::new(),
-                    Err(e) => e,
-                },
-                Ok(Outcome::Silent) => String::new(),
-                Ok(_) => String::new(),
-                Err(e) => e,
-            };
-            self.text.insert(reply.clone(), result);
-        }
-        if let Some(hints) = self.command_hints.as_ref().filter(|h| h.field == fid && h.text == text && !h.items.is_empty() && !self.text.contains_key(&reply)) {
-            let labels = hints.items.iter().map(|(label, _)| label.clone()).collect();
-            if let Some(i) = self.dropdown(&format!("suggest:{fid}"), labels, 0, Rect::new(r.x, y + 48., r.w, 40.)) {
-                if let Some((_, next)) = self.command_hints.as_ref().and_then(|h| h.items.get(i)) {
-                    self.text.insert(fid.clone(), next.clone());
-                    self.focus = Some(fid);
-                }
-            }
-        } else if let Some(output) = self.text.get(&reply) {
-            self.p.text_lines(output, r.x, y + 48., r.w, &ts(14., 400, self.c.default, 18.), 2);
-        }
     }
 
     fn edit_value(&mut self, id: &str, initial: &str, hint: &str, multiline: bool, r: Rect) -> Option<String> {

@@ -42,6 +42,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_discord_ops",
         active: &READY,
+        layout: Default::default(),
+        uses: &[CANCEL_ACK_TIMER_FN, APPLY_AND_DISPATCH_ACK_FN],
         sites: vec![],
         hook: None,
         data: &[],
@@ -80,11 +82,11 @@ pub(crate) fn mark_read(channel_id: u64, message_id: Option<u64>) -> Result<Mark
         Some(_) => return Err("invalid message id"),
         None => (0u64, 0u64),
     };
-    let out = super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    let out = super::history_ops::with_pinned_client(|client| unsafe {
         let cancel_timer: unsafe extern "C" fn(*const *const u8, u64) -> u64 =
-            transmute(img_base + CANCEL_ACK_TIMER_FN);
+            transmute(at(CANCEL_ACK_TIMER_FN));
         let apply_ack: unsafe extern "C" fn(*mut AckResult, *const *const u8, u64, u64, u64) =
-            transmute(img_base + APPLY_AND_DISPATCH_ACK_FN);
+            transmute(at(APPLY_AND_DISPATCH_ACK_FN));
         let _ = cancel_timer(client, channel_id);
         let mut result = AckResult { tag: 2, ..Default::default() };
         apply_ack(&mut result, client, channel_id, msg_tag, msg_id);
@@ -105,14 +107,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_and_version_gate() {
+    fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_discord_ops");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
         assert_eq!(g.evidence.len(), 5);
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
         assert!(!available());
         assert!(mark_read(42, None).is_err());
         assert!(mark_read(42, Some(100)).is_err());

@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use retour::GenericDetour;
 
@@ -23,7 +23,7 @@ use crate::log;
 use crate::scan::Image;
 
 type NewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, *const u8, usize) -> *mut u8;
-static mut HOOK: Option<GenericDetour<NewFn>> = None;
+static HOOK: OnceLock<GenericDetour<NewFn>> = OnceLock::new();
 
 /// Attachment id -> (plugin, kept file's name)
 static INDEX: RwLock<Option<HashMap<u64, (String, String)>>> = RwLock::new(None);
@@ -53,42 +53,27 @@ fn search(img: &Image) -> Result<usize, String> {
     targets.sort_unstable();
     targets.dedup();
     let [t] = targets[..] else { return Err(format!("Request::new: {} candidates", targets.len())) };
-    if img.function_start(t) != Some(t) {
-        return Err("Request::new isn't a function start".into());
-    }
-    let head = unsafe { std::slice::from_raw_parts(t as *const u8, 0x40) };
-    if !head.windows(3).any(|w| w == [0x4c, 0x89, 0xcf]) {
+    if !is_new(img, t) {
         return Err("Request::new doesn't take its URL as this was made for".into());
     }
     Ok(t)
 }
 
+/// The Request::new this was made for, by how it starts
+fn is_new(img: &Image, f: usize) -> bool {
+    let Some((start, end)) = img.function_bounds(f) else { return false };
+    let head = unsafe { std::slice::from_raw_parts(start as *const u8, 0x40.min(end - start)) };
+    start == f && head.windows(3).any(|w| w == [0x4c, 0x89, 0xcf])
+}
+
 pub fn find(img: &Image) -> Result<usize, String> {
-    let mut err = String::new();
-    let found = img.memo_addrs(
-        "stand_in:request_new1",
-        |f| img.function_start(f) == Some(f),
-        || match search(img) {
-            Ok(f) => vec![f],
-            Err(e) => {
-                err = e;
-                Vec::new()
-            }
-        },
-    );
-    match found[..] {
-        [f] => Ok(f),
-        _ if !err.is_empty() => Err(err),
-        _ => Err("Request::new wasn't found".into()),
-    }
+    img.memo_one("stand_in:request_new1", "Request::new", |f| is_new(img, f), || search(img))
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     load_index();
-    let d = GenericDetour::<NewFn>::new(std::mem::transmute::<usize, NewFn>(f), hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| format!("hook: {e}"))?;
-    HOOK = Some(d);
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, NewFn>(f), hook as NewFn)?;
     let n = INDEX.read().ok().and_then(|g| g.as_ref().map(|m| m.len())).unwrap_or(0);
     log(&format!("stand-in: Phoenix's requests are built at {:#x}; {n} kept attachments stand in for Discord's", f - img.base));
     Ok(())
@@ -145,8 +130,7 @@ pub fn attachment_id(url: &[u8]) -> Option<u64> {
 }
 
 unsafe extern "C" fn hook(out: *mut u8, method: *const u8, flag: u8, ptr: *const u8, len: usize) -> *mut u8 {
-    #[allow(static_mut_refs)]
-    let orig = HOOK.as_ref().unwrap();
+    let orig = HOOK.get().unwrap();
     if !ptr.is_null() && (40..2048).contains(&len) {
         let url = std::slice::from_raw_parts(ptr, len);
         if let Some(id) = attachment_id(url) {

@@ -13,7 +13,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
-use retour::RawDetour;
 use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
 
 use crate::log;
@@ -31,8 +30,6 @@ struct Traced {
 
 static LIST: OnceLock<Vec<Traced>> = OnceLock::new();
 static PHX: OnceLock<(usize, usize, usize)> = OnceLock::new();
-/// Kept so the detours stay in place
-static mut HOOKS: Vec<RawDetour> = Vec::new();
 
 /// How many calls of each function get their stack logged, and how many marked calls
 const STACKS: u32 = 3;
@@ -147,12 +144,7 @@ pub(crate) unsafe fn on_entry(img: &Image, target: usize, tag: u32, f: EntryFn) 
     a.raw(&[0x41, 0x5b, 0x41, 0x5a, 0x58, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59]);
     a.rip(&[0xff, 0x25], tramp_slot, &[])?; // jmp [trampoline]
     std::ptr::copy_nonoverlapping(a.buf.as_ptr(), cave as *mut u8, a.buf.len());
-    let d = RawDetour::new(target as *const (), cave as *const ()).map_err(|e| e.to_string())?;
-    *(tramp_slot as *mut usize) = d.trampoline() as *const () as usize;
-    d.enable().map_err(|e| e.to_string())?;
-    #[allow(static_mut_refs)]
-    HOOKS.push(d);
-    Ok(())
+    crate::hook::install_raw(tramp_slot as *mut usize, target, cave)
 }
 
 /// The registers kept by the stub, from its lowest address: r9, r8, rdx, rcx (pushed rcx first)

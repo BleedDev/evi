@@ -171,7 +171,7 @@ pub(crate) fn themes_meta(css: &str, file: &str) -> ThemeInfo {
 }
 
 fn strip_css(file: &str) -> &str {
-    if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".css") {
+    if is_theme_file(file) {
         &file[..file.len() - 4]
     } else {
         file
@@ -179,7 +179,8 @@ fn strip_css(file: &str) -> &str {
 }
 
 fn is_theme_file(file: &str) -> bool {
-    file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".css")
+    // `get`: four bytes from the end can be inside a letter (a Chinese or Korean name)
+    file.len().checked_sub(4).and_then(|at| file.get(at..)).is_some_and(|end| end.eq_ignore_ascii_case(".css"))
 }
 
 /// isPlainThemeFileName: no folders, no "..", no hidden files, ends in .css
@@ -958,6 +959,21 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_in_any_language() {
+        // Four bytes from the end is inside a letter of the first three
+        for name in ["\u{65b0}\u{5efa}\u{6587}\u{4ef6}\u{5939}", "\u{c0c8} \u{d3f4}\u{b354}", "a\u{1f319}\u{fe0f}", "\u{1f319}", "\u{e9}", "css", "", "x.txt"] {
+            assert!(!is_theme_file(name), "{name}");
+            assert_eq!(strip_css(name), name);
+        }
+        for (name, bare) in [("\u{65b0}\u{5efa}.css", "\u{65b0}\u{5efa}"), ("\u{d14c}\u{b9c8}.CSS", "\u{d14c}\u{b9c8}"), ("\u{1f319}.css", "\u{1f319}"), (".css", "")] {
+            assert!(is_theme_file(name), "{name}");
+            assert_eq!(strip_css(name), bare);
+        }
+        assert_eq!(themes_meta("body{}", "\u{591c}\u{95f4}.css").name, "\u{591c}\u{95f4}");
+        assert!(plain_theme_file("\u{591c}\u{95f4}.css") && !plain_theme_file("\u{591c}\u{95f4}"));
+    }
 
     #[test]
     fn meta_like_evi() {

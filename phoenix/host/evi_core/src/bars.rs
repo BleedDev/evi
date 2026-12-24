@@ -16,7 +16,7 @@
 //! and length (in 160-byte quads) are a vector in the scene.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -38,7 +38,7 @@ const TINT_A: f32 = 0x14 as f32 / 255.0;
 const WIDTH: f32 = 2.0;
 
 type BatchesFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-static mut HOOK: Option<GenericDetour<BatchesFn>> = None;
+static HOOK: OnceLock<GenericDetour<BatchesFn>> = OnceLock::new();
 /// Where the quads slice (start, end) is in the iterator `Scene::batches` returns, plus 1
 static SLICE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Gave up on this Phoenix (its quads weren't found)
@@ -48,7 +48,14 @@ static BARS: AtomicU64 = AtomicU64::new(0);
 /// `Scene::batches`, by what it does (see the top)
 pub fn find(img: &Image) -> Result<usize, String> {
     // Kept per Phoenix build (scans.rs); the key's number goes up whenever the search below changes
-    let found = img.memo_addrs("bars:batches1", |f| img.function_start(f) == Some(f), || search(img));
+    // (kept answers are held against the same code)
+    let ok = |f: usize| {
+        img.function_bounds(f).is_some_and(|(s, e)| s == f && {
+            let body = unsafe { std::slice::from_raw_parts(s as *const u8, e - s) };
+            (0..body.len()).any(|i| is_batches(body, i))
+        })
+    };
+    let found = img.memo_addrs("bars:batches1", ok, || search(img));
     match found[..] {
         [f] => Ok(f),
         [] => Err("GPUI's Scene::batches wasn't found".into()),
@@ -56,8 +63,8 @@ pub fn find(img: &Image) -> Result<usize, String> {
     }
 }
 
-fn search(img: &Image) -> Vec<usize> {
-    let text = unsafe { std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1) };
+/// The multiplications `Scene::batches` starts its work with, at `text[i]`
+fn is_batches(text: &[u8], i: usize) -> bool {
     let rex = |b: u8| b == 0x48 || b == 0x4c;
     let imul8 = |w: &[u8], imm: u8| w.windows(8).any(|x| rex(x[0]) && x[1] == 0x6b && x[2] & 0xc0 == 0x80 && x[7] == imm);
     let unset = |w: &[u8]| w.windows(7).any(|x| x[0] == 0xc7 && x[1] == 0x40 && x[3..] == [0xff; 4]);
@@ -65,31 +72,33 @@ fn search(img: &Image) -> Vec<usize> {
     let times160 = |w: &[u8]| {
         w.windows(8).any(|x| x[0] & 0xf8 == 0x48 && x[1] == 0x8d && x[3] & 0xc0 == 0x80 && x[4] & 0xf8 == 0x48 && x[5] == 0xc1 && x[6] & 0xf8 == 0xe0 && x[7] == 5)
     };
+    let Some(x) = text.get(i..i + 11) else { return false };
+    rex(x[0]) && x[1] == 0x69 && x[2] & 0xc0 == 0x80 && x[7..] == [0xa8, 0, 0, 0] && {
+        let w = &text[i..(i + 0x40).min(text.len())];
+        let w2 = &text[i..(i + 0x240).min(text.len())];
+        imul8(w, 0x5c) && unset(w2) && times160(w2)
+    }
+}
+
+fn search(img: &Image) -> Vec<usize> {
+    crate::scan::walk();
+    let text = unsafe { std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1) };
     let mut found = Vec::new();
-    let mut i = 0;
-    while i + 11 <= text.len() {
-        let x = &text[i..i + 11];
-        if rex(x[0]) && x[1] == 0x69 && x[2] & 0xc0 == 0x80 && x[7..] == [0xa8, 0, 0, 0] {
-            let w = &text[i..(i + 0x40).min(text.len())];
-            let w2 = &text[i..(i + 0x240).min(text.len())];
-            if imul8(w, 0x5c) && unset(w2) && times160(w2) {
-                if let Some(f) = img.function_start(img.text.0 + i) {
-                    if !found.contains(&f) {
-                        found.push(f);
-                    }
+    for i in 0..text.len() {
+        if is_batches(text, i) {
+            if let Some(f) = img.function_start(img.text.0 + i) {
+                if !found.contains(&f) {
+                    found.push(f);
                 }
             }
         }
-        i += 1;
     }
     found
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
-    let d = GenericDetour::<BatchesFn>::new(std::mem::transmute::<usize, BatchesFn>(f), batches).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| format!("hook: {e}"))?;
-    HOOK = Some(d);
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, BatchesFn>(f), batches as BatchesFn)?;
     log(&format!("pages: deleted messages get their red bar in GPUI's Scene::batches at {:#x}", f - img.base));
     Ok(())
 }
@@ -177,7 +186,7 @@ fn scale(w: f32, h: f32) -> f32 {
 }
 
 unsafe extern "C" fn batches(out: *mut u8, scene: *const u8) -> *mut u8 {
-    let r = HOOK.as_ref().unwrap().call(out, scene);
+    let r = HOOK.get().unwrap().call(out, scene);
     if OFF.load(Ordering::Relaxed) {
         return r;
     }

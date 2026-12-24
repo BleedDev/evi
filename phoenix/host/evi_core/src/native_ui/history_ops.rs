@@ -11,30 +11,35 @@ use std::{
     mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
 
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const ENSURE_SITE_1: usize = 0x05f9_63e1;
+/// The chat list's layout: the chat on screen
 const ENSURE_SITE_2: usize = 0x0615_4270;
+/// The user panel's render, taking the client of the account it shows
+const PANEL_SITE: usize = 0x08d5_602f;
 const QUEST_BAR_SITE: usize = 0x10bd_2c08;
 const REFRESH_QUESTS_SITE: usize = 0x1130_65fb;
 const ENSURE_WINDOW_FN: usize = 0x0c8d_f570;
 const QUEST_BAR_STATE_FN: usize = 0x10c0_2713;
 const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
+const PANEL_FN: usize = 0x08b9_7934;
 const PRELOAD_CHANNEL_FN: usize = 0x0c8e_2330;
 const FETCH_CHANNEL_MESSAGES_FN: usize = 0x0c8d_ee70;
 const UNLOCK_SHARED_SLOW_FN: usize = 0x13f4_cace;
 
-// Verified `ArcInner<ClientInner>` and `CacheLock<Cache>` field offsets.
-const CLIENT_CACHE_LOCK_OFF: usize = 0x7e8;
+// `ArcInner<ClientInner>` and `CacheLock<Cache>` fields: the instructions that use them say where
+// they are (`offset`).
+const CLIENT_CACHE_LOCK: usize = 0x0c84_5b92;
 const CLIENT_MIN_READABLE: usize = 0x2100;
 const CACHE_LOCK_INNER_OFF: usize = 0x10;
-const CACHE_LOCK_SELF_TAG_OFF: usize = 0x3880;
-const CACHE_LOCK_SELF_ID_OFF: usize = 0x38a8;
-const CACHE_LOCK_BARRIER_OFF: usize = 0xbd90;
-const CACHE_LOCK_MIN_READABLE: usize = CACHE_LOCK_INNER_OFF + CACHE_LOCK_BARRIER_OFF + 8;
+const CACHE_SELF_TAG: usize = 0x0c84_5bb1;
+const CACHE_SELF_ID: usize = 0x0c84_5bbe;
+const CACHE_BARRIER: usize = 0x0d35_acc7;
 
 /// Which native history fetch direction/anchor to trigger on Phoenix's `Client`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +60,7 @@ struct CapturedClient {
 static CAPTURED: Mutex<Option<CapturedClient>> = Mutex::new(None);
 
 pub(crate) fn available() -> bool {
-    READY.load(Ordering::Acquire) && base() != 0
+    READY.load(Ordering::Acquire)
 }
 
 pub(crate) fn has_client() -> bool {
@@ -81,12 +86,16 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_history_ops",
         active: &READY,
+        layout: Layout { moves: &[&[CLIENT_CACHE_LOCK], &[CACHE_SELF_TAG], &[CACHE_SELF_ID], &[CACHE_BARRIER]], ..Default::default() },
+        uses: &[PRELOAD_CHANNEL_FN, UNLOCK_SHARED_SLOW_FN],
         sites: vec![
             Site::new(ENSURE_SITE_1, ENSURE_WINDOW_FN, detour_ensure as *const ()),
-            Site::new(ENSURE_SITE_2, ENSURE_WINDOW_FN, detour_ensure as *const ()),
-            // Early post-login `&Client` capture sites so `with_pinned_client` works before any text channel opens.
-            Site::new(QUEST_BAR_SITE, QUEST_BAR_STATE_FN, detour_quest_bar_state as *const ()),
-            Site::new(REFRESH_QUESTS_SITE, REFRESH_QUESTS_FN, detour_refresh_quests as *const ()),
+            Site::new(ENSURE_SITE_2, ENSURE_WINDOW_FN, detour_chat as *const ()),
+            // The user panel's render: first thing, it takes the client of the account it shows
+            Site::new(PANEL_SITE, PANEL_FN, detour_panel as *const ()),
+            // Not needed: early post-login `&Client` capture sites so `with_pinned_client` works before any text channel opens.
+            Site::optional(QUEST_BAR_SITE, QUEST_BAR_STATE_FN, detour_quest_bar_state as *const ()),
+            Site::optional(REFRESH_QUESTS_SITE, REFRESH_QUESTS_FN, detour_refresh_quests as *const ()),
         ],
         hook: None,
         data: &[],
@@ -97,12 +106,9 @@ pub(super) fn group() -> Group {
             // Call site 2 context around `call ops::history::ensure_window`
             (0x0615_4260, &[0x48, 0x8d, 0x8d, 0xc8, 0x04, 0x00, 0x00, 0x48, 0x89, 0x01, 0x48, 0x89, 0xf2, 0x45, 0x89, 0xe0]),
             (0x0615_4275, &[0x90, 0x89, 0xc3]),
-            // Early post-login quest bar call site (`rcx = &Client`) & target prologue (`(&Client) -> bool`)
-            (0x10bd_2c05, &[0x48, 0x89, 0xf1, 0xe8, 0x06, 0xfb, 0x02, 0x00, 0x48, 0x8d, 0x54, 0x24, 0x28, 0x48, 0x89, 0x3a]),
-            (QUEST_BAR_STATE_FN, &[0x56, 0x48, 0x81, 0xec, 0x40, 0x07, 0x00, 0x00, 0x48, 0x89, 0xca, 0x48, 0x8d, 0xb4, 0x24, 0xb0, 0x03, 0x00, 0x00, 0x48, 0x89, 0xf1, 0xe8, 0x82]),
-            // Early post-login quest refresh call site (`rcx = &Client`) & target prologue (`(&Client)`)
-            (0x1130_65f5, &[0x48, 0x89, 0xd6, 0x48, 0x89, 0xd1, 0xe8, 0x22, 0x69, 0x8d, 0xff, 0x48, 0x89, 0xf1, 0x48, 0x83]),
-            (REFRESH_QUESTS_FN, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x15, 0xb6, 0xc7, 0x9d, 0x0f, 0xe8, 0xd1, 0x50, 0xfa, 0xff, 0x48, 0x89, 0xc7]),
+            // User panel render: `client.clone()` into a local, then the call with `rcx = &Client`
+            (0x08d5_6010, &[0x90, 0x48, 0x8b, 0x00, 0xf0, 0x48, 0xff, 0x00, 0x0f, 0x8e, 0x2e, 0x57, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0xc8, 0x36, 0x00, 0x00, 0x48, 0x89, 0x01]),
+            (PANEL_FN, &[0x55, 0x56, 0x48, 0x81, 0xec, 0xe8, 0x04, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x04, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0xe8]),
             // `ops::history::ensure_window(&Client, channel_id: u64, flag: u8) -> u8`
             (ENSURE_WINDOW_FN, &[0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0x54, 0x24, 0x30, 0x44, 0x88, 0x44, 0x24, 0x2f, 0x4c, 0x8d, 0x0d, 0x23, 0x62, 0x66, 0x0b, 0x48, 0x8d, 0x54, 0x24, 0x30]),
             // `ops::history::preload_channel(&Client, channel_id: u64, guild_hint_tag: u64, guild_hint_id: u64) -> u8`
@@ -121,21 +127,37 @@ pub(super) fn group() -> Group {
     }
 }
 
-/// Non-blocking shared read of Phoenix's `CacheLock<Cache>` via `parking_lot::RawRwLock`.
-/// Passes `lock_ptr` (`&Cache`) to `read` only when `barrier == 0` and guarantees unlock on unwind.
+/// Non-blocking shared read of Phoenix's `CacheLock<Cache>` for a client Evi kept: its memory is
+/// checked first. See `read_cache`.
 pub(super) unsafe fn try_read_cache<R>(
-    img_base: usize,
     arc_inner: usize,
     read: impl FnOnce(usize) -> R,
 ) -> Option<R> {
-    if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, CLIENT_CACHE_LOCK_OFF + 8) {
+    let (lock_off, barrier_off) = (offset(CLIENT_CACHE_LOCK, 0x7e8) as usize, offset(CACHE_BARRIER, 0xbd90) as usize);
+    if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, lock_off + 8) {
         return None;
     }
-    let cache_arc = ((arc_inner + CLIENT_CACHE_LOCK_OFF) as *const usize).read();
-    if cache_arc == 0 || cache_arc % 8 != 0 || !crate::frame::readable(cache_arc, CACHE_LOCK_MIN_READABLE) {
+    let lock_ptr = cache_of(arc_inner)?;
+    if !crate::frame::readable(lock_ptr, barrier_off + 8) {
         return None;
     }
-    let lock_ptr = cache_arc + CACHE_LOCK_INNER_OFF;
+    read_cache(lock_ptr, read)
+}
+
+/// The cache of a client Phoenix is passing right now, so its memory is there. (Asking Windows about
+/// it, as for a kept one, took longer than the rest of these hooks, on every layout of the chat.)
+unsafe fn cache_of(arc_inner: usize) -> Option<usize> {
+    if arc_inner == 0 || arc_inner % 8 != 0 {
+        return None;
+    }
+    let cache_arc = ((arc_inner + offset(CLIENT_CACHE_LOCK, 0x7e8) as usize) as *const usize).read();
+    (cache_arc != 0 && cache_arc % 8 == 0).then_some(cache_arc + CACHE_LOCK_INNER_OFF)
+}
+
+/// Via `parking_lot::RawRwLock`: passes `lock_ptr` (`&Cache`) to `read` only when `barrier == 0` and
+/// guarantees unlock on unwind. None when the cache is being written.
+unsafe fn read_cache<R>(lock_ptr: usize, read: impl FnOnce(usize) -> R) -> Option<R> {
+    let barrier_off = offset(CACHE_BARRIER, 0xbd90) as usize;
     let lock = &*(lock_ptr as *const AtomicUsize);
     let state = lock.load(Ordering::Relaxed);
     // Reject if WRITER_BIT (0x8) or READERS_PARKED_BIT (0x1) is set, or reader count near overflow.
@@ -145,7 +167,7 @@ pub(super) unsafe fn try_read_cache<R>(
     if lock.compare_exchange(state, state + 0x10, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return None;
     }
-    let barrier = ((lock_ptr + CACHE_LOCK_BARRIER_OFF) as *const u64).read();
+    let barrier = ((lock_ptr + barrier_off) as *const u64).read();
     let result = if barrier == 0 {
         catch_unwind(AssertUnwindSafe(|| read(lock_ptr))).ok()
     } else {
@@ -153,39 +175,43 @@ pub(super) unsafe fn try_read_cache<R>(
     };
     let prev = lock.fetch_sub(0x10, Ordering::Release);
     if (prev & !0xd) == 0x12 {
-        let slow: unsafe extern "C" fn(usize) = transmute(img_base + UNLOCK_SHARED_SLOW_FN);
+        let slow: unsafe extern "C" fn(usize) = transmute(at(UNLOCK_SHARED_SLOW_FN));
         slow(lock_ptr);
     }
     result
 }
 
-/// Non-blocking read of `self_user_id` from `ArcInner<ClientInner>` via `parking_lot::RawRwLock`.
-unsafe fn try_read_self_user_id(img_base: usize, arc_inner: usize) -> Option<u64> {
-    try_read_cache(img_base, arc_inner, |lock_ptr| {
-        let tag = ((lock_ptr + CACHE_LOCK_SELF_TAG_OFF) as *const u64).read();
-        if tag != 2 {
-            let uid = ((lock_ptr + CACHE_LOCK_SELF_ID_OFF) as *const u64).read();
-            (uid != 0).then_some(uid)
-        } else {
-            None
-        }
-    })
-    .flatten()
+/// `self_user_id` in a cache that may be read
+unsafe fn self_user_id(lock_ptr: usize) -> Option<u64> {
+    let tag = ((lock_ptr + offset(CACHE_SELF_TAG, 0x3880) as usize) as *const u64).read();
+    if tag != 2 {
+        let uid = ((lock_ptr + offset(CACHE_SELF_ID, 0x38a8) as usize) as *const u64).read();
+        (uid != 0).then_some(uid)
+    } else {
+        None
+    }
 }
 
-/// Records an observed `ArcInner<ClientInner>` if it matches the currently confirmed account.
-pub(crate) fn observe_client(arc_inner: usize) {
-    if cfg!(test) || !available() || arc_inner == 0 || arc_inner % 8 != 0 {
-        return;
+/// Whose client it is, for one Phoenix is passing right now. Its cache may be locked for a moment by
+/// a gateway event: tried again for at most `wait`.
+unsafe fn user_of(arc_inner: usize, wait: Duration) -> Option<u64> {
+    let lock_ptr = cache_of(arc_inner)?;
+    if let Some(user) = read_cache(lock_ptr, |c| self_user_id(c)) {
+        return user;
     }
-    let revision = crate::discord::revision();
-    if revision % 2 != 0 {
-        return;
+    let start = Instant::now();
+    while start.elapsed() < wait {
+        (0..200).for_each(|_| std::hint::spin_loop());
+        if let Some(user) = read_cache(lock_ptr, |c| self_user_id(c)) {
+            return user;
+        }
     }
-    let Some(confirmed) = crate::discord::confirmed() else { return };
-    let img_base = base();
-    let Some(user_id) = (unsafe { try_read_self_user_id(img_base, arc_inner) }) else { return };
-    if user_id != confirmed || crate::discord::revision() != revision {
+    None
+}
+
+/// Records an observed `ArcInner<ClientInner>` (`user_id`'s) if it matches the currently confirmed account.
+fn capture(arc_inner: usize, user_id: u64, revision: u64) {
+    if revision % 2 != 0 || crate::discord::confirmed() != Some(user_id) || crate::discord::revision() != revision {
         return;
     }
     if let Ok(mut slot) = CAPTURED.try_lock() {
@@ -194,50 +220,77 @@ pub(crate) fn observe_client(arc_inner: usize) {
 }
 
 type EnsureWindowFn = unsafe extern "C" fn(*const *const u8, u64, u8) -> u8;
+type PanelFn = unsafe extern "C" fn(*const *const u8) -> usize;
 type QuestBarStateFn = unsafe extern "C" fn(*const *const u8) -> u8;
 type RefreshQuestsFn = unsafe extern "C" fn(*const *const u8);
 
 unsafe fn observe_client_slot(client: *const *const u8) {
     if available() && !client.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if crate::frame::readable(client as usize, std::mem::size_of::<usize>()) {
-                let arc_inner = client.read() as usize;
-                observe_client(arc_inner);
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
+            let arc_inner = client.read() as usize;
+            let revision = crate::discord::revision();
+            // The one it has already (with_pinned_client checks it in full before using it)
+            if CAPTURED.try_lock().is_ok_and(|g| g.is_some_and(|c| c.arc_inner == arc_inner && c.revision == revision)) {
+                return;
             }
-        }));
+            if let Some(user) = user_of(arc_inner, Duration::ZERO) {
+                capture(arc_inner, user, revision);
+            }
+        })));
     }
 }
 
 unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: EnsureWindowFn = transmute(img_base + ENSURE_WINDOW_FN);
+    let orig: EnsureWindowFn = transmute(at(ENSURE_WINDOW_FN));
     orig(client, channel_id, flag)
 }
 
+/// The chat list lays out this channel's messages
+unsafe extern "C" fn detour_chat(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
+    if available() {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(|| crate::pages::chat_laid_out(channel_id)));
+    }
+    detour_ensure(client, channel_id, flag)
+}
+
+/// The user panel is drawn for this client's account
+unsafe extern "C" fn detour_panel(client: *const *const u8) -> usize {
+    if available() && !client.is_null() {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
+            // Read every time, the client Evi has too: this is how Evi learns of an account switch.
+            // The panel may not be drawn again soon, so a locked cache is waited for a little
+            let arc_inner = client.read() as usize;
+            if let Some(user) = user_of(arc_inner, Duration::from_micros(100)) {
+                crate::pages::account_shows(user);
+                capture(arc_inner, user, crate::discord::revision());
+            }
+        })));
+    }
+    let orig: PanelFn = transmute(at(PANEL_FN));
+    orig(client)
+}
+
 unsafe extern "C" fn detour_quest_bar_state(client: *const *const u8) -> u8 {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: QuestBarStateFn = transmute(img_base + QUEST_BAR_STATE_FN);
+    let orig: QuestBarStateFn = transmute(at(QUEST_BAR_STATE_FN));
     orig(client)
 }
 
 unsafe extern "C" fn detour_refresh_quests(client: *const *const u8) {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: RefreshQuestsFn = transmute(img_base + REFRESH_QUESTS_FN);
+    let orig: RefreshQuestsFn = transmute(at(REFRESH_QUESTS_FN));
     orig(client);
 }
 
-/// Runs `f(img_base, &client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
+/// Runs `f(&client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
 /// (`strong >= 2` transient bump) and verified against `discord::confirmed()` + `revision()`.
 /// Returns `None` cleanly if hooks are unavailable, no validated `Client` has been captured, or an
 /// account switch is in progress.
-pub(crate) fn with_pinned_client<R>(f: impl FnOnce(usize, *const *const u8) -> R) -> Option<R> {
+pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Option<R> {
     if cfg!(test) || !available() {
         return None;
     }
-    let img_base = base();
     let revision = crate::discord::revision();
     if revision % 2 != 0 {
         return None;
@@ -290,14 +343,14 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(usize, *const *const u8) -> R
 
         if crate::discord::revision() != revision
             || crate::discord::confirmed() != Some(confirmed)
-            || try_read_self_user_id(img_base, arc_inner) != Some(confirmed)
+            || try_read_cache(arc_inner, |c| self_user_id(c)).flatten() != Some(confirmed)
         {
             reset();
             return None;
         }
 
         let client_slot = arc_inner as *const u8;
-        catch_unwind(AssertUnwindSafe(|| f(img_base, &client_slot))).ok()
+        catch_unwind(AssertUnwindSafe(|| f(&client_slot))).ok()
     }
 }
 
@@ -316,9 +369,9 @@ pub(crate) fn trigger_fetch(channel_id: u64, trigger: FetchTrigger) -> bool {
     if channel_id == 0 {
         return false;
     }
-    with_pinned_client(|img_base, client| unsafe {
+    with_pinned_client(|client| unsafe {
         let preload_fn: unsafe extern "C" fn(*const *const u8, u64, u64, u64) -> u8 =
-            transmute(img_base + PRELOAD_CHANNEL_FN);
+            transmute(at(PRELOAD_CHANNEL_FN));
         preload_fn(client, channel_id, 0u64, 0u64) != 0
     })
     .unwrap_or(false)
@@ -328,15 +381,53 @@ pub(crate) fn trigger_fetch(channel_id: u64, trigger: FetchTrigger) -> bool {
 mod tests {
     use super::*;
 
+    /// A client and its cache as Phoenix lays them out, for user 42
+    fn made_up() -> (Vec<u64>, Vec<u64>) {
+        let mut cache = vec![0u64; (CACHE_LOCK_INNER_OFF + 0xbd90) / 8 + 1];
+        cache[(CACHE_LOCK_INNER_OFF + 0x38a8) / 8] = 42;
+        let mut client = vec![0u64; 0x7e8 / 8 + 1];
+        client[0x7e8 / 8] = cache.as_ptr() as u64;
+        (client, cache)
+    }
+
     #[test]
-    fn group_structure_and_version_gate() {
+    fn whose_client_it_is() {
+        let (client, mut cache) = made_up();
+        let c = cache.as_mut_ptr();
+        let arc = client.as_ptr() as usize;
+        let set = |at: usize, v: u64| unsafe { c.add((CACHE_LOCK_INNER_OFF + at) / 8).write_volatile(v) };
+        let soon = Duration::from_micros(100);
+        unsafe {
+            assert_eq!(user_of(arc, Duration::ZERO), Some(42));
+            assert_eq!(try_read_cache(arc, |c| self_user_id(c)), Some(Some(42)));
+            assert_eq!(c.add(CACHE_LOCK_INNER_OFF / 8).read(), 0, "still locked");
+            // Nobody logged in: an answer, not something to wait for
+            set(0x3880, 2);
+            assert_eq!(user_of(arc, Duration::from_secs(60)), None);
+            set(0x3880, 0);
+            // Being written: given up soon, and read once that's over
+            set(0, 8);
+            let t = Instant::now();
+            assert_eq!(user_of(arc, soon), None);
+            assert!(t.elapsed() >= soon && t.elapsed() < Duration::from_millis(50));
+            let at = c as usize + CACHE_LOCK_INNER_OFF;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                (*(at as *const AtomicUsize)).store(0, Ordering::Release);
+            });
+            assert_eq!(user_of(arc, Duration::from_secs(10)), Some(42));
+            writer.join().unwrap();
+            assert_eq!(user_of(0, soon), None);
+        }
+    }
+
+    #[test]
+    fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_history_ops");
-        assert_eq!(g.sites.len(), 4);
+        assert_eq!(g.sites.len(), 5);
         assert!(g.hook.is_none());
         assert!(!g.evidence.is_empty());
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
         assert!(!available());
         assert!(!has_client());
         assert!(!trigger_fetch(42, FetchTrigger::Latest));

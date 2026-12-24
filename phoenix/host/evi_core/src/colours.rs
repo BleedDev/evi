@@ -538,7 +538,7 @@ unsafe fn file(img: &crate::scan::Image) -> Option<&'static Mana> {
     if let Some(m) = FILE.get() {
         return Some(m);
     }
-    let at = img.find_rdata_raw(MANA)?;
+    let at = img.find_rdata(MANA)?;
     // At most the rest of its section: the file ends at its own closing brace
     let max = img.rdata_left(at).min(4 << 20);
     let bytes = std::slice::from_raw_parts(at as *const u8, max);
@@ -598,7 +598,7 @@ unsafe fn write_file(m: &Mana, colours: &[Vec<u32>]) -> Result<(), String> {
     Ok(())
 }
 
-/// Phoenix's settings are open (uia.rs): its panels stay solid then. Settings is drawn over the chat
+/// Phoenix's settings are open (pages.rs): its panels stay solid then. Settings is drawn over the chat
 /// in the same frame, so see-through panels showed the chat and the DM list through it, and
 /// Phoenix's own page through Evi's (2026-12-17)
 static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -635,6 +635,33 @@ pub fn frame_colour() -> [f32; 3] {
     [(v >> 24) as f32 / 255.0, ((v >> 16) & 0xff) as f32 / 255.0, ((v >> 8) & 0xff) as f32 / 255.0]
 }
 
+/// What Phoenix's settings window can be painted with. In any two themes these differ
+const SETTINGS_WINDOW: [&str; 5] = ["background-base-low", "background-base-lower", "background-base-lowest", "app-frame-background", "modal-background"];
+
+/// The theme whose settings window has this colour (0xRRGGBB, give or take a rounding). `shown`
+/// stays when it's one of them: a theme's CSS can make them alike
+fn painted_in(names: &[String], now: &[Vec<u32>], rgb: u32, shown: Option<usize>) -> Option<usize> {
+    let near = |v: u32| [24, 16, 8].iter().zip([16, 8, 0]).all(|(a, b)| ((v >> a) & 0xff).abs_diff((rgb >> b) & 0xff) <= 1);
+    let spots: Vec<usize> = SETTINGS_WINDOW.iter().filter_map(|w| names.iter().position(|n| n == w)).collect();
+    let has = |t: &usize| spots.iter().any(|&i| now[*t].get(i).is_some_and(|&v| near(v)));
+    shown.filter(has).or_else(|| (0..now.len()).find(has))
+}
+
+/// Phoenix drew its settings window in this colour (its UI thread, each frame: only a new colour is
+/// looked up, and no lock is waited for)
+pub fn settings_painted(rgb: u32) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    if SEEN.load(std::sync::atomic::Ordering::Relaxed) == rgb {
+        return;
+    }
+    let (Some(m), Ok(now)) = (FILE.get(), NOW.try_lock()) else { return };
+    let Some(now) = now.as_ref() else { return };
+    SEEN.store(rgb, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = painted_in(&m.names, now, rgb, crate::paint::drawn_theme()) {
+        crate::paint::theme_drawn(t);
+    }
+}
+
 /// For probe.rs: Phoenix's colours are found and read
 pub unsafe fn check(img: &crate::scan::Image) -> Result<(), String> {
     let m = file(img).ok_or("themes/mana.json wasn't found or isn't as Evi knows it")?;
@@ -646,9 +673,12 @@ pub unsafe fn check(img: &crate::scan::Image) -> Result<(), String> {
 /// From DllMain, before Phoenix reads its themes: the themes switched on go in as Phoenix's colours
 pub unsafe fn early(img: &crate::scan::Image) {
     let t = std::time::Instant::now();
-    let Some(m) = file(img) else {
-        log("themes: Phoenix's colours (themes/mana.json) weren't found; themes don't apply");
-        return;
+    let m = match crate::pulls::hook(img, "themes", || file(img).ok_or("Phoenix's colours (themes/mana.json) weren't found".to_string())) {
+        Ok(m) => m,
+        Err(e) => {
+            log(&format!("themes: {e}; themes don't apply"));
+            return;
+        }
     };
     let sheets = sheets(&crate::data::dir());
     let (now, set, follow, panels) = compute(m, &sheets, true);
@@ -756,6 +786,7 @@ pub fn refresh() {
         }
         let tables = rewrite_tables(&was, &now);
         *NOW.lock().unwrap() = Some(now);
+        crate::paint::recolour();
         log(&format!("themes: {} stylesheets on; {:?} colours set, {panels} panels see-through; {tables} of Phoenix's colour tables rewritten in {} ms", sheets.len(), set, t.elapsed().as_millis()));
         crate::render::wake();
         crate::colours::repaint();
@@ -788,6 +819,29 @@ mod tests {
 
     fn names() -> Vec<String> {
         ["background-base-low", "background-base-lower", "chat-background", "text-default", "text-strong", "white"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_theme_settings_is_drawn_in() {
+        let names: Vec<String> = SETTINGS_WINDOW.iter().map(|s| s.to_string()).collect();
+        // 2.0.102170's: dark, light, midnight, darker
+        let now = vec![
+            vec![0x36373eff, 0x323339ff, 0x2c2d32ff, 0x25262aff, 0x393a41ff],
+            vec![0xfbfbfbff, 0xfbfbfbff, 0xf3f3f4ff, 0xe8e8eaff, 0xffffffff],
+            vec![0x000000ff, 0x000000ff, 0x000000ff, 0x000000ff, 0x0a0a0cff],
+            vec![0x202024ff, 0x1a1a1eff, 0x121214ff, 0x070709ff, 0x242429ff],
+        ];
+        for (t, colours) in now.iter().enumerate() {
+            for c in colours {
+                assert_eq!(painted_in(&names, &now, c >> 8, None), Some(t), "{c:x}");
+            }
+        }
+        assert_eq!(painted_in(&names, &now, 0x202123, Some(0)), Some(3));
+        // Halfway from one theme to another
+        assert_eq!(painted_in(&names, &now, 0x1b1c1f, Some(0)), None);
+        // The same in every theme: the one shown stays
+        let same = vec![vec![0x112233ff; 5]; 4];
+        assert_eq!(painted_in(&names, &same, 0x112233, Some(3)), Some(3));
     }
 
     #[test]

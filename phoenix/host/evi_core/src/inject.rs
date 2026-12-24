@@ -14,7 +14,7 @@
 //! rbx,[rdi+0x1c0]`). Anything else and Evi sends nothing.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use retour::GenericDetour;
@@ -26,7 +26,7 @@ const EVENT: usize = 0x78;
 const DISPATCH: u64 = 7;
 
 type SendFn = unsafe extern "C" fn(*mut u8, *const usize, *const u8) -> *mut u8;
-static mut SEND: Option<GenericDetour<SendFn>> = None;
+static SEND: OnceLock<GenericDetour<SendFn>> = OnceLock::new();
 type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
 static CLONE: AtomicUsize = AtomicUsize::new(0);
 
@@ -68,40 +68,28 @@ fn search(img: &Image) -> Result<usize, String> {
     }
     targets.dedup();
     let [send] = targets[..] else { return Err(format!("the event send: {} candidates", targets.len())) };
-    let head = unsafe { std::slice::from_raw_parts(send as *const u8, 0x100) };
-    if !head.windows(10).any(|w| w == [0x48, 0x8b, 0x3a, 0x48, 0x8d, 0x9f, 0xc0, 0x01, 0x00, 0x00]) {
+    if !is_send(img, send) {
         return Err("the event send isn't the tokio channel send this was made for".into());
     }
     Ok(send)
 }
 
+/// The tokio channel send Evi's events are made for, by how it starts
+fn is_send(img: &Image, f: usize) -> bool {
+    let Some((start, end)) = img.function_bounds(f) else { return false };
+    let head = unsafe { std::slice::from_raw_parts(start as *const u8, 0x100.min(end - start)) };
+    start == f && head.windows(10).any(|w| w == [0x48, 0x8b, 0x3a, 0x48, 0x8d, 0x9f, 0xc0, 0x01, 0x00, 0x00])
+}
+
 pub fn find(img: &Image) -> Result<usize, String> {
-    let mut err = String::new();
-    let found = img.memo_addrs(
-        "inject:send1",
-        |f| img.function_start(f) == Some(f),
-        || match search(img) {
-            Ok(f) => vec![f],
-            Err(e) => {
-                err = e;
-                Vec::new()
-            }
-        },
-    );
-    match found[..] {
-        [f] => Ok(f),
-        _ if !err.is_empty() => Err(err),
-        _ => Err("the event send wasn't found".into()),
-    }
+    img.memo_one("inject:send1", "the event send", |f| is_send(img, f), || search(img))
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let send = find(img)?;
     let clone = crate::gateway::string_clone(img)?;
     CLONE.store(clone, Ordering::Relaxed);
-    let d = GenericDetour::<SendFn>::new(std::mem::transmute::<usize, SendFn>(send), send_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| format!("hook: {e}"))?;
-    SEND = Some(d);
+    crate::hook::install(&SEND, std::mem::transmute::<usize, SendFn>(send), send_hook as SendFn)?;
     log(&format!("inject: Phoenix's gateway events go through {:#x}; Evi can send its own", send - img.base));
     Ok(())
 }
@@ -154,8 +142,7 @@ unsafe extern "C" fn send_hook(out: *mut u8, holder: *const usize, ev: *const u8
             }
         }
     }
-    #[allow(static_mut_refs)]
-    SEND.as_ref().unwrap().call(out, holder, ev)
+    SEND.get().unwrap().call(out, holder, ev)
 }
 
 /// A copy of `s` in Phoenix's own allocator: (cap, ptr, len), cap == len
@@ -178,8 +165,7 @@ pub fn ready() -> bool {
 /// Phoenix gets the dispatch `name` with `d` (JSON), for `user`'s account (or the one events came
 /// through last), as if Discord had sent it
 pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
-    #[allow(static_mut_refs)]
-    let Some(send) = (unsafe { SEND.as_ref() }) else { return Err("this Phoenix can't take Evi's events".into()) };
+    let Some(send) = SEND.get() else { return Err("this Phoenix can't take Evi's events".into()) };
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
         return Err(format!("{name:?} isn't an event name"));
     }

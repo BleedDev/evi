@@ -1053,7 +1053,7 @@ fn download_verified(name: &str, url: &str, sha: &str, max: u64) -> Result<Vec<u
         return Err(format!(
             "{name} doesn't match the registry (sha256 {}\u{2026}, expected {}\u{2026}). Nothing was installed.",
             &actual[..12],
-            &sha[..12.min(sha.len())]
+            sha.get(..12).unwrap_or(sha)
         ));
     }
     Ok(body)

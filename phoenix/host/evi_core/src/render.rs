@@ -19,7 +19,7 @@ use crate::log;
 use crate::paint::{Painter, Rect};
 use crate::scan::Image;
 use crate::ui::{Input, Ui};
-use crate::uia;
+use crate::pages;
 
 static WAKE: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: Condvar = Condvar::new();
@@ -53,29 +53,6 @@ static ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 static HAND: AtomicBool = AtomicBool::new(false);
 
 /// Client pixels, in hit-test order.
-struct HoverRows {
-    rows: Vec<RECT>,
-    over: Option<usize>,
-}
-
-impl HoverRows {
-    fn moved(&mut self, mouse: Option<(i32, i32)>) -> bool {
-        let hit = mouse.and_then(|(x, y)| {
-            self.rows.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        });
-        std::mem::replace(&mut self.over, hit) != hit
-    }
-
-    fn painted(rows: Vec<RECT>, mouse: Option<(i32, i32)>) -> Self {
-        // Scrolling can put a tooltip under a stationary pointer.
-        let mut hover = Self { rows, over: None };
-        hover.moved(mouse);
-        hover
-    }
-}
-
-static HOVER_ROWS: Mutex<HoverRows> = Mutex::new(HoverRows { rows: Vec::new(), over: None });
-
 /// A dialog is open: Evi takes the mouse over the whole window
 static MODAL: AtomicBool = AtomicBool::new(false);
 /// Evi's text field has the keyboard
@@ -176,54 +153,24 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
+    // The main window's thread draws; frame.rs can't say so when its hook is off
+    crate::cost::ui_thread_is_this();
+    if let Some(r) = crate::cost::ui(crate::cost::Group::Window, || ours(hwnd, msg, wp, lp)) {
+        return r;
+    }
+    crate::feel::message(msg, || CallWindowProcW(orig, hwnd, msg, wp, lp))
+}
+
+/// Evi's part of a window message: what it answers when Phoenix isn't to hear it
+unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if matches!(msg, WM_KILLFOCUS | WM_SETFOCUS) { wake(); }
     // Evi's pop-ups are above everything, Evi's page included
     if let Some(r) = notice_msg(hwnd, msg, lp) {
-        return r;
+        return Some(r);
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
-    }
-    // A press on one of Evi's sidebar rows: its page shows now, not when the tree catches up
-    if msg == WM_LBUTTONDOWN && !MODAL.load(Ordering::Relaxed) {
-        let (x, y) = lparam_point(lp);
-        crate::uia::press(hwnd.0 as isize, x, y);
-    }
-    // A wheel turn over settings' sidebar moves Evi's rows: they're read again
-    if msg == WM_MOUSEWHEEL {
-        let (x, y) = lparam_point(lp);
-        crate::uia::sidebar_wheel(hwnd.0 as isize, x, y);
-    }
-    // A wheel turn over the chat while plugins mark messages in it: their marks move with it
-    if pane.is_none() && msg == WM_MOUSEWHEEL && wp.0 & 0x000c == 0 {
-        if let Some(clip) = uia::MARKS.try_lock().ok().and_then(|g| g.as_ref().filter(|m| m.0 == hwnd.0 as isize).map(|m| m.2)) {
-            let mut p = POINT { x: lparam_point(lp).0, y: lparam_point(lp).1 };
-            let _ = ScreenToClient(hwnd, &mut p);
-            if p.x >= clip.left && p.x < clip.right && p.y >= clip.top && p.y < clip.bottom {
-                crate::scroll::wheel(((wp.0 >> 16) & 0xffff) as i16);
-            }
-        }
-    }
-    if pane.is_none() && (msg == WM_MOUSEMOVE || msg == MOUSE_LEFT) {
-        // Over the chat: redraw when the mouse moves onto or off a message a plugin marks (hover cards)
-        if let Ok(mut hover) = HOVER_ROWS.try_lock() {
-            if !hover.rows.is_empty() {
-                let mouse = (msg == WM_MOUSEMOVE).then(|| lparam_point(lp));
-                if mouse.is_some() {
-                    let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
-                        dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
-                }
-                if hover.moved(mouse) {
-                    wake();
-                }
-            }
-        }
     }
     if let Some((h, r, scale)) = pane {
         if h == hwnd.0 as isize {
@@ -262,7 +209,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                         wake();
                         // Phoenix's page underneath never hears it
-                        return LRESULT(0);
+                        return Some(LRESULT(0));
                     } else if input.mouse.take().is_some() {
                         input.down = false;
                         drop(input);
@@ -280,7 +227,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                         INPUT.lock().unwrap().wheel += delta;
                         wake();
-                        return LRESULT(0);
+                        return Some(LRESULT(0));
                     }
                 }
                 WM_SETCURSOR => {
@@ -292,7 +239,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         if let Ok(c) = LoadCursorW(None, cursor) {
                             SetCursor(c);
                         }
-                        return LRESULT(1);
+                        return Some(LRESULT(1));
                     }
                 }
                 WM_CHAR if TYPING.load(Ordering::Relaxed) => {
@@ -300,7 +247,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         INPUT.lock().unwrap().chars.push(c);
                         wake();
                     }
-                    return LRESULT(0);
+                    return Some(LRESULT(0));
                 }
                 WM_KEYDOWN if TYPING.load(Ordering::Relaxed) => {
                     INPUT.lock().unwrap().keys.push(wp.0 as u32);
@@ -312,13 +259,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if !PeekMessageW(&mut queued, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
                         let _ = TranslateMessage(&MSG { hwnd, message: msg, wParam: wp, lParam: lp, ..Default::default() });
                     }
-                    return LRESULT(0);
+                    return Some(LRESULT(0));
                 }
                 _ => {}
             }
         }
     }
-    CallWindowProcW(orig, hwnd, msg, wp, lp)
+    None
 }
 
 unsafe fn subclass(hwnd: isize) {
@@ -376,7 +323,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     // Phoenix's two separator lines, drawn by Evi for a page's first moments (see LINES_FOR)
     let mut lines_page: Option<&'static str> = None;
     let mut lines_until: Option<Instant> = None;
-    // Said once per close that Phoenix's frame closed settings before UI Automation did
+    // Said once per close that Phoenix's frame closed settings
     let mut gone_said = false;
     // Following Phoenix's settings animation this frame: presented at once
     let mut followed;
@@ -407,13 +354,19 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             *w = false;
         }
         comp::commit_overdue();
-        if let Some(main) = *uia::MAIN.lock().unwrap() {
+        if crate::paint::stale() {
+            let theme = crate::paint::appearance().0;
+            let tokens = crate::paint::tokens(&img, &theme);
+            crate::plugins::people::set_theme(&tokens);
+            ui.set_tokens(&tokens);
+            log(&format!("pages: Phoenix's colours read again, theme {theme}"));
+        }
+        if let Some(main) = *pages::MAIN.lock().unwrap() {
             subclass(main);
         }
-        let mut open = uia::open();
-        // Phoenix's own frames say where its settings are (frame.rs): followed exactly, since UI
-        // Automation answers late while it animates. Gone from the frame is closed, whatever UI
-        // Automation still says; scaling and fading, the page does the same in the same frame.
+        let mut open = pages::open();
+        // Phoenix's own frames say where its settings are (frame.rs): followed exactly. Gone from the
+        // frame is closed; scaling and fading, the page does the same in the same frame.
         let look = open.map(|o| o.hwnd).or(shown_on).map_or(crate::frame::Settings::Unknown, |h| crate::frame::settings(comp::client_size(h)));
         let follow = !matches!(look, crate::frame::Settings::Unknown);
         if follow {
@@ -422,19 +375,17 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if matches!(look, crate::frame::Settings::Gone) {
             if open.is_some() && !gone_said {
                 gone_said = true;
-                log("pages: settings closed in Phoenix's frame (UI Automation still sees it): page gone");
+                log("pages: settings closed in Phoenix's frame: page gone");
             }
             open = None;
         } else {
             gone_said = false;
         }
-        // Message Logger's marks in the chat, while no Evi page is open
-        let (marks, marks_frame) = if open.is_none() { uia::marks_at() } else { (None, 0) };
         // Pop-ups over Discord: on its main window, settings open or not
         crate::plugins::services::appearance::flush(&mut ui.p);
         crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
-        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *uia::MAIN.lock().unwrap() } else { None };
+        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *pages::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
         let plugin_dialog_open = crate::ui::dialogs::is_open();
         if open.is_some() {
@@ -478,8 +429,8 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 chat_dialog = false;
             }
         }
-        let dialog_on = chat_dialog.then(|| *uia::MAIN.lock().unwrap()).flatten();
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(marks.as_ref().map(|m| m.0)).or(dialog_on).or(shown_on).or(notices_on);
+        let dialog_on = chat_dialog.then(|| *pages::MAIN.lock().unwrap()).flatten();
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -500,7 +451,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         last_frame = now;
         ui.painter().begin(&layer.swapchain, dpi * zoom)?;
         let window = Rect::new(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
-        // Settings closed while a page was shown at rest, without UI Automation seeing it shrink:
+        // Settings closed while a page was shown at rest, with its frames not known:
         // finish the close from halfway rather than vanish
         if !follow && open.is_none() && closing.is_none() && last_s >= 0.999 {
             if let (Some(h), Some((page, lay))) = (shown_on, *SHOWN.lock().unwrap()) {
@@ -570,10 +521,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     steady = Some((pane, size));
                 }
                 let settled = steady.unwrap().0;
-                // UI Automation sees settings at rest: where to look for it in Phoenix's frames
-                if pane.w >= settled.w - 3.0 && look.at_rest() || pane.w >= settled.w - 0.5 && !follow {
-                    crate::frame::settings_at_rest(size, o.frame, o.pane);
-                }
                 let s = if follow { 1.0 } else { (pane.w / settled.w).min(1.0) };
                 let (cx, cy) = (pane.x + pane.w / 2.0, pane.y + pane.h / 2.0);
                 let lay = Rect::new(cx - settled.w / 2.0, cy - settled.h / 2.0, settled.w, settled.h);
@@ -628,7 +575,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 }
             }
             _ if closing.is_some() => {
-                // Mid-close (UI Automation may still report the shrinking pane, or nothing)
+                // Mid-close (settings may still be in the frame, or not)
                 *PANE.lock().unwrap() = None;
                 TYPING.store(false, Ordering::Relaxed);
                 MODAL.store(false, Ordering::Relaxed);
@@ -643,39 +590,15 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             _ => {
                 *SHOWN.lock().unwrap() = None;
-                // Settings closed or another page: the chat's marks if there are any, else one
-                // transparent frame, then nothing. Marks never take the mouse.
+                // Settings closed or another page: one transparent frame, then nothing
                 if !chat_dialog {
                     *PANE.lock().unwrap() = None;
                     TYPING.store(false, Ordering::Relaxed);
                     MODAL.store(false, Ordering::Relaxed);
                 }
                 shown_on = None;
-                let mut hover_rows = Vec::new();
-                let mut p = POINT::default();
-                let cursor = (marks.is_some() && GetForegroundWindow().0 as isize == layer.hwnd
-                    && GetCursorPos(&mut p).is_ok() && ScreenToClient(HWND(layer.hwnd as _), &mut p).as_bool()).then_some((p.x, p.y));
                 ui.dt = dt;
                 ui.animating = false;
-                if let Some((h, rows, clip)) = &marks {
-                    // Where the chat has scrolled to on screen since UI Automation's answer
-                    let dy = crate::scroll::shift(scale);
-                    let css = |r: &windows::Win32::Foundation::RECT| Rect::new(r.left as f32 / scale, (r.top + dy) as f32 / scale, (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
-                    let list: Vec<crate::plugins::ChatMessage> = rows
-                        .iter()
-                        .map(|m| {
-                            hover_rows.push(windows::Win32::Foundation::RECT { top: m.row.top + dy, bottom: m.row.bottom + dy, ..m.row });
-                            crate::plugins::ChatMessage { id: m.id.clone(), row: css(&m.row), content: m.content.as_ref().map(|(r, t)| (css(r), t.clone())) }
-                        })
-                        .collect();
-                    // The mouse, for plugins' hover cards (they never take it: Phoenix keeps it)
-                    let mouse = cursor.map(|(x, y)| (x as f32 / scale, y as f32 / scale));
-                    let clip = Rect::new(clip.left as f32 / scale, clip.top as f32 / scale, (clip.right - clip.left) as f32 / scale, (clip.bottom - clip.top) as f32 / scale);
-                    crate::plugins::draw_chat(&mut ui, &list, clip, mouse);
-                    shown_on = Some(*h);
-                }
-                let hover = HoverRows::painted(hover_rows, cursor);
-                *HOVER_ROWS.lock().unwrap() = hover;
             }
         }
         // The pop-ups, over whatever was drawn
@@ -711,14 +634,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // Nothing to show: the layer goes with Phoenix's next frame instead (comp.rs), keeping what
         // it shows until then
         let hr = if layer.show(shown_on.is_some() || noticed) {
-            layer.swapchain.Present(if marks.is_some() || followed { 0 } else { 1 }, DXGI_PRESENT(0))
+            layer.swapchain.Present(if followed { 0 } else { 1 }, DXGI_PRESENT(0))
         } else {
             windows::core::HRESULT(0)
         };
-        if marks.is_some() {
-            crate::scroll::done(marks_frame);
-            crate::scroll::diag_drawn();
-        }
         if open.map(|o| o.page) != logged {
             logged = open.map(|o| o.page);
             log(&format!("pages: drew {:?} on {:#x} (topmost {}) at {}x{}, present {:?}", logged, layer.hwnd, layer.topmost, layer.size.0, layer.size.1, hr));
@@ -734,7 +653,7 @@ const LINES_FOR: Duration = Duration::from_millis(600);
 /// The sidebar's edge and the line under the page title, 1 px each, just outside the pane: Phoenix's
 /// border-muted over the sidebar and over the pane, made opaque so they look the same over Phoenix's
 /// own once those are back
-unsafe fn draw_lines(ui: &mut Ui, o: &crate::uia::Open, scale: f32) {
+unsafe fn draw_lines(ui: &mut Ui, o: &crate::pages::Open, scale: f32) {
     let c = &ui.c;
     let solid = |line: crate::paint::Colour, under: crate::paint::Colour| crate::paint::Colour([line.0[0], line.0[1], line.0[2], 1.0]).mix(crate::paint::Colour([under.0[0], under.0[1], under.0[2], 1.0]), line.0[3]);
     let edge = solid(c.border_group, c.sidebar);
@@ -762,11 +681,11 @@ struct Closing {
     start: Instant,
 }
 
-/// The Evi page last drawn at rest and its layout (for a close UI Automation didn't see shrink)
+/// The Evi page last drawn at rest and its layout (to close from)
 static SHOWN: Mutex<Option<(&'static str, Rect)>> = Mutex::new(None);
 
 /// A close that turns out not to be one: the pane is back at rest, or growing again (reopened)
-fn closing_cancelled(o: &uia::Open, scale: f32, last_s: &mut f32) -> bool {
+fn closing_cancelled(o: &pages::Open, scale: f32, last_s: &mut f32) -> bool {
     let Some(rest) = SHOWN.lock().unwrap().map(|(_, l)| l) else { return true };
     let w = (o.pane.right - o.pane.left) as f32 / scale;
     let s = (w / rest.w).min(1.0);
@@ -804,19 +723,4 @@ unsafe fn draw_closing(ui: &mut Ui, closing: &mut Option<Closing>, window: Rect,
     ui.p.ctx.PopLayer();
     ui.p.base.set(Matrix3x2::identity());
     ui.p.set_transform(&Matrix3x2::identity());
-}
-
-#[test]
-fn hover_follows_repainted_rows_without_a_mouse_move() {
-    let icon = RECT { left: 20, top: 10, right: 40, bottom: 30 };
-    let chat = RECT { left: 0, top: 0, right: 600, bottom: 50 };
-    let mut hover = HoverRows::painted(vec![icon, chat], Some((20, 10)));
-    assert_eq!(hover.over, Some(0));
-    assert!(!hover.moved(Some((39, 29))));
-    assert!(hover.moved(Some((40, 29))));
-    assert_eq!(hover.over, Some(1));
-    assert!(hover.moved(None));
-    let mut hover = HoverRows::painted(vec![icon], Some((20, 30)));
-    assert!(hover.moved(Some((20, 29))));
-    assert!(hover.moved(None));
 }

@@ -62,7 +62,7 @@ fn unwrap(cmd: &str) -> Option<String> {
 
 // ---- Registry -------------------------------------------------------------------------------------
 
-unsafe fn reg_get(key: &str, value: Option<&str>) -> Option<String> {
+pub unsafe fn reg_get(key: &str, value: Option<&str>) -> Option<String> {
     let mut h = HKEY::default();
     if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), 0, KEY_READ, &mut h).is_err() {
         return None;

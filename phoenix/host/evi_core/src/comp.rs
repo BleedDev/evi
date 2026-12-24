@@ -101,18 +101,18 @@ unsafe extern "system" fn create_sc_comp(this: *mut c_void, dev: *mut c_void, de
         copy = *(desc as *const DXGI_SWAP_CHAIN_DESC1);
         let had = copy.AlphaMode;
         let premultiplied = had == DXGI_ALPHA_MODE_PREMULTIPLIED;
-        let wall = crate::backdrop::wall().is_some();
+        let wall = crate::backdrop::on_at_start();
         if !premultiplied && wall {
             copy.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
             desc = &copy as *const DXGI_SWAP_CHAIN_DESC1 as *const c_void;
         }
-        crate::backdrop::SEE_THROUGH.store(premultiplied || wall, Ordering::SeqCst);
+        crate::backdrop::SEE_THROUGH.store(wall, Ordering::SeqCst);
         log(&format!(
             "composition: Phoenix makes a {}x{} swap chain, alpha mode {} ({})",
             copy.Width,
             copy.Height,
             had.0,
-            if premultiplied { "kept: a wallpaper can show" } else if wall { "premultiplied for the wallpaper" } else { "no wallpaper on" }
+            if premultiplied { "kept" } else if wall { "premultiplied for the wallpaper" } else { "no wallpaper on" }
         ));
     }
     let hr = orig(this, dev, desc, out, chain);
@@ -149,7 +149,10 @@ pub unsafe fn hook_factory() {
 static EVI_CHAINS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static PRESENT_THREAD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// One of Phoenix's frames went out: counted for chat marks (scroll.rs), which redraw with it
+/// How many frames Phoenix has presented (all its windows)
+pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One of Phoenix's frames went out
 unsafe fn phoenix_presented(this: *mut c_void) {
     if EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
         return;
@@ -157,29 +160,22 @@ unsafe fn phoenix_presented(this: *mut c_void) {
     // Evi's layers come and go with this frame (Phoenix presents a composition swap chain: its
     // Present is the frame, not a Commit)
     commit_changes(this);
-    let f = crate::scroll::FRAMES.fetch_add(1, Ordering::SeqCst) + 1;
-    crate::scroll::diag_frame();
+    FRAMES.fetch_add(1, Ordering::SeqCst);
     if !PRESENT_THREAD_LOGGED.swap(true, Ordering::Relaxed) {
         log(&format!("composition: Phoenix presents on thread {}", windows::Win32::System::Threading::GetCurrentThreadId()));
     }
-    // The chat marks are read from this frame's tree, and drawn ahead of it if it trails
-    crate::uia::frame();
-    if crate::scroll::ahead() {
-        crate::render::wake();
-    }
-    let _ = f;
 }
 
 unsafe extern "system" fn present(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
     let orig: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(present_orig(this).0);
     // Counted before it goes out: Phoenix laid this frame out already, and input after it is the next one's
-    phoenix_presented(this);
+    crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     orig(this, sync, flags)
 }
 
 unsafe extern "system" fn present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
     let orig: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT = std::mem::transmute(present_orig(this).1);
-    phoenix_presented(this);
+    crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     orig(this, sync, flags, params)
 }
 /// How many of Phoenix's calls on a root have been logged (enough to see how it builds its tree)
@@ -606,14 +602,13 @@ type CreateSurfaceFn = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32
 /// Phoenix's frames are composition surfaces (GPUI draws into them, not into swap chains): made to keep
 /// their alpha when a wallpaper is on (backdrop.rs), so its see-through panels show the picture under them
 unsafe fn surface_alpha(w: u32, h: u32, alpha: u32) -> u32 {
-    // Always, wallpaper or not: then turning one on needs no restart. backdrop.rs keeps the layer under
-    // Phoenix opaque (the theme's frame colour) while there's none, so the window looks as before
     let premultiplied = alpha == DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32;
-    crate::backdrop::SEE_THROUGH.store(true, Ordering::SeqCst);
+    let wall = crate::backdrop::on_at_start();
+    crate::backdrop::SEE_THROUGH.store(wall, Ordering::SeqCst);
     if SURFACES_LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
-        log(&format!("composition: Phoenix makes a {w}x{h} surface, alpha mode {alpha} ({})", if premultiplied { "kept" } else { "premultiplied, for a wallpaper" }));
+        log(&format!("composition: Phoenix makes a {w}x{h} surface, alpha mode {alpha} ({})", if premultiplied || !wall { "kept" } else { "premultiplied, for the wallpaper" }));
     }
-    DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32
+    if wall { DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32 } else { alpha }
 }
 
 unsafe extern "system" fn create_surface(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
@@ -644,7 +639,7 @@ unsafe extern "system" fn end_draw(this: *mut c_void) -> HRESULT {
     let vt = *(this as *const usize);
     let orig = END_DRAW_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
     let orig: NoArgFn = std::mem::transmute(orig);
-    phoenix_presented(this);
+    crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     // (Reading UI Automation here, on Phoenix's thread mid-frame, crashed Phoenix: never do that)
     orig(this)
 }
@@ -674,7 +669,7 @@ unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
     let vt = *(this as *const usize);
     let orig = COMMIT_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
     let orig: NoArgFn = std::mem::transmute(orig);
-    phoenix_presented(this);
+    crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     orig(this)
 }
 
@@ -882,13 +877,17 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
     // is slot 8, IDXGISwapChain1::Present1 slot 22)
     EVI_CHAINS.lock().unwrap().push(swapchain.as_raw() as usize);
     hook_presents(swapchain.as_raw(), "Evi");
-    // Nothing is presented yet, so the layer shows nothing until Evi draws a page
-    visual.SetContent(&swapchain).map_err(|e| e.to_string())?;
+    // No content until Evi has something to show (`show`): Windows has nothing of Evi's to compose
+    {
+        let mut off = OFF.lock().unwrap();
+        off.retain(|&o| o != visual.as_raw() as usize);
+        off.push(visual.as_raw() as usize);
+    }
     // insertAbove FALSE with no reference = above every sibling (TRUE would put Evi under Phoenix)
     let add: AddVisualFn = std::mem::transmute(ORIG_ADD_VISUAL.load(Ordering::SeqCst));
     add(root.as_raw(), visual.as_raw(), false.into(), std::ptr::null_mut()).ok().map_err(|e| e.to_string())?;
     // The window's main target: the wallpaper's layer under everything (TRUE with no reference)
-    if !topmost {
+    if !topmost && crate::backdrop::on_at_start() {
         let back: Result<(), String> = (|| {
             let bv: IDCompositionVisual = if v1 {
                 IDCompositionDevice::from_raw_borrowed(&device).ok_or("no device")?.CreateVisual().map_err(|e| e.to_string())?

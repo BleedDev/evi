@@ -1,11 +1,10 @@
 //! Match on the window thread, resolve a message on the UIA thread. Neither calls into DLLs under the queue lock.
 use super::*;
-use evi_plugin::extensions::Modifier;
 use std::{sync::{Mutex, Weak}, time::{Duration, Instant}};
 use windows::Win32::{Foundation::HWND, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Gesture { Global(u64), Chord(u16, bool, bool, bool), Click(i32, i32), Double(i32, i32, bool, bool) }
+pub(crate) enum Gesture { Global(u64), Chord(u16, bool, bool, bool) }
 
 pub(super) fn vk(key: &str) -> Option<u16> {
     let key = key.to_ascii_uppercase();
@@ -19,7 +18,7 @@ pub(super) fn vk(key: &str) -> Option<u16> {
 }
 
 pub(super) fn modifiers() -> Result<Value, Error> {
-    let main = crate::uia::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
+    let main = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if main == 0 || unsafe { GetForegroundWindow() }.0 as isize != main { return Err(Error::Refused); }
     let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) < 0 };
     Ok(json!({ "ctrl": held(VK_CONTROL), "alt": held(VK_MENU), "shift": held(VK_SHIFT) }))
@@ -33,11 +32,6 @@ impl Gesture {
             (Self::Chord(code, c, a, s), Resource::Shortcut { keys, global: false }) => {
                 (keys.ctrl, keys.alt, keys.shift) == (c, a, s) && vk(&keys.key) == Some(code)
             }
-            (Self::Click(..), Resource::MessageClick) => true,
-            (Self::Double(_, _, c, s), Resource::DoubleTap(m)) => matches!(
-                (c, s, m),
-                (false, false, None) | (true, false, Some(Modifier::Ctrl)) | (false, true, Some(Modifier::Shift))
-            ),
             _ => false,
         }
     }
@@ -56,7 +50,7 @@ pub(super) fn global(owner: Weak<HostCtx>, key: NonZeroU64, token: u64) {
     if jobs.len() >= 16 { return; }
     jobs.push(Pending { window: 0, at: Instant::now(), gesture: Gesture::Global(token), targets: vec![(owner, key, None)] });
     drop(jobs);
-    crate::uia::wake_gestures();
+    crate::pages::wake();
 }
 
 pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
@@ -75,38 +69,27 @@ pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
 }
 
 pub(crate) unsafe fn observe(hwnd: HWND, msg: u32, key: usize, param: isize) {
-    if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) || GetForegroundWindow() != hwnd {
+    if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || GetForegroundWindow() != hwnd {
         return;
     }
     let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
     let (ctrl, alt, shift) = (down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT));
-    let (x, y) = (param as i16 as i32, (param >> 16) as i16 as i32);
     let gesture = match msg {
-        WM_LBUTTONDOWN => Gesture::Click(x, y),
-        WM_LBUTTONDBLCLK if !alt => Gesture::Double(x, y, ctrl, shift),
         // AltGr is Ctrl+Alt on Windows. Leave it for typing.
         WM_KEYDOWN | WM_SYSKEYDOWN if (ctrl || alt) && !down(VK_RMENU) && param & (1 << 30) == 0 => {
             Gesture::Chord(key as u16, ctrl, alt, shift)
         }
         _ => return,
     };
-    if queue(hwnd.0 as isize, gesture) { crate::uia::wake_gestures(); }
+    if queue(hwnd.0 as isize, gesture) { crate::pages::wake(); }
 }
 
-pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Option<(u64, u64)>) -> bool {
-    let mut open_actions = false;
-    let Ok(mut jobs) = PENDING.lock().map(|mut q| std::mem::take(&mut *q)) else { return false };
+/// Runs what plugins' shortcuts asked for (pages.rs's worker). `window`: Phoenix's, when it's in front
+pub(crate) fn dispatch(window: Option<isize>) {
+    let Ok(mut jobs) = PENDING.lock().map(|mut q| std::mem::take(&mut *q)) else { return };
     for job in jobs.drain(..) {
-        let stale = || job.at.elapsed() > Duration::from_millis(250);
-        if (!matches!(job.gesture, Gesture::Global(_)) && Some(job.window) != window) || stale() { continue; }
-        let message = match job.gesture {
-            Gesture::Global(_) | Gesture::Chord(..) => Value::Null,
-            Gesture::Click(x, y) | Gesture::Double(x, y, ..) => {
-                let Some((channel, id)) = at(x, y) else { continue };
-                if stale() { continue; }
-                json!({ "channel_id": channel.to_string(), "id": id.to_string() })
-            }
-        };
+        let stale = job.at.elapsed() > Duration::from_millis(250);
+        if (!matches!(job.gesture, Gesture::Global(_)) && Some(job.window) != window) || stale { continue; }
         let Ok(plugins) = LOADED.try_read() else { continue };
         for (ctx, key, scope) in job.targets {
             let Some(l) = plugins.iter().find(|l| std::ptr::eq(ctx.as_ptr(), &*l.ctx)) else { continue };
@@ -123,18 +106,9 @@ pub(crate) fn dispatch(window: Option<isize>, mut at: impl FnMut(i32, i32) -> Op
                 found
             };
             let Some(tag) = tag else { continue };
-            let event = match job.gesture {
-                Gesture::Global(_) | Gesture::Chord(..) => Event::Shortcut { tag },
-                Gesture::Click(..) => Event::MessageClick { tag, message: message.clone() },
-                Gesture::Double(..) => Event::DoubleTap { tag, message: message.clone() },
-            };
-            let reply = unsafe { send(l.vt, &event) };
-            if matches!(job.gesture, Gesture::Chord(..)) && reply == Reply::OpenChannelActions && !stale() {
-                open_actions |= l.ctx.people.try_lock().is_ok_and(|s| s.current() && Some(s.scope) == scope && s.current_user.is_some());
-            }
+            unsafe { send(l.vt, &Event::Shortcut { tag }) };
         }
     }
-    open_actions
 }
 
 #[cfg(test)]
@@ -148,8 +122,6 @@ mod tests {
         assert!(Gesture::Chord(75, true, false, true).matches(&r));
         assert!(!Gesture::Chord(75, true, false, false).matches(&r));
         assert!(!Gesture::Chord(75, true, false, true).matches(&Resource::Shortcut { keys, global: true }));
-        assert!(Gesture::Double(0, 0, true, false).matches(&Resource::DoubleTap(Some(Modifier::Ctrl))));
-        assert!(!Gesture::Double(0, 0, false, true).matches(&Resource::DoubleTap(None)));
         assert_eq!(vk("F24"), Some(VK_F24.0));
         for key in ["F0", "F25", "", "Hello"] { assert_eq!(vk(key), None); }
     }

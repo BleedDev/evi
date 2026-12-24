@@ -7,7 +7,7 @@ use evi_plugin::{
     MenuItem, MenuKind, MenuTarget, Str, Vtable,
 };
 use serde_json::{json, Value};
-use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicU64, Ordering}, sync::Arc};
+use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicBool, AtomicU64, Ordering}, sync::Arc};
 
 pub(crate) mod appearance;
 pub(crate) mod chats;
@@ -27,7 +27,9 @@ pub(crate) mod viewer;
 pub(super) use panel::items;
 #[cfg(test)]
 pub(crate) use panel::header_pressed;
-pub(crate) use panel::{flush, input, mount_icon_pressed, run, run_local, suggest, valid_arguments};
+#[cfg(test)]
+pub(crate) use panel::run;
+pub(crate) use panel::{flush, input, mount_icon_pressed, run_local, valid_arguments};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -38,6 +40,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
             event.len() <= 96 && event.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
         }
         Resource::IdentifyProperties { .. } => crate::native_ui::identify::available() || cfg!(test),
+        Resource::HideTyping => crate::native_ui::typing::available() || cfg!(test),
         Resource::Menu(m) if m.menu == Menu::Gif => {
             crate::native_ui::gifs::available()
                 && !m.conditional && m.children.is_empty() && valid_choice(&m.row)
@@ -63,7 +66,9 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
         Resource::ChannelPins(_) => crate::native_ui::channels::available(),
         Resource::ViewerZoom(_) => crate::native_ui::viewer::available(),
-        Resource::VoiceJoin | Resource::MessageClick | Resource::DoubleTap(_) => true,
+        Resource::VoiceJoin => true,
+        // Which message is under the mouse came from Phoenix's accessibility tree (pages.rs)
+        Resource::MessageClick | Resource::DoubleTap(_) => false,
         Resource::Shortcut { keys, global: false } => gestures::supported(keys),
         Resource::Shortcut { keys, global: true } => hotkeys::supported(keys),
         Resource::Command(c) => c.icon.is_none(),
@@ -130,10 +135,6 @@ impl PartialEq for LocalCommand {
 impl LocalCommand {
     pub(crate) fn current(&self) -> bool {
         self.owner.upgrade().is_some_and(|ctx| Ticket(self.scope).valid(&ctx))
-    }
-
-    pub(crate) fn ctx(&self) -> Option<Arc<HostCtx>> {
-        self.owner.upgrade()
     }
 }
 
@@ -232,6 +233,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     if call.as_ref().is_some_and(uses_stores) {
         ctx.uses.stores();
     }
+    if let Some(integration) = call.as_ref().and_then(crate::native_ui::needed_by) {
+        crate::native_ui::asked(&ctx.id, integration);
+    }
     let mut dropped_hotkey = None;
     let answer = match call {
         Some(Call::ProbeAction(action)) => {
@@ -315,15 +319,6 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
         Query::Setting(key) => ctx.people.lock().map_err(|_| Error::Refused)?.settings.get(&key).cloned().unwrap_or(Value::Null),
         Query::InlineMarks { user, place } => json!(super::people::icons(ctx, user, place)?),
-        Query::DrawnMessage(id) => {
-            let id = id.to_string();
-            let marks = crate::uia::MARKS.lock().map_err(|_| Error::Refused)?;
-            let Some((_, rows, clip)) = marks.as_ref() else { return Ok(Value::Null) };
-            let Some(row) = rows.iter().find(|row| row.id == id) else { return Ok(Value::Null) };
-            let r = row.row;
-            let (left, top, right, bottom) = (r.left.max(clip.left), r.top.max(clip.top), r.right.min(clip.right), r.bottom.min(clip.bottom));
-            if left >= right || top >= bottom { Value::Null } else { json!({ "left": left, "top": top, "right": right, "bottom": bottom }) }
-        }
         Query::Entity(lookup) => crate::stores::entity(&lookup)?,
         Query::Entities(batch) => crate::stores::entities(&batch)?,
         Query::StoreSnapshot(kind) => crate::stores::snapshot(&kind)?,
@@ -339,9 +334,8 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
-        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => {
-            crate::uia::controls::request(ctx, Some(tag), crate::uia::controls::Control::extension(action)?)
-        }
+        // Needed Phoenix's accessibility tree (pages.rs)
+        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
         Action::Notify { title, body, sticky } => {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }
@@ -430,7 +424,8 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
         state.menu_rev = state.menu_rev.wrapping_add(1);
         std::mem::replace(&mut state.settings, settings.clone())
     };
-    unsafe { ((*vt).settings)((*vt).state, Str::new(json)) };
+    super::called(vt, "settings", || unsafe { ((*vt).settings)((*vt).state, Str::new(json)) });
+    super::changed();
     // First delivery is a snapshot, not a change to every single setting.
     if let (Some(old), Some(new)) = (previous.as_object(), settings.as_object()) {
         for key in old.keys().chain(new.keys().filter(|k| !old.contains_key(*k))) {
@@ -442,8 +437,8 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
 }
 
 pub(crate) fn panel_changed() {
+    super::changed();
     crate::under::refresh();
-    crate::native_ui::voice::reset();
     crate::native_ui::history_ops::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();
@@ -636,6 +631,25 @@ pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, O
         }
     }
     None
+}
+
+/// Whether a plugin hides your typing now. Asked on every key: while a plugin is busy it's what it
+/// was last, so a request never slips out because something else held a lock.
+pub(crate) fn hides_typing() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let Ok(loaded) = LOADED.try_read() else { return LAST.load(Ordering::Relaxed) };
+    let (mut hides, mut unsure) = (false, false);
+    for plugin in loaded.iter() {
+        match plugin.ctx.people.try_lock() {
+            Ok(state) => hides |= state.registry.entries().any(|(_, _, r)| matches!(r, Resource::HideTyping)),
+            Err(_) => unsure = true,
+        }
+    }
+    if !hides && unsure {
+        return LAST.load(Ordering::Relaxed);
+    }
+    LAST.store(hides, Ordering::Relaxed);
+    hides
 }
 
 // Delivered by panel readers or on load. Returned hotkey binding must drop outside LOADED.

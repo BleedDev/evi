@@ -21,10 +21,11 @@
 //! as its 5th argument), which packs them into a u64 for the tint's own element (0x7e403a0,
 //! `message-flash-tint`). Two patches again (`Row`):
 //! - A, where the render loads the state: it asks Evi about the message (the render's first
-//!   argument, kept in r13; its id at +0x1f8, as the render formats `message-avatar-trigger-{id}`);
+//!   argument, kept in r13, or in rsi since 2.0.102203: `Flow` says which; its id at +0x1f8, as the
+//!   render formats `message-avatar-trigger-{id}`);
 //!   for a tinted one the state is Some(STATE), past the "no flash" check, and the colour is worked
 //!   out there: status-danger from the theme's colours in the props' context (+0x1b8; its colours
-//!   start at +0x268, as the render passes them to the system message icon, whose group-leave
+//!   start at +0x268, +0x2e0 since 2.0.102203, as the render passes them to the system message icon, whose group-leave
 //!   icon is status-danger) at 8%, or the row's code colour (frame.rs).
 //! - B, at the builder's start: is this a tinted row's state (MARK and its colour in the state's
 //!   first 8 bytes, which A writes)?
@@ -34,10 +35,12 @@
 //!   flash), in the row's colour. Rows Phoenix flashes itself keep their animation.
 //! Nothing carries over from one row to the next: B and C run in the same builder call.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Memory::{VirtualAlloc, VirtualProtect, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -97,27 +100,14 @@ pub fn danger() -> u32 {
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 
-/// Every 5 s while rows are asked about: how many, and how many were tinted
-fn report() {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let Ok(mut g) = LAST.try_lock() else { return };
-    let asked = ASKED.load(Ordering::Relaxed);
-    match *g {
-        Some((t, n)) if t.elapsed() < Duration::from_secs(5) || n == asked => {}
-        _ => {
-            let state = STATE_AT.load(Ordering::Relaxed);
-            let state = if state == 0 { -1 } else { (unsafe { *(state as *const u8) }) as i32 };
-            log(&format!("tint: Phoenix asked about {asked} rows so far, {} tinted (state {state}, {} ids)", HITS.load(Ordering::Relaxed), TINTED.read().map_or(0, |v| v.len())));
-            *g = Some((Instant::now(), asked));
-        }
-    }
+/// For the log every 5 minutes (cost.rs): rows Phoenix asked about since, and how many were tinted
+pub fn summary() -> Option<String> {
+    let (asked, hits) = (ASKED.swap(0, Ordering::Relaxed), HITS.swap(0, Ordering::Relaxed));
+    (asked > 0).then(|| format!("Phoenix asked about {asked} chat rows, {hits} tinted ({} ids)", TINTED.read().map_or(0, |v| v.len())))
 }
 
 /// The messages plugins want tinted now (ids as text)
 pub fn set(ids: &[String]) {
-    report();
     let mut v: Vec<u64> = ids.iter().filter_map(|s| s.parse().ok()).collect();
     v.sort_unstable();
     v.dedup();
@@ -134,6 +124,7 @@ pub fn set(ids: &[String]) {
 /// Called by the patch for each message row Phoenix renders (never blocks it)
 unsafe extern "C" fn is_tinted(id: u64) -> u8 {
     ASKED.fetch_add(1, Ordering::Relaxed);
+    // Not timed (cost.rs): the patch doesn't save the xmm registers
     let hit = TINTED.try_read().is_ok_and(|g| g.binary_search(&id).is_ok());
     if hit {
         HITS.fetch_add(1, Ordering::Relaxed);
@@ -192,6 +183,9 @@ impl Asm {
     }
 }
 
+/// Phoenix's code as it was where `redirect` changed it: (address, bytes)
+static BEFORE: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+
 /// Overwrites `len` bytes at `at` with a jump to `to` (rest nops)
 pub(crate) unsafe fn redirect(at: usize, len: usize, to: usize) -> Result<(), String> {
     let d = rel32(at + 5, to).ok_or("cave too far from Phoenix's code")?;
@@ -200,10 +194,177 @@ pub(crate) unsafe fn redirect(at: usize, len: usize, to: usize) -> Result<(), St
     patch[1..5].copy_from_slice(&d);
     let mut old = PAGE_PROTECTION_FLAGS(0);
     VirtualProtect(at as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old).map_err(|e| e.to_string())?;
+    BEFORE.lock().unwrap_or_else(|e| e.into_inner()).push((at, std::slice::from_raw_parts(at as *const u8, len).to_vec()));
     std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, len);
     let _ = VirtualProtect(at as *const c_void, len, old, &mut old);
     let _ = FlushInstructionCache(GetCurrentProcess(), Some(at as *const c_void), len);
     Ok(())
+}
+
+/// A Phoenix function's instructions, each with the ones that can run after it: to know which
+/// register a value is in at some place, whatever way Phoenix got there. Which registers it uses
+/// changes with every build, and a patch reading the wrong one crashes Discord.
+pub(crate) struct Flow {
+    start: usize,
+    steps: HashMap<usize, (Instruction, Vec<usize>)>,
+    /// Places in the frame (from rbp) whose address the function takes: a pointer can write there
+    taken: HashSet<i64>,
+}
+
+impl Flow {
+    /// The function around `pc`; None when part of it can't be followed
+    pub(crate) unsafe fn of(img: &Image, pc: usize) -> Option<Flow> {
+        let (start, end) = img.function_bounds(pc)?;
+        Self::read(img, start, end)
+    }
+
+    unsafe fn read(img: &Image, start: usize, end: usize) -> Option<Flow> {
+        let mut code = std::slice::from_raw_parts(start as *const u8, end - start).to_vec();
+        // Evi's own patches lead out of the function: Phoenix's code from before them
+        for (at, bytes) in BEFORE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if *at >= start && at + bytes.len() <= end {
+                code[at - start..][..bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        let mut flow = Flow { start, steps: HashMap::new(), taken: HashSet::new() };
+        let mut decoder = Decoder::with_ip(64, &code, start as u64, DecoderOptions::NONE);
+        let mut todo = vec![start];
+        while let Some(at) = todo.pop() {
+            if flow.steps.contains_key(&at) {
+                continue;
+            }
+            decoder.set_position(at - start).ok()?;
+            decoder.set_ip(at as u64);
+            let i = decoder.decode();
+            let (after, to) = (i.next_ip() as usize, i.near_branch_target() as usize);
+            let mut next = match i.flow_control() {
+                _ if i.is_invalid() => return None,
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => vec![after],
+                FlowControl::ConditionalBranch => vec![after, to],
+                FlowControl::UnconditionalBranch => vec![to],
+                FlowControl::IndirectBranch => jump_table(img, &code, start, at)?,
+                FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => vec![],
+                FlowControl::XbeginXabortXend => return None,
+            };
+            // Leaving for another function is an end; for a far part of this one isn't followed
+            if next.iter().any(|t| !(start..end).contains(t) && img.function_start(*t) == Some(start)) {
+                return None;
+            }
+            next.retain(|t| (start..end).contains(t));
+            if i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::RBP {
+                flow.taken.insert(i.memory_displacement64() as i64);
+            }
+            todo.extend(&next);
+            flow.steps.insert(at, (i, next));
+        }
+        Some(flow)
+    }
+
+    /// The registers that hold, each time `to` is about to run, what `seed` held when `from` last
+    /// was. None of them if there's a way to `to` that doesn't pass `from`.
+    pub(crate) fn holding(&self, from: usize, to: usize, seed: Register) -> Vec<Register> {
+        let mut seen: HashMap<usize, Held> = HashMap::new();
+        let mut info = InstructionInfoFactory::new();
+        let mut todo = vec![(self.start, Held::default())];
+        while let Some((at, mut held)) = todo.pop() {
+            if at == from {
+                held = Held { regs: vec![seed], slots: Vec::new(), frame: held.frame };
+            }
+            if let Some(known) = seen.get(&at) {
+                // Another way here: only what's held on both
+                let both = known.both(&held);
+                if both == *known {
+                    continue;
+                }
+                held = both;
+            }
+            let (i, next) = &self.steps[&at];
+            seen.insert(at, held.clone());
+            held.step(i, info.info(i), &self.taken);
+            todo.extend(next.iter().map(|&n| (n, held.clone())));
+        }
+        seen.remove(&to).map_or(Vec::new(), |h| h.regs)
+    }
+}
+
+/// Where the `jmp rax` at `at` can go: a `match`, compiled to `lea rcx,[table]; movsxd rax,[rcx+rax*4];
+/// add rax,rcx; jmp rax`. Entries past the table's end only make `holding` more careful.
+unsafe fn jump_table(img: &Image, code: &[u8], start: usize, at: usize) -> Option<Vec<usize>> {
+    let c = code.get((at - start).checked_sub(14)?..at - start + 2)?;
+    if c[..3] != [0x48, 0x8d, 0x0d] || c[7..] != [0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0] {
+        return None;
+    }
+    let table = img.rel32_target(at - 11);
+    let cases: Vec<usize> = (0..256)
+        .map(|k| table + 4 * k)
+        .take_while(|&e| img.contains(e) && img.contains(e + 3))
+        .map(|e| table.wrapping_add_signed(rd32(e) as i32 as isize))
+        .take_while(|t| (start..start + code.len()).contains(t))
+        .collect();
+    (!cases.is_empty()).then_some(cases)
+}
+
+/// Where a value is, at one place in a function
+#[derive(Clone, Default, PartialEq)]
+struct Held {
+    regs: Vec<Register>,
+    /// 8 bytes in the frame, from rbp
+    slots: Vec<i64>,
+    /// rbp is the frame's (`lea rbp,[rsp+X]`), so what's read and written from it are its slots
+    frame: bool,
+}
+
+impl Held {
+    fn both(&self, other: &Held) -> Held {
+        Held {
+            regs: self.regs.iter().copied().filter(|r| other.regs.contains(r)).collect(),
+            slots: self.slots.iter().copied().filter(|s| other.slots.contains(s)).collect(),
+            frame: self.frame && other.frame,
+        }
+    }
+
+    /// What `i` leaves of it
+    fn step(&mut self, i: &Instruction, info: &InstructionInfo, taken: &HashSet<i64>) {
+        let writes = |a: OpAccess| matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite);
+        // A whole register copied, stored in the frame, or loaded from there
+        let slot = (i.memory_base() == Register::RBP && i.memory_index() == Register::None && i.memory_size().size() == 8).then(|| i.memory_displacement64() as i64);
+        let copied = i.mnemonic() == Mnemonic::Mov
+            && match i.op1_kind() {
+                OpKind::Register => self.regs.contains(&i.op1_register()),
+                OpKind::Memory => slot.is_some_and(|s| self.slots.contains(&s)),
+                _ => false,
+            };
+        for m in info.used_memory().iter().filter(|m| writes(m.access())) {
+            let (at, size) = (m.displacement() as i64, m.memory_size().size() as i64);
+            match (m.base(), m.index()) {
+                (Register::RBP, Register::None) if size > 0 => self.slots.retain(|&s| s + 8 <= at || at + size <= s),
+                // A call's arguments: rbp isn't below rsp, so [rbp+s] is at [rsp+s] or above it
+                (Register::RSP, Register::None) if size > 0 => self.slots.retain(|&s| at + size <= s),
+                (Register::RBP | Register::RSP, _) => self.slots.clear(),
+                // Through a pointer: not into a slot, as the function takes no slot's address (`taken`).
+                // The compiler puts a register aside in a place of its own; 2.0.102203 copies a
+                // struct within the frame (`rep movsq`) while the message is only in its slot.
+                _ => {}
+            }
+        }
+        for r in info.used_registers().iter().filter(|r| writes(r.access())) {
+            let r = r.register().full_register();
+            self.regs.retain(|&k| k != r);
+            if r == Register::RBP {
+                self.slots.clear();
+                self.frame = i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::RSP && i.memory_index() == Register::None && i.memory_displacement64() as i64 >= 0;
+            }
+        }
+        if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            use Register::*;
+            self.regs.retain(|r| ![RAX, RCX, RDX, R8, R9, R10, R11].contains(r));
+        }
+        if copied && i.op0_kind() == OpKind::Register {
+            self.regs.push(i.op0_register());
+        } else if let Some(s) = slot.filter(|s| copied && self.frame && !taken.contains(s)) {
+            self.slots.push(s);
+        }
+    }
 }
 
 /// Finds everything `install` patches, changing nothing (for checking a Phoenix build)
@@ -211,13 +372,14 @@ pub unsafe fn check(img: &Image) -> Result<(), String> {
     find_any(img).map(|f| {
         if let Found::Row(r) = f {
             log(&format!(
-                "tint: row {:#x} (shown at {:#x}), builder {:#x}, layer {:#x} in place of {:#x} (called at {:#x}); id at +{:#x}, context at +{:#x}, status-danger at +{:#x}",
+                "tint: row {:#x} (shown at {:#x}), builder {:#x}, layer {:#x} in place of {:#x} (called at {:#x}); id at {:?}+{:#x}, context at +{:#x}, status-danger at +{:#x}",
                 r.at_a - img.base,
                 r.show - img.base,
                 r.at_b - img.base,
                 r.plain - img.base,
                 r.animated - img.base,
                 r.at_c - img.base,
+                r.msg,
                 r.id,
                 r.ctx,
                 r.danger
@@ -248,7 +410,8 @@ struct Row {
     orig_a: [u8; 6],
     /// Where the render stores a shown state (al), past its "no flash" check
     show: usize,
-    /// The message id's offset in the message (r13 in the render)
+    /// The register that holds the message at `at_a`, and its id's offset in it
+    msg: Register,
     id: u32,
     /// The context pointer's offset in the props (rbx)
     ctx: u32,
@@ -300,18 +463,26 @@ unsafe fn find_row(img: &Image) -> Result<Option<Row>, String> {
     let show = at_a + 19;
     let (start, end) = img.function_bounds(at_a).ok_or("the row render's bounds weren't found")?;
     let at = |a: usize, b: &[u8]| std::slice::from_raw_parts(a as *const u8, b.len()) == b;
-    // The message: the render's first argument, kept in r13 (mov r13,rcx)
-    if !(start..at_a.min(start + 0x80)).any(|a| at(a, &[0x49, 0x89, 0xcd])) {
-        return Err("the row render doesn't keep its message in r13".into());
+    let flow = Flow::of(img, at_a).ok_or("the row render has code this can't follow")?;
+    // The message's id, just after: mov rax,[MSG+ID]; mov [rbp+?],rax; mov [rbp+?],rax
+    let loads: Vec<(usize, Register)> = hex_in(show, show + 0x100, "?? 8b ?? ?? ?? 00 00 48 89 85 ?? ?? 00 00 48 89 85 ?? ?? 00 00")
+        .into_iter()
+        .filter_map(|a| {
+            let (rex, modrm) = (*(a as *const u8), *((a + 2) as *const u8));
+            let base = Register::RAX + (((rex & 1) << 3) | (modrm & 7)) as u32;
+            (matches!(rex, 0x48 | 0x49) && modrm & 0xf8 == 0x80 && modrm & 7 != 4 && base != Register::RBP).then_some((a, base))
+        })
+        .collect();
+    let [(id_at, msg)] = loads[..] else { return Err("the row's message id wasn't found".into()) };
+    let id = rd32(id_at + 3);
+    // The message is the render's first argument, in that register from A to where Phoenix itself
+    // reads the id through it; the props are its second, in rbx at A
+    if !flow.holding(start, at_a, Register::RCX).contains(&msg) || !flow.holding(at_a, id_at, msg).contains(&msg) || !flow.holding(start, at_a, Register::RDX).contains(&Register::RBX) {
+        return Err("the row render doesn't keep its message where this expects".into());
     }
-    // Its id, just after: mov rax,[r13+ID]; mov [rbp+?],rax; mov [rbp+?],rax
-    let id_at = hex_in(show, show + 0x100, "49 8b 85 ?? ?? 00 00 48 89 85 ?? ?? 00 00 48 89 85 ?? ?? 00 00");
-    let id = rd32(*id_at.first().ok_or("the row's message id wasn't found")? + 3);
-    // The props' context, just before: mov r15,[rbx+CTX], kept in the frame (mov [rbp+S],r15)
+    // The props' context, just before: mov r15,[rbx+CTX]
     let ctx_at = (at_a.saturating_sub(0x80)..at_a).rev().find(|&a| at(a, &[0x4c, 0x8b, 0xbb])).ok_or("the props' context wasn't found")?;
     let ctx = rd32(ctx_at + 3);
-    let kept = hex_in(at_a, end, "4c 89 bd ?? ?? 00 00");
-    let slot = rd32(*kept.first().ok_or("the props' context isn't kept")? + 3);
     // Where its theme colours start: the render passes them to the system message icon, whose
     // group-leave icon is `mov eax,[r9+X]` with X status-danger's place
     let danger_at = img.token_index(b"status-danger").ok_or("there's no status-danger colour")? as u32 * 4;
@@ -322,17 +493,16 @@ unsafe fn find_row(img: &Image) -> Result<Option<Row>, String> {
         if !at(l - 7, &[0x41, 0x8b, 0x81]) || rd32(l - 4) != danger_at {
             return Err("the theme's colour table isn't laid out as this was made for".into());
         }
-        // mov REG,[rbp+slot]; lea X,[REG+T] before the call
+        // lea X,[CONTEXT+T] before the call, X its fourth argument (r9)
         colours = (site.saturating_sub(0x30)..site).rev().find_map(|a| {
             let b = std::slice::from_raw_parts(a as *const u8, 3);
             let (rex, modrm) = (b[0], b[2]);
             if !(0x48..=0x4d).contains(&rex) || rex & 2 != 0 || b[1] != 0x8d || modrm & 0xc0 != 0x80 || matches!(modrm & 7, 4 | 5) {
                 return None;
             }
-            let base = ((rex & 1) << 3) | (modrm & 7);
-            let m = std::slice::from_raw_parts((a - 7) as *const u8, 3);
-            let reg = ((m[0] & 4) << 1) | ((m[2] >> 3) & 7);
-            (matches!(m[0], 0x48 | 0x4c) && m[1] == 0x8b && m[2] & 0xc7 == 0x85 && reg == base && rd32(a - 4) == slot).then(|| rd32(a + 3))
+            let base = Register::RAX + (((rex & 1) << 3) | (modrm & 7)) as u32;
+            let x = Register::RAX + (((rex & 4) << 1) | ((modrm >> 3) & 7)) as u32;
+            (flow.holding(ctx_at + 7, a, Register::R15).contains(&base) && flow.holding(a + 7, site, x).contains(&Register::R9)).then(|| rd32(a + 3))
         });
         break;
     }
@@ -374,6 +544,7 @@ unsafe fn find_row(img: &Image) -> Result<Option<Row>, String> {
         at_a,
         orig_a: std::ptr::read(at_a as *const [u8; 6]),
         show,
+        msg,
         id,
         ctx,
         danger: colours + danger_at,
@@ -410,11 +581,12 @@ unsafe fn install_row(img: &Image, r: &Row) -> Result<(), String> {
     redirect(r.at_b, 8, cave_b)?;
     redirect(r.at_a, 6, cave_a)?;
     log(&format!(
-        "pages: deleted messages are tinted by Evi's own layer (row {:#x}, builder {:#x}, layer {:#x} in place of {:#x}; id at +{:#x}, context at +{:#x}, status-danger at +{:#x})",
+        "pages: deleted messages are tinted by Evi's own layer (row {:#x}, builder {:#x}, layer {:#x} in place of {:#x}; id at {:?}+{:#x}, context at +{:#x}, status-danger at +{:#x})",
         r.at_a - img.base,
         r.at_b - img.base,
         r.plain - img.base,
         r.animated - img.base,
+        r.msg,
         r.id,
         r.ctx,
         r.danger
@@ -446,7 +618,8 @@ fn assemble_row(cave: usize, r: &Row, s: &Slots) -> Result<(Vec<u8>, usize, usiz
     for (i, m) in [0x44u8, 0x4c, 0x54, 0x5c, 0x64, 0x6c].iter().enumerate() {
         a.raw(&[0x0f, 0x11, *m, 0x24, 0x20 + 0x10 * i as u8]); // movups [rsp+0x20+16i],xmm(i)
     }
-    a.raw(&[0x49, 0x8b, 0x8d]); // mov rcx,[r13+ID]: the message id
+    let msg = r.msg.number() as u8;
+    a.raw(&[0x48 | msg >> 3, 0x8b, 0x88 | msg & 7]); // mov rcx,[MSG+ID]: the message id
     a.raw(&r.id.to_le_bytes());
     a.rip(&[0xff, 0x15], s.fn_slot, &[])?; // call [is_tinted]
     a.rip(&[0x88, 0x05], s.flag, &[])?; // mov [flag],al
@@ -690,6 +863,8 @@ fn assemble(cave: usize, s: &Sites, fn_slot: usize, flag: usize, state: usize, c
 
 #[cfg(test)]
 mod tests {
+    use super::{Flow, Image, Register};
+
     /// Writes the cave for a made-up layout to %TEMP%/evi_tint_cave.bin (checked by disassembly)
     #[test]
     fn cave_assembles() {
@@ -717,6 +892,7 @@ mod tests {
             at_a: 0x1_4000_0000 + 0x7f7c949,
             orig_a: [0x8a, 0x83, 0x68, 0x01, 0x00, 0x00],
             show: 0x1_4000_0000 + 0x7f7c95c,
+            msg: Register::R13,
             id: 0x1f8,
             ctx: 0x1b8,
             danger: 0x268 + 628 * 4,
@@ -732,5 +908,102 @@ mod tests {
         assert!(b > a && c > b && c < cave + code.len());
         std::fs::write(std::env::temp_dir().join("evi_tint_row_cave.bin"), &code).unwrap();
         std::fs::write(std::env::temp_dir().join("evi_tint_row_cave.txt"), format!("{cave:#x} {b:#x} {c:#x}")).unwrap();
+        // mov rcx,[r13+0x1f8]; in 2.0.102203 the message is in rsi, and only that differs
+        let id_load = 6 + 11 + 7 + 6 * 5;
+        assert_eq!(code[id_load..id_load + 7], [0x49, 0x8b, 0x8d, 0xf8, 0x01, 0x00, 0x00]);
+        let (now, ..) = super::assemble_row(cave, &super::Row { msg: Register::RSI, ..row }, &s).unwrap();
+        assert_eq!(now[id_load..id_load + 7], [0x48, 0x8b, 0x8e, 0xf8, 0x01, 0x00, 0x00]);
+        assert!(now[..id_load] == code[..id_load] && now[id_load + 7..] == code[id_load + 7..]);
+    }
+
+    /// What holds rcx's first value where `to` is, in a function made of `parts` (all but the last)
+    fn holding(parts: &[&[u8]], to: usize) -> Option<Vec<Register>> {
+        let code = parts.concat();
+        let at = code.as_ptr() as usize;
+        let to = at + parts[..to].concat().len();
+        let img = unsafe { Image::current() }.unwrap();
+        unsafe { Flow::read(&img, at, at + code.len()) }.map(|f| f.holding(at, to, Register::RCX))
+    }
+
+    const FRAME: &[u8] = &[0x48, 0x8d, 0x6c, 0x24, 0x20]; // lea rbp,[rsp+0x20]
+    const KEEP: &[u8] = &[0x48, 0x89, 0x4d, 0x40]; // mov [rbp+0x40],rcx
+    const CALL: &[u8] = &[0xe8, 0, 0, 0, 0]; // call (the next instruction)
+    const LOAD: &[u8] = &[0x48, 0x8b, 0x75, 0x40]; // mov rsi,[rbp+0x40]
+    const RET: &[u8] = &[0xc3];
+
+    #[test]
+    fn values_are_followed_through_copies_and_the_frame() {
+        let to_rdi: &[u8] = &[0x48, 0x89, 0xcf]; // mov rdi,rcx
+        assert_eq!(holding(&[to_rdi, RET], 1), Some(vec![Register::RCX, Register::RDI]));
+        // A call keeps rdi, not rcx
+        assert_eq!(holding(&[to_rdi, CALL, RET], 2), Some(vec![Register::RDI]));
+        // Written to, by halves too: mov dil,1
+        assert_eq!(holding(&[to_rdi, CALL, &[0x40, 0xb7, 1], RET], 3), Some(vec![]));
+        assert_eq!(holding(&[FRAME, KEEP, CALL, LOAD, RET], 4), Some(vec![Register::RSI]));
+        // rbp isn't the frame, so [rbp+0x40] is anyone's
+        assert_eq!(holding(&[KEEP, CALL, LOAD, RET], 3), Some(vec![]));
+        // Written over: mov byte [rbp+0x47],0; mov [rsp+0x40],rax (rsp+0x40 may reach it);
+        // mov [rbp+rax],al
+        for over in [&[0xc6, 0x45, 0x47, 0][..], &[0x48, 0x89, 0x44, 0x24, 0x40], &[0x88, 0x44, 0x05, 0]] {
+            assert_eq!(holding(&[FRAME, KEEP, CALL, over, LOAD, RET], 5), Some(vec![]));
+        }
+        // Next to it: mov byte [rbp+0x48],0; mov [rsp+0x20],rax (a call's argument)
+        for beside in [&[0xc6, 0x45, 0x48, 0][..], &[0x48, 0x89, 0x44, 0x24, 0x20]] {
+            assert_eq!(holding(&[FRAME, KEEP, CALL, beside, LOAD, RET], 5), Some(vec![Register::RSI]));
+        }
+        // Its address is taken (lea rdx,[rbp+0x40]), so the call could write there
+        assert_eq!(holding(&[FRAME, KEEP, &[0x48, 0x8d, 0x55, 0x40], CALL, LOAD, RET], 5), Some(vec![]));
+    }
+
+    #[test]
+    fn every_way_counts() {
+        let to_rsi: &[u8] = &[0x48, 0x89, 0xce]; // mov rsi,rcx
+        // je past the copy
+        assert_eq!(holding(&[&[0x74, 3], to_rsi, RET], 2), Some(vec![Register::RCX]));
+        // Both ways copy it: je b; mov rsi,rcx; jmp end; b: mov rsi,rcx
+        assert_eq!(holding(&[&[0x74, 5], to_rsi, &[0xeb, 3], to_rsi, RET], 4), Some(vec![Register::RCX, Register::RSI]));
+        // Later code jumps back into the middle with another rsi: mov rsi,rcx; nop; xor esi,esi;
+        // je (the nop)
+        assert_eq!(holding(&[to_rsi, &[0x90], &[0x31, 0xf6], &[0x74, 0xfb], RET], 1), Some(vec![Register::RCX]));
+        // Never reached
+        assert_eq!(holding(&[RET, &[0x90]], 1), Some(vec![]));
+    }
+
+    #[test]
+    fn jumps_it_cant_follow_are_refused() {
+        // jmp rax
+        assert_eq!(holding(&[&[0xff, 0xe0], RET], 1), None);
+    }
+
+    /// `mov rsi,rcx`, then a match (lea rcx,[table]; movsxd rax,[rcx+rax*4]; add rax,rcx; jmp rax) with
+    /// two cases, `ret` (at 19) and `mov sil,1; ret` (at 20), and its table (at 24), whose third entry,
+    /// not its own, leads out of the function
+    static MATCH: [u8; 36] = [
+        0x48, 0x89, 0xce, 0x48, 0x8d, 0x0d, 14, 0, 0, 0, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0xc3, 0x40, 0xb6, 1, 0xc3, 0xfb, 0xff, 0xff, 0xff, 0xfc, 0xff, 0xff, 0xff, 0, 0, 0, 0x40,
+    ];
+
+    #[test]
+    fn a_matchs_cases_are_followed() {
+        let at = MATCH.as_ptr() as usize;
+        let flow = unsafe { Flow::read(&Image::current().unwrap(), at, at + 24) }.unwrap();
+        let held = |to: usize| flow.holding(at, at + to, Register::RCX);
+        assert_eq!((held(19), held(20), held(23)), (vec![Register::RSI], vec![Register::RSI], vec![]));
+    }
+
+    /// Labels are looked for after the tint's patch went into the same function
+    #[test]
+    fn evis_own_patches_are_read_through() {
+        unsafe {
+            let img = Image::current().unwrap();
+            let page = super::alloc_near(img.base).unwrap();
+            // mov rsi,rcx; mov al,[rbx+0x168]; ret
+            let code = [0x48, 0x89, 0xce, 0x8a, 0x83, 0x68, 0x01, 0, 0, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let at = page as usize;
+            super::redirect(at + 3, 6, at + 0x800).unwrap();
+            assert_eq!(*page.add(3), 0xe9);
+            let flow = Flow::read(&img, at, at + code.len()).unwrap();
+            assert_eq!(flow.holding(at, at + 9, Register::RCX), [Register::RCX, Register::RSI]);
+        }
     }
 }

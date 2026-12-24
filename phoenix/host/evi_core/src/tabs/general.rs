@@ -1220,8 +1220,7 @@ fn general_pick(save: bool, name: &str) -> Result<Option<PathBuf>, String> {
             let options = dialog.GetOptions()?;
             let extra = if save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST };
             dialog.SetOptions(options | FOS_FORCEFILESYSTEM | extra)?;
-            let owner = (*crate::uia::MAIN.lock().unwrap()).map_or(HWND::default(), |h| HWND(h as _));
-            let _held = crate::uia::Dialog::open();
+            let owner = (*crate::pages::MAIN.lock().unwrap()).map_or(HWND::default(), |h| HWND(h as _));
             if let Err(e) = dialog.Show(owner) {
                 if e.code() == ERROR_CANCELLED.to_hresult() {
                     return Ok(None);

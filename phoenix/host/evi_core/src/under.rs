@@ -18,6 +18,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use retour::GenericDetour;
 
@@ -93,7 +94,7 @@ unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kin
     if out.is_null() || *out != 0xff || group & 0xff != 0 || model == 0 {
         return r;
     }
-    if let Ok(Some(text)) = std::panic::catch_unwind(|| line_for(model)) {
+    if let Ok(Some(text)) = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Lines, || line_for(model))) {
         if !crate::gpui_abi::write_smol(out, &text, true, |s| crate::gpui_abi::intern_capped(&INTERNED, 512, s, false)) {
             return r;
         }
@@ -132,16 +133,36 @@ unsafe fn user_of(model: usize) -> Option<u64> {
     found
 }
 
+/// A person's line as plugins last gave it
+struct Line {
+    text: Option<String>,
+    until: Instant,
+    /// Plugins had no line this time: the one before is shown a moment longer
+    held: bool,
+}
+
+impl Line {
+    /// The line to show now that plugins were asked again. One that disappears stays for another
+    /// second and is asked for once more: a plugin starting, stopping or busy answers with none too,
+    /// and the row would blink.
+    fn next(old: Option<&Line>, text: Option<String>, now: Instant) -> Line {
+        match (old, text) {
+            (Some(Line { text: Some(t), held: false, .. }), None) => Line { text: Some(t.clone()), until: now + Duration::from_secs(1), held: true },
+            (_, text) => Line { text, until: now + Duration::from_secs(5), held: false },
+        }
+    }
+}
+
 /// Plugins' lines, asked at most every few seconds per person (Phoenix builds rows every frame)
-static CACHE: Mutex<Option<HashMap<u64, (std::time::Instant, Option<String>)>>> = Mutex::new(None);
+static CACHE: Mutex<Option<HashMap<u64, Line>>> = Mutex::new(None);
 static INTERNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 unsafe fn line_for(model: usize) -> Option<String> {
-    // 2.0.101989: DM row +0x15adb67 saves R8. At +0x15adc65
-    // Phoenix reads the channel from that model, independent of its user.
+    // Phoenix's own argument, live for the call: the row's model, which Phoenix reads the channel from
+    // at +0x15adc65. Not checked with `readable`, as this runs for every row of every frame.
     let mut fast_user = None;
-    if crate::native_ui::sidebar::available() && crate::frame::readable(model, 0x60) {
-        let channel = crate::gpui_abi::rd::<u64>(model as *const u8, 0x58);
+    if crate::native_ui::sidebar::available() {
+        let channel = crate::gpui_abi::rd::<u64>(model as *const u8, crate::native_ui::offset(0x015a_dc65, 0x58) as usize);
         if let Some(name) = crate::native_ui::sidebar::label(channel) {
             return Some(name);
         }
@@ -151,19 +172,22 @@ unsafe fn line_for(model: usize) -> Option<String> {
         Some(u) => u,
         None => user_of(model)?,
     };
-    let now = std::time::Instant::now();
-    if let Some((at, v)) = CACHE.try_lock().ok()?.get_or_insert_with(HashMap::new).get(&user) {
-        if now.duration_since(*at).as_secs() < 5 {
-            return v.clone();
+    let now = Instant::now();
+    if let Some(line) = CACHE.try_lock().ok()?.get_or_insert_with(HashMap::new).get(&user) {
+        if now < line.until {
+            return line.text.clone();
         }
     }
     let revision=crate::discord::revision();
-    let v = crate::plugins::under_name(&user.to_string()).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| s.trim().to_owned());
+    let v = crate::plugins::under_name(user).filter(|s| !s.trim().is_empty() && s.len() < 200).map(|s| s.trim().to_owned());
     if let Ok(mut g) = CACHE.try_lock() {
         if revision != crate::discord::revision() { return None; }
         let cache = g.get_or_insert_with(HashMap::new);
+        let line = Line::next(cache.get(&user), v, now);
+        let text = line.text.clone();
         if cache.len() >= 1024 { cache.clear(); }
-        cache.insert(user, (now, v.clone()));
+        cache.insert(user, line);
+        return text;
     }
     v
 }
@@ -172,5 +196,26 @@ unsafe fn line_for(model: usize) -> Option<String> {
 pub fn refresh() {
     if let Ok(mut g) = CACHE.lock() {
         *g = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_disappears_stays_a_second() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let first = Line::next(None, Some("Last seen 3h ago".into()), t);
+        assert_eq!((first.text.as_deref(), first.until), (Some("Last seen 3h ago"), t + s(5)));
+        // None once: kept, asked again in a second
+        let held = Line::next(Some(&first), None, t + s(5));
+        assert_eq!((held.text.as_deref(), held.until), (Some("Last seen 3h ago"), t + s(6)));
+        // Still none: it's gone. Back again: as new
+        assert_eq!(Line::next(Some(&held), None, t + s(6)).text, None);
+        let back = Line::next(Some(&held), Some("Last seen 4h ago".into()), t + s(6));
+        assert_eq!((back.text.as_deref(), back.held), (Some("Last seen 4h ago"), false));
+        // Someone without a line isn't asked every second
+        assert_eq!(Line::next(None, None, t).until, t + s(5));
     }
 }

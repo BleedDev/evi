@@ -1,6 +1,6 @@
 [package]
 name = "starter"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 
@@ -8,11 +8,26 @@ build = "build.rs"
 name = "evi_starter"
 path = "src/main.rs"
 
+# Reading a new Phoenix's code (--places)
+[dependencies.iced-x86]
+version = "1.22"
+default-features = false
+features = ["std", "decoder", "instr_info"]
+
+# Looking for a newer Evi when this one keeps crashing Discord (evi_core's update.rs)
+[dependencies.ureq]
+version = "2"
+features = ["json"]
+
+[dependencies.serde_json]
+version = "1"
+
 [dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Environment",
     "Win32_System_Com",

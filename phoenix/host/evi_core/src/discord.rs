@@ -1,7 +1,7 @@
 //! Who you are and which server each channel is in, from the gateway, for plugins' `me` and `here`.
 //!
 //! Phoenix can be signed in to several accounts at once: each has its own gateway session and READY.
-//! `me` is the account Phoenix is showing (its user panel's name, read by uia.rs, matched against each
+//! `me` is the account Phoenix is showing (whose user panel it draws, pages.rs, matched against each
 //! READY's user), or None while that's unclear.
 //!
 //! Phoenix's READY sends servers "lazy", without their channels (it keeps those in its own cache), so
@@ -43,15 +43,15 @@ struct State {
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
-// Renderer callbacks must never wait on READY parsing or start UI Automation.
-// Updated by the panel reader and the READY worker, never by an inferred `me`.
+// Renderer callbacks must never wait on READY parsing.
+// Updated by the pages worker and the READY worker, never by an inferred `me`.
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn confirmed() -> Option<u64> {
     std::num::NonZeroU64::new(SHOWN.load(std::sync::atomic::Ordering::Acquire)).map(|v| v.get())
 }
 
-// The UIA reader and READY worker may race each other. An odd revision
+// The pages worker and READY worker may race each other. An odd revision
 // means the writer is publishing a transition. Readers on the UI thread
 // simply skip a stale revision, including a quick A -> B -> A switch.
 static PANEL_WRITE: Mutex<()> = Mutex::new(());
@@ -94,23 +94,12 @@ const CHANNELS: [&str; 5] = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE
 /// Events naming a channel by `channel_id` (with its `guild_id`)
 const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "TYPING_START", "MESSAGE_REACTION_ADD", "VOICE_STATE_UPDATE"];
 
-fn panel_user(users: &[User]) -> Option<&User> {
-    let shown: Vec<String> = crate::uia::account_texts().iter().map(|t| t.to_lowercase()).collect();
-    let one = |names: &dyn Fn(&User) -> &[String]| {
-        let mut hits = users.iter().filter(|u| names(u).iter().any(|n| !n.is_empty() && shown.contains(&n.to_lowercase())));
-        match (hits.next(), hits.next()) {
-            (Some(u), None) => Some(u),
-            _ => None,
-        }
-    };
-    // Usernames are unique. Your accounts can share a display name.
-    one(&|u| &u.names[..u.names.len().min(1)]).or_else(|| one(&|u| &u.names[..]))
-}
-
-/// At startup the crash reporter can name each account in turn. Only the panel confirms a switch.
+/// The account Phoenix's user panel shows, once its READY came. At startup the crash reporter can
+/// name each account in turn: only the panel confirms a switch.
 pub(crate) fn panel_account() -> Option<u64> {
+    let shown = crate::pages::account();
     let g = STATE.read().ok()?;
-    id(&panel_user(&g.as_ref()?.users)?.id)
+    g.as_ref()?.users.iter().any(|u| id(&u.id) == Some(shown)).then_some(shown)
 }
 
 /// Your user id: the account Phoenix shows, once Discord has said
@@ -122,7 +111,8 @@ pub fn me() -> Option<String> {
         0 => None,
         1 => Some(users[0].id.clone()),
         _ => {
-            let found = panel_user(users).map(|u| u.id.clone());
+            let shown = crate::pages::account();
+            let found = users.iter().find(|u| id(&u.id) == Some(shown)).map(|u| u.id.clone());
             let mut last = LAST_ME.lock().unwrap();
             if let Some(id) = &found {
                 *last = Some(id.clone());
@@ -445,8 +435,14 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_id(name: &str) -> Option<u64> {
+    let g = STATE.read().unwrap();
+    id(&g.as_ref()?.users.iter().find(|u| u.names.iter().any(|n| n == name))?.id)
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_accounts() {
-    crate::uia::fixture_panel(None, None);
+    crate::pages::fixture_panel(None, None);
     for (name, id) in [("first", 101), ("second", 102)] {
         let ready = serde_json::json!({"t":"READY", "d":{
             "user":{"id":id.to_string(), "username":name},
@@ -455,7 +451,7 @@ pub(crate) fn fixture_accounts() {
         }});
         read("READY", &serde_json::to_vec(&ready).unwrap(), id).unwrap();
     }
-    crate::uia::fixture_panel(Some("first"), Some(("14", false)));
+    crate::pages::fixture_panel(Some("first"), Some(("14", false)));
 }
 
 #[cfg(test)]
@@ -470,7 +466,7 @@ mod tests {
 
     #[test]
     fn ready_and_after() {
-        crate::uia::fixture_panel(None, None);
+        crate::pages::fixture_panel(None, None);
         let ready = br#"{"t":"READY","s":1,"op":0,"d":{"v":9,"user":{"id":"42","username":"x"},"guilds":[{"id":"7","channels":[{"id":"70","type":0},{"id":"71"}],"threads":[{"id":"72"}]},{"id":"8","lazy":true,"channel_updates":[{"id":"82","last_message_id":"1"}]}],"private_channels":[{"id":"99"},{"id":"97","type":1,"recipient_ids":["501"]},{"id":"96","type":3,"recipient_ids":["1","2"]}]}}"#;
         read("READY", ready, 1).unwrap();
         assert_eq!(me().as_deref(), Some("42"));

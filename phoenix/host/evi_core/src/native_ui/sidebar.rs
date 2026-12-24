@@ -17,12 +17,14 @@ pub(crate) fn available() -> bool {
 
 pub(super) fn group() -> Group {
     let mut sites = vec![Site::new(0x015c_16ef, KEYS, sync_keys as *const ())];
-    for at in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
-        sites.push(Site::new(at, IDS, visible_ids as *const ()));
+    for site in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
+        sites.push(Site::new(site, IDS, visible_ids as *const ()));
     }
     Group {
         name: "native_dm_list",
         active: &READY,
+        layout: Layout { moves: &[&[0x015a_dc65]], ..Default::default() },
+        uses: &[],
         sites,
         hook: None,
         data: &[],
@@ -119,7 +121,7 @@ pub(crate) fn label(channel: u64) -> Option<String> {
 }
 
 unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64) {
-    let append: unsafe extern "C" fn(*mut u8, *const u64, *const u64) = std::mem::transmute(base() + KEYS);
+    let append: unsafe extern "C" fn(*mut u8, *const u64, *const u64) = std::mem::transmute(at(KEYS));
     let order = std::panic::catch_unwind(|| {
         if !READY.load(Ordering::Acquire) {
             return None;
@@ -153,21 +155,26 @@ unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64
     });
 }
 
+/// `IDS` in the Phoenix that's running, for `visible_ids`
+static IDS_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Before any call goes to `visible_ids`
+pub(super) fn ready_ids() {
+    IDS_AT.store(at(IDS), Ordering::Release);
+}
+
 #[unsafe(naked)]
 unsafe extern "C" fn visible_ids() {
     std::arch::naked_asm!(
         "sub rsp, 40",
-        "mov rax, [rip + {base}]",
-        "add rax, {ids}",
-        "call rax",
+        "call [rip + {ids}]",
         "mov rcx, rax",
         "lea r8, [rsp + 32]",
         "call {filter}",
         "mov rdx, [rsp + 32]",
         "add rsp, 40",
         "ret",
-        base = sym BASE,
-        ids = const IDS,
+        ids = sym IDS_AT,
         filter = sym visible,
     )
 }

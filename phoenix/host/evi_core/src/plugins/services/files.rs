@@ -1,5 +1,5 @@
 //! Host-owned file save action (`Action::SaveFile`): validates filename, extension, and size,
-//! opens Windows' `IFileSaveDialog` on a bounded worker thread while holding `uia::Dialog::open()`,
+//! opens Windows' `IFileSaveDialog` on a bounded worker thread,
 //! writes atomically, and optionally reveals the saved file in Explorer.
 
 use super::*;
@@ -68,7 +68,9 @@ pub(crate) fn sanitize_filename(name: &str, ext: &str) -> Result<String, Error> 
         return Err(Error::Invalid("reserved Windows filename".into()));
     }
     let suffix = format!(".{ext}");
-    let suggested = if name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(&suffix) {
+    // `get`: that far from the end can be inside a letter of a name that isn't English
+    let ends = name.len().checked_sub(suffix.len()).filter(|at| *at > 0).and_then(|at| name.get(at..)).is_some_and(|end| end.eq_ignore_ascii_case(&suffix));
+    let suggested = if ends {
         name.to_string()
     } else {
         format!("{name}.{ext}")
@@ -153,7 +155,6 @@ fn pick_save_path(owner: isize, plugin_id: &str, suggested: &str, ext: &str) -> 
             .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)
             .map_err(|_| Error::Refused)?;
 
-        let _held = crate::uia::Dialog::open();
         if let Err(err) = dialog.Show(HWND(owner as _)) {
             if err.code() == ERROR_CANCELLED.to_hresult() {
                 return Err(Error::Refused);
@@ -223,7 +224,7 @@ pub(crate) fn save(
     reveal: bool,
 ) -> Result<(), Error> {
     let (suggested, ext) = validate_request(&default_name, &extension, &content)?;
-    let owner = crate::uia::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
+    let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
         return Err(Error::Refused);
     }
@@ -262,6 +263,17 @@ pub(crate) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_in_any_language_get_their_ending_once() {
+        for name in ["\u{65b0}\u{5efa}\u{6587}\u{4ef6}\u{5939}", "\u{c0c8} \u{d3f4}\u{b354}", "\u{1f319}", "\u{1f319}\u{fe0f}", "\u{e9}t\u{e9}"] {
+            for ext in ["txt", "json", "md"] {
+                let whole = format!("{name}.{ext}");
+                assert_eq!(sanitize_filename(name, ext).unwrap(), whole);
+                assert_eq!(sanitize_filename(&whole, ext).unwrap(), whole);
+            }
+        }
+    }
 
     #[test]
     fn extension_sanitization_allows_data_and_blocks_executables() {

@@ -376,7 +376,7 @@ pub(crate) fn write_clipboard(text: &str, require_foreground: bool) -> bool {
     let owner = if require_foreground {
         if cfg!(test) || crate::discord::confirmed().is_none() { return false; }
         let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() || crate::uia::MAIN.lock().ok().and_then(|w| *w) != Some(hwnd.0 as isize) {
+        if hwnd.0.is_null() || crate::pages::MAIN.lock().ok().and_then(|w| *w) != Some(hwnd.0 as isize) {
             return false;
         }
         hwnd

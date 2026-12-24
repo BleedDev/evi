@@ -64,32 +64,34 @@ fn item_size(f: usize) -> Option<usize> {
 }
 
 pub fn find(img: &Image) -> Result<usize, String> {
-    let mut err = String::new();
-    let found = img.memo_addrs(
-        "menus:to_leyline1",
-        |f| img.function_start(f) == Some(f),
-        || match search(img) {
-            Ok(f) => vec![f],
-            Err(e) => {
-                err = e;
-                Vec::new()
-            }
+    // (a kept answer has to look like what search looks for)
+    let ok = |f: usize| img.function_bounds(f).is_some_and(|(s, e)| s == f && e - s > 0x800) && item_size(f).is_some();
+    img.memo_one("menus:to_leyline1", "menu.rs's to_leyline", ok, || search(img))
+}
+
+/// A search's answer with the place in Phoenix's code that gave it, kept per build (scans.rs):
+/// `ok(answer, place)` looks at that place again, instead of searching all the code each start.
+/// The keys' numbers go up whenever their searches change.
+fn witnessed(img: &Image, key: &str, ok: impl Fn(usize, usize) -> bool, find: impl FnOnce() -> Option<(usize, usize)>) -> Option<usize> {
+    let at = |o: u64| Some(img.base.checked_add(o as usize)?).filter(|&a| a >= img.text.0 && a < img.text.0 + img.text.1);
+    let v = crate::scans::get(
+        img.id,
+        key,
+        |v| match *v {
+            [] => true,
+            [f, site] => at(f).zip(at(site)).is_some_and(|(f, site)| ok(f, site)),
+            _ => false,
         },
+        || find().map(|(f, site)| [(f - img.base) as u64, (site - img.base) as u64]).into_iter().flatten().collect(),
     );
-    match found[..] {
-        [f] => Ok(f),
-        _ if !err.is_empty() => Err(err),
-        _ => Err("menu.rs's to_leyline wasn't found".into()),
-    }
+    v.first().map(|&f| img.base + f as usize)
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     let size = item_size(f).ok_or("a menu item's size wasn't found")?;
     ITEM.store(size, Ordering::Relaxed);
-    let d = GenericDetour::<ToLeylineFn>::new(std::mem::transmute::<usize, ToLeylineFn>(f), hook).map_err(|e| format!("hook: {e}"))?;
-    let _ = HOOK.set(d);
-    HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| format!("hook: {e}"))?;
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, ToLeylineFn>(f), hook as ToLeylineFn).map_err(|e| format!("hook: {e}"))?;
     log(&format!("menus: watching Phoenix's menus at {:#x} (items {size:#x} bytes)", f - img.base));
     match calibrate(img, size) {
         Ok(m) => {
@@ -142,7 +144,7 @@ unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *c
         let _ = std::panic::catch_unwind(|| describe(items, len));
     }
     // Plugins' items, after Discord's: the menu copied (Phoenix only borrows it) with them added
-    let more = match std::panic::catch_unwind(|| ours(items, len)) {
+    let more = match crate::cost::ui(crate::cost::Group::Menu, || std::panic::catch_unwind(|| ours(items, len))) {
         Ok(m) => m,
         Err(e) => {
             let why = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -180,12 +182,14 @@ fn find_reserve(img: &Image, size: usize) -> Option<usize> {
     let mut pat = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x11, 0x48, 0xc7, 0x44, 0x24, 0x20];
     pat.extend_from_slice(&(size as u32).to_le_bytes());
     pat.extend_from_slice(&[0x41, 0xb8, 1, 0, 0, 0, 0x41, 0xb9, 8, 0, 0, 0, 0xe8]);
-    let (start, len) = img.text;
-    let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-    let mut hits = code.windows(pat.len() + 4).enumerate().filter(|(_, w)| w[..pat.len()] == pat[..]);
-    let (i, w) = hits.next()?;
-    let rel = i32::from_le_bytes([w[pat.len()], w[pat.len() + 1], w[pat.len() + 2], w[pat.len() + 3]]);
-    Some((start + i + pat.len() + 4).wrapping_add_signed(rel as isize))
+    let start = img.text.0;
+    let c = code(img);
+    // The function called at a grow_one like that
+    let called = |i: usize| c[i..].starts_with(&pat).then(|| rel_call(c, i + pat.len() - 1, start)).flatten();
+    witnessed(img, "menus:reserve1", |f, site| called(site - start) == Some(f), || {
+        crate::scan::walk();
+        (0..c.len()).find_map(|i| if c[i] == pat[0] { called(i).map(|f| (f, start + i)) } else { None })
+    })
 }
 
 /// The menu view's item conversion (out, &mut vec::IntoIter<MenuItem>): what every menu builder's
@@ -198,25 +202,34 @@ static COLLECT: OnceLock<GenericDetour<CollectFn>> = OnceLock::new();
 fn find_collect(img: &Image, size: usize) -> Result<usize, String> {
     let mut pat = vec![0x48, 0x69, 0x53, 0x10];
     pat.extend_from_slice(&(size as u32).to_le_bytes());
-    let (start, len) = img.text;
-    let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-    let mut votes: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while let Some(k) = code[i..].windows(pat.len()).position(|w| w == pat) {
-        let at = i + k + pat.len();
-        if let Some(c) = (at..(at + 0x28).min(code.len() - 5)).find(|&j| code[j] == 0xe8) {
-            let rel = i32::from_le_bytes([code[c + 1], code[c + 2], code[c + 3], code[c + 4]]);
-            votes.push((start + c + 5).wrapping_add_signed(rel as isize));
+    let start = img.text.0;
+    let c = code(img);
+    // The call after an `imul` like that
+    let called = |i: usize| {
+        let at = i + pat.len();
+        c[i..].starts_with(&pat).then(|| (at..(at + 0x28).min(c.len() - 5)).find(|&j| c[j] == 0xe8).and_then(|j| rel_call(c, j, start))).flatten()
+    };
+    let mut err = String::from("the menu view's item conversion wasn't found");
+    let ok = |f, site| called(site - start) == Some(f) && img.function_start(f) == Some(f);
+    witnessed(img, "menus:collect2", ok, || {
+        crate::scan::walk();
+        let votes: Vec<(usize, usize)> = (0..c.len()).filter(|&i| c[i] == pat[0]).filter_map(|i| called(i).map(|f| (f, start + i))).collect();
+        let mut fns: Vec<usize> = votes.iter().map(|v| v.0).collect();
+        fns.sort_unstable();
+        fns.dedup();
+        match fns[..] {
+            [f] if img.function_start(f) == Some(f) => Some(votes[0]),
+            [_] => {
+                err = "the menu view's item conversion isn't a function start".into();
+                None
+            }
+            _ => {
+                err = format!("the menu view's item conversion: {} candidates", fns.len());
+                None
+            }
         }
-        i = at;
-    }
-    votes.sort_unstable();
-    votes.dedup();
-    match votes[..] {
-        [f] if img.function_start(f) == Some(f) => Ok(f),
-        [_] => Err("the menu view's item conversion isn't a function start".into()),
-        _ => Err(format!("the menu view's item conversion: {} candidates", votes.len())),
-    }
+    })
+    .ok_or(err)
 }
 
 /// For the build check: the menu view's conversion and Phoenix's reserve
@@ -234,30 +247,15 @@ unsafe fn install_collect(img: &Image) {
         return;
     };
     RESERVE.store(reserve, Ordering::Relaxed);
-    let mut err = String::new();
-    let found = img.memo_addrs(
-        "menus:collect1",
-        |f| img.function_start(f) == Some(f),
-        || match find_collect(img, size) {
-            Ok(f) => vec![f],
-            Err(e) => {
-                err = e;
-                Vec::new()
-            }
-        },
-    );
-    let [f] = found[..] else {
-        log(&format!("menus: plugins' items only show in some menus: {err}"));
-        return;
-    };
-    match GenericDetour::<CollectFn>::new(std::mem::transmute::<usize, CollectFn>(f), collect) {
-        Ok(d) => {
-            let _ = COLLECT.set(d);
-            match COLLECT.get().unwrap().enable() {
-                Ok(()) => log(&format!("menus: adding to menu views at {:#x} (reserve {:#x})", f - img.base, reserve - img.base)),
-                Err(e) => log(&format!("menus: menu view hook: {e}")),
-            }
+    let f = match find_collect(img, size) {
+        Ok(f) => f,
+        Err(e) => {
+            log(&format!("menus: plugins' items only show in some menus: {e}"));
+            return;
         }
+    };
+    match crate::hook::install(&COLLECT, std::mem::transmute::<usize, CollectFn>(f), collect as CollectFn) {
+        Ok(()) => log(&format!("menus: adding to menu views at {:#x} (reserve {:#x})", f - img.base, reserve - img.base)),
         Err(e) => log(&format!("menus: menu view hook: {e}")),
     }
 }
@@ -265,7 +263,7 @@ unsafe fn install_collect(img: &Image) {
 unsafe extern "C" fn collect(out: *mut u8, iter: *mut u8, c: usize, d: usize) -> *mut u8 {
     let orig = COLLECT.get().unwrap();
     if !iter.is_null() {
-        let _ = std::panic::catch_unwind(|| add_to_iter(iter));
+        let _ = crate::cost::ui(crate::cost::Group::Menu, || std::panic::catch_unwind(|| add_to_iter(iter)));
     }
     orig.call(out, iter, c, d)
 }
@@ -387,44 +385,60 @@ fn is_leaf(f: usize) -> bool {
     }
 }
 
-/// Discord's item constructors: `lea rcx,[r+<row at>]; ...; mov r8d,<row size>; call memcpy;
-/// mov qword [r+8],0 (an Rc<dyn Fn> action) ... mov qword [r],2`. MenuRow::new is what nearly
-/// all of them called shortly before.
-fn find_row_new(img: &Image) -> Option<(usize, usize, usize)> {
-    let (start, _) = img.text;
-    let c = code(img);
-    let mut votes: Vec<usize> = Vec::new();
-    let mut shape: Vec<usize> = Vec::new();
-    for i in 0x80..c.len().saturating_sub(0x40) {
-        if c[i] != 0x41 || c[i + 1] != 0xb8 || c[i + 6] != 0xe8 {
-            continue;
-        }
-        let j = i + 11;
-        let rex = c[j];
-        if !(rex == 0x48 || rex == 0x49) || c[j + 1] != 0xc7 || c[j + 2] & 0xf8 != 0x40 || c[j + 3] != 8 || c[j + 4..j + 8] != [0, 0, 0, 0] {
-            continue;
-        }
-        let r = c[j + 2] & 7;
-        if r == 4 || r == 5 {
-            continue;
-        }
-        // mov qword [r],2 soon after
-        if !(j + 8..j + 0x20).any(|k| c[k] == rex && c[k + 1] == 0xc7 && c[k + 2] == r && c[k + 3..k + 7] == [2, 0, 0, 0]) {
-            continue;
-        }
-        let size = u32::from_le_bytes([c[i + 2], c[i + 3], c[i + 4], c[i + 5]]) as usize;
-        // lea rcx,[r+disp8] shortly before
-        let Some(l) = (i.saturating_sub(0x18)..i).rev().find(|&k| c[k] == rex && c[k + 1] == 0x8d && c[k + 2] == 0x48 | r) else { continue };
-        let row_at = c[l + 3] as usize;
-        let mut seen: Vec<usize> = (l.saturating_sub(0x80)..l).filter_map(|k| rel_call(c, k, start)).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        votes.extend(seen);
-        shape.push((row_at << 16) | size);
+/// One of Discord's item constructors at `c[i]`: `lea rcx,[r+<row at>]; ...; mov r8d,<row size>;
+/// call memcpy; mov qword [r+8],0 (an Rc<dyn Fn> action) ... mov qword [r],2`: (row at << 16 |
+/// row size, what it called shortly before).
+fn constructor(c: &[u8], i: usize, start: usize) -> Option<(usize, Vec<usize>)> {
+    if i < 0x80 || i + 0x40 >= c.len() || c[i] != 0x41 || c[i + 1] != 0xb8 || c[i + 6] != 0xe8 {
+        return None;
     }
-    let f = winner(votes, 20)?;
-    let shape = winner(shape, 20)?;
-    is_leaf(f).then_some((f, shape >> 16, shape & 0xffff))
+    let j = i + 11;
+    let rex = c[j];
+    if !(rex == 0x48 || rex == 0x49) || c[j + 1] != 0xc7 || c[j + 2] & 0xf8 != 0x40 || c[j + 3] != 8 || c[j + 4..j + 8] != [0, 0, 0, 0] {
+        return None;
+    }
+    let r = c[j + 2] & 7;
+    if r == 4 || r == 5 {
+        return None;
+    }
+    // mov qword [r],2 soon after
+    if !(j + 8..j + 0x20).any(|k| c[k] == rex && c[k + 1] == 0xc7 && c[k + 2] == r && c[k + 3..k + 7] == [2, 0, 0, 0]) {
+        return None;
+    }
+    let size = u32::from_le_bytes([c[i + 2], c[i + 3], c[i + 4], c[i + 5]]) as usize;
+    // lea rcx,[r+disp8] shortly before
+    let l = (i.saturating_sub(0x18)..i).rev().find(|&k| c[k] == rex && c[k + 1] == 0x8d && c[k + 2] == 0x48 | r)?;
+    let row_at = c[l + 3] as usize;
+    let mut seen: Vec<usize> = (l.saturating_sub(0x80)..l).filter_map(|k| rel_call(c, k, start)).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    Some(((row_at << 16) | size, seen))
+}
+
+/// MenuRow::new, where an item keeps its row and the row's size: what nearly all of Discord's item
+/// constructors called shortly before. Kept with one of them, which is looked at again.
+fn find_row_new(img: &Image) -> Option<(usize, usize, usize)> {
+    let start = img.text.0;
+    let c = code(img);
+    let search = || {
+        crate::scan::walk();
+        let made: Vec<(usize, usize, Vec<usize>)> = (0x80..c.len().saturating_sub(0x40)).filter_map(|i| constructor(c, i, start).map(|(s, called)| (i, s, called))).collect();
+        let f = winner(made.iter().flat_map(|m| m.2.iter().copied()).collect(), 20)?;
+        let shape = winner(made.iter().map(|m| m.1).collect(), 20)?;
+        let site = made.iter().find(|m| m.1 == shape && m.2.contains(&f))?.0;
+        is_leaf(f).then_some([(f - img.base) as u64, shape as u64, (start + site - img.base) as u64])
+    };
+    let ok = |v: &[u64]| match *v {
+        [] => true,
+        [f, shape, site] => {
+            let (f, site) = (img.base + f as usize, (img.base + site as usize).wrapping_sub(start));
+            site < c.len() && constructor(c, site, start).is_some_and(|(s, called)| s as u64 == shape && called.contains(&f)) && f >= start && f + 0x200 < start + c.len() && is_leaf(f)
+        }
+        _ => false,
+    };
+    let v = crate::scans::get(img.id, "menus:row_new1", ok, || search().into_iter().flatten().collect());
+    let [f, shape, _] = v[..] else { return None };
+    Some((img.base + f as usize, shape as usize >> 16, shape as usize & 0xffff))
 }
 
 /// with_id(out, &item, id.ptr, id.len): what "mark-channel-read" (17 bytes) is passed to
@@ -472,21 +486,20 @@ fn find_with_sub(img: &Image) -> Option<usize> {
 fn find_tone(img: &Image) -> Option<usize> {
     let (start, _) = img.text;
     let c = code(img);
-    let mut votes = Vec::new();
-    for i in 0..c.len().saturating_sub(8) {
-        if c[i..i + 3] != [0x41, 0xb0, RED] {
-            continue;
+    let called = |i: usize| {
+        if !c[i..].starts_with(&[0x41, 0xb0, RED]) {
+            return None;
         }
-        let Some(t) = rel_call(c, i + 3, start) else { continue };
-        if t < start || t + 0x60 >= start + c.len() {
-            continue;
-        }
+        let t = rel_call(c, i + 3, start).filter(|&t| t >= start && t + 0x60 < start + c.len())?;
         let body = &c[t - start..t - start + 0x60];
-        if body.windows(4).any(|w| w == [0x44, 0x88, 0x84, 0x02]) && !body.windows(4).any(|w| w == [0x41, 0x80, 0xf0, 0x01]) {
-            votes.push(t);
-        }
-    }
-    winner(votes, 5)
+        (body.windows(4).any(|w| w == [0x44, 0x88, 0x84, 0x02]) && !body.windows(4).any(|w| w == [0x41, 0x80, 0xf0, 0x01])).then_some(t)
+    };
+    witnessed(img, "menus:tone1", |f, site| called(site - start) == Some(f), || {
+        crate::scan::walk();
+        let votes: Vec<(usize, usize)> = (0..c.len()).filter_map(|i| called(i).map(|t| (t, start + i))).collect();
+        let f = winner(votes.iter().map(|v| v.0).collect(), 5)?;
+        votes.into_iter().find(|v| v.0 == f)
+    })
 }
 
 /// Where an inline SmolStr holding `s` sits in `buf`
@@ -703,14 +716,14 @@ unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuT
         // Phoenix chat/pane_attach_menu.rs:214-299. Only attach to the
         // composer the user actually opened in a known conversation.
         t.kind=MenuKind::Attach;
-        t.channel=crate::uia::here().map(|v|v.0);
+        t.channel=crate::pages::here().map(|v|v.0);
         t.guild=t.channel.as_deref().and_then(crate::discord::guild_of).filter(|g|g!="0");
     } else if has("copy-text") || has("reply") || has("quick-0") {
         t.kind = MenuKind::Message;
         // On this build disagreement or a missing current channel is final.
         // Older menus need an unambiguous pair matching the active channel.
         if !crate::native_ui::targets::available() {
-            if let Some(channel) = crate::uia::here().and_then(|(id,_)|crate::discord::id(&id)) {
+            if let Some(channel) = crate::pages::here().and_then(|(id,_)|crate::discord::id(&id)) {
                 let mut candidates=ids.iter().filter(|(_,it)|rd::<u64>(*it,0)==2).filter_map(|(_,it)|{
                     let f=snowflakes(*it);
                     match f[..] { [c,m] if c==channel && m!=c => Some(m), _=>None }
@@ -865,7 +878,7 @@ unsafe fn describe(items: *const u8, len: usize) {
     }
     g.0 = line.clone();
     g.1 += 1;
-    let here = crate::uia::here().map(|h| h.0).unwrap_or_default();
+    let here = crate::pages::here().map(|h| h.0).unwrap_or_default();
     let t = target(items, len, ITEM.load(Ordering::Relaxed)).line().replace(evi_plugin::LABEL_SEP, "/");
     log(&format!("menus: a menu of {len} (open channel {here}, target {t}): {line}"));
 }

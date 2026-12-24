@@ -14,7 +14,6 @@
 
 pub mod scan;
 pub mod scans;
-mod a11y;
 mod chain;
 mod comp;
 mod data;
@@ -31,6 +30,7 @@ mod bars;
 mod host;
 mod label;
 mod messages;
+pub mod places;
 pub mod plugins;
 mod net;
 mod tabs;
@@ -38,7 +38,6 @@ mod icons;
 pub mod paint;
 pub mod preview;
 mod render;
-mod scroll;
 mod svgpath;
 mod tint;
 mod under;
@@ -52,53 +51,108 @@ mod native_ui;
 mod notices;
 mod badges;
 mod history;
+mod hook;
 mod trace;
 mod cost;
+mod feel;
 mod secret;
 pub(crate) mod stores;
 mod timers;
 pub mod ui;
-mod uia;
+mod pages;
 pub mod update;
 
 use std::ffi::c_void;
-use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
-use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use scan::Image;
 
-static LOG: Mutex<()> = Mutex::new(());
+/// The log, kept open: opening and closing it for every line took half a millisecond, at times far more
+static LOG: OnceLock<std::fs::File> = OnceLock::new();
+/// A log over this is put aside at start, as evi_phoenix.log.1 (one is kept)
+const LOG_MOST: u64 = 5 << 20;
 
-/// Parts of Evi switched off for this run, for finding what costs Phoenix: names listed in
-/// %TEMP%\evi_off.txt (one per line), read once
-pub fn off(part: &str) -> bool {
-    // Read again every 3 s, so a part can be switched off (and on) without restarting Phoenix
-    static OFF: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
-    let Ok(mut g) = OFF.try_lock() else { return false };
-    if g.as_ref().map_or(true, |(t, _)| t.elapsed() >= std::time::Duration::from_secs(3)) {
-        let v: Vec<String> = std::env::var_os("TEMP")
-            .and_then(|t| std::fs::read_to_string(std::path::Path::new(&t).join("evi_off.txt")).ok())
-            .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
-            .unwrap_or_default();
-        if g.as_ref().map_or(!v.is_empty(), |(_, old)| *old != v) {
-            log(&format!("off now: {}", if v.is_empty() { "nothing".to_string() } else { v.join(", ") }));
-        }
-        *g = Some((std::time::Instant::now(), v));
-    }
-    g.as_ref().is_some_and(|(_, v)| v.iter().any(|p| p == part))
+/// A line in Evi's log. Each is one write to the end of the file, so lines from several threads and
+/// processes stay whole, and Windows has them even if Phoenix crashes right after.
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let Some(mut f) = LOG.get().or_else(|| {
+        // Unit tests don't write into the log of the Evi that's in use
+        let name = if cfg!(test) { "evi_phoenix_tests.log" } else { "evi_phoenix.log" };
+        let path = std::env::var_os("EVI_PHOENIX_LOG").map_or_else(|| std::env::temp_dir().join(name), std::path::PathBuf::from);
+        let f = open_log(&path, LOG_MOST).ok()?;
+        Some(LOG.get_or_init(|| f))
+    }) else {
+        return;
+    };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let _ = f.write_all(format!("[{t}] {msg}\n").as_bytes());
 }
 
-pub fn log(msg: &str) {
-    let _g = LOG.lock();
-    let path = std::env::var_os("EVI_PHOENIX_LOG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("evi_phoenix.log"));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let _ = writeln!(f, "[{t}] {msg}");
+fn open_log(path: &std::path::Path, most: u64) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > most) {
+        let mut old = path.as_os_str().to_os_string();
+        old.push(".1");
+        // Fails while another Discord has it open, which then goes on in the same file
+        let _ = std::fs::rename(path, old);
+    }
+    // FILE_SHARE_READ | FILE_SHARE_WRITE: others read it and write to it, but don't rename it away
+    std::fs::OpenOptions::new().create(true).append(true).share_mode(3).open(path)
+}
+
+/// Says in the log what went wrong and where before a panic takes Phoenix down (release builds abort)
+fn log_panics() {
+    std::panic::set_hook(Box::new(|p| {
+        let thread = std::thread::current();
+        log(&format!("evi_core: panic on thread {:?}: {}", thread.name().unwrap_or("?"), p.to_string().replace('\n', " ")));
+    }));
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn a_big_log_is_put_aside_unless_it_is_open() {
+        let dir = std::env::temp_dir().join(format!("evi-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, old) = (dir.join("evi.log"), dir.join("evi.log.1"));
+        std::fs::write(&path, "first\n".repeat(10)).unwrap();
+        std::fs::write(&old, "older").unwrap();
+        let held = open_log(&path, 1000).unwrap();
+        // Another Discord's start: the first goes on in the file it has
+        let second = open_log(&path, 10).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "older");
+        // The starter's lines get in while both have it open
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&path).unwrap(), b"starter\n").unwrap();
+        drop((held, second));
+        drop(open_log(&path, 10).unwrap());
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("first\nstarter\n"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "run by a_panic_is_in_the_log"]
+    fn panics() {
+        log_panics();
+        panic!("on\npurpose");
+    }
+
+    #[test]
+    fn a_panic_is_in_the_log() {
+        let file = std::env::temp_dir().join(format!("evi-panic-test-{}.log", std::process::id()));
+        let r = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "log_tests::panics"]).env("EVI_PHOENIX_LOG", &file).output().unwrap();
+        assert!(!r.status.success());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("evi_core: panic on thread") && text.contains("lib.rs:") && text.trim_end().ends_with("on purpose"), "{text}");
+        let _ = std::fs::remove_file(&file);
     }
 }
 
@@ -110,10 +164,10 @@ type StringFromFn = extern "system" fn(out: *mut u8, ptr: *const u8, len: usize)
 /// The sidebar list builder (9 arguments). Its 7th and 8th are the settings route path.
 type SidebarFn = extern "system" fn(u64, u64, u64, u64, u64, u64, *const u8, usize, u64, u64, u64, u64) -> u64;
 
-static mut LABEL: Option<GenericDetour<LabelFn>> = None;
-static mut VISIBLE: Option<GenericDetour<VisibleFn>> = None;
-static mut SIDEBAR: Option<GenericDetour<SidebarFn>> = None;
-static mut STRING_FROM: Option<StringFromFn> = None;
+static LABEL: OnceLock<GenericDetour<LabelFn>> = OnceLock::new();
+static VISIBLE: OnceLock<GenericDetour<VisibleFn>> = OnceLock::new();
+static SIDEBAR: OnceLock<GenericDetour<SidebarFn>> = OnceLock::new();
+static STRING_FROM: OnceLock<StringFromFn> = OnceLock::new();
 
 /// Evi's rows, in order: (borrowed page id, label). Set once by install.
 pub static ROWS: OnceLock<Vec<(u8, &'static str)>> = OnceLock::new();
@@ -194,7 +248,7 @@ extern "system" fn header_hook(out: *mut u8, page: u8) -> *mut u8 {
         let stack = stack_rvas(base);
         log(&format!("settings: header for Phoenix's page {page} (from {})", stack.split(' ').take(4).collect::<Vec<_>>().join(" ")));
     }
-    let _ = std::panic::catch_unwind(|| crate::uia::phoenix_shows(evi_row(page)));
+    let _ = std::panic::catch_unwind(|| crate::pages::phoenix_shows(evi_row(page)));
     r
 }
 
@@ -302,13 +356,11 @@ extern "system" fn label_hook(out: *mut u8, page: u8, ret: usize) -> *mut u8 {
     if frame::probe() {
         label_trace(page, ret);
     }
-    unsafe {
-        if let (Some(text), Some(f)) = (evi_row(page), STRING_FROM) {
-            f(out, text.as_ptr(), text.len());
-            return out;
-        }
-        (*std::ptr::addr_of!(LABEL)).as_ref().unwrap().call(out, page)
+    if let (Some(text), Some(f)) = (evi_row(page), STRING_FROM.get()) {
+        f(out, text.as_ptr(), text.len());
+        return out;
     }
+    LABEL.get().unwrap().call(out, page)
 }
 
 extern "system" fn visible_hook(page: u8, ctx: u64) -> bool {
@@ -317,7 +369,7 @@ extern "system" fn visible_hook(page: u8, ctx: u64) -> bool {
         // first look starts it, so the row shows from the next time settings draws its sidebar)
         return row != "Developers" || crate::tabs::developer::is_admin();
     }
-    unsafe { (*std::ptr::addr_of!(VISIBLE)).as_ref().unwrap().call(page, ctx) }
+    VISIBLE.get().unwrap().call(page, ctx)
 }
 
 extern "system" fn sidebar_hook(
@@ -332,7 +384,7 @@ extern "system" fn sidebar_hook(
             *r = s;
         }
     }
-    unsafe { (*std::ptr::addr_of!(SIDEBAR)).as_ref().unwrap().call(a, b, c, d, e, f, path, len, i, j, k, l) }
+    SIDEBAR.get().unwrap().call(a, b, c, d, e, f, path, len, i, j, k, l)
 }
 
 /// One entry of Phoenix's static settings section table (0x40 bytes).
@@ -345,13 +397,18 @@ pub struct Section {
     pub len: usize,
 }
 
-unsafe fn write_protected<T>(dst: *mut T, val: T) -> Result<(), String> {
+unsafe fn write_protected<T>(img: &Image, dst: *mut T, val: T) -> Result<(), String> {
+    let code = dst as usize >= img.text.0 && (dst as usize) < img.text.0 + img.text.1;
     let mut old = PAGE_PROTECTION_FLAGS(0);
-    VirtualProtect(dst as *const c_void, std::mem::size_of::<T>(), PAGE_READWRITE, &mut old)
-        .map_err(|e| format!("VirtualProtect: {e}"))?;
+    // Phoenix may be running other code of that page meanwhile
+    let open = if code { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE };
+    VirtualProtect(dst as *const c_void, std::mem::size_of::<T>(), open, &mut old).map_err(|e| format!("VirtualProtect: {e}"))?;
     std::ptr::write_unaligned(dst, val);
     let mut tmp = PAGE_PROTECTION_FLAGS(0);
     let _ = VirtualProtect(dst as *const c_void, std::mem::size_of::<T>(), old, &mut tmp);
+    if code {
+        let _ = FlushInstructionCache(GetCurrentProcess(), Some(dst as *const c_void), std::mem::size_of::<T>());
+    }
     Ok(())
 }
 
@@ -664,52 +721,38 @@ unsafe fn install() -> Result<(), String> {
 
     // Hooks first, so the rows never appear without their names.
     let _ = ROWS.set(f.borrowed.iter().copied().zip(EVI_ROWS).collect());
-    STRING_FROM = Some(std::mem::transmute::<usize, StringFromFn>(f.string_from));
-    let label = GenericDetour::<LabelFn>::new(std::mem::transmute::<usize, LabelFn>(f.label_fn), label_entry)
-        .map_err(|e| format!("hook label: {e}"))?;
-    let visible = GenericDetour::<VisibleFn>::new(std::mem::transmute::<usize, VisibleFn>(f.visible_fn), visible_hook)
-        .map_err(|e| format!("hook is_visible: {e}"))?;
-    let sidebar = GenericDetour::<SidebarFn>::new(std::mem::transmute::<usize, SidebarFn>(f.sidebar_fn), sidebar_hook)
-        .map_err(|e| format!("hook sidebar: {e}"))?;
-    label.enable().map_err(|e| e.to_string())?;
-    visible.enable().map_err(|e| e.to_string())?;
-    sidebar.enable().map_err(|e| e.to_string())?;
-    LABEL = Some(label);
-    VISIBLE = Some(visible);
-    SIDEBAR = Some(sidebar);
-    // Phoenix says which settings page it shows (uia.rs follows it at once)
+    let _ = STRING_FROM.set(std::mem::transmute::<usize, StringFromFn>(f.string_from));
+    hook::install(&LABEL, std::mem::transmute::<usize, LabelFn>(f.label_fn), label_entry as LabelFn).map_err(|e| format!("label: {e}"))?;
+    hook::install(&VISIBLE, std::mem::transmute::<usize, VisibleFn>(f.visible_fn), visible_hook as VisibleFn).map_err(|e| format!("is_visible: {e}"))?;
+    hook::install(&SIDEBAR, std::mem::transmute::<usize, SidebarFn>(f.sidebar_fn), sidebar_hook as SidebarFn).map_err(|e| format!("sidebar: {e}"))?;
+    // Phoenix says which settings page it shows (pages.rs follows it at once)
     match find_header(&img, f.label_fn).and_then(|h| {
-        let d = GenericDetour::<HeaderFn>::new(std::mem::transmute::<usize, HeaderFn>(h), header_hook).map_err(|e| e.to_string())?;
-        d.enable().map_err(|e| e.to_string())?;
-        let _ = HEADER.set(d);
-        crate::uia::follow_phoenix();
+        hook::install(&HEADER, std::mem::transmute::<usize, HeaderFn>(h), header_hook as HeaderFn)?;
         Ok(h)
     }) {
         Ok(h) => log(&format!("settings: Phoenix says which page it shows (header at {:#x})", h - img.base)),
         Err(e) => log(&format!("settings: Phoenix won't say which page it shows: {e}")),
     }
     match find_subnav(&img).and_then(|h| {
-        let d = GenericDetour::<SubnavFn>::new(std::mem::transmute::<usize, SubnavFn>(h), subnav_hook).map_err(|e| e.to_string())?;
-        d.enable().map_err(|e| e.to_string())?;
-        let _ = SUBNAV.set(d);
+        hook::install(&SUBNAV, std::mem::transmute::<usize, SubnavFn>(h), subnav_hook as SubnavFn)?;
         Ok(h)
     }) {
         Ok(h) => log(&format!("settings: Evi's rows have no sub-rows (sub-rows at {:#x})", h - img.base)),
         Err(e) => log(&format!("settings: Evi's rows may show a borrowed page's sub-rows: {e}")),
     }
-    match find_party_badge(&img).and_then(|at| at.iter().try_for_each(|&a| write_protected(a as *mut u8, 0xffu8)).map(|_| at)) {
+    match find_party_badge(&img).and_then(|at| at.iter().try_for_each(|&a| write_protected(&img, a as *mut u8, 0xffu8)).map(|_| at)) {
         Ok(at) => log(&format!("settings: Developers uses Evi's icon (Party Mode's badge at {})", at.iter().map(|a| format!("{:#x}", a - img.base)).collect::<Vec<_>>().join(", "))),
         Err(e) => log(&format!("settings: Developers may show Party Mode's badge: {e}")),
     }
 
     for &t in &f.tables {
-        write_protected(t as *mut [Section; 6], sections)?;
+        write_protected(&img, t as *mut [Section; 6], sections)?;
     }
     match icon_ids(&img) {
         Ok(ids) => {
             for &t in &f.icon_tables {
                 for (page, id) in f.borrowed.iter().zip(ids) {
-                    write_protected((t + (*page as usize - 1) * 2) as *mut u16, id)?;
+                    write_protected(&img, (t + (*page as usize - 1) * 2) as *mut u16, id)?;
                 }
             }
             log(&format!("row icons set in {} tables: {:?}", f.icon_tables.len(), ids));
@@ -723,7 +766,17 @@ unsafe fn install() -> Result<(), String> {
 /// Everything Evi looks for in a Phoenix build, each as found or why not: run on a new build
 /// (bin/probe.rs maps its exe without running it) to see what still works before anyone updates.
 /// (what it is, the plugin features it brings, the result)
-pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
+pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static str, &'static str, Result<(), String>)> {
+    let answers = badges::find(img);
+    let way = match &answers {
+        Ok(badges::Way::Seeds(s)) => {
+            log(&format!("badges: every answer read at {:#x}", s.text - img.base));
+            "Discord's answers, read by one function for every type"
+        }
+        Ok(badges::Way::Readers(_)) => "Discord's answers, read by a function for each type",
+        Err(_) => "Discord's answers",
+    };
+    let answers = || answers.as_ref().map_err(String::clone);
     let mut checks = vec![
         ("Evi's settings section", "", locate(img).and_then(|f| evi_sections(img, &f)).map(|_| ())),
         ("Phoenix saying which settings page it shows", "", locate(img).and_then(|f| find_header(img, f.label_fn)).map(|h| log(&format!("settings header: {:#x}", h - img.base)))),
@@ -735,30 +788,28 @@ pub unsafe fn check_build(img: &Image) -> Vec<(&'static str, &'static str, Resul
         ("colouring text (GPUI shape_text)", "", gpui_text::find(img).map(|_| ())),
         ("colouring text (GPUI line painter)", "colour", gpui_text::find_painter(img).map(|(f, at)| log(&format!("line painter: {:#x}, text at {at:#x}", f - img.base)))),
         ("deleted messages' red bar (GPUI Scene::batches)", "", bars::find(img).map(|_| ())),
-        ("chat marks every frame", "", a11y::check(img).map(|_| ())),
         ("messages on screen", "chat, here", img.find_rdata(b"chat-messages-").map(|_| ()).ok_or_else(|| "no \"chat-messages-\" ids".to_string())),
         ("row tints", "tint", tint::check(img)),
         ("themes (Phoenix's colours)", "", colours::check(img)),
         ("message labels and notes", "labels, notes", label::check(img)),
         ("drawing in GPUI's frame", "", frame::find(img).map(|f| log(&format!("frame: {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
         ("sending Phoenix events", "dispatch", inject::find(img).map(|f| log(&format!("inject: send {:#x}", f - img.base)))),
+        ("Enter running plugins' commands", "", native_commands::find(img).and_then(|f| match (f.trigger, f.empties) {
+            (Some(_), true) => Ok(()),
+            (at, empties) => Err(format!("list closes: {}, message box empties: {empties}", at.is_some())),
+        })),
         ("right-click menus", "", menus::find(img).map(|f| log(&format!("menus: to_leyline {:#x}", f - img.base)))),
         ("making plugins' menu items", "", menus::find_make(img).map(|f| log(&format!("menus: row new, with_id, subtext, tone {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
         ("lines under names in the DM list", "under_names", under::find(img).map(|(l, r)| log(&format!("under names: line {:#x}, row {:#x}", l - img.base, r - img.base)))),
         ("plugins' menu items", "", menus::find_views(img).map(|(c, r)| log(&format!("menus: views {:#x}, reserve {:#x}", c - img.base, r - img.base)))),
         ("kept attachments standing in", "", stand_in::find(img).map(|f| log(&format!("stand-in: Request::new {:#x}", f - img.base)))),
-        ("Evi's badges on profiles", "decorate_profiles", badges::find(img).map(|f| log(&format!("badges: profile reader {:#x}", f - img.base)))),
-        ("Evi's badges in Phoenix's badge list", "", badges::find(img).and_then(|p| badges::find_readers(img, p)).and_then(|r| badges::find_path(img).map(|p| (r, p))).map(|(r, p)| {
-            let r: Vec<String> = r.iter().map(|r| format!("{:#x}", r - img.base)).collect();
-            log(&format!("badges: list readers {}, path {:#x}", r.join(", "), p - img.base))
-        })),
-        ("loaded messages to plugins", "", badges::find(img).and_then(|p| history::find(img, p)).map(|r| {
-            let r: Vec<String> = r.iter().map(|r| format!("{:#x}", r - img.base)).collect();
-            log(&format!("history: readers {}", r.join(", ")))
-        })),
+        (way, "", answers().map(|_| ())),
+        ("Evi's badges on profiles", "decorate_profiles", answers().and_then(|w| w.profiles()).map(|f| log(&format!("badges: profiles read at {}", badges::offsets(img, &f))))),
+        ("Evi's badges in Phoenix's badge list", "", answers().and_then(|w| w.badges(img)).and_then(|r| badges::find_path(img).map(|p| (r, p))).map(|(r, p)| log(&format!("badges: lists read at {}, path {:#x}", badges::offsets(img, &r), p - img.base)))),
+        ("loaded messages to plugins", "", answers().and_then(|w| history::find(img, w)).map(|r| log(&format!("history: messages read at {}", badges::offsets(img, &r))))),
         ("hiding and ordering Evi's badges", "", badges::find_save(img).map(|(f, o, h)| log(&format!("badges: settings lists {:#x} (order {:#x}, hidden {:#x})", f - img.base, o - img.base, h - img.base)))),
     ];
-    checks.extend(native_ui::check(img));
+    checks.extend(native_ui::check(img, exe));
     checks
 }
 
@@ -799,6 +850,7 @@ unsafe fn own_path() -> Option<std::path::PathBuf> {
 #[allow(non_snake_case)]
 extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32 {
     if reason == 1 {
+        log_panics();
         // Before Phoenix runs any of its own code (the launcher loads Evi first): watch it set up
         // its windows' composition, so Evi's pages can draw inside them
         let base = unsafe { Image::current() }.map(|img| {
@@ -815,11 +867,13 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         // (No DISCORD_GPUI_DAMAGE=verify, even in probe mode: Phoenix then draws every frame twice
         // and reads it back, 114% CPU; it made the user's Discord lag on 2026-12-19)
         if let Ok(base) = base {
-            uia::start();
+            pages::start();
             render::start(base);
         }
         std::thread::spawn(|| {
-            log(&format!("evi_core {} loaded", env!("CARGO_PKG_VERSION")));
+            log(&format!("evi_core {} ({}) loaded", env!("CARGO_PKG_VERSION"), env!("EVI_BUILD")));
+            let started = std::time::Instant::now();
+            let answers = unsafe { Image::current() }.ok().filter(|img| !img.known()).map(|img| scans::ask(img.id));
             if let Err(e) = unsafe { chain::install() } {
                 log(&format!("starter: can't follow restarts: {e}"));
             }
@@ -827,13 +881,16 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             // settings starts the ones switched on, then the gateway reaches them
             // Complete deferred native detours and publish capabilities before loading plugins
             // so Feature::NativePersonRows and scanned native_ui::* are accurate in new().
-            let mut scanned_early = false;
             if let Ok(img) = unsafe { Image::current() } {
                 unsafe { native_ui::finalize(&img) };
-                if img.known() {
-                    unsafe { native_ui::install_scanned(&img) };
-                    scanned_early = true;
+                native_ui::read_ahead();
+                // A Phoenix build that came out after this Evi: evi.rest usually knows it by now, and
+                // the hooks below then need no scanning. Not waited for long: the gateway hook has to
+                // be in before Phoenix connects
+                if let Some(a) = &answers {
+                    let _ = a.recv_timeout(std::time::Duration::from_millis(1500).saturating_sub(started.elapsed()));
                 }
+                unsafe { native_ui::install_scanned(&img, true) };
             }
             data::Data::load();
             // evi.rest counts Evi for Phoenix as online while this is open (and says when badges change)
@@ -843,11 +900,11 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             notices::start();
             badges::start();
             if let Ok(img) = unsafe { Image::current() } {
-                let gw_ok = unsafe { gateway::install(&img) }.map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
+                let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
                 host::able("gateway", gw_ok);
-                let ok = unsafe { inject::install(&img) }.map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "dispatch", || unsafe { inject::install(&img) }).map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
                 host::able("dispatch", ok);
-                if let Err(e) = unsafe { stand_in::install(&img) } {
+                if let Err(e) = pulls::hook(&img, "stand-in", || unsafe { stand_in::install(&img) }) {
                     log(&format!("stand-in: kept attachments can't stand in: {e}"));
                 }
                 host::able("me", gw_ok);
@@ -855,15 +912,20 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 // frame, so it never holds up the window (on 2026-12-16, with the PC short on
                 // memory, it held the first frame 2.5 s and Phoenix kept its startup size, the rest
                 // of the window black)
-                // A build Evi knows (scans.rs: shipped, or scanned here before) needs no reading,
-                // so everything goes in at once, before Phoenix shows settings
+                // A build Evi knows (scans.rs: shipped, from evi.rest, or scanned here before) needs
+                // no reading, so everything goes in at once, before Phoenix shows settings
                 let t = std::time::Instant::now();
-                let known = img.known() || scans::download(img.id);
+                let mut known = img.known();
                 if !known {
-                    while scroll::FRAMES.load(std::sync::atomic::Ordering::SeqCst) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
+                    while comp::FRAMES.load(std::sync::atomic::Ordering::SeqCst) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
+                    // (evi.rest's answers, if they're still on their way)
+                    if let Some(a) = &answers {
+                        let _ = a.recv_timeout(std::time::Duration::from_secs(5).saturating_sub(started.elapsed()));
+                    }
+                    known = img.known();
                 }
                 if heal() {
                     std::thread::spawn(update::run);
@@ -875,54 +937,50 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 }
                 // Evi's settings section first: it's what people look for, and the chat features
                 // below took 2.4 s more, so settings showed Phoenix's own sidebar until 4-5 s in
-                match unsafe { install() } {
+                match pulls::hook(&img, "settings", || unsafe { install() }) {
                     Ok(()) => log("settings section ready"),
                     Err(e) => log(&format!("settings section skipped: {e}")),
                 }
-                if let Err(e) = unsafe { a11y::install(&img) } {
-                    log(&format!("pages: chat marks follow Phoenix's throttled tree: {e}"));
-                }
                 // Before the tint: with it, tinted rows carry which message they are (frame.rs)
-                let in_frame = unsafe { frame::install(&img) }.map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
-                let ok = unsafe { tint::install(&img) }.map_err(|e| log(&format!("pages: deleted messages aren't tinted by Phoenix: {e}"))).is_ok();
+                let in_frame = pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "tint", || unsafe { tint::install(&img) }).map_err(|e| log(&format!("pages: deleted messages aren't tinted by Phoenix: {e}"))).is_ok();
                 host::able("tint", ok);
-                let ok = unsafe { label::install(&img) }.map_err(|e| log(&format!("pages: plugins' message labels aren't drawn by Phoenix: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "labels", || unsafe { label::install(&img) }).map_err(|e| log(&format!("pages: plugins' message labels aren't drawn by Phoenix: {e}"))).is_ok();
                 host::able("labels", ok);
                 host::able("notes", ok);
                 // The red bar: in GPUI's frame (frame.rs), else after the sort
                 if !in_frame {
-                    if let Err(e) = unsafe { bars::install(&img) } {
+                    if let Err(e) = pulls::hook(&img, "bars", || unsafe { bars::install(&img) }) {
                         log(&format!("pages: deleted messages have no red bar: {e}"));
                     }
                 }
-                let ok = unsafe { under::install(&img) }.map_err(|e| log(&format!("under names: off: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "under-names", || unsafe { under::install(&img) }).map_err(|e| log(&format!("under names: off: {e}"))).is_ok();
                 host::able("under_names", ok);
-                let ok = unsafe { badges::install(&img) }.map_err(|e| log(&format!("badges: Evi's badges aren't on profiles: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "badges", || unsafe { badges::install(&img) }).map_err(|e| log(&format!("badges: Evi's badges aren't on profiles: {e}"))).is_ok();
                 host::able("decorate_profiles", ok);
                 // Loaded history to plugins (Message Logger keeps deleted messages in it)
-                if let Err(e) = badges::find(&img).and_then(|p| unsafe { history::install(&img, p) }) {
+                if let Err(e) = pulls::hook(&img, "history", || unsafe { history::install(&img) }) {
                     log(&format!("history: plugins don't see loaded messages: {e}"));
                 }
-                let ok = unsafe { menus::install(&img) }.map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "menus", || unsafe { menus::install(&img) }).map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
                 host::able("menus", ok);
-                if !scanned_early {
-                    unsafe { native_ui::install_scanned(&img) };
-                }
+                unsafe { native_ui::install_scanned(&img, false) };
                 if let Err(e) = unsafe { trace::install(&img) } {
                     log(&format!("trace: {e}"));
                 }
                 // Not yet: a hook keeping HIDE's text out of the edit box. While tracing, on, to find it
                 host::able("hide", trace::on());
-                let ok = unsafe { gpui_text::install(&img) }.map_err(|e| log(&format!("pages: plugins' text isn't coloured: {e}"))).is_ok();
+                let ok = pulls::hook(&img, "colour", || unsafe { gpui_text::install(&img) }).map_err(|e| log(&format!("pages: plugins' text isn't coloured: {e}"))).is_ok();
                 host::able("colour", ok);
                 let on: Vec<&str> = host::features().into_iter().filter(|f| f.1).map(|f| f.0).collect();
                 log(&format!("plugins: features on this Phoenix: {}", on.join(", ")));
-                log(&format!("scans: everything in place ({} ms for settings and the chat features)", t.elapsed().as_millis()));
-                if !known {
-                    // This PC scanned it: evi.rest gets the answers (if this Evi is one of Evi's developers')
-                    let id = img.id;
-                    std::thread::spawn(move || scans::upload(id));
-                }
+                log(&format!("scans: everything in place ({} ms for settings and the chat features, {} searches of Phoenix's code)", t.elapsed().as_millis(), scan::walks()));
+                // (a hook left out didn't look for its places)
+                scans::finish(img.id, &pulls::left_out());
+                // A build this PC scanned: evi.rest gets the answers (if this Evi is one of Evi's developers')
+                let id = img.id;
+                std::thread::spawn(move || scans::upload(id));
+                pulls::tell_hooks();
             }
         });
     }

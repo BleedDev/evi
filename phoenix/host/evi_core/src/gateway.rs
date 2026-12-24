@@ -6,6 +6,7 @@
 //! plugins that asked for its event, in place, before Phoenix reads it.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use retour::GenericDetour;
 
@@ -31,14 +32,14 @@ struct Inflated {
 }
 
 type InflateFn = unsafe extern "C" fn(*mut Inflated, *mut c_void, *const u8, usize) -> *mut Inflated;
-static mut HOOK: Option<GenericDetour<InflateFn>> = None;
+static HOOK: OnceLock<GenericDetour<InflateFn>> = OnceLock::new();
 
 /// Phoenix's `String::clone` (std's, the same in every build): `(out, from)`. A gateway message a
 /// plugin replaced goes to Phoenix as a clone of Evi's bytes, so its buffer comes from Phoenix's own
 /// allocator and Phoenix frees it as it frees any message. (The message it replaces, also Phoenix's,
 /// is left alone: a few KB for each message a plugin changed.)
 type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
-static CLONE: std::sync::OnceLock<CloneFn> = std::sync::OnceLock::new();
+static CLONE: OnceLock<CloneFn> = OnceLock::new();
 
 /// `push rbp; push r14; push rsi; push rdi; push rbx; sub rsp,0x20; lea rbp,[rsp+0x20]; mov rdi,rcx;
 /// mov rsi,[rdx+0x10]; test rsi,rsi; je ..; mov r14,[rdx+8]; call ..; mov edx,1; mov rcx,rsi; call
@@ -77,9 +78,7 @@ pub unsafe fn check(img: &Image) -> Result<usize, String> {
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = check(img)?;
-    let d = GenericDetour::<InflateFn>::new(std::mem::transmute::<usize, InflateFn>(f), inflate_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| e.to_string())?;
-    HOOK = Some(d);
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, InflateFn>(f), inflate_hook as InflateFn)?;
     log(&format!("plugins: reading the gateway at {:#x}", f - img.base));
     match string_clone(img) {
         Ok(c) => {
@@ -92,8 +91,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
 }
 
 unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *const u8, len: usize) -> *mut Inflated {
-    #[allow(static_mut_refs)]
-    let r = HOOK.as_ref().unwrap().call(out, this, wire, len);
+    let r = HOOK.get().unwrap().call(out, this, wire, len);
     if !r.is_null() {
         let o = &*r;
         if o.tag == 0 && (o.cap as isize) >= 0 && !o.ptr.is_null() && o.len > 0 && o.len <= o.cap {

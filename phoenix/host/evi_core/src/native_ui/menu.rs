@@ -10,6 +10,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_menu_tree",
         active: &READY,
+        layout: Default::default(),
+        uses: &[0x0699_01c0, 0x08bd_9ba2, 0x0dce_5663],
         sites: vec![],
         hook: None,
         data: &[(0x14932ffe, b"upload-file")],
@@ -45,16 +47,16 @@ pub(crate) unsafe fn allocate(len: usize) -> *mut u8 {
 }
 
 pub(crate) unsafe fn allocate_aligned(len: usize, align: usize) -> *mut u8 {
-    let alloc: unsafe extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(base() + 0x0699_01c0);
+    let alloc: unsafe extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(at(0x0699_01c0));
     alloc(len, align)
 }
 
 pub(crate) unsafe fn drop_items(items: *mut u8, n: usize) {
-    let release: unsafe extern "C" fn(*mut u8, usize) = std::mem::transmute(base() + 0x08bd_9ba2);
+    let release: unsafe extern "C" fn(*mut u8, usize) = std::mem::transmute(at(0x08bd_9ba2));
     release(items, n);
 }
 
 pub(crate) unsafe fn smol(out: *mut u8, txt: &str) {
-    let make: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(base() + 0x0dce_5663);
+    let make: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(at(0x0dce_5663));
     make(out, txt.as_ptr(), txt.len());
 }

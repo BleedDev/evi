@@ -75,7 +75,7 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
         return;
     }
     let current = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize;
-    if current == 0 || crate::uia::MAIN.try_lock().ok().and_then(|m| *m) != Some(current) {
+    if current == 0 || crate::pages::MAIN.try_lock().ok().and_then(|m| *m) != Some(current) {
         return;
     }
     let link = route(d);

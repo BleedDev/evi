@@ -78,7 +78,6 @@ fn choose(owner: isize) -> Result<Vec<u8>, Error> {
         dialog.SetTitle(w!("Choose a short alert sound for this session")).map_err(failed)?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("16-bit PCM WAV"), pszSpec: w!("*.wav") }]).map_err(failed)?;
         dialog.SetOptions(dialog.GetOptions().map_err(failed)? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).map_err(failed)?;
-        let _held = crate::uia::Dialog::open();
         dialog.Show(HWND(owner as _)).map_err(failed)?;
         let name = dialog.GetResult().map_err(failed)?.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
         let path = name.to_string();
@@ -96,7 +95,7 @@ fn choose(owner: isize) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn import(ctx: &Arc<HostCtx>, tag: u32, token: u64, ticket: Ticket) -> Result<(), Error> {
-    let owner = crate::uia::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
+    let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner || PICKING.swap(true, Ordering::AcqRel) {
         return Err(Error::Refused);
     }

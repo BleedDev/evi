@@ -7,7 +7,11 @@ use evi_plugin::{covers, InlineRow, Place, Slot, Str, Vtable};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{atomic::{AtomicU64, Ordering}, RwLock};
+use std::time::{Duration, Instant};
 
 mod glyph;
 pub(crate) use glyph::Mark;
@@ -155,17 +159,46 @@ unsafe fn lines(vt: *const Vtable, user: &str, place: Place) -> Vec<String> {
     let mut result = Lines::default();
     let sink = (&mut result as *mut Lines).cast();
     if covers((*vt).size, offset_of!(Vtable, person), size_of::<usize>()) {
-        ((*vt).person)((*vt).state, Str::new(user), Str::new(place.name()), sink, collect);
+        super::called(vt, "person", || ((*vt).person)((*vt).state, Str::new(user), Str::new(place.name()), sink, collect));
     } else if place == Place::DmList && covers((*vt).size, offset_of!(Vtable, under_name), size_of::<usize>()) {
-        ((*vt).under_name)((*vt).state, Str::new(user), sink, collect);
+        super::called(vt, "line under a name", || ((*vt).under_name)((*vt).state, Str::new(user), sink, collect));
         return result.values.first().map(|s| evi_plugin::ui_line(&["line", s])).into_iter().collect();
     }
     result.values
 }
 
-pub(super) unsafe fn subtitle(vt: *const Vtable, user: &str) -> Option<String> {
+/// What a plugin says about one person in the DM list, and when it was asked
+struct Said {
+    /// `ROWS` and the account's revision then: anything newer and it's asked again
+    at: (u64, u64),
+    since: Instant,
+    lines: Rc<[String]>,
+}
+
+thread_local! {
+    /// Phoenix builds every DM row twice over: its marks and its line, each frame. The plugin's
+    /// answer holds both, so it's asked once and kept until something changes (5 s at most).
+    /// By plugin (its context's address) and person
+    static DM_LINES: RefCell<HashMap<(usize, u64), Said>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn dm_lines(ctx: &HostCtx, vt: *const Vtable, user: u64) -> Rc<[String]> {
+    let key = (ctx as *const HostCtx as usize, user);
+    let at = (super::ROWS.load(Ordering::Acquire), crate::discord::revision());
+    let kept = DM_LINES.with_borrow(|m| m.get(&key).filter(|s| s.at == at && s.since.elapsed() < Duration::from_secs(5)).map(|s| s.lines.clone()));
+    if let Some(lines) = kept { return lines; }
+    // Not borrowed meanwhile: the plugin may ask Evi about a row itself
+    let lines: Rc<[String]> = lines(vt, &user.to_string(), Place::DmList).into();
+    DM_LINES.with_borrow_mut(|m| {
+        if m.len() >= 1024 { m.clear(); }
+        m.insert(key, Said { at, since: Instant::now(), lines: lines.clone() });
+    });
+    lines
+}
+
+pub(super) unsafe fn subtitle(ctx: &HostCtx, vt: *const Vtable, user: u64) -> Option<String> {
     let mut row = InlineRow::<()>::new(Place::DmList);
-    for line in lines(vt, user, Place::DmList) { row.push(&line, |_, _, _| None); }
+    for line in dm_lines(ctx, vt, user).iter() { row.push(line, |_, _, _| None); }
     row.subtitle().map(str::trim).filter(|s| !s.is_empty() && s.len() < 200).map(str::to_owned)
 }
 
@@ -174,7 +207,12 @@ pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return Reply::Pass; }
     let Ok(json) = serde_json::to_string(event) else { return Reply::Pass };
     let mut result = Lines { menu: matches!(event, Event::Menu { .. }), ..Default::default() };
-    ((*vt).extension)((*vt).state, Str::new(&json), (&mut result as *mut Lines).cast(), collect);
+    let what = if matches!(event, Event::Gateway { .. }) { "gateway" } else { "extension" };
+    super::called(vt, what, || ((*vt).extension)((*vt).state, Str::new(&json), (&mut result as *mut Lines).cast(), collect));
+    if matches!(event, Event::Input { .. } | Event::MenuCommand { .. } | Event::Shortcut { .. } | Event::Completed { .. } | Event::AccountChanged(_)
+        | Event::Run { .. } | Event::Gif { .. } | Event::DoubleTap { .. } | Event::MessageClick { .. } | Event::ChannelPin { .. } | Event::HistoryPage { .. } | Event::HistoryDone { .. }) {
+        super::changed();
+    }
     match result.values.as_slice() {
         [line] if !result.invalid => serde_json::from_str(line).unwrap_or(Reply::Pass),
         _ => Reply::Pass,
@@ -197,7 +235,11 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
 }
 
 unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, user: u64, place: Place) {
-    for line in lines(vt, &user.to_string(), place) { row.push(&line, Mark::named); }
+    if place == Place::DmList {
+        for line in dm_lines(ctx, vt, user).iter() { row.push(line, Mark::named); }
+    } else {
+        for line in lines(vt, &user.to_string(), place) { row.push(&line, Mark::named); }
+    }
     let native_badges = place == Place::ProfilePopout && !ctx.preview_rows && crate::host::has("decorate_profiles");
     let jobs = {
         let Ok(state) = ctx.people.try_lock() else { return };
@@ -265,15 +307,56 @@ mod tests {
         let host = crate::host::table(&ctx);
         unsafe {
             let mut vt = Box::from_raw(evi_plugin::__export::<LastSeen>(&*host).cast_mut());
-            assert_eq!(subtitle(&*vt, "42").as_deref(), Some("last seen"));
-            assert_eq!(subtitle(&*vt, "43").as_deref(), Some("today"));
+            assert_eq!(subtitle(&ctx, &*vt, 42).as_deref(), Some("last seen"));
+            assert_eq!(subtitle(&ctx, &*vt, 43).as_deref(), Some("today"));
             vt.under_name = old_line;
             vt.size = offset_of!(Vtable, person) as u32;
-            assert_eq!(subtitle(&*vt, "42").as_deref(), Some("old line"));
-            assert!(subtitle(&*vt, "43").is_none());
+            super::super::changed();
+            assert_eq!(subtitle(&ctx, &*vt, 42).as_deref(), Some("old line"));
+            assert!(subtitle(&ctx, &*vt, 43).is_none());
             vt.size = offset_of!(Vtable, under_name) as u32;
-            assert!(subtitle(&*vt, "42").is_none());
+            super::super::changed();
+            assert!(subtitle(&ctx, &*vt, 42).is_none());
             (vt.stop)(vt.state);
+        }
+    }
+
+    /// Asked once for a DM row's marks and line, again once something may have changed. Counted by
+    /// person, as other tests say things changed meanwhile
+    #[test]
+    fn a_dm_row_asks_a_plugin_once() {
+        use std::sync::atomic::AtomicU32;
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        struct Counts;
+        impl Plugin for Counts {
+            fn new(_: Evi) -> Self { Self }
+            fn person(&self, _: &str, _: Place) -> Vec<Decoration> {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                vec![Decoration::Line("today".into())]
+            }
+        }
+        let ctx = HostCtx::new("counts");
+        let host = crate::host::table(&ctx);
+        unsafe {
+            let vt = evi_plugin::__export::<Counts>(&*host);
+            let row = |user: u64| {
+                let mut row = InlineRow::new(Place::DmList);
+                append(&mut row, &ctx, vt, user, Place::DmList);
+                assert_eq!(subtitle(&ctx, vt, user).as_deref(), Some("today"));
+                assert_eq!(row.subtitle(), Some("today"));
+            };
+            // Other tests may say something changed between the two: one quiet try is enough
+            assert!((0..50).any(|i| {
+                let before = ASKED.load(Ordering::SeqCst);
+                row(7000 + i);
+                row(7000 + i);
+                ASKED.load(Ordering::SeqCst) - before == 1
+            }));
+            let before = ASKED.load(Ordering::SeqCst);
+            super::super::changed();
+            row(7000);
+            assert!(ASKED.load(Ordering::SeqCst) > before);
+            ((*vt).stop)((*vt).state);
         }
     }
 

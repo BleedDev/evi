@@ -136,7 +136,7 @@ fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<Infligh
 }
 
 fn phoenix_foreground_hwnd() -> Result<isize, Error> {
-    let owner = crate::uia::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
+    let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
         return Err(Error::Refused);
     }

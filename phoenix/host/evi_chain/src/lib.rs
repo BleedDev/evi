@@ -6,7 +6,8 @@
 //! that; it watches the processes the launcher makes (KernelBase's CreateProcessInternalW, which
 //! every way of starting a process goes through) and:
 //! - Phoenix (`<Discord>\phoenix-*\Discord.exe`): made suspended, evi_core.dll (next to this DLL)
-//!   is queued to load on its first thread, then it runs.
+//!   is queued to load on its first thread, then it runs. Not when it just crashed there twice in a
+//!   row (guard.rs).
 //! - Another of Discord's launchers (an .exe right in `<Discord>`): the same with evi_chain.dll, so
 //!   it's followed too.
 //! - Anything else (the Electron app, its helpers): left alone.
@@ -21,6 +22,7 @@ use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{ResumeThread, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
 
+pub mod guard;
 pub mod inject;
 use inject::log;
 
@@ -73,7 +75,8 @@ unsafe extern "system" fn create(
             None
         };
         if let Some((label, dll)) = what {
-            match inject::queue_dll(p.hProcess, p.hThread, dll) {
+            let put = if dll == core { guard::load(p, core, &exe) } else { inject::queue_dll(p.hProcess, p.hThread, dll) };
+            match put {
                 Ok(()) => log(&format!("starter: {} starts {} (pid {}) with {label}", self_name(), exe.display(), p.dwProcessId)),
                 Err(e) => log(&format!("starter: can't load {label} into {} ({e}); it starts without", exe.display())),
             }

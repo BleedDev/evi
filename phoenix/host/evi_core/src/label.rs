@@ -17,6 +17,9 @@
 //! token 170 is at +0x510). The content then names it "message-edited-{id}" (0x992b1a) and
 //! "edited-{id}" (0x12c6842). r15 holds the address of the message's id all along.
 //!
+//! 2.0.102203 (RVA 0x83220b2) does the same with other registers: the id's address is in r14, the
+//! context in r15, and in the context the "(edited)" is at +0x160, the theme's colours from +0x2e0.
+//!
 //! Four patches:
 //! - C, where the content reads the pair (`mov rdx,[rbp+0x3c8]`, RVA 0x7f7dcdd): for a labelled
 //!   message, Evi's pair instead (the tooltip, then the label), so Phoenix makes a marker even for a
@@ -49,26 +52,25 @@ use std::sync::{Mutex, RwLock};
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use iced_x86::Register;
 use retour::GenericDetour;
 
 use crate::log;
 use crate::scan::Image;
-use crate::tint::{alloc_near, redirect, Asm};
+use crate::tint::{alloc_near, redirect, Asm, Flow};
 
 /// `mov rdx,[rbp+X]; mov byte [rbp+Y],1; lea rcx,[rbp+Z]; call clone; nop; cmp qword [rbp+Z],-1;
-/// je none; lea rdx,[rbp+Z+0x18]; mov byte [rbp+Y],1; lea rcx,[rbp+Z]; mov r8,[rbp+W]; call marker`:
-/// the content reads the edited pair, clones it and makes the marker (C patches the first 7 bytes,
-/// at RVA 0x7f7dcdd; clone call at +0x15, marker call at +0x45)
-const PAIR: &str = "48 8b 95 ?? ?? 00 00 c6 85 ?? ?? 00 00 01 48 8d 8d ?? ?? 00 00 e8 ?? ?? ?? ?? 90 48 83 bd ?? ?? 00 00 ff 0f 84 ?? ?? ?? ?? 48 8d 95 ?? ?? 00 00 c6 85 ?? ?? 00 00 01 48 8d 8d ?? ?? 00 00 4c 8b 85 ?? ?? 00 00 e8";
-/// After the marker: its id's format ("message-edited-{id}", `lea rdx` at +0x71), the id setter
-/// (call at +0xab) and the automation id setter (call at +0x10a)
-const NAME_FMT_AT: usize = 0x71;
-const ID_AT: usize = 0xab;
-const AUTOMATION_ID_AT: usize = 0x10a;
-/// `lea r15,[rax+0x1f8]`: r15 is the address of the message's id (before C, at RVA 0x7f7da4e)
-const ID_ADDR: [u8; 7] = [0x4c, 0x8d, 0xb8, 0xf8, 0x01, 0x00, 0x00];
-/// `mov [r8],r15`: the name's format reads the id through it (after the marker)
-const ID_ARG: [u8; 3] = [0x4d, 0x89, 0x38];
+/// je none; lea rdx,[rbp+Z+0x18]; mov byte [rbp+Y],1; lea rcx,[rbp+Z]`, then the context in r8 and
+/// `call marker`: the content reads the edited pair, clones it and makes the marker (C patches the
+/// first 7 bytes, at RVA 0x7f7dcdd; clone call at +0x15)
+const PAIR: &str = "48 8b 95 ?? ?? 00 00 c6 85 ?? ?? 00 00 01 48 8d 8d ?? ?? 00 00 e8 ?? ?? ?? ?? 90 48 83 bd ?? ?? 00 00 ff 0f 84 ?? ?? ?? ?? 48 8d 95 ?? ?? 00 00 c6 85 ?? ?? 00 00 01 48 8d 8d ?? ?? 00 00";
+/// Where that ends: `mov r8,[rbp+W]`, or `mov r8,REG` in 2.0.102203
+const CONTEXT_AT: usize = 0x3e;
+/// From the marker's call: its id's format ("message-edited-{id}", a `lea rdx`), the id setter's
+/// call and the automation id setter's
+const NAME_FMT_AT: usize = 0x2c;
+const ID_AT: usize = 0x66;
+const AUTOMATION_ID_AT: usize = 0xc5;
 /// `mov edx,[rsi+muted]; mov bl,1; mov [rbp-9],bl; mov [rbp-0xa],bl; mov [rbp-0xb],bl; mov rcx,rax;
 /// call colour`: the marker element's text colour (D patches the first 6 bytes, at RVA 0x8175031)
 const COLOUR: &str = "8b 96 ?? ?? 00 00 b3 01 88 5d f7 88 5d f6 88 5d f5 48 89 c1 e8";
@@ -329,6 +331,7 @@ unsafe extern "C" fn label_for(id: u64) -> *const Scratch {
 /// for a message with a label's text
 unsafe extern "win64" fn text_colour(id: u64, colour: *mut [f32; 4], ctx: usize) {
     let Some(c) = CALLS.get() else { return };
+    // Not timed (cost.rs): the patch doesn't save the xmm registers
     let labelled = LABELS.try_read().is_ok_and(|g| g.binary_search_by_key(&id, |e| e.0).is_ok_and(|i| g[i].1.is_some()));
     if labelled && ctx != 0 {
         (c.hsla)(colour, *((ctx + c.critical as usize) as *const u32));
@@ -387,7 +390,7 @@ unsafe extern "win64" fn notes_into(column: usize, id: u64, ctx: usize) -> usize
     if CALLS.get().is_none() || column == 0 {
         return column;
     }
-    add_notes(column, id, ctx)
+    crate::cost::ui(crate::cost::Group::Marks, || add_notes(column, id, ctx))
 }
 
 /// Finds everything `install` patches, changing nothing (for checking a Phoenix build)
@@ -425,6 +428,8 @@ unsafe fn setter(img: &Image, f: usize, field: u16, value: u8) -> Option<usize> 
 /// What `setup` found
 struct Found {
     pair: usize,
+    /// The register that holds the address of the message's id at C (r12 to r15)
+    id_reg: Register,
     colour: usize,
     style: usize,
     column: usize,
@@ -435,21 +440,54 @@ struct Found {
     calls: Calls,
 }
 
+/// Where calling `f` ends up when it's just a jump to another function
+unsafe fn past_jumps(img: &Image, mut f: usize) -> usize {
+    for _ in 0..4 {
+        if !img.contains(f) || *(f as *const u8) != 0xe9 {
+            break;
+        }
+        f = img.rel32_target(f + 1);
+    }
+    f
+}
+
+/// The register that holds the address of the message's id when C runs, one that calls keep. The
+/// name's format takes the id through it after the marker (`mov [r8],REG`), and it's set before C
+/// (`lea REG,[MSG+0x1f8]`) from the message, the content's first argument.
+unsafe fn id_register(img: &Image, pair: usize, marker_at: usize) -> Option<Register> {
+    let used = (marker_at + 5..marker_at + 0x25).find(|&a| matches!(bytes(a, 3), [0x4d, 0x89, modrm] if modrm & 0xc7 == 0 && modrm >> 3 >= 4))?;
+    let n = *((used + 2) as *const u8) >> 3;
+    let reg = Register::R8 + n as u32;
+    let set = (pair.saturating_sub(0x300)..pair).rev().find(|&a| match bytes(a, 7) {
+        [0x4c | 0x4d, 0x8d, modrm, 0xf8, 0x01, 0x00, 0x00] => modrm & 0xf8 == 0x80 | n << 3 && modrm & 7 != 4,
+        _ => false,
+    })?;
+    let message = Register::RAX + (((*(set as *const u8) & 1) << 3) | (*((set + 2) as *const u8) & 7)) as u32;
+    let start = img.function_start(pair)?;
+    let flow = Flow::of(img, pair)?;
+    let ok = flow.holding(start, set, Register::RCX).contains(&message) && [pair, used].iter().all(|&to| flow.holding(set + 7, to, reg).contains(&reg));
+    ok.then_some(reg)
+}
+
 unsafe fn find(img: &Image) -> Result<Found, String> {
     let call = |at: usize| img.rel32_target(at + 1);
     let is_call = |at: usize| img.contains(at) && *(at as *const u8) == 0xe8;
 
     // C: the content's edited pair, its clone, the marker, and the marker's names
     let pair = one(img, PAIR, "the content's edited marker")?;
-    for at in [pair + 0x15, pair + 0x45, pair + ID_AT, pair + AUTOMATION_ID_AT] {
+    let context = pair + CONTEXT_AT;
+    let marker_at = match bytes(context, 8) {
+        [0x4c, 0x8b, 0x85, .., 0xe8] => context + 7,
+        [0x49 | 0x4d, 0x89, modrm, 0xe8, ..] if modrm & 0xc7 == 0xc0 => context + 3,
+        _ => return Err("the content's edited marker isn't called as this was made for".into()),
+    };
+    for at in [pair + 0x15, marker_at, marker_at + ID_AT, marker_at + AUTOMATION_ID_AT] {
         if !is_call(at) {
             return Err("the content's calls aren't the ones this was made for".into());
         }
     }
-    if img.find_back(pair, 0x300, &ID_ADDR).is_none() || !bytes(pair + 0x4a, 0x20).windows(3).any(|w| w == ID_ARG) {
-        return Err("the content doesn't keep the message's id where this was made for".into());
-    }
-    let fmt = pair + NAME_FMT_AT;
+    let id_reg = id_register(img, pair, marker_at).ok_or("the content doesn't keep the message's id where this was made for")?;
+    let fmt = marker_at + NAME_FMT_AT;
     let fmt_ok = bytes(fmt, 3) == [0x48, 0x8d, 0x15] && {
         let s = img.rel32_target(fmt + 3);
         img.contains(s) && bytes(s, 0x20).windows(15).any(|w| w == b"message-edited-")
@@ -458,7 +496,7 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
         return Err("the marker isn't named \"message-edited-\" where this was made for".into());
     }
     let clone = call(pair + 0x15);
-    let marker = call(pair + 0x45);
+    let marker = call(marker_at);
 
     // D: the marker element's colour (in the function the marker calls), and its text's address
     let colour = one(img, COLOUR, "the edited marker's colour")?;
@@ -503,7 +541,8 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
     let [into] = into[..] else { return Err("the message's text isn't added to its column as this was made for".into()) };
     let column = into + 14;
     let child = call(into + 20);
-    if !(start..end).any(|a| is_call(a) && call(a) == div) || !(start..end).any(|a| is_call(a) && call(a) == hsla) {
+    // (2.0.102203 calls div through a jump to it here, not in the marker element)
+    if !(start..end).any(|a| is_call(a) && past_jumps(img, call(a)) == past_jumps(img, div)) || !(start..end).any(|a| is_call(a) && call(a) == hsla) {
         return Err("the message text's builder isn't the one this was made for".into());
     }
 
@@ -518,8 +557,8 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
     let calls = Calls {
         clone: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut usize, *const usize)>(clone),
         child: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, usize) -> usize>(child),
-        id: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, *mut usize) -> usize>(call(pair + ID_AT)),
-        automation_id: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, *mut usize) -> usize>(call(pair + AUTOMATION_ID_AT)),
+        id: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, *mut usize) -> usize>(call(marker_at + ID_AT)),
+        automation_id: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, *mut usize) -> usize>(call(marker_at + AUTOMATION_ID_AT)),
         marker: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut usize, *mut usize, usize) -> usize>(marker),
         div: std::mem::transmute::<usize, unsafe extern "win64" fn() -> usize>(div),
         flex: t(flex),
@@ -529,7 +568,7 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
         ptr_slot: 0,
         critical,
     };
-    Ok(Found { pair, colour, style: style + 7, column, style_at, ctx_at, render, calls })
+    Ok(Found { pair, id_reg, colour, style: style + 7, column, style_at, ctx_at, render, calls })
 }
 
 unsafe fn setup(img: &Image, apply: bool) -> Result<(), String> {
@@ -565,14 +604,8 @@ unsafe fn setup(img: &Image, apply: bool) -> Result<(), String> {
     redirect(f.column, 11, code.n)?;
     // Only to log where a message with notes is rendered from: never stops the rest
     if let Some(r) = f.render {
-        match GenericDetour::<RenderFn>::new(std::mem::transmute::<usize, RenderFn>(r), render_hook) {
-            Ok(h) => {
-                let _ = RENDER_HOOK.set(h);
-                if let Some(Err(e)) = RENDER_HOOK.get().map(|h| h.enable()) {
-                    log(&format!("notes: the renderer's hook didn't go in: {e}"));
-                }
-            }
-            Err(e) => log(&format!("notes: the renderer's hook didn't go in: {e}")),
+        if let Err(e) = crate::hook::install(&RENDER_HOOK, std::mem::transmute::<usize, RenderFn>(r), render_hook as RenderFn) {
+            log(&format!("notes: the renderer's hook didn't go in: {e}"));
         }
     }
     log(&format!(
@@ -617,12 +650,19 @@ fn align(a: &mut Asm) {
 /// `movaps [rbp+S],xmm0; mov rsi,[rbp+C]`.
 fn assemble(cave: usize, f: &Found, pair_insn: [u8; 7], style_insns: [u8; 8], critical: u32, s: &Slots) -> Result<Code, String> {
     let mut a = Asm { base: cave, buf: Vec::new() };
-    // C: the edited pair's address goes in rdx; a labelled message gets Evi's instead. r15 is the
-    // address of the message's id.
+    // C: the edited pair's address goes in rdx; a labelled message gets Evi's instead. id_reg is
+    // the address of the message's id.
     let c = a.here();
     a.raw(&PUSH);
     a.raw(&[0x48, 0x83, 0xec, 0x28]); // sub rsp,0x28
-    a.raw(&[0x49, 0x8b, 0x0f]); // mov rcx,[r15]: the message id
+    // mov rcx,[id_reg]: the message id
+    a.raw(match f.id_reg {
+        Register::R12 => &[0x49, 0x8b, 0x0c, 0x24],
+        Register::R13 => &[0x49, 0x8b, 0x4d, 0x00],
+        Register::R14 => &[0x49, 0x8b, 0x0e],
+        Register::R15 => &[0x49, 0x8b, 0x0f],
+        _ => return Err("the message's id is in a register this wasn't made for".into()),
+    });
     a.rip(&[0xff, 0x15], s.label_for, &[])?; // call [label_for]
     a.raw(&[0x48, 0x83, 0xc4, 0x28]); // add rsp,0x28
     a.rip(&[0x48, 0x89, 0x05], s.ptr, &[])?; // mov [ptr],rax
@@ -741,7 +781,7 @@ mod tests {
             ptr_slot: 0,
             critical: 0xd20,
         };
-        let f = super::Found { pair: 0x1_47f7_dcdd, colour: 0x1_4817_5031, style: 0x1_47e6_8e28, column: 0x1_47e6_923d, style_at: 0x70, ctx_at: 0xf0, render: None, calls };
+        let f = super::Found { pair: 0x1_47f7_dcdd, id_reg: super::Register::R15, colour: 0x1_4817_5031, style: 0x1_47e6_8e28, column: 0x1_47e6_923d, style_at: 0x70, ctx_at: 0xf0, render: None, calls };
         let s = super::Slots { label_for: cave + 0xf00, flag: cave + 0xf08, ptr: cave + 0xf10, colour: cave + 0xf18, child: cave + 0xf20, notes: cave + 0xf28 };
         let pair = [0x48, 0x8b, 0x95, 0xc8, 0x03, 0x00, 0x00];
         let style = [0x0f, 0x29, 0x45, 0x70, 0x48, 0x8b, 0x75, 0xf0];
@@ -749,5 +789,10 @@ mod tests {
         assert_eq!(code.c, cave);
         assert!(code.d > code.c && code.e > code.d && code.n > code.e && code.n < cave + code.code.len());
         std::fs::write(std::env::temp_dir().join("evi_label_cave.bin"), &code.code).unwrap();
+        // mov rcx,[r15]; in 2.0.102203 the id's address is in r14, and only that differs
+        assert_eq!(code.code[15..18], [0x49, 0x8b, 0x0f]);
+        let now = super::assemble(cave, &super::Found { id_reg: super::Register::R14, ..f }, pair, style, 0xd20, &s).unwrap();
+        assert_eq!(now.code[15..18], [0x49, 0x8b, 0x0e]);
+        assert!(now.code[..15] == code.code[..15] && now.code[18..] == code.code[18..]);
     }
 }

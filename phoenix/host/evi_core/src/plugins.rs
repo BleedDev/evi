@@ -13,7 +13,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use evi_plugin::{Colour as PColour, Host, RawCanvas, RawMessage, Rect as PRect, Str, TextStyle as PStyle, Vtable, ABI};
 use serde_json::Value;
@@ -50,8 +52,9 @@ struct Loaded {
     module: HMODULE,
     vt: *const Vtable,
     events: Vec<String>,
-    /// The settings JSON last passed on, so unchanged settings aren't sent again
-    settings: String,
+    /// The settings JSON last passed on, so unchanged settings aren't sent again (its own lock, so
+    /// passing settings on never waits for a plugin's call to finish)
+    settings: Mutex<String>,
     /// Owned here so its pointer stays valid as long as the plugin
     _host: Box<Host>,
     ctx: Arc<HostCtx>,
@@ -62,6 +65,219 @@ unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
 
 static LOADED: RwLock<Vec<Loaded>> = RwLock::new(Vec::new());
+
+// ---- calls into plugins ---------------------------------------------------------------------------
+
+/// Running plugins by their table, for the log: read without `LOADED`, which a stuck call holds
+static NAMES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+fn name_of(vt: *const Vtable) -> String {
+    let g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|n| n.0 == vt as usize).map_or_else(|| "a plugin".into(), |n| n.1.clone())
+}
+
+/// A call into a plugin this long is logged: starting and stopping plugins waits for it, and so
+/// does whatever Discord sends next
+const LONG: Duration = Duration::from_secs(2);
+
+/// Whose code a call runs
+#[derive(Clone, PartialEq)]
+enum Who {
+    /// By its table: no name is looked up until there's something to say
+    Table(usize),
+    Id(String),
+}
+
+impl Who {
+    fn name(&self) -> String {
+        match self {
+            Who::Table(vt) => name_of(*vt as *const Vtable),
+            Who::Id(id) => id.clone(),
+        }
+    }
+}
+
+struct Running {
+    number: u64,
+    who: Who,
+    what: &'static str,
+    since: Instant,
+    said: bool,
+}
+/// Calls under way, but the UI thread's: those are timed only
+static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
+
+/// Runs a call into a plugin (`what`, for the log), timed
+fn called<R>(vt: *const Vtable, what: &'static str, f: impl FnOnce() -> R) -> R {
+    called_by(Who::Table(vt as usize), what, f)
+}
+
+/// Hands a plugin the answer to a web request (host.rs, on the request's thread). Stopping the
+/// plugin waits for it
+pub(crate) fn answered(id: &str, f: impl FnOnce()) {
+    called_by(Who::Id(id.to_string()), "web answer", f);
+    changed();
+}
+
+fn called_by<R>(who: Who, what: &'static str, f: impl FnOnce() -> R) -> R {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let since = Instant::now();
+    let number = (!crate::cost::on_ui_thread()).then(|| {
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(Running { number, who: who.clone(), what, since, said: false });
+        number
+    });
+    let r = f();
+    let took = since.elapsed();
+    if let Some(number) = number {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.number != number);
+    }
+    crate::cost::plugin_call(took.as_micros() as u64, what, || who.name());
+    if took >= LONG {
+        log(&format!("plugins: {} took {:.1} s in its {what}", who.name(), took.as_secs_f64()));
+    }
+    r
+}
+
+/// Says which calls into plugins hang, from a thread that never calls one itself: a stuck plugin
+/// can't keep it quiet
+pub(crate) fn watch() {
+    let _ = std::thread::Builder::new().name("evi watch".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(1));
+        say_stuck();
+    });
+}
+
+/// A call into a plugin has been running a while. It may hold the plugin's own lock, which reading
+/// its marks would wait for
+fn busy_plugin() -> bool {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.since.elapsed() >= Duration::from_secs(1))
+}
+
+/// Says once which calls into plugins haven't come back in a while
+fn say_stuck() {
+    let stuck: Vec<(Who, &str)> = {
+        let mut g = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter_mut().filter(|c| !c.said && c.since.elapsed() >= LONG).map(|c| {
+            c.said = true;
+            (c.who.clone(), c.what)
+        }).collect()
+    };
+    for (who, what) in stuck {
+        log(&format!("plugins: {} hasn't finished its {what} after 2 s", who.name()));
+    }
+}
+
+// ---- plugins that crashed -------------------------------------------------------------------------
+
+/// Running plugins that stopped after a crash (the SDK calls nothing in them any more), until
+/// they're started again
+static CRASHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the SDK logs for a plugin (`Boxed::guard`) when it caught a crash in it
+pub(crate) fn says_crashed(line: &str) -> bool {
+    line.starts_with("stopped after a crash in ")
+}
+
+/// A plugin crashed: its row says so, and evi.rest hears its id and version (once per run)
+pub(crate) fn has_crashed(id: &str) {
+    {
+        let mut g = CRASHED.lock().unwrap_or_else(|e| e.into_inner());
+        if g.iter().any(|c| c == id) {
+            return;
+        }
+        g.push(id.to_string());
+    }
+    changed();
+    crate::render::wake();
+    if cfg!(test) {
+        return;
+    }
+    // Not here: this is inside the plugin's call, maybe on Phoenix's UI thread
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        if let Some(p) = installed().into_iter().find(|p| p.id == id) {
+            crate::pulls::report(&p.id, &p.version, "crash", "");
+        }
+    });
+}
+
+pub fn crashed(id: &str) -> bool {
+    CRASHED.lock().is_ok_and(|g| g.iter().any(|c| c == id))
+}
+
+/// Starts a plugin again after a crash, on a thread of its own (stopping waits for its calls)
+pub fn restart(id: &str) {
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        log(&format!("plugins: starting {id} again"));
+        unload(&id);
+        resync();
+    });
+}
+
+// ---- when to ask again ----------------------------------------------------------------------------
+
+/// Goes up whenever what plugins mark in the chat may have changed. Counted, not a flag: an event's
+/// thread and pages.rs both look at it, and neither may take a change away from the other.
+static CHANGES: AtomicU64 = AtomicU64::new(1);
+/// `CHANGES` just before the marks Phoenix has now were read
+static MARKS_OF: AtomicU64 = AtomicU64::new(0);
+/// When the marks were last read. Held while they're read and handed over, so an older answer
+/// never lands on a newer one.
+static MARKS_READ: Mutex<Option<Instant>> = Mutex::new(None);
+/// Marks are read again after this long even if nothing said they changed
+const MARKS_EVERY: Duration = Duration::from_secs(5);
+/// Goes up whenever what plugins say about people may have changed (people.rs)
+static ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// What plugins show may have changed: a plugin said so (`refresh`), started, stopped, or did
+/// something that isn't a Discord event
+pub(crate) fn changed() {
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+    ROWS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Something changed that Phoenix's marks don't have yet
+fn marks_behind() -> bool {
+    CHANGES.load(Ordering::SeqCst) != MARKS_OF.load(Ordering::SeqCst)
+}
+
+/// Events that change marks without the plugin saying so: Message Logger reads its own lines back
+/// from messages Phoenix loads, and an edit or a delete is marked before Phoenix draws it
+fn changes_marks(event: &str) -> bool {
+    matches!(event, "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "LOAD_MESSAGES_SUCCESS")
+}
+
+/// Whether pages.rs should read the marks now. Not while a plugin seems stuck: that thread does more
+/// than this
+pub(crate) fn marks_due() -> bool {
+    (marks_behind() || MARKS_READ.try_lock().is_ok_and(|g| g.is_none_or(|at| at.elapsed() >= MARKS_EVERY))) && !busy_plugin()
+}
+
+/// Reads what plugins mark in the chat and hands it to Phoenix's patches (tint.rs, label.rs).
+/// `wait`: for a plugin starting or stopping, else it's tried again soon
+pub(crate) fn hand_over_marks(wait: bool) {
+    let mut read = match MARKS_READ.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(_) if wait => MARKS_READ.lock().unwrap_or_else(|e| e.into_inner()),
+        // An event is having them read right now
+        Err(_) => return,
+    };
+    // Before they're read, so a change meanwhile is read next time
+    let of = CHANGES.load(Ordering::SeqCst);
+    crate::cost::time(&crate::cost::LISTS, || {
+        // Not read isn't the same as nothing marked: what's shown stays
+        let Some(lines) = reported(wait) else { return };
+        let (_, tinted, labels, notes) = marks_in(lines);
+        crate::tint::set(&tinted);
+        crate::label::set(labels);
+        crate::label::set_notes(notes);
+        MARKS_OF.store(of, Ordering::SeqCst);
+        *read = Some(Instant::now());
+    });
+}
 
 pub fn dir() -> PathBuf {
     crate::data::dir().join("phoenix-plugins")
@@ -122,11 +338,11 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         };
         let entry: evi_plugin::Entry = std::mem::transmute(entry);
         let host = crate::host::table(&ctx);
-        let vt = entry(&*host);
+        let vt = called_by(Who::Id(id.to_string()), "start", || entry(&*host));
         // Its table has at least what this interface family started with (it only grows)
         if vt.is_null() || (*vt).abi != ABI || !evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, hosts), std::mem::size_of::<Str>()) {
             if !vt.is_null() && (*vt).abi == ABI {
-                ((*vt).stop)((*vt).state);
+                called_by(Who::Id(id.to_string()), "stop", || ((*vt).stop)((*vt).state));
             }
             let _ = FreeLibrary(module);
             return Err(format!("it was made for another version of Evi (plugin API {})", if vt.is_null() { 0 } else { (*vt).abi }));
@@ -137,8 +353,9 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
             log(&format!("plugins: {id} may reach {}", hosts.join(", ")));
         }
         let _ = ctx.hosts.set(hosts);
-        Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: String::new(), _host: host, ctx }
+        Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: Mutex::default(), _host: host, ctx }
     };
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((loaded.vt as usize, id.to_string()));
     let raced = {
         let mut g = LOADED.write().unwrap();
         if g.iter().any(|l| l.id == id) {
@@ -153,9 +370,10 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         let dropped_hotkey = l.ctx.people.lock().ok().and_then(|mut s| s.hotkeys.active.take());
         drop(dropped_hotkey);
         unsafe {
-            ((*l.vt).stop)((*l.vt).state);
+            called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
             let _ = FreeLibrary(l.module);
         }
+        forget_table(l.vt);
         return Ok(());
     }
     // A plugin enabled after READY must receive the already visible account too.
@@ -166,9 +384,15 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
     drop(dropped_hotkey);
     // Its settings, noted now (they show while it's off too)
     let _ = ui(id);
+    changed();
     log(&format!("plugins: started {id}"));
     crate::render::wake();
     Ok(())
+}
+
+/// The table is gone: another plugin's may land in its place
+fn forget_table(vt: *const Vtable) {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n.0 != vt as usize);
 }
 
 /// Stops a plugin and unloads its DLL (after any call into it has returned)
@@ -211,9 +435,12 @@ fn unload_locked(id: &str) {
     // Web answers still on their way stop here (a callback running now finishes first)
     *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
     unsafe {
-        ((*l.vt).stop)((*l.vt).state);
+        called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
         let _ = FreeLibrary(l.module);
     }
+    forget_table(l.vt);
+    CRASHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != id);
+    changed();
     log(&format!("plugins: stopped {id}"));
     crate::render::wake();
 }
@@ -260,9 +487,11 @@ static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Follows the last settings again (pulls.rs: a plugin was pulled or let back)
 pub fn resync() {
+    // Read with the lifecycle held: settings changed meanwhile would be undone by older ones
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     let s = LAST_SETTINGS.lock().unwrap().clone();
     if let Some(s) = s {
-        sync(&s);
+        sync_locked(&s);
     }
 }
 
@@ -271,6 +500,11 @@ pub fn resync() {
 pub fn sync(settings: &Value) {
     let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     *LAST_SETTINGS.lock().unwrap() = Some(settings.clone());
+    sync_locked(settings);
+}
+
+/// `sync` with `LIFECYCLE` held
+fn sync_locked(settings: &Value) {
     let installed = installed();
     let pulled = |p: &Installed| crate::pulls::pull_for(&p.id, &p.version).is_some();
     let switched_on = |p: &Installed| settings.pointer(&format!("/plugins/{}/enabled", p.id)).and_then(|v| v.as_bool()).unwrap_or(p.enabled_by_default);
@@ -299,15 +533,17 @@ pub fn sync(settings: &Value) {
     }
     let mut pending = Vec::new();
     {
-        let mut g = LOADED.write().unwrap();
-        for l in g.iter_mut() {
+        // Read only: waiting for a write would hold up every plugin's marks and lines
+        let g = LOADED.read().unwrap();
+        for l in g.iter() {
             // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
             let json = settings
                 .pointer(&format!("/plugins/{}/settings", l.id))
                 .and_then(|v| v.as_object())
                 .map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
-            if json != l.settings {
-                l.settings = json.clone();
+            let mut now = l.settings.lock().unwrap_or_else(|e| e.into_inner());
+            if json != *now {
+                now.clone_from(&json);
                 pending.push((l.id.clone(), json));
             }
         }
@@ -354,6 +590,7 @@ pub fn gateway(buf: &mut [u8]) -> Option<Vec<u8>> {
 
 fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     let event = event_name(buf)?;
+    crate::feel::gateway(&event);
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
     crate::discord::seen(&event, buf);
     if event == "LOGOUT" {
@@ -379,6 +616,7 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     if g.is_empty() {
         return None;
     }
+    let changes = CHANGES.load(Ordering::SeqCst);
     services::notify_stores(&g, &store_deltas, buf);
     let mut told = false;
     // A replacement goes on to the plugins after (as the same event, whatever it says now)
@@ -393,7 +631,7 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
         let (ptr, len) = (now.as_mut_ptr(), now.len());
         if let Some(v) = crate::host::replacing(|| {
             services::deliver(&l.ctx, l.vt, &event, now);
-            if legacy { unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(&event), ptr, len) }; }
+            if legacy { called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(&event), ptr, len) }); }
         }) {
             // Presences come by the dozen: the first few are logged
             static PRESENCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -410,12 +648,14 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     // Phoenix keeps a message as drawn until it changes, so marks set any later (by the UI
     // Automation loop) wouldn't show until the message is drawn for some other reason.
     if told {
-        crate::cost::time(&crate::cost::LISTS, || {
-            let (_, tinted, labels, notes) = reported_marks();
-            crate::tint::set(&tinted);
-            crate::label::set(labels);
-            crate::label::set_notes(notes);
-        });
+        ROWS.fetch_add(1, Ordering::AcqRel);
+    }
+    // A `refresh` during the event wakes pages.rs, which may have read the marks before the plugin
+    // was done: they're read again whatever it did
+    let refreshed = CHANGES.load(Ordering::SeqCst) != changes || marks_behind();
+    let rewrote = replaced.is_some() && event != "PRESENCE_UPDATE";
+    if refreshed || (told && (rewrote || changes_marks(&event))) {
+        hand_over_marks(true);
     }
     replaced
 }
@@ -451,16 +691,16 @@ unsafe extern "C" fn push_id(sink: *mut c_void, id: Str) {
 
 /// Everything plugins report about chat messages: ids to find on screen, "tint:<id>" for messages
 /// Phoenix should tint, "label:<id>" with a label's text and tooltip, and "note:<id>" with a note's
-/// place, text and tooltip
-fn reported() -> Vec<String> {
+/// place, text and tooltip. None when a plugin is starting or stopping and `wait` is off
+fn reported(wait: bool) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    let Ok(g) = LOADED.try_read() else { return out };
+    let g = if wait { LOADED.read().ok()? } else { LOADED.try_read().ok()? };
     for l in g.iter() {
-        unsafe { ((*l.vt).watched)((*l.vt).state, &mut out as *mut Vec<String> as *mut c_void, push_id) };
+        called(l.vt, "marks", || unsafe { ((*l.vt).watched)((*l.vt).state, &mut out as *mut Vec<String> as *mut c_void, push_id) });
     }
     out.sort();
     out.dedup();
-    out
+    Some(out)
 }
 
 /// A setting or a panel row a plugin has (`Plugin::options`, `Plugin::panel`)
@@ -469,7 +709,6 @@ pub enum UiItem {
     Viewer(services::viewer::Viewer),
     Review(Box<services::review::Review>),
     Field(evi_plugin::extensions::settings::Field),
-    Command(evi_plugin::extensions::commands::Command),
     Widget { key: std::num::NonZeroU64, scope: u64, node: u32, widget: evi_plugin::extensions::ui::Widget },
     Switch { key: String, label: String, description: String, default: bool },
     Number { key: String, label: String, description: String, default: i64, min: i64, max: i64, step: i64 },
@@ -569,7 +808,7 @@ pub fn ui(id: &str) -> Vec<UiItem> {
             extra = services::items(&l.ctx);
             unsafe {
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, ui), std::mem::size_of::<usize>()) {
-                    ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id);
+                    called(l.vt, "settings page", || ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id));
                 }
             }
             let items = parse_ui(&lines);
@@ -630,7 +869,8 @@ pub fn timer(id: &str, timer: &str) {
     let Some(l) = g.iter().find(|l| l.id == id) else { return };
     unsafe {
         if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, timer), std::mem::size_of::<usize>()) {
-            ((*l.vt).timer)((*l.vt).state, Str::new(timer));
+            called(l.vt, "timer", || ((*l.vt).timer)((*l.vt).state, Str::new(timer)));
+            changed();
         }
     }
 }
@@ -640,25 +880,21 @@ pub fn any_running(id: &str) -> bool {
     LOADED.try_read().is_ok_and(|g| g.iter().any(|l| l.id == id))
 }
 
-/// Host context for a currently running plugin (non-blocking on `LOADED`).
-pub(crate) fn ctx_of(id: &str) -> Option<Arc<HostCtx>> {
-    LOADED.try_read().ok()?.iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx))
-}
-
 /// Queries a running plugin's legacy `Vtable::dialog` callback (non-blocking on `LOADED`).
 pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<String>> {
     let g = LOADED.try_read().ok()?;
     let l = g.iter().find(|l| l.id == plugin_id)?;
-    unsafe { crate::ui::dialogs::query_vtable(l.vt, dialog_id) }
+    called(l.vt, "dialog", || unsafe { crate::ui::dialogs::query_vtable(l.vt, dialog_id) })
 }
 
 /// Sends a legacy dialog input event (`Vtable::input`) to a running plugin.
 pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str) {
     let Ok(g) = LOADED.try_read() else { return };
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return };
-    unsafe {
+    called(l.vt, "dialog", || unsafe {
         let _ = crate::ui::dialogs::send_vtable_input(l.vt, dialog_id, item_id, value);
-    }
+    });
+    changed();
 }
 
 /// A panel row's button was pressed
@@ -671,11 +907,12 @@ pub fn press(id: &str, row: &str) {
         if let Some(l) = g.iter().find(|l| l.id == id) {
             unsafe {
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, pressed), std::mem::size_of::<usize>()) {
-                    ((*l.vt).pressed)((*l.vt).state, Str::new(row));
+                    called(l.vt, "button", || ((*l.vt).pressed)((*l.vt).state, Str::new(row)));
                 }
             }
         }
     }
+    changed();
     log(&format!("plugins: {id}: {row} pressed"));
     crate::render::wake();
 }
@@ -692,7 +929,7 @@ pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
             if !evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu), std::mem::size_of::<usize>()) {
                 continue;
             }
-            ((*l.vt).menu)((*l.vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id);
+            called(l.vt, "menu", || ((*l.vt).menu)((*l.vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id));
         }
         let extra = services::menu(l, blocked, target);
         out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).filter(|i|!i.id.starts_with('\u{1e}')).map(crate::menus::Entry::from).take(8).chain(extra).take(16).map(|i| (l.id.clone(), i)));
@@ -702,11 +939,11 @@ pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
 
 /// The first running plugin's line under someone's name (`Plugin::under_name`); never waits
 /// for a plugin being loaded or stopped
-pub fn under_name(user: &str) -> Option<String> {
+pub fn under_name(user: u64) -> Option<String> {
     let g = LOADED.try_read().ok()?;
     g.iter()
         .filter(|l| l.ctx.people.try_lock().is_ok_and(|s| s.current()))
-        .find_map(|l| unsafe { people::subtitle(l.vt, user) })
+        .find_map(|l| unsafe { people::subtitle(&l.ctx, l.vt, user) })
 }
 
 /// A plugin's menu item was clicked
@@ -716,28 +953,30 @@ pub fn menu_pressed(id: &str, item: &str, target: &str) {
             unsafe {
                 if services::clicked(l, services::choices::taken(&g), item, target) { return; }
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
-                    ((*l.vt).menu_pressed)((*l.vt).state, Str::new(item), Str::new(target));
+                    called(l.vt, "menu item", || ((*l.vt).menu_pressed)((*l.vt).state, Str::new(item), Str::new(target)));
                 }
             }
         }
     }
+    changed();
     log(&format!("plugins: {id}: menu item {item} clicked"));
     crate::render::wake();
 }
 
-/// All message marks reported by plugins in a single pass:
 /// `(watched, tinted, labels, notes)`
-pub(crate) fn reported_marks() -> (
-    Vec<String>,
-    Vec<String>,
-    Vec<(u64, String, String)>,
-    Vec<(u64, String, String, bool)>,
-) {
+type Marks = (Vec<String>, Vec<String>, Vec<(u64, String, String)>, Vec<(u64, String, String, bool)>);
+
+/// All message marks reported by plugins in a single pass
+pub(crate) fn reported_marks() -> Marks {
+    marks_in(reported(false).unwrap_or_default())
+}
+
+fn marks_in(lines: Vec<String>) -> Marks {
     let mut watched = Vec::new();
     let mut tinted = Vec::new();
     let mut labels = Vec::new();
     let mut notes: Vec<(u64, usize, String, String, bool)> = Vec::new();
-    for s in reported() {
+    for s in lines {
         if let Some(id) = s.strip_prefix("tint:") {
             tinted.push(id.to_string());
         } else if let Some(rest) = s.strip_prefix("label:") {
@@ -842,7 +1081,7 @@ pub fn draw_chat(ui: &mut Ui, messages: &[ChatMessage], clip: Rect, mouse: Optio
             push_layer: c_push,
             pop_layer: c_pop,
         };
-        unsafe { ((*l.vt).draw_chat)((*l.vt).state, &canvas, raw.as_ptr(), raw.len(), pr(clip), has, mx, my) };
+        called(l.vt, "chat drawing", || unsafe { ((*l.vt).draw_chat)((*l.vt).state, &canvas, raw.as_ptr(), raw.len(), pr(clip), has, mx, my) });
     }
 }
 
@@ -943,4 +1182,138 @@ unsafe extern "C" fn c_pop(c: *mut c_void) {
 /// Ids of installed plugins, for the store (only these run on Phoenix)
 pub fn installed_ids() -> HashMap<String, String> {
     installed().into_iter().map(|p| (p.id, p.version)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evi_plugin::{Evi, Plugin};
+
+    /// A plugin that panics is stopped by the SDK, whose log line tells Evi
+    #[test]
+    fn a_crash_is_noticed() {
+        struct Crashes;
+        impl Plugin for Crashes {
+            fn new(_: Evi) -> Self { Self }
+            fn timer(&self, _: &str) { panic!("as meant") }
+        }
+        let id = "crash-test";
+        let ctx = HostCtx::new(id);
+        let host = crate::host::table(&ctx);
+        unsafe {
+            let vt = evi_plugin::__export::<Crashes>(&*host);
+            assert!(!crashed(id));
+            ((*vt).timer)((*vt).state, Str::new("t"));
+            assert!(crashed(id));
+            // Once, however often it's said
+            has_crashed(id);
+            assert_eq!(CRASHED.lock().unwrap().iter().filter(|c| *c == id).count(), 1);
+            ((*vt).stop)((*vt).state);
+        }
+        CRASHED.lock().unwrap().retain(|c| c != id);
+        assert!(!says_crashed("has stopped after a crash in timer"));
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_said_once() {
+        let vt = 0x1000 as *const Vtable;
+        NAMES.lock().unwrap().push((vt as usize, "slow-test".into()));
+        assert_eq!(name_of(vt), "slow-test");
+        let said = || RUNNING.lock().unwrap().iter().find(|c| c.who == Who::Table(vt as usize)).map(|c| c.said);
+        called(vt, "timer", || {
+            say_stuck();
+            assert_eq!(said(), Some(false));
+            for c in RUNNING.lock().unwrap().iter_mut().filter(|c| c.who == Who::Table(vt as usize)) {
+                c.since -= LONG;
+            }
+            // pages.rs doesn't read marks meanwhile: it would wait for the same plugin
+            assert!(busy_plugin());
+            changed();
+            assert!(!marks_due());
+            say_stuck();
+            assert_eq!(said(), Some(true));
+        });
+        assert_eq!(said(), None);
+        forget_table(vt);
+        assert_eq!(name_of(vt), "a plugin");
+    }
+
+    #[test]
+    fn marks_wait_out_a_plugin_starting() {
+        // Tests that load plugins hold this, so nothing else reads marks meanwhile
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        for e in ["MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK", "LOAD_MESSAGES_SUCCESS"] {
+            assert!(changes_marks(e));
+        }
+        assert!(!changes_marks("MESSAGE_CREATE") && !changes_marks("PRESENCE_UPDATE"));
+        // Starting or stopping: nothing is read, which isn't the same as nothing marked
+        let busy = LOADED.write().unwrap();
+        let before = *MARKS_READ.lock().unwrap();
+        changed();
+        hand_over_marks(false);
+        assert_eq!(*MARKS_READ.lock().unwrap(), before, "not handed over");
+        assert!(marks_behind(), "tried again");
+        drop(busy);
+        hand_over_marks(false);
+        assert!(MARKS_READ.lock().unwrap().is_some());
+    }
+
+    /// Runs `f` with a plugin in the list, as if its DLL had been loaded
+    unsafe fn with_plugin<P: Plugin>(id: &str, events: &str, f: impl FnOnce(&Arc<HostCtx>)) {
+        let ctx = HostCtx::new(id);
+        let host = crate::host::table(&ctx);
+        let vt = evi_plugin::__export::<P>(&*host);
+        let events = events.split(',').map(String::from).collect();
+        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: HMODULE::default(), vt, events, settings: Mutex::default(), _host: host, ctx: ctx.clone() });
+        f(&ctx);
+        let l = {
+            let mut g = LOADED.write().unwrap();
+            let i = g.iter().position(|l| l.id == id).unwrap();
+            g.remove(i)
+        };
+        ((*l.vt).stop)((*l.vt).state);
+    }
+
+    /// pages.rs, woken by the plugin's `refresh`, reads the marks before the plugin has set its own:
+    /// Phoenix still has them once the event is passed on
+    #[test]
+    fn marks_set_after_a_refresh_go_with_the_event() {
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        static MARK: Mutex<Option<u64>> = Mutex::new(None);
+        static READ: Mutex<Vec<Option<u64>>> = Mutex::new(Vec::new());
+        struct Marks(Evi);
+        impl Plugin for Marks {
+            fn new(evi: Evi) -> Self { Self(evi) }
+            fn gateway(&self, _: &str, _: &mut [u8]) {
+                self.0.refresh();
+                std::thread::spawn(|| hand_over_marks(false)).join().unwrap();
+                *MARK.lock().unwrap() = Some(77);
+            }
+            fn watched(&self) -> Vec<String> {
+                let mark = *MARK.lock().unwrap();
+                READ.lock().unwrap().push(mark);
+                mark.map(|m| format!("tint:{m}")).into_iter().collect()
+            }
+        }
+        unsafe {
+            with_plugin::<Marks>("marks-test", "MESSAGE_CREATE", |_| {
+                let mut event = br#"{"t":"MESSAGE_CREATE","d":{"id":"77","channel_id":"5"}}"#.to_vec();
+                assert!(gateway(&mut event).is_none());
+                let read = READ.lock().unwrap().clone();
+                assert!(read.contains(&None), "read by the other thread meanwhile");
+                assert_eq!(read.last(), Some(&Some(77)));
+            });
+        }
+        hand_over_marks(true);
+    }
+
+    #[test]
+    fn a_web_answer_is_a_call_too() {
+        let running = || RUNNING.lock().unwrap().iter().any(|c| c.who == Who::Id("web-test".into()) && c.what == "web answer");
+        let before = CHANGES.load(Ordering::SeqCst);
+        answered("web-test", || assert!(running()));
+        assert!(!running());
+        assert!(CHANGES.load(Ordering::SeqCst) > before);
+        assert_eq!(Who::Id("web-test".into()).name(), "web-test");
+    }
 }

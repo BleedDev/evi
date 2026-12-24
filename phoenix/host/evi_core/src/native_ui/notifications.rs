@@ -56,10 +56,7 @@ fn scan_submit(img: &Image) -> Result<usize, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let target = find(img)?;
-    let hook = GenericDetour::<SubmitFn>::new(std::mem::transmute::<usize, SubmitFn>(target), submit)
-        .map_err(|e| format!("notification hook: {e}"))?;
-    HOOK.set(hook).map_err(|_| "notification hook already installed")?;
-    HOOK.get().unwrap().enable().map_err(|e| e.to_string())?;
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, SubmitFn>(target), submit as SubmitFn).map_err(|e| format!("notification {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }

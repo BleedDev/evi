@@ -20,7 +20,7 @@
 //! that copies 0xa0 bytes and tags them 3 (Quad).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
 
@@ -50,8 +50,8 @@ type OverlayFn = unsafe extern "C" fn(*mut u8, *mut u8, f32, f32, f32);
 type InsertFn = unsafe extern "C" fn(*mut u8, *const u8);
 type FinishFn = unsafe extern "C" fn(*mut u8) -> usize;
 
-static mut OVERLAY: Option<GenericDetour<OverlayFn>> = None;
-static mut FINISH: Option<GenericDetour<FinishFn>> = None;
+static OVERLAY: OnceLock<GenericDetour<OverlayFn>> = OnceLock::new();
+static FINISH: OnceLock<GenericDetour<FinishFn>> = OnceLock::new();
 static INSERT: AtomicUsize = AtomicUsize::new(0);
 /// Where the scene keeps its quads (Vec: cap, ptr, len), plus 1, once learned
 static QUADS_AT: AtomicUsize = AtomicUsize::new(0);
@@ -229,15 +229,9 @@ pub fn find(img: &Image) -> Result<[usize; 4], String> {
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let [draw, overlay, finish, quad] = find(img)?;
     INSERT.store(if quad == draw { 0 } else { quad }, Ordering::Relaxed);
-    let d = GenericDetour::<OverlayFn>::new(std::mem::transmute::<usize, OverlayFn>(overlay), overlay_hook).map_err(|e| format!("hook: {e}"))?;
-    d.enable().map_err(|e| format!("hook: {e}"))?;
-    OVERLAY = Some(d);
+    crate::hook::install(&OVERLAY, std::mem::transmute::<usize, OverlayFn>(overlay), overlay_hook as OverlayFn)?;
     if probe() {
-        if let Ok(f) = GenericDetour::<FinishFn>::new(std::mem::transmute::<usize, FinishFn>(finish), finish_hook) {
-            if f.enable().is_ok() {
-                FINISH = Some(f);
-            }
-        }
+        let _ = crate::hook::install(&FINISH, std::mem::transmute::<usize, FinishFn>(finish), finish_hook as FinishFn);
     }
     ON.store(true, Ordering::Relaxed);
     log(&format!(
@@ -450,18 +444,17 @@ unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
             }
         }
     }
-    #[allow(static_mut_refs)]
-    FINISH.as_ref().unwrap().call(scene)
+    FINISH.get().unwrap().call(scene)
 }
 
 unsafe extern "C" fn overlay_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32, scale: f32) {
-    #[allow(static_mut_refs)]
-    OVERLAY.as_ref().unwrap().call(this, scene, w, h, scale);
+    OVERLAY.get().unwrap().call(this, scene, w, h, scale);
+    crate::cost::frame_done();
     if OFF.load(Ordering::Relaxed) || scene.is_null() {
         return;
     }
     crate::cost::ui_thread_is_this();
-    let r = crate::cost::time(&crate::cost::FRAME, || std::panic::catch_unwind(|| frame(scene, w, h, scale)));
+    let r = crate::cost::time(&crate::cost::FRAME, || crate::cost::ui(crate::cost::Group::Frame, || std::panic::catch_unwind(|| frame(scene, w, h, scale))));
     if r.is_err() {
         OFF.store(true, Ordering::Relaxed);
         log("frame: a frame's drawing panicked; drawing in GPUI's frame is off");
@@ -491,7 +484,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             }
         }
         let Some((ptr, len)) = quads(scene) else { return };
-        look_for_settings(ptr, len, dw, dh, n);
+        look_for_settings(ptr, len, dw, dh, scale, n);
         let danger = crate::tint::danger();
         let bar = (2.0 * scale).round().max(1.0);
         let mut markers: Vec<Marker> = Vec::new();
@@ -619,10 +612,9 @@ unsafe fn probe_draw(scene: *mut u8, n: u64, dw: f32, dh: f32, scale: f32, marke
 //
 // Phoenix scales and fades its settings in and out (1 -> 0.9 and transparent on close, ~200 ms).
 // Evi's pages are on their own layer above Phoenix's frame, so they have to do the same at the same
-// time. UI Automation is too slow for that while Phoenix animates (on 2026-12-17 it gave two answers
-// during a close, then nothing for 2 s), so Evi reads it from the frames themselves: the settings
-// window's background quad, found where UI Automation saw the window at rest, then found again in
-// each frame by its colour and shape: smaller and fainter while it animates, gone once it's closed.
+// time. The frames themselves say where settings is: its window's background is the biggest quad
+// centred on Phoenix's window and smaller than it. Looked for only from when Phoenix builds settings'
+// header (pages.rs) until settings is closed, so frames with a chat cost nothing.
 
 /// What Phoenix's latest frame shows of its settings window
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -643,43 +635,65 @@ impl Settings {
     }
 }
 
+/// The settings window at rest
 struct Rest {
     viewport: [f32; 2],
-    /// Where to look at rest (device px: x, y, w, h): the settings window, then its pane
-    rects: [[f32; 4]; 2],
-    /// The background found at rest: which of `rects`, and its colour (Hsla)
-    found: Option<(usize, [f32; 4])>,
-    misses: u32,
+    /// Device px: x, y, w, h
+    rect: [f32; 4],
+    /// Its background's alpha when it's not fading
+    full: f32,
+    /// At its full size but fainter than `full` since
+    faint: Option<std::time::Instant>,
 }
 
+static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When Phoenix began building settings (or its window was resized), and the frames without it since
+static ASKED: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
 static REST: Mutex<Option<Rest>> = Mutex::new(None);
-/// (frame number, viewport, what the frame shows)
-static SETTINGS: Mutex<(u64, [f32; 2], Settings)> = Mutex::new((0, [0.0; 2], Settings::Unknown));
+/// (viewport, what the frame shows, since when it's gone)
+static SETTINGS: Mutex<([f32; 2], Settings, Option<std::time::Instant>)> = Mutex::new(([0.0; 2], Settings::Unknown, None));
 static SETTINGS_LOGS: AtomicU64 = AtomicU64::new(0);
 
-/// Settings at rest, as UI Automation sees it (render.rs): the window and its pane, client px
-pub fn settings_at_rest(viewport: (u32, u32), frame: windows::Win32::Foundation::RECT, pane: windows::Win32::Foundation::RECT) {
-    let r = |r: windows::Win32::Foundation::RECT| [r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32];
-    let vp = [viewport.0 as f32, viewport.1 as f32];
-    let rects = [r(frame), r(pane)];
-    let mut g = REST.lock().unwrap();
-    if let Some(x) = g.as_ref() {
-        // Within a pixel or two is the same window (UI Automation rounds)
-        let same = x.viewport == vp && x.rects.iter().flatten().zip(rects.iter().flatten()).all(|(a, b)| (a - b).abs() <= 2.0);
-        if same {
-            return;
+/// Phoenix builds settings' header: its window is in the frames from here on (Phoenix's UI thread)
+pub fn settings_opening() {
+    if !LOOKING.swap(true, Ordering::AcqRel) {
+        if let Ok(mut a) = ASKED.try_lock() {
+            *a = Some((std::time::Instant::now(), 0));
         }
     }
-    *g = Some(Rest { viewport: vp, rects, found: None, misses: 0 });
+}
+
+/// Settings is closed for good (pages.rs): no more looking for it
+pub fn settings_closed() {
+    LOOKING.store(false, Ordering::Release);
+}
+
+/// How long settings has been gone from Phoenix's frames, if it is
+pub fn settings_gone_for() -> Option<std::time::Duration> {
+    SETTINGS.lock().unwrap().2.map(|t| t.elapsed())
+}
+
+pub fn settings_drawn() -> bool {
+    matches!(SETTINGS.lock().unwrap().1, Settings::Drawn { .. })
 }
 
 /// Phoenix's settings in its latest frame for a window of `viewport` (device px)
 pub fn settings(viewport: (u32, u32)) -> Settings {
     let g = SETTINGS.lock().unwrap();
-    if (g.1[0] - viewport.0 as f32).abs() > 1.0 || (g.1[1] - viewport.1 as f32).abs() > 1.0 {
+    if (g.0[0] - viewport.0 as f32).abs() > 1.0 || (g.0[1] - viewport.1 as f32).abs() > 1.0 {
         return Settings::Unknown;
     }
-    g.2
+    g.1
+}
+
+/// The number of the frame Phoenix is drawing; stands still when this is off
+pub fn number() -> u64 {
+    FRAME.load(Ordering::Relaxed)
+}
+
+/// The same, for telling whether two things are in one frame: 0 when that can't be told
+pub fn current() -> u64 {
+    if OFF.load(Ordering::Relaxed) { 0 } else { number() }
 }
 
 fn settings_log(msg: String) {
@@ -688,113 +702,117 @@ fn settings_log(msg: String) {
     }
 }
 
-/// Each frame (Phoenix's UI thread: never waits on a lock)
-unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, n: u64) {
-    let Ok(mut g) = REST.try_lock() else { return };
-    let Some(rest) = g.as_mut() else { return };
-    if (rest.viewport[0] - dw).abs() > 1.0 || (rest.viewport[1] - dh).abs() > 1.0 {
+/// The settings window's (bounds, alpha) among a frame's plain-coloured quads: the biggest one centred
+/// on the viewport and smaller than it both ways; the most opaque of those the same size (its shadows
+/// are). With `rest`, only one that size and shape, or scaled with the animation
+fn window_quad(quads: impl Iterator<Item = ([f32; 4], f32)>, viewport: [f32; 2], scale: f32, rest: Option<[f32; 4]>) -> Option<([f32; 4], f32)> {
+    let mut best: Option<([f32; 4], f32)> = None;
+    for (b, alpha) in quads {
+        let [x, y, w, h] = b;
+        let centred = (x + w / 2.0 - viewport[0] / 2.0).abs() <= 3.0 && (y + h / 2.0 - viewport[1] / 2.0).abs() <= 3.0;
+        if !centred || !(alpha > 0.0) || w >= viewport[0] - 4.0 || h >= viewport[1] - 4.0 {
+            continue;
+        }
+        let fits = match rest {
+            Some(r) => w >= r[2] * 0.5 && w <= r[2] * 1.05 + 3.0 && (w / h - r[2] / r[3]).abs() <= r[2] / r[3] * 0.03,
+            None => w >= 400.0 * scale && h >= viewport[1] * 0.6,
+        };
+        let better = best.is_none_or(|(o, a)| if (w - o[2]).abs() <= 0.6 && (h - o[3]).abs() <= 0.6 { alpha > a } else { w * h > o[2] * o[3] });
+        if fits && better {
+            best = Some((b, alpha));
+        }
+    }
+    best
+}
+
+/// What a frame with this settings quad shows, and whether `rest` changed with it. `waited`: since
+/// Phoenix began building settings
+fn follow(rest: &mut Option<Rest>, quad: Option<([f32; 4], f32)>, viewport: [f32; 2], waited: std::time::Duration, now: std::time::Instant) -> (Settings, bool) {
+    let centre = |r: [f32; 4]| [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0];
+    let Some(r) = rest else {
+        // First seen: once it has faded in (a theme's see-through settings never does)
+        let Some((b, alpha)) = quad.filter(|q| q.1 >= 0.98 || waited >= std::time::Duration::from_millis(400)) else { return (Settings::Unknown, false) };
+        *rest = Some(Rest { viewport, rect: b, full: alpha, faint: None });
+        return (Settings::Drawn { s: 1.0, opacity: 1.0, centre: centre(b), rest: centre(b) }, true);
+    };
+    let Some((b, alpha)) = quad else {
+        r.faint = None;
+        return (Settings::Gone, false);
+    };
+    // Settled fainter: its colour changed (a theme, a wallpaper), it isn't fading
+    if alpha < r.full - 0.002 && (b[2] - r.rect[2]).abs() < 1.0 {
+        if now.duration_since(*r.faint.get_or_insert(now)) >= std::time::Duration::from_millis(300) {
+            (r.full, r.faint) = (alpha, None);
+        }
+    } else {
+        r.faint = None;
+    }
+    // Bigger is nearer to rest (it scales in), and its spring overshoots by a px or two
+    let mut changed = false;
+    if alpha >= r.full - 0.002 && b[2] >= r.rect[2] - 4.0 && (0..4).any(|k| (b[k] - r.rect[k]).abs() > 0.25) {
+        r.rect = b;
+        changed = true;
+    }
+    r.full = r.full.max(alpha);
+    let s = b[2] / r.rect[2];
+    (Settings::Drawn { s, opacity: (alpha / r.full).clamp(0.0, 1.0), centre: centre(b), rest: centre(r.rect) }, changed)
+}
+
+/// Each frame while settings may be open (Phoenix's UI thread: never waits on a lock)
+unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, scale: f32, n: u64) {
+    if !LOOKING.load(Ordering::Acquire) {
         return;
     }
+    let Some(hwnd) = crate::pages::main_hwnd() else { return };
+    let size = crate::comp::client_size(hwnd);
+    // Another window's frame (a popped out chat)
+    if (size.0 as f32 - dw).abs() > 1.0 || (size.1 as f32 - dh).abs() > 1.0 {
+        return;
+    }
+    let (Ok(mut g), Ok(mut asked)) = (REST.try_lock(), ASKED.try_lock()) else { return };
+    let now = std::time::Instant::now();
+    let viewport = [dw, dh];
+    if g.as_ref().is_some_and(|r| (r.viewport[0] - dw).abs() > 1.0 || (r.viewport[1] - dh).abs() > 1.0) {
+        *g = None;
+    }
     let q = |i: usize| ptr.add(i * QUAD) as *const u8;
-    let solid = |i: usize| rd::<u32>(q(i), BG_TAG) == 0;
-    let centre = |r: [f32; 4]| [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0];
-    let state = match rest.found {
-        None => {
-            // At rest: the first opaque quad on the settings window, else on its pane
-            let near = |b: [f32; 4], r: [f32; 4]| (0..4).all(|k| (b[k] - r[k]).abs() <= 2.5);
-            let mut hit = None;
-            'rects: for (k, r) in rest.rects.iter().enumerate() {
-                for i in 0..len {
-                    let c: [f32; 4] = rd(q(i), SOLID);
-                    if solid(i) && c[3] >= 0.5 && near(rd(q(i), BOUNDS), *r) {
-                        hit = Some((k, c, i));
-                        break 'rects;
-                    }
-                }
-            }
-            match hit {
-                Some((k, c, i)) => {
-                    rest.found = Some((k, c));
-                    settings_log(format!(
-                        "frame: settings' background is quad {i} of {len} on its {} {:?}, colour {:?} (frame {n})",
-                        if k == 0 { "window" } else { "pane" },
-                        rest.rects[k],
-                        c
-                    ));
-                    let r = rest.rects[k];
-                    Settings::Drawn { s: 1.0, opacity: 1.0, centre: centre(r), rest: centre(r) }
-                }
-                None => {
-                    rest.misses += 1;
-                    if rest.misses == 1 || rest.misses == 30 {
-                        // What is there, for the next look (big quads centred on the window)
-                        let c0 = centre(rest.rects[0]);
-                        let list: Vec<String> = (0..len)
-                            .filter(|&i| {
-                                let b: [f32; 4] = rd(q(i), BOUNDS);
-                                let c = centre(b);
-                                (c[0] - c0[0]).abs() < 40.0 && (c[1] - c0[1]).abs() < 40.0 && b[2] > rest.rects[1][2] * 0.5
-                            })
-                            .take(8)
-                            .map(|i| format!("#{i} tag {} {:?} {:?}", rd::<u32>(q(i), BG_TAG), rd::<[f32; 4]>(q(i), BOUNDS), rd::<[f32; 4]>(q(i), SOLID)))
-                            .collect();
-                        settings_log(format!("frame: settings' background not found ({} misses) at {:?}; centred quads: {}", rest.misses, rest.rects, list.join("; ")));
-                    }
-                    Settings::Unknown
-                }
-            }
+    let solid = || (0..len).filter(|&i| rd::<u32>(q(i), BG_TAG) == 0).map(|i| (rd::<[f32; 4]>(q(i), BOUNDS), rd::<[f32; 4]>(q(i), SOLID)[3]));
+    let quad = window_quad(solid(), viewport, scale, g.as_ref().map(|r| r.rect));
+    // Its colour says which theme Phoenix is in, once it isn't fading or see-through
+    if let Some((b, a)) = quad.filter(|q| q.1 >= 0.98) {
+        let it = (0..len).map(q).find(|&q| rd::<u32>(q, BG_TAG) == 0 && rd::<[f32; 4]>(q, BOUNDS) == b && rd::<[f32; 4]>(q, SOLID)[3] == a);
+        if let Some(q) = it {
+            let c: [f32; 4] = rd(q, SOLID);
+            let rgb = hsl_to_rgb(c[0], c[1], c[2]).map(|v| (v * 255.0).round() as u32 & 0xff);
+            crate::colours::settings_painted(rgb[0] << 16 | rgb[1] << 8 | rgb[2]);
         }
-        Some((k, colour)) => {
-            let r = rest.rects[k];
-            let (rc, ratio) = (centre(r), r[2] / r[3]);
-            let mut best: Option<(f32, [f32; 4], [f32; 4])> = None;
-            for i in 0..len {
-                if !solid(i) {
-                    continue;
-                }
-                let c: [f32; 4] = rd(q(i), SOLID);
-                if (0..3).any(|k| (c[k] - colour[k]).abs() > 0.003) || c[3] > colour[3] + 0.01 {
-                    continue;
-                }
-                let b: [f32; 4] = rd(q(i), BOUNDS);
-                if b[3] <= 0.0 || b[2] < r[2] * 0.5 || b[2] > r[2] * 1.05 + 3.0 || ((b[2] / b[3]) - ratio).abs() > ratio * 0.03 {
-                    continue;
-                }
-                let bc = centre(b);
-                let d = (bc[0] - rc[0]).abs() + (bc[1] - rc[1]).abs();
-                if d > r[2] * 0.15 || best.is_some_and(|(bd, _, _)| bd <= d) {
-                    continue;
-                }
-                best = Some((d, b, c));
-            }
-            match best {
-                Some((_, b, c)) => Settings::Drawn { s: b[2] / r[2], opacity: (c[3] / colour[3]).clamp(0.0, 1.0), centre: centre(b), rest: rc },
-                None => {
-                    // Its colour changed at rest (a theme, or the panels going solid for settings
-                    // over a wallpaper): the opaque quad on the same rect is it, in its new colour
-                    let near = |b: [f32; 4]| (0..4).all(|j| (b[j] - r[j]).abs() <= 2.5);
-                    let again = (0..len).find(|&i| solid(i) && rd::<[f32; 4]>(q(i), SOLID)[3] >= 0.5 && near(rd(q(i), BOUNDS)));
-                    match again {
-                        Some(i) => {
-                            let c: [f32; 4] = rd(q(i), SOLID);
-                            rest.found = Some((k, c));
-                            settings_log(format!("frame: settings' background changed colour to {c:?} (frame {n})"));
-                            Settings::Drawn { s: 1.0, opacity: 1.0, centre: rc, rest: rc }
-                        }
-                        None => Settings::Gone,
-                    }
-                }
-            }
+    }
+    let asked = asked.get_or_insert((now, 0));
+    let (state, changed) = follow(&mut g, quad, viewport, now.duration_since(asked.0), now);
+    if state == Settings::Unknown {
+        asked.1 += 1;
+        if asked.1 == 60 {
+            // What is there, for the next look (big quads centred on the window)
+            let list: Vec<String> = solid()
+                .filter(|(b, _)| (b[0] + b[2] / 2.0 - dw / 2.0).abs() < 40.0 && (b[1] + b[3] / 2.0 - dh / 2.0).abs() < 40.0 && b[3] > dh * 0.4)
+                .take(8)
+                .map(|(b, a)| format!("{b:?} alpha {a}"))
+                .collect();
+            settings_log(format!("frame: settings' window not found in 60 frames of {dw}x{dh}; centred quads: {}", list.join("; ")));
         }
-    };
+    }
+    let rect = g.as_ref().map(|r| r.rect);
     drop(g);
+    if let (true, Some(rect)) = (changed, rect) {
+        crate::pages::settings_at(hwnd, rect, scale);
+    }
     let before = {
         let Ok(mut s) = SETTINGS.try_lock() else { return };
-        let before = s.2;
-        *s = (n, [dw, dh], state);
+        let before = s.1;
+        let gone = if state == Settings::Gone { s.2.or(Some(now)) } else { None };
+        *s = (viewport, state, gone);
         before
     };
-    let moving = matches!(state, Settings::Drawn { .. }) && !state.at_rest();
     if state != before {
         let kind = |s: &Settings| match s {
             Settings::Unknown => "unknown",
@@ -802,14 +820,12 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, n: u64) 
             s if s.at_rest() => "at rest",
             _ => "moving",
         };
-        if kind(&state) != kind(&before) || moving {
+        if kind(&state) != kind(&before) {
             settings_log(format!("frame: settings {} in frame {n}: {:?}", kind(&state), state));
         }
         // Settings left this frame: Evi's page goes with it (when Phoenix commits it)
         if state == Settings::Gone {
-            if let Some(h) = crate::uia::main_hwnd() {
-                crate::comp::off_with_phoenix(h);
-            }
+            crate::comp::off_with_phoenix(hwnd);
         }
         crate::render::wake();
     }
@@ -818,6 +834,48 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, n: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEW: [f32; 2] = [2560.0, 1540.0];
+    const WINDOW: [f32; 4] = [492.0, 81.0, 1575.0, 1378.0];
+
+    fn scaled(s: f32) -> [f32; 4] {
+        let (w, h) = (WINDOW[2] * s, WINDOW[3] * s);
+        [1279.5 - w / 2.0, 770.0 - h / 2.0, w, h]
+    }
+
+    /// The quads Phoenix 2.0.101989 drew with settings open (2026-12-18's log)
+    #[test]
+    fn settings_window_among_its_quads() {
+        let quads = [([0.0, 0.0, 2560.0, 1540.0], 0.349), ([400.0, 100.0, 1500.0, 1400.0], 1.0), ([0.0, 0.0, 2560.0, 1540.0], 0.72), (WINDOW, 0.25), (WINDOW, 1.0), (WINDOW, 0.25), ([1080.0, 570.0, 400.0, 400.0], 1.0)];
+        assert_eq!(window_quad(quads.into_iter(), VIEW, 1.25, None), Some((WINDOW, 1.0)));
+        assert_eq!(window_quad(quads.into_iter(), VIEW, 1.25, Some(WINDOW)), Some((WINDOW, 1.0)));
+        // A chat, and a dialog of its own
+        assert_eq!(window_quad([quads[0], quads[1], quads[6]].into_iter(), VIEW, 1.25, None), None);
+        assert_eq!(window_quad([quads[0], quads[6]].into_iter(), VIEW, 1.25, Some(WINDOW)), None);
+    }
+
+    #[test]
+    fn settings_followed_open_and_closed() {
+        let (t, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+        let mut rest = None;
+        let mut step = |quad, at| follow(&mut rest, quad, VIEW, ms(at), t + ms(at));
+        // Fades in the first time: nothing until it's opaque, then its settled place
+        assert_eq!(step(Some((scaled(0.92), 0.4)), 20), (Settings::Unknown, false));
+        assert!(step(Some((scaled(0.999), 1.0)), 180).1);
+        let (state, changed) = step(Some((scaled(1.001), 1.0)), 190);
+        assert!(changed && state.at_rest());
+        assert!(step(Some((WINDOW, 1.0)), 200).1);
+        assert!(!step(Some((WINDOW, 1.0)), 210).1);
+        // Closing: smaller and fainter, its place kept, then gone
+        let (state, changed) = step(Some((scaled(0.95), 0.5)), 900);
+        assert!(!changed && !state.at_rest());
+        assert!(matches!(state, Settings::Drawn { s, opacity, .. } if (s - 0.95).abs() < 0.001 && opacity == 0.5));
+        assert_eq!(step(None, 950), (Settings::Gone, false));
+        // A see-through theme put on while it's open: at rest again, fainter
+        assert!(step(Some((WINDOW, 1.0)), 2000).0.at_rest());
+        assert!(!step(Some((WINDOW, 0.6)), 2100).0.at_rest());
+        assert!(step(Some((WINDOW, 0.6)), 2500).0.at_rest());
+    }
 
     /// A code survives the code colour's trip through GPUI's Hsla, and the kept form
     #[test]

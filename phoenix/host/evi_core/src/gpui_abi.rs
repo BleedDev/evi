@@ -33,6 +33,28 @@ pub(crate) unsafe fn read_smol_bytes<'a>(p: *const u8, max_len: usize) -> Option
     (len <= max_len).then(|| std::slice::from_raw_parts(ptr, len))
 }
 
+/// `read_smol_bytes` without asking Windows whether the memory is readable, for strings Phoenix
+/// itself hands to a function Evi wraps (they're live for the call). Those run for every text and
+/// row of every frame, and the two `VirtualQuery` calls took 40% of Phoenix's UI thread
+/// (2026-12-22). Never for an address Evi worked out or found by searching.
+pub(crate) unsafe fn passed_smol_bytes<'a>(p: *const u8, max_len: usize) -> Option<&'a [u8]> {
+    if p.is_null() {
+        return None;
+    }
+    let (ptr, len) = match *p {
+        tag @ 0..=23 => (p.add(1), usize::from(tag)),
+        tag @ (0x18 | 0x19) => {
+            let base = rd::<usize>(p, 8);
+            if base == 0 {
+                return None;
+            }
+            (if tag == 0x18 { base } else { base.checked_add(16)? } as *const u8, rd::<usize>(p, 16))
+        }
+        _ => return None,
+    };
+    (len <= max_len).then(|| std::slice::from_raw_parts(ptr, len))
+}
+
 pub(crate) unsafe fn read_smol(p: *const u8, max_len: usize) -> Option<String> {
     read_smol_bytes(p, max_len).map(|b| String::from_utf8_lossy(b).into_owned())
 }
@@ -216,12 +238,25 @@ mod tests {
         bad[0] = 0x19;
         bad[16..24].copy_from_slice(&4usize.to_le_bytes());
         assert_eq!(unsafe { read_smol_bytes(bad.as_ptr(), 64) }, None);
+        assert_eq!(unsafe { passed_smol_bytes(bad.as_ptr(), 64) }, None);
         let mut inline = [0xAAu8; 24];
         assert!(unsafe { write_smol(inline.as_mut_ptr(), "hi", false, |_| None) });
         assert_eq!(inline[0], 2);
         assert_eq!(&inline[1..3], b"hi");
         assert!(inline[3..].iter().all(|&b| b == 0));
         assert_eq!(unsafe { read_smol(inline.as_ptr(), 64).as_deref() }, Some("hi"));
+        assert_eq!(unsafe { passed_smol_bytes(inline.as_ptr(), 64) }, Some(&b"hi"[..]));
+        // Over the limit, and a tag that isn't a string's
+        assert_eq!(unsafe { passed_smol_bytes(inline.as_ptr(), 1) }, None);
+        bad[0] = 0xff;
+        assert_eq!(unsafe { passed_smol_bytes(bad.as_ptr(), 64) }, None);
+        // An Arc<str>'s text is 16 bytes in, after its counts
+        let arc = *b"0123456789abcdefthe text";
+        bad[0] = 0x19;
+        bad[8..16].copy_from_slice(&(arc.as_ptr() as usize).to_le_bytes());
+        bad[16..24].copy_from_slice(&8usize.to_le_bytes());
+        assert_eq!(unsafe { passed_smol_bytes(bad.as_ptr(), 64) }, Some(&b"the text"[..]));
+        assert_eq!(unsafe { read_smol_bytes(bad.as_ptr(), 64) }, Some(&b"the text"[..]));
     }
 
     #[test]

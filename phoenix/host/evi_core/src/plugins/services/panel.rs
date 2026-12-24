@@ -51,7 +51,6 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
     for (key, _, r) in s.registry.entries() {
         match r {
             Resource::View { at: Mount::SettingsPage, root } => append(&mut items, key, s.scope.0, root),
-            Resource::Command(command) => items.push(UiItem::Command(command.clone())),
             _ => (),
         }
     }
@@ -60,7 +59,7 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
 }
 
 fn here() -> Option<Here> {
-    let (channel, home) = crate::uia::here()?;
+    let (channel, home) = crate::pages::here()?;
     let guild = crate::discord::guild_of(&channel);
     Some(Here { channel, dm: guild.is_none() && home == Some(true), guild })
 }
@@ -107,7 +106,7 @@ pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Inp
     }
 }
 
-fn parse(cmd: &Command, text: &str, partial: bool) -> Result<Invocation, String> {
+fn parse(cmd: &Command, text: &str) -> Result<Invocation, String> {
     if cmd.shape == Shape::Raw {
         return Ok(Invocation { raw: Some(text.into()), ..Default::default() });
     }
@@ -161,50 +160,24 @@ fn parse(cmd: &Command, text: &str, partial: bool) -> Result<Invocation, String>
         }
         if call.arguments.insert(key.into(), arg).is_some() { return Err(format!("Duplicate argument: {key}")); }
     }
-    if !partial && !cmd.accepts(&call) { return Err("Check the required arguments and their limits".into()); }
+    if !cmd.accepts(&call) { return Err("Check the required arguments and their limits".into()); }
     Ok(call)
 }
 
-pub(crate) fn suggest(id: &str, cmd: &Command, text: &str) -> Vec<(String, String)> {
-    let start = text.rfind(char::is_whitespace).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
-    let (prefix, last) = text.split_at(start);
-    let Some((name, typed)) = last.split_once('=') else { return Vec::new() };
-    let Ok(call) = parse(cmd, prefix, true) else { return Vec::new() };
-    if call.arguments.contains_key(name) { return Vec::new(); }
-    let Some(param) = cmd.parameters(&call.path).and_then(|p| p.iter().find(|p| p.name == name)) else { return Vec::new() };
-    let here = here();
-    let Ok(g) = LOADED.try_read() else { return Vec::new() };
-    let Some(l) = g.iter().find(|l| l.id == id) else { return Vec::new() };
-    let event = {
-        let Ok(s) = l.ctx.people.lock() else { return Vec::new() };
-        if !s.current() { return Vec::new(); }
-        let Ok(event) = s.registry.suggest(&cmd.name, call, name, typed.into(), here) else { return Vec::new() };
-        event
-    };
-    let Reply::Suggestions(items) = (unsafe { send(l.vt, &event) }) else { return Vec::new() };
-    items.into_iter().filter_map(|(label, value)| {
-        if label.trim().is_empty() || label.chars().any(char::is_control) || value.chars().any(char::is_control)
-            || !param.kind.accepts(&Argument::Text(value.clone()))
-        {
-            return None;
-        }
-        Some((label, format!("{prefix}{name}={} ", serde_json::to_string(&value).ok()?)))
-    }).take(8).collect()
-}
-
-pub(crate) fn valid_arguments(cmd: &Command, text: &str) -> bool { parse(cmd, text, false).is_ok() }
+pub(crate) fn valid_arguments(cmd: &Command, text: &str) -> bool { parse(cmd, text).is_ok() }
 
 pub(crate) fn run_local(selected: &LocalCommand, text: &str, channel: &str, account: u64) -> Result<Outcome, String> {
     let here = here().filter(|h| h.channel == channel && crate::discord::confirmed() == Some(account)).ok_or("Conversation changed")?;
     invoke(&selected.plugin, &selected.command, text, Some(here), Some(selected))
 }
 
+#[cfg(test)]
 pub(crate) fn run(id: &str, cmd: &Command, text: &str) -> Result<Outcome, String> {
     invoke(id, cmd, text, here(), None)
 }
 
 pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, selected: Option<&LocalCommand>) -> Result<Outcome, String> {
-    let call = parse(cmd, text, false)?;
+    let call = parse(cmd, text)?;
     let g = LOADED.try_read().map_err(|_| "Plugin is busy")?;
     let l = g.iter().find(|l| l.id == id).ok_or("Plugin stopped")?;
     let state = l.ctx.people.lock().map_err(|_| "Plugin stopped")?;

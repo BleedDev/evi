@@ -5,3 +5,4 @@ members = ["loader", "evi_overlay", "launcher", "evi_core", "pages", "dcomp_prob
 [profile.release]
 opt-level = 2
 panic = "abort"
+

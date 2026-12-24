@@ -154,7 +154,7 @@ fn action_and_query_probes_never_queue_work() {
 fn unknown_services_dont_claim_success() {
     let ctx = HostCtx::new("sample");
     assert_eq!(read(&ctx, Query::FavoriteGifs), Err(Error::Unsupported));
-    assert_eq!(perform(&ctx, 2, Action::OpenSharePicker), Err(Error::Refused));
+    assert_eq!(perform(&ctx, 2, Action::OpenSharePicker), Err(Error::Unsupported));
     assert_eq!(exchange(&ctx, "{"), serde_json::to_string(&Answer::Error(Error::Protocol)).unwrap());
     assert_eq!(exchange(&ctx, &" ".repeat(65537)), exchange(&ctx, "{"));
 }
@@ -170,8 +170,8 @@ fn counter_through_sample_dll() {
     plugins::sync_preview(id, r#"{"limit":1}"#);
     let items = plugins::ui(id);
     assert_eq!(items.iter().filter(|i| matches!(i, UiItem::Field(_))).count(), 3);
-    let cmd = items.iter().find_map(|i| match i { UiItem::Command(c) => Some(c), _ => None }).unwrap();
-    let selected = local_commands().unwrap().into_iter().find(|i| i.plugin == id && i.command == *cmd).unwrap();
+    let selected = local_commands().unwrap().into_iter().find(|i| i.plugin == id).unwrap();
+    let cmd = &selected.command;
     assert!(valid_arguments(cmd, "Count: ") && run_local(&selected, "Count: ", "42", 1).is_err());
     let count = || run(id, cmd, "Count: ").unwrap();
     let post = |channel: u64| {
@@ -193,17 +193,12 @@ fn counter_through_sample_dll() {
     post(42);
     let reset = || gestures::queue(7, gestures::Gesture::Chord(0x78, true, false, true));
     assert!(reset());
-    gestures::dispatch(None, |_, _| unreachable!());
+    gestures::dispatch(None);
     assert_eq!(count(), Outcome::Reply("Count: 2".into()));
     assert!(reset());
-    gestures::dispatch(Some(7), |_, _| unreachable!());
+    gestures::dispatch(Some(7));
     assert_eq!(count(), Outcome::Reply("Count: 0".into()));
     post(42);
-    for (channel, n) in [(43, 1), (42, 0)] {
-        assert!(gestures::queue(7, gestures::Gesture::Double(20, 30, true, false)));
-        gestures::dispatch(Some(7), |x, y| { assert_eq!((x, y), (20, 30)); Some((channel, 52)) });
-        assert_eq!(count(), Outcome::Reply(format!("Count: {n}")));
-    }
     post(42);
     let channel = |s: &str| evi_plugin::ui_line(&["channel", s]);
     assert!(plugins::menu_items(&channel("43")).is_empty());
@@ -221,7 +216,7 @@ fn counter_through_sample_dll() {
     assert!(reset());
     plugins::unload(id);
     assert!(!reset());
-    gestures::dispatch(Some(7), |_, _| unreachable!());
+    gestures::dispatch(Some(7));
     assert!(run(id, cmd, "").is_err() && plugins::menu_items(&channel("42")).is_empty() && local_commands().unwrap().is_empty());
     plugins::load(id, Path::new(&dll)).unwrap();
     assert!(!local_commands().unwrap().contains(&selected) && panel::invoke(id, cmd, "Count: ", None, Some(&selected)).is_err());
@@ -262,12 +257,9 @@ fn rows_between_sample_dlls() {
     plugins::people::sample_presence();
     crate::discord::fixture_accounts();
     plugins::load(id, &dll.with_file_name("row.dll")).unwrap();
-    let cmd = plugins::ui(id).into_iter().find_map(|i| match i { UiItem::Command(c) => Some(c), _ => None }).unwrap();
-    let hints = suggest(id, &cmd, "width=44 user=42 place=fri");
-    assert_eq!(hints, vec![("friends".to_string(), "width=44 user=42 place=\"friends\" ".to_string())]);
-    assert!(suggest(id, &cmd, "user=42 user=43 place=fri").is_empty() && suggest(id, &cmd, "width=4").is_empty());
+    let cmd = local_commands().unwrap().into_iter().find(|i| i.plugin == id).unwrap().command;
     let inspect = |args: &str| match run(id, &cmd, args).unwrap() { Outcome::Reply(s) => s, _ => panic!() };
-    assert_eq!(inspect(&hints[0].1), "AfterName: Desktop, AfterName: Mobile");
+    assert_eq!(inspect("width=44 user=42 place=\"friends\""), "AfterName: Desktop, AfterName: Mobile");
     for place in Place::ALL {
         let slot = match place { Place::ChatHeader => "BeforeTimestamp", Place::Profile | Place::ProfilePopout => "ProfileBadges", _ => "AfterName" };
         let row = |width| inspect(&format!("place={} user=42 width={width}", place.name()));
@@ -304,7 +296,7 @@ fn rows_between_sample_dlls() {
     assert_eq!(batch("GUILD_MEMBERS_CHUNK", json!({ "members": [member] })), "AfterName: Mobile");
     assert_eq!(batch("PRESENCES_REPLACE", json!([{ "user": user, "status": "offline" }])), "No icons");
     assert!(inspect("place=friends user=42 width=44").contains("Desktop"));
-    crate::uia::fixture_panel(Some("second"), Some(("14", false)));
+    crate::pages::fixture_panel(Some("second"), Some(("14", false)));
     assert_eq!(inspect("place=friends user=42 width=44"), "No icons");
     plugins::people::sample_presence();
     assert!(inspect("place=friends user=42 width=44").contains("Desktop"));
@@ -607,4 +599,61 @@ fn only_store_calls_keep_the_store() {
         tag: 1,
         resource: Resource::StoreSubscribe { store: StoreDomain::Presences, filter: StoreFilter::default() },
     }));
+}
+
+/// Its data is written by Evi's timer, not while a row or an event waits, and once more when it stops
+#[test]
+#[ignore = "set EVI_PLUGIN to Last Seen's DLL"]
+fn last_seen_saves_through_its_dll() {
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let before = std::env::var_os("APPDATA");
+    let tmp = std::env::temp_dir().join(format!("evi-last-seen-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::env::set_var("APPDATA", &tmp);
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "last-seen";
+    let _unload = UnloadGuard::new([id]);
+    plugins::load(id, Path::new(&dll)).unwrap();
+    let typing = |user: &str| {
+        plugins::gateway(&mut format!(r#"{{"t":"TYPING_START","d":{{"user_id":"{user}","channel_id":"9"}}}}"#).into_bytes());
+    };
+    let saved = |user: &str| crate::host::load(id, "tracker").is_some_and(|s| s.contains(&format!("\"{user}\"")));
+    typing("4001");
+    assert!(!saved("4001"), "not from the event");
+    let since = std::time::Instant::now();
+    while !saved("4001") {
+        assert!(since.elapsed().as_secs() < 5, "never saved");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    typing("4002");
+    assert!(!saved("4002"));
+    plugins::unload(id);
+    assert!(saved("4001") && saved("4002"), "stopping saves the rest");
+    if let Some(v) = before { std::env::set_var("APPDATA", v); }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+#[ignore = "set EVI_PLUGIN to Silent Typing's DLL"]
+fn silent_typing_through_its_dll() {
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "silent-typing";
+    let _unload = UnloadGuard::new([id]);
+    assert!(!hides_typing());
+    plugins::load(id, Path::new(&dll)).unwrap();
+    plugins::sync_preview(id, "{}");
+    assert!(hides_typing(), "on by default");
+    plugins::sync_preview(id, r#"{"enabled":false}"#);
+    assert!(!hides_typing(), "switched off");
+    plugins::sync_preview(id, r#"{"enabled":true}"#);
+    assert!(hides_typing());
+    // Busy (its state locked): still hidden, not a request slipping out
+    {
+        let loaded = LOADED.read().unwrap();
+        let _busy = loaded.iter().find(|l| l.id == id).unwrap().ctx.people.lock().unwrap();
+        assert!(hides_typing());
+    }
+    plugins::unload(id);
+    assert!(!hides_typing(), "a plugin that's off hides nothing");
 }

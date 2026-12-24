@@ -65,6 +65,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_header_actions",
         active: &READY,
+        layout: Default::default(),
+        uses: &[DIV_INTERACTIVITY, VEC_GROW_DYN_FN, HITBOX_HOVERED],
         sites: vec![Site::new(HEADER_PINS_SITE, HEADER_PINS_FN, detour as *const ())],
         hook: None,
         data: &[],
@@ -128,12 +130,12 @@ unsafe extern "C" fn on_mouse_up(
             return;
         }
         let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
-            transmute(base() + HITBOX_HOVERED);
+            transmute(at(HITBOX_HOVERED));
         if !hovered(hitbox, window) {
             return;
         }
         let click = &*data.cast::<IconClick>();
-        let hwnd = crate::uia::main_hwnd().unwrap_or(0);
+        let hwnd = crate::pages::main_hwnd().unwrap_or(0);
         let mut pt = POINT::default();
         let (x, y) = if hwnd != 0
             && GetCursorPos(&mut pt).is_ok()
@@ -156,9 +158,9 @@ unsafe extern "C" fn on_mouse_up(
     }));
 }
 
-unsafe fn attach_mouse_up(img_base: usize, div: &mut Div, mount: IconMount, icon: HeaderIcon) {
-    let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(img_base + DIV_INTERACTIVITY);
-    let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(img_base + VEC_GROW_DYN_FN);
+unsafe fn attach_mouse_up(div: &mut Div, mount: IconMount, icon: HeaderIcon) {
+    let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
+    let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(at(VEC_GROW_DYN_FN));
     let interactivity = interactivity_fn(div);
     if interactivity.is_null() {
         return;
@@ -201,9 +203,8 @@ fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
 
 /// Appends up to 8 clickable 28x28 GPUI icon buttons (20x20 centered PNG `Img` + `MOUSE_UP_VT`)
 /// into `parent` (`*mut Div`). Caller must ensure `interactivity_ready()` and `native_rows`
-/// arena readiness (`Arena::at(img_base)`) hold.
+/// arena readiness (`Arena::get()`) hold.
 pub(super) unsafe fn append_icon_buttons(
-    img_base: usize,
     parent: *mut Div,
     mount: IconMount,
     icons: Vec<HeaderIcon>,
@@ -212,7 +213,7 @@ pub(super) unsafe fn append_icon_buttons(
         return;
     }
     let argb = people::interactive_argb();
-    let arena = Arena::at(img_base);
+    let arena = Arena::get();
     for icon in icons.into_iter().take(8) {
         let Some(uri) = icon_uri(&icon, argb) else { continue };
         let mut btn = arena.cell(28.0, 28.0);
@@ -233,7 +234,7 @@ pub(super) unsafe fn append_icon_buttons(
         arena.push_image((&mut inner as *mut Div).cast(), &uri);
         arena.child((&mut btn as *mut Div).cast(), &mut inner);
 
-        attach_mouse_up(img_base, &mut btn, mount, icon);
+        attach_mouse_up(&mut btn, mount, icon);
         arena.child(parent.cast(), &mut btn);
     }
 }
@@ -241,15 +242,14 @@ pub(super) unsafe fn append_icon_buttons(
 type PinsFn = unsafe extern "C" fn(*mut Div, *mut Div, *const c_void) -> *mut Div;
 
 unsafe extern "C" fn detour(out: *mut Div, input: *mut Div, ctx: *const c_void) -> *mut Div {
-    let img_base = base();
     if available() && !input.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             if let Some(icons) = services::header_icons() {
-                append_icon_buttons(img_base, input, IconMount::HeaderActions, icons);
+                append_icon_buttons(input, IconMount::HeaderActions, icons);
             }
-        }));
+        })));
     }
-    let orig: PinsFn = transmute(img_base + HEADER_PINS_FN);
+    let orig: PinsFn = transmute(at(HEADER_PINS_FN));
     orig(out, input, ctx)
 }
 

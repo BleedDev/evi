@@ -519,7 +519,8 @@ fn color_of(value: Option<String>) -> Option<String> {
             if (3..=8).contains(&n) && after_ok {
                 return to_hex(&lower[i..i + 1 + n]);
             }
-        } else if lower[i..].starts_with("rgb(") || lower[i..].starts_with("rgba(") {
+        // Bytes: `i` can be inside a letter (a custom property's name in Chinese)
+        } else if b[i..].starts_with(b"rgb(") || b[i..].starts_with(b"rgba(") {
             if let Some(close) = lower[i..].find(')') {
                 return to_hex(&lower[i..i + close + 1]);
             }
@@ -1107,7 +1108,6 @@ fn choose_image() -> Result<Option<Shot>, String> {
         let filter = [COMDLG_FILTERSPEC { pszName: w!("Images"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp") }];
         let _ = dialog.SetFileTypes(&filter);
         let _ = dialog.SetTitle(&HSTRING::from("Choose image"));
-        let _held = crate::uia::Dialog::open();
         if dialog.Show(None).is_err() {
             return Ok(None);
         }
@@ -3093,6 +3093,24 @@ mod tests {
         assert_eq!(to_hex("#12345"), None);
         assert_eq!(field_hex("5865f2").as_deref(), Some("#5865f2"));
         assert_eq!(color_of(Some("color-mix(in srgb, #5865F2 24%, transparent)".into())).as_deref(), Some("#5865f2"));
+    }
+
+    #[test]
+    fn colours_beside_names_in_any_language() {
+        let of = |v: &str| color_of(Some(v.into()));
+        for name in ["\u{4e3b}\u{8272}", "\u{bc30}\u{acbd}", "\u{1f319}", "\u{e9}"] {
+            assert_eq!(of(&format!("var(--{name})")), None);
+            assert_eq!(of(&format!("var(--{name}, rgb(1, 2, 3))")).as_deref(), Some("#010203"));
+            assert_eq!(of(&format!("var(--{name}, rgba(1, 2, 3, .5))")).as_deref(), Some("#010203"));
+            assert_eq!(of(&format!("var(--{name}, #abc)")).as_deref(), Some("#aabbcc"));
+            // Text it can't read keeps the preset's colour, with the names around it in that language too
+            let css = format!("/** @name {name} @base light */\n:root{{--{name}: #fff; --background-base-low: var(--{name}); --text-link: rgb(1, 2, 3) /* {name} */; --font-primary: \"{name}\"}}");
+            let (d, meta) = parse_theme_css(&css, &format!("{name}.css"));
+            assert_eq!((meta.name.as_str(), d.light), (name, true));
+            assert_eq!(d.colors[2], blank_draft(true).colors[2]);
+            assert!(d.colors.iter().any(|c| c == "#010203"));
+            assert_eq!(parse_theme_css(":root{}", &format!("{name}.css")).1.name, name);
+        }
     }
 
     #[test]

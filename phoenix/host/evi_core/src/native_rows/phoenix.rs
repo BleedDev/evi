@@ -2,7 +2,7 @@
 use super::{lists, marks, READY};
 use crate::{
     gpui_abi::PhxString,
-    native_ui::{base, Check, Group, Site},
+    native_ui::{at, offset, Arg, Check, Extra, Group, Layout, Site},
 };
 use evi_plugin::{Place, Slot};
 use std::{ffi::c_void, sync::atomic::Ordering};
@@ -10,6 +10,8 @@ use std::{ffi::c_void, sync::atomic::Ordering};
 const MEMBER_SITE: usize = 0x0ddd_7c52;
 const MEMBER_NAME: usize = 0x0dde_0c5d;
 const DIV_NEW: usize = 0x06c3_f7f0;
+/// Phoenix has it several times over: the one the chat header calls
+const DIV_NEW_CALL: usize = 0x05f0_e56d;
 const DIV_SIZE: usize = 0x1253_13ea;
 const DIV_ROW: usize = 0x1254_dda2;
 const DIV_CENTER: usize = 0x1254_e0cb;
@@ -36,6 +38,7 @@ const EVIDENCE: &[Check] = &[
     (DIV_GAP, &[0x55, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x6c, 0x24, 0x40]),
     (DIV_APPEND, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
     (DIV_NEW, &[0xe9, 0x6b, 0x85, 0x35, 0x04]),
+    (DIV_NEW_CALL, &[0xe8, 0x7e, 0x12, 0xd3, 0, 0x90, 0xc6, 0x85, 0x32, 6, 0, 0, 1, 0x48, 0x89, 0xc1]),
     (DIV_SIZE, &[0x55, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x6c, 0x24, 0x40]),
     (DIV_SIZE + 0x32, &[0x48, 0x89, 0x88, 0xe8, 1, 0, 0, 0x48, 0x89, 0x88, 0xf0, 1, 0, 0]),
     (0x0ddd_618d, &[0x48, 0x81, 0xec, 8, 9, 0, 0, 0x48, 0x8d, 0xac, 0x24, 0x80, 0, 0, 0]),
@@ -74,20 +77,37 @@ const EVIDENCE: &[Check] = &[
     (lists::IMG_NEW, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x28, 0x05, 0x00, 0x00, 0x48, 0x8d, 0xac]),
     (lists::IMG_SIZE_FULL, &[0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x82, 0x48]),
     (lists::IMG_INTO_ANY, &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x18, 0x0b, 0x00, 0x00, 0x48]),
+    // Phoenix has other kinds of image with the same code, of other sizes: these are of the size `Img` is
+    (lists::IMG_NEW + 0x50, &[0x41, 0xb8, 0xf8, 4, 0, 0]),
+    (lists::IMG_SIZE_FULL + 0x27, &[0x41, 0xb8, 0x68, 5, 0, 0]),
+    (lists::IMG_INTO_ANY + 0x41, &[0x41, 0xb8, 0x68, 5, 0, 0]),
+    (lists::IMG_INTO_ANY + 0x9a, &[0x41, 0xb8, 0x68, 5, 0, 0]),
+    (lists::IMG_NEW_CALL - 0xb, &[0x48, 0x8d, 0x4d, 0xa8, 0x48, 0x8d, 0x95, 0x78, 0x0a, 0, 0, 0xe8, 0x2c, 0x2e, 0x2a, 3]),
+    (lists::IMG_SIZE_FULL_CALL - 0xb, &[0x48, 0x8d, 0x4d, 0xa8, 0x48, 0x8d, 0x95, 0x10, 5, 0, 0, 0xe8, 0xf3, 0x36, 0xb1, 0]),
+    (lists::IMG_INTO_ANY_CALL - 0xb, &[0x48, 0x8d, 0x8d, 0x10, 5, 0, 0, 0x48, 0x8d, 0x55, 0xa8, 0xe8, 0xa4, 5, 0x85, 2]),
 ];
 
 pub(crate) fn group() -> Group {
     Group {
         name: "native_person_rows",
         active: &READY,
+        layout: Layout {
+            moves: &[&[0x0ddd_61ea], &[0x02a7_aa8a], &[0x02a7_aa8e], &[0x015a_dc65]],
+            leads: &[(DIV_NEW_CALL, DIV_NEW), (lists::IMG_NEW_CALL, lists::IMG_NEW), (lists::IMG_SIZE_FULL_CALL, lists::IMG_SIZE_FULL), (lists::IMG_INTO_ANY_CALL, lists::IMG_INTO_ANY)],
+            ..Default::default()
+        },
+        uses: &[
+            DIV_NEW, DIV_SIZE, DIV_ROW, DIV_CENTER, DIV_GAP, DIV_APPEND, DIV_MIN_WIDTH, RVA_DIV_INNER, RVA_DIV_PUSH_CHILD, RVA_ICON_BUILD, RVA_ICON_INTO_ANY,
+            lists::NEW, lists::STYLE, lists::INTO_ANY, lists::PUSH, lists::SHARED_STR_NEW, lists::IMG_NEW, lists::IMG_SIZE_FULL, lists::IMG_INTO_ANY,
+        ],
         evidence: EVIDENCE,
         data: &[],
         hook: None,
         sites: vec![
             Site::new(RVA_HEADER_SITE, RVA_HEADER_FN, header_detour as *const ()),
-            Site::new(MEMBER_SITE, MEMBER_NAME, member_id as *const ()),
-            Site::new(lists::FRIEND_SITE, lists::FRIEND_TAG, lists::friend as *const ()),
-            Site::new(lists::DM_SITE, lists::DM_TAG, dm_id as *const ()),
+            Site::with(MEMBER_SITE, MEMBER_NAME, member_name as *const (), &[Extra::Value(Arg::R8, 0x0ddd_61f1)]),
+            Site::with(lists::FRIEND_SITE, lists::FRIEND_TAG, lists::friend as *const (), &[Extra::Value(Arg::R9, 0x02a7_aac6)]),
+            Site::with(lists::DM_SITE, lists::DM_TAG, lists::dm as *const (), &[Extra::Register(Arg::R9, 0x11de_a686)]),
         ],
     }
 }
@@ -102,21 +122,20 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
     if urls.is_empty() || (member && (*div_out).is_null()) || !crate::native_ui::menu::available() {
         return;
     }
-    let b = base();
-    let div_inner: DivInnerFn = std::mem::transmute(b + RVA_DIV_INNER);
-    let div_push: DivPushChildFn = std::mem::transmute(b + RVA_DIV_PUSH_CHILD);
-    let icon_build: IconBuildFn = std::mem::transmute(b + RVA_ICON_BUILD);
-    let icon_into_any: IconIntoAnyFn = std::mem::transmute(b + RVA_ICON_INTO_ANY);
-    let new_div: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(b + DIV_NEW);
-    let size_div: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_SIZE);
-    let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(b + DIV_APPEND);
-    let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_MIN_WIDTH);
+    let div_inner: DivInnerFn = std::mem::transmute(at(RVA_DIV_INNER));
+    let div_push: DivPushChildFn = std::mem::transmute(at(RVA_DIV_PUSH_CHILD));
+    let icon_build: IconBuildFn = std::mem::transmute(at(RVA_ICON_BUILD));
+    let icon_into_any: IconIntoAnyFn = std::mem::transmute(at(RVA_ICON_INTO_ANY));
+    let new_div: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(at(DIV_NEW));
+    let size_div: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_SIZE));
+    let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(DIV_APPEND));
+    let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_MIN_WIDTH));
     let badges = *div_out;
     if !member {
         type Transform = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-        let row: Transform = std::mem::transmute(b + DIV_ROW);
-        let center: Transform = std::mem::transmute(b + DIV_CENTER);
-        let gap: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_GAP);
+        let row: Transform = std::mem::transmute(at(DIV_ROW));
+        let center: Transform = std::mem::transmute(at(DIV_CENTER));
+        let gap: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_GAP));
         *div_out = gap(center(row(new_div())), 3.0);
         if !badges.is_null() {
             *div_out = append(*div_out, badges);
@@ -152,33 +171,23 @@ pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
     .unwrap_or(div)
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn member_id() {
-    std::arch::naked_asm!("mov r8, [rbp+0x768]", "jmp {}", sym member_name)
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn dm_id() {
-    std::arch::naked_asm!("mov r9, rdi", "jmp {}", sym lists::dm)
-}
-
 unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64) -> *mut c_void {
-    let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(base() + MEMBER_NAME);
+    let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(MEMBER_NAME));
     let mut name = original(div, tags);
     if READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let urls: Vec<_> = marks(user, Place::MemberList).into_iter().filter_map(|(_, m)| m.url()).collect();
             append_marks(&mut name, &urls, true);
-        }));
+        })));
     }
     name
 }
 
 unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix: *mut c_void, children: *mut *mut c_void) -> *mut c_void {
-    let orig: HeaderFn = std::mem::transmute(base() + RVA_HEADER_FN);
+    let orig: HeaderFn = std::mem::transmute(at(RVA_HEADER_FN));
     if !children.is_null() && READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(|| {
-            let msg = children.cast::<u8>().wrapping_add(0x5d0 - 0x430).cast::<u64>().read_unaligned();
+        let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
+            let msg = children.cast::<u8>().wrapping_offset((offset(0x05f0_dc4c, 0x5d0) - offset(0x05f0_e50b, 0x430)) as isize).cast::<u64>().read_unaligned();
             let Some(user) = crate::discord::people::header_author(msg) else { return };
             let (mut before, mut after) = (Vec::new(), Vec::new());
             for (slot, icon) in marks(user, Place::ChatHeader) {
@@ -191,7 +200,7 @@ unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix
             if !(*timestamp).is_null() {
                 append_marks(&mut *timestamp, &after, false);
             }
-        });
+        }));
     }
     orig(style, name, prefix, children)
 }

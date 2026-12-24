@@ -52,7 +52,7 @@ fn main() {
         let h = LoadLibraryExW(PCWSTR(w.as_ptr()), None, DONT_RESOLVE_DLL_REFERENCES).expect("map image");
         let img = Image::at(h.0 as usize).unwrap();
         let t = std::time::Instant::now();
-        let checks = check_build(&img);
+        let checks = check_build(&img, &path);
         let mut broken = Vec::new();
         for (what, features, r) in &checks {
             let brings = if features.is_empty() { String::new() } else { format!(" (plugins: {features})") };
@@ -64,7 +64,10 @@ fn main() {
                 }
             }
         }
-        println!("checked in {} ms", t.elapsed().as_millis());
+        // Everything Evi looks for was looked for: this build is known from now on (scans.rs)
+        let _ = evi_core::icon_ids(&img);
+        evi_core::scans::finish(img.id, &[]);
+        println!("checked in {} ms, {} searches of the whole image", t.elapsed().as_millis(), evi_core::scan::walks());
         if broken.is_empty() {
             println!("every plugin feature works on this build");
         } else {

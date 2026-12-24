@@ -251,9 +251,9 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-/// A SharedString's text via the shared GPUI ABI helper (null-checks Arc before +16).
+/// The text of the SharedString GPUI passes shape_text: on every text of every frame, so unchecked
 unsafe fn shared_str<'a>(s: *const u8) -> Option<&'a [u8]> {
-    crate::gpui_abi::read_smol_bytes(s, (1 << 24) - 1)
+    crate::gpui_abi::passed_smol_bytes(s, (1 << 24) - 1)
 }
 
 fn has_marker(text: &[u8]) -> bool {
@@ -292,7 +292,7 @@ unsafe fn reddened(text: &[u8], runs: *const u8, n: usize) -> Option<Vec<u8>> {
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *const u8, size: f32, runs: *const u8, n: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize) -> *mut c_void {
     let orig = HOOK.get().unwrap();
-    let replacement = std::panic::catch_unwind(|| {
+    let replacement = crate::cost::ui(crate::cost::Group::Text, || std::panic::catch_unwind(|| {
         if !RAN.swap(true, Ordering::Relaxed) {
             log("pages: GPUI is shaping text through Evi");
         }
@@ -315,7 +315,7 @@ unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *cons
                 None
             }
         }
-    })
+    }))
     .ok()
     .flatten();
     if let Some(v) = replacement {
@@ -350,7 +350,7 @@ unsafe fn reddened_paint(text_len: usize, runs: *const u8, n: usize) -> Option<V
 
 unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_void {
     let orig = PAINT.get().unwrap();
-    let replacement = std::panic::catch_unwind(|| {
+    let replacement = crate::cost::ui(crate::cost::Group::Text, || std::panic::catch_unwind(|| {
         if !PAINT_RAN.swap(true, Ordering::Relaxed) {
             log("pages: GPUI is painting lines through Evi");
         }
@@ -382,7 +382,7 @@ unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_vo
                 None
             }
         }
-    })
+    }))
     .ok()
     .flatten();
     if let Some(v) = replacement {

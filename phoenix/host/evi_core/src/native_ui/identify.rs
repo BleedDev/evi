@@ -135,13 +135,8 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     if let Some(d) = dealloc_addr {
         let _ = DEALLOC.set(std::mem::transmute::<usize, DeallocFn>(d));
     }
-    let detour = GenericDetour::<SerializeIdentifyFn>::new(
-        std::mem::transmute::<usize, SerializeIdentifyFn>(func_addr),
-        serialize_identify_hook,
-    )
-    .map_err(|e| format!("identify hook: {e}"))?;
-    HOOK.set(detour).map_err(|_| "identify hook already installed")?;
-    HOOK.get().unwrap().enable().map_err(|e| e.to_string())?;
+    let target = std::mem::transmute::<usize, SerializeIdentifyFn>(func_addr);
+    crate::hook::install(&HOOK, target, serialize_identify_hook as SerializeIdentifyFn).map_err(|e| format!("identify {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }

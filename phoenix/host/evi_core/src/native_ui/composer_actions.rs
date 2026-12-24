@@ -30,6 +30,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_composer_actions",
         active: &READY,
+        layout: Default::default(),
+        uses: &[],
         sites: vec![Site::new(COMPOSER_STRIP_ATTACH_SITE, DIV_CHILD_FN, detour as *const ())],
         hook: None,
         data: &[],
@@ -51,15 +53,14 @@ pub(super) fn group() -> Group {
 type DivChildFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Div) -> *mut Div;
 
 unsafe extern "C" fn detour(out: *mut Div, parent: *mut Div, button_strip: *mut Div) -> *mut Div {
-    let img_base = base();
     if available() && !button_strip.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             if let Some(icons) = services::composer_icons() {
-                append_icon_buttons(img_base, button_strip, IconMount::ComposerActions, icons);
+                append_icon_buttons(button_strip, IconMount::ComposerActions, icons);
             }
-        }));
+        })));
     }
-    let orig: DivChildFn = transmute(img_base + DIV_CHILD_FN);
+    let orig: DivChildFn = transmute(at(DIV_CHILD_FN));
     orig(out, parent, button_strip)
 }
 
@@ -68,14 +69,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_and_version_gate() {
+    fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_composer_actions");
         assert_eq!(g.sites.len(), 1);
         assert!(g.hook.is_none());
         assert!(!g.evidence.is_empty());
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
         assert!(!available());
     }
 }

@@ -2,7 +2,7 @@
 use evi_plugin::{
     data::Payload,
     extensions::{
-        commands::{Invocation, Kind},
+        commands::Invocation,
         ui::Rendered,
         Answer, Call, Capability, Error, Event, Resource,
     },
@@ -202,29 +202,6 @@ impl Registry {
         let (tag, cmd) = self.command(name)?;
         if !cmd.accepts(&call) { return Err(Error::Invalid("invalid command arguments".into())); }
         Ok(Event::Run { tag, call, here })
-    }
-
-    pub(crate) fn suggest(
-        &self,
-        name: &str,
-        call: Invocation,
-        parameter: &str,
-        typed: String,
-        here: Option<Here>,
-    ) -> Result<Event, Error> {
-        let (tag, cmd) = self.command(name)?;
-        if call.raw.is_some() || call.arguments.contains_key(parameter) {
-            return Err(Error::Invalid("invalid autocomplete state".into()));
-        }
-        let params = cmd.parameters(&call.path).ok_or_else(|| Error::Invalid("unknown subcommand".into()))?;
-        let param = params.iter().find(|p| p.name == parameter).ok_or_else(|| Error::Invalid("unknown parameter".into()))?;
-        if !matches!(param.kind, Kind::Text { autocomplete: true, .. }) {
-            return Err(Error::Invalid("parameter does not autocomplete".into()));
-        }
-        if !call.arguments.iter().all(|(k, v)| params.iter().any(|p| p.name == *k && p.kind.accepts(v))) {
-            return Err(Error::Invalid("invalid preceding argument".into()));
-        }
-        Ok(Event::Suggest { tag, call, parameter: parameter.into(), typed, here })
     }
 }
 

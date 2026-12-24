@@ -2,7 +2,7 @@
 //!
 //! What's honest on Phoenix:
 //! - Patches: Evi patches Phoenix itself (no webpack), so the list is Evi's native patches, read from
-//!   Evi's log (lib.rs, comp.rs, render.rs, uia.rs, paint.rs write it) once when the tab opens.
+//!   Evi's log (lib.rs, comp.rs, render.rs, pages.rs, paint.rs write it) once when the tab opens.
 //! - Performance: Phoenix's memory and CPU, the CPU time of Evi's own threads, and how long this tab
 //!   takes to draw, refreshed every second while it's open.
 //! - Patch Helper: works. Discord's web app is fetched (the scripts discord.com/app loads at start),
@@ -589,9 +589,9 @@ impl Ui {
         };
         push("Input over Evi's pages", "hooks", "Phoenix's window procedure".into(), h, hint, None, err);
 
-        // 5. Page detection (uia.rs): only failures are logged; while this tab shows, it works
-        let open = crate::uia::open();
-        let (h, hint, detail, err) = if let Some(e) = last("pages: UI Automation unavailable: ") {
+        // 5. Page detection (pages.rs): while this tab shows, it works
+        let open = crate::pages::open();
+        let (h, hint, detail, err) = if let Some(e) = last("settings: Phoenix won't say which page it shows: ").or_else(|| last("pages: no drawing in GPUI's frame: ")) {
             (Health::Failed, Some("Evi can't tell when one of its pages is open.".into()), None, Some(e))
         } else if let Some(o) = open {
             (Health::Applied, None, Some(format!("Open now: {}", o.page)), None)
@@ -599,7 +599,7 @@ impl Ui {
             let (h, hint) = waiting("Evi reads Phoenix's settings while they're open.");
             (h, hint, None, None)
         };
-        push("Page detection", "reads", "UI Automation \u{b7} Phoenix's settings sidebar and pane".into(), h, hint, detail, err);
+        push("Page detection", "reads", "Phoenix's settings header and its frames".into(), h, hint, detail, err);
 
         // 6. Fonts (paint.rs)
         let fonts = last("pages: ").and(session.iter().rev().find(|m| m.starts_with("pages: ") && m.contains(" of Discord's fonts loaded")).map(|m| m.to_string()));
@@ -834,7 +834,7 @@ fn evi_module() -> Option<(usize, usize)> {
     }
 }
 
-/// CPU time of every thread started in Evi's module (its render, UI Automation and network
+/// CPU time of every thread started in Evi's module (its render, pages and network
 /// threads), and how many there are
 fn evi_threads_cpu(module: (usize, usize)) -> (u64, usize) {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
@@ -913,7 +913,7 @@ impl Ui {
             n.evi_now = n.evi_now.min(n.phoenix_now);
         }
         // Evi's layer is as big as the window it draws in (render.rs resizes it to the client area)
-        n.layer = crate::uia::open().map(|o| {
+        n.layer = crate::pages::open().map(|o| {
             let (w, h) = crate::comp::client_size(o.hwnd);
             2 * 4 * w as u64 * h as u64
         });

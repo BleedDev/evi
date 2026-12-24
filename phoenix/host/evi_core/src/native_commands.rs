@@ -22,19 +22,31 @@ const CLASSIFY_PAT: &str = "49 83 ff ff 74 0a 48 8d 4c 24 ?? e8 ?? ?? ?? ?? 49 8
 /// `lea rcx, [rax-3]; cmp rcx, 4` confirming variant 3 jumps straight to cleanup on submit.
 const SUBMIT_DISPATCH: &[u8] = &[0x48, 0x8d, 0x48, 0xfd, 0x48, 0x83, 0xf9, 0x04];
 
+/// The composer's trigger finder, from its 3rd instruction: the word at the cursor that opens the
+/// list of commands (or people, channels, emoji), -1 in `out[0]` when there's none.
+const TRIGGER_PAT: &str = "48 81 ec 88 00 00 00 48 89 ce 48 8d 7c 24 28 48 89 f9 e8 ?? ?? ?? ?? 48 8b 07 48 83 f8 ff 74 ?? 48 8b 4c 24 50 48 8d 54 24 58";
+/// What submit does with a classified line: 3 only cleans up, 4 empties the message box first
+/// (what Phoenix does before its own commands run). Neither has a payload.
+const LEAVE: usize = 3;
+const EMPTY: usize = 4;
+
 type Descriptor = [usize; 11];
 type Iter = [usize; 2];
 type Collect = unsafe extern "C" fn(*mut usize, *mut Iter) -> *mut usize;
 type Classify = unsafe extern "C" fn(*mut usize, *const u8, u64, *const u8, usize) -> *mut usize;
+type Trigger = unsafe extern "C" fn(*mut usize, *const u8, usize, usize) -> *mut usize;
 
 static COLLECT_HOOK: OnceLock<GenericDetour<Collect>> = OnceLock::new();
 static CLASSIFY_HOOK: OnceLock<GenericDetour<Classify>> = OnceLock::new();
+static TRIGGER_HOOK: OnceLock<GenericDetour<Trigger>> = OnceLock::new();
 static TABLE_INFO: OnceLock<(usize, usize)> = OnceLock::new();
 static SUBMIT_RET: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_ORIGINAL: OnceLock<Classify> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicBool = AtomicBool::new(false);
+static SHUT: AtomicBool = AtomicBool::new(false);
+static EMPTIES: AtomicBool = AtomicBool::new(false);
 static SLOTS: Mutex<Vec<services::LocalCommand>> = Mutex::new(Vec::new());
 
 pub(crate) struct Found {
@@ -43,6 +55,59 @@ pub(crate) struct Found {
     pub(crate) collect: usize,
     pub(crate) classify: usize,
     pub(crate) submit_site: usize,
+    /// Without it, the list of commands stays open over a finished one and Enter picks it again
+    pub(crate) trigger: Option<usize>,
+    pub(crate) empties: bool,
+}
+
+/// Whether submit's variant 4 is the step that empties the message box: its case is one call (the
+/// composer, the window, the context) to a function that runs the composer's 4th callback, and then
+/// where variant 3 goes.
+fn empties(img: &Image, submit_site: usize) -> bool {
+    let Some((start, end)) = img.function_bounds(submit_site) else { return false };
+    let body = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+    let rel = |at: usize| body.get(at..at + 4).map(|b| (start + at + 4).wrapping_add_signed(i32::from_le_bytes(b.try_into().unwrap()) as isize));
+    // lea rcx,[table]; movsxd rdx,[rcx+rdx*4]; add rdx,rcx
+    let tables: Vec<usize> = (0..body.len().saturating_sub(14))
+        .filter(|&i| body[i..i + 3] == [0x48, 0x8d, 0x0d] && body[i + 7..i + 14] == [0x48, 0x63, 0x14, 0x91, 0x48, 0x01, 0xca])
+        .filter_map(|i| rel(i + 3))
+        .collect();
+    let [table] = tables[..] else { return false };
+    if !img.contains(table) || !img.contains(table + 7) {
+        return false;
+    }
+    let case = |i: usize| table.wrapping_add_signed(unsafe { std::ptr::read_unaligned((table + 4 * i) as *const i32) } as isize);
+    let (leave, empty) = (case(0), case(1));
+    if !(start..end).contains(&leave) || !(start..end).contains(&empty) {
+        return false;
+    }
+    // mov rcx,r15; mov rdx,[rbp+?]; mov r8,rbx; call; nop; jmp
+    let at = empty - start;
+    let Some(i) = body[at..(at + 48).min(body.len())].windows(3).position(|w| w == [0x4c, 0x89, 0xf9]).map(|i| at + i) else { return false };
+    let Some(code) = body.get(i..i + 24) else { return false };
+    if code[3..6] != [0x48, 0x8b, 0x95] || code[10..14] != [0x49, 0x89, 0xd8, 0xe8] || code[18..20] != [0x90, 0xe9] || rel(i + 20) != Some(leave) {
+        return false;
+    }
+    let Some((s, e)) = rel(i + 14).and_then(|f| img.function_bounds(f).filter(|b| b.0 == f)) else { return false };
+    // mov rax,[rsp+0x38]: the callbacks are copied to rsp+0x20, this is the one at +0x18
+    e - s <= 0x80 && unsafe { std::slice::from_raw_parts(s as *const u8, e - s) }.windows(5).any(|w| w == [0x48, 0x8b, 0x44, 0x24, 0x38])
+}
+
+fn find_trigger(img: &Image) -> Option<usize> {
+    let found = crate::scans::get(
+        img.id,
+        "cmd:trigger1",
+        |v| match v {
+            [] => true,
+            [f] => img.function_start(img.base + *f as usize) == Some(img.base + *f as usize),
+            _ => false,
+        },
+        || {
+            let fns: HashSet<usize> = img.find_text_hex(TRIGGER_PAT).into_iter().filter_map(|a| img.function_start(a).filter(|&f| a - f <= 8)).collect();
+            if fns.len() == 1 { fns.into_iter().map(|f| (f - img.base) as u64).collect() } else { Vec::new() }
+        },
+    );
+    found.first().map(|&f| img.base + f as usize)
 }
 
 unsafe fn valid_row(img: &Image, addr: usize) -> Option<&'static [u8]> {
@@ -107,15 +172,18 @@ fn scan_all(img: &Image) -> Result<Found, String> {
             *callee_counts.entry(tgt).or_default() += 1;
         }
     }
-    let collect_cands: Vec<usize> = callee_counts
-        .into_iter()
-        .filter(|&(_, n)| n >= 2)
-        .map(|(f, _)| f)
-        .filter(|&f| {
-            let callers = img.find_calls(f);
-            callers.len() >= 2 && callers.iter().all(|&c| img.function_start(c).is_some_and(|cf| tbl_fns.contains(&cf)))
-        })
-        .collect();
+    // The one nothing else calls: all their callers in one pass over the code (these functions call
+    // some of Phoenix's most used ones, whose lists of callers were megabytes)
+    let mut collect_cands: HashSet<usize> = callee_counts.into_iter().filter(|&(_, n)| n >= 2).map(|(f, _)| f).collect();
+    if collect_cands.is_empty() {
+        return Err("command collector not found".into());
+    }
+    for (site, f) in img.calls_to_any(&collect_cands) {
+        if collect_cands.contains(&f) && !img.function_start(site).is_some_and(|cf| tbl_fns.contains(&cf)) {
+            collect_cands.remove(&f);
+        }
+    }
+    let collect_cands: Vec<usize> = collect_cands.into_iter().collect();
     let [collect] = collect_cands[..] else {
         return Err(format!("command collector ambiguous ({} candidates)", collect_cands.len()));
     };
@@ -141,7 +209,7 @@ fn scan_all(img: &Image) -> Result<Found, String> {
     let [submit_site] = submit_cands[..] else {
         return Err(format!("command submit call site ambiguous ({} candidates)", submit_cands.len()));
     };
-    Ok(Found { table, builtins, collect, classify, submit_site })
+    Ok(Found { table, builtins, collect, classify, submit_site, trigger: None, empties: false })
 }
 
 pub(crate) fn find(img: &Image) -> Result<Found, String> {
@@ -151,6 +219,10 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
         img.id,
         "cmd:cat1",
         |v| {
+            // (this version looked, and they aren't there)
+            if v.is_empty() {
+                return true;
+            }
             if v.len() != 5 {
                 return false;
             }
@@ -193,6 +265,8 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
         collect: base + vals[2] as usize,
         classify: base + vals[3] as usize,
         submit_site: base + vals[4] as usize,
+        trigger: find_trigger(img),
+        empties: empties(img, base + vals[4] as usize),
     })
 }
 
@@ -234,6 +308,41 @@ fn normalize_value(param: &Parameter, value: &str) -> String {
     }
 }
 
+/// The first word of `text`, and what's after it
+fn word(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    (!text.is_empty()).then(|| text.split_at(text.find(char::is_whitespace).unwrap_or(text.len())))
+}
+
+/// `name:value` or `name=value`, when that's one of the options
+fn named<'a, 'b>(params: &'a [Parameter], word: &'b str) -> Option<(&'a Parameter, &'b str)> {
+    let (key, value) = word.split_once([':', '='])?;
+    Some((params.iter().find(|p| p.name == key)?, value))
+}
+
+/// One option's value at the start of `text`, and what's after it. Quotes keep words together, a
+/// choice is its whole name, and `rest` is for text that goes on until the next named option.
+fn value<'a>(params: &[Parameter], param: &Parameter, text: &'a str, rest: bool) -> Option<(&'a str, &'a str)> {
+    let text = text.trim_start();
+    let ends = |after: &str| after.is_empty() || after.starts_with(char::is_whitespace);
+    if let Some((quoted, after)) = text.strip_prefix('"').and_then(|t| t.split_once('"')).filter(|(_, after)| ends(after)) {
+        return Some((quoted, after));
+    }
+    let choice = param.choices.iter().map(|(name, _)| name.as_str()).filter(|name| text.strip_prefix(name).is_some_and(ends)).max_by_key(|name| name.len());
+    if let Some(name) = choice.filter(|name| !name.is_empty()) {
+        return Some(text.split_at(name.len()));
+    }
+    let (first, mut after) = word(text)?;
+    if rest && param.choices.is_empty() && matches!(param.kind, Kind::Text { .. }) {
+        while let Some((_, left)) = word(after).filter(|(next, _)| named(params, next).is_none()) {
+            after = left;
+        }
+        let taken = &text[..text.len() - after.len()];
+        return Some((taken.trim_end(), after));
+    }
+    Some((first, after))
+}
+
 fn arguments(command: &Command, text: &str) -> Option<String> {
     if text.len() > 2048 || text.contains(['\r', '\n']) {
         return None;
@@ -245,17 +354,19 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
         return Some(text.into());
     }
     let mut fields = Vec::new();
-    let mut words = text.split_whitespace();
+    let mut left = text;
     let params: &[Parameter] = match &command.shape {
         Shape::Options(params) => params,
         Shape::Branches(branches) => {
-            let branch_name = words.next()?;
+            let (branch_name, after) = word(text.strip_prefix("input:").unwrap_or(text))?;
+            left = after;
             let branch = branches.iter().find(|b| b.name == branch_name)?;
             fields.push(branch_name.to_string());
             match &branch.children {
                 Children::Options(params) => params,
                 Children::Group(group) => {
-                    let sub_name = words.next()?;
+                    let (sub_name, after) = word(left)?;
+                    left = after;
                     let sub = group.iter().find(|s| s.name == sub_name)?;
                     fields.push(sub_name.to_string());
                     &sub.options
@@ -266,19 +377,17 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
         _ => return None,
     };
     let mut positional = 0usize;
-    while let Some(word) = words.next() {
-        let named = word.split_once([':', '=']).filter(|(key, _)| params.iter().any(|p| p.name == *key));
-        let (param, value) = match named {
-            Some((key, "")) => (params.iter().find(|p| p.name == key)?, words.next()?),
-            Some((key, value)) => (params.iter().find(|p| p.name == key)?, value),
-            None => {
-                let param = params.get(positional)?;
-                (param, word)
-            }
+    while let Some((next, _)) = word(left) {
+        let (param, from, rest) = match named(params, next) {
+            Some((param, given)) => (param, &left.trim_start()[next.len() - given.len()..], true),
+            None => (params.get(positional)?, left, positional + 1 == params.len()),
         };
         positional += 1;
-        let normalized = normalize_value(param, value);
-        fields.push(format!("{}={normalized}", param.name));
+        let (given, after) = value(params, param, from, rest)?;
+        left = after;
+        let normalized = normalize_value(param, given);
+        let plain = !normalized.is_empty() && !normalized.contains(char::is_whitespace) && !normalized.starts_with('"');
+        fields.push(format!("{}={}", param.name, if plain { normalized } else { serde_json::to_string(&normalized).ok()? }));
     }
     let text = fields.join(" ");
     services::valid_arguments(command, &text).then_some(text)
@@ -313,6 +422,34 @@ fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
     slots.iter().find(|s| s.command.name == name && is_live(s)).cloned().map(|c| (c, tail))
 }
 
+/// Whether the word being typed opens a list of its own (people, channels, emoji), by Phoenix's rule:
+/// back from the cursor to a space or `(`; `:` needs two more characters and no second `:`
+fn opens_a_list(before: &str) -> bool {
+    let word = before.rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+    word.starts_with(['@', '#']) || word.strip_prefix(':').is_some_and(|name| name.len() >= 2 && !name.contains(':'))
+}
+
+/// Whether `line` is one of the plugins' commands with all it needs, so Enter should run it. The
+/// name alone isn't: another command can start with it.
+fn finished(line: &str, cursor: usize) -> bool {
+    let Some(before) = line.get(..cursor.min(line.len())) else { return false };
+    let Some((selected, tail)) = local(line) else { return false };
+    before.len() > selected.command.name.len() + 1 && !opens_a_list(before) && arguments(&selected.command, tail).is_some()
+}
+
+unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, cursor: usize) -> *mut usize {
+    if (2..=4096).contains(&len) && !text.is_null() && *text == b'/' {
+        if std::str::from_utf8(std::slice::from_raw_parts(text, len)).is_ok_and(|line| finished(line, cursor)) {
+            if !SHUT.swap(true, Ordering::Relaxed) {
+                log("commands: a finished plugin command closes the list");
+            }
+            out.write(usize::MAX);
+            return out;
+        }
+    }
+    TRIGGER_HOOK.get().unwrap().call(out, text, len, cursor)
+}
+
 fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
     match result {
         Ok(Outcome::Reply(msg)) => {
@@ -325,18 +462,14 @@ fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, Stri
             );
         }
         Ok(Outcome::Draft(msg)) => {
-            let inserted = selected
-                .ctx()
-                .is_some_and(|ctx| crate::uia::controls::request(&ctx, None, crate::uia::controls::Control::Draft(msg, false)).is_ok());
-            if !inserted {
-                crate::notices::plugin(
-                    &selected.plugin,
-                    &format!("/{}", selected.command.name),
-                    "Couldn't insert draft into composer",
-                    "failure",
-                    false,
-                );
-            }
+            // (Evi can't write in the message box itself)
+            crate::notices::plugin(
+                &selected.plugin,
+                &format!("/{}", selected.command.name),
+                &msg.chars().take(500).collect::<String>(),
+                "info",
+                false,
+            );
         }
         Ok(Outcome::View { title, root }) => {
             if let Err(err) = crate::ui::dialogs::open_view(&selected.plugin, title, root) {
@@ -365,29 +498,32 @@ fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, Stri
     }
 }
 
-fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) {
+/// Whether the command runs now: if not, what was typed should stay
+fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) -> bool {
     if !is_live(&selected) {
-        return;
+        return false;
     }
     let cmd = &selected.command;
     let Some(args) = arguments(cmd, text) else {
         crate::notices::plugin(&selected.plugin, "Check the command arguments", &cmd.description, "failure", false);
-        return;
+        return false;
     };
     let Some(account) = crate::discord::confirmed() else {
         crate::notices::plugin(&selected.plugin, &format!("/{}", cmd.name), "Account not ready yet", "failure", false);
-        return;
+        return false;
     };
-    let _ = std::thread::Builder::new().name("evi-command".into()).spawn(move || {
+    log(&format!("commands: /{} runs", cmd.name));
+    std::thread::Builder::new().name("evi-command".into()).spawn(move || {
         let result = services::run_local(&selected, &args, &channel.to_string(), account);
+        if let Err(msg) = &result {
+            log(&format!("commands: /{} didn't run: {msg}", selected.command.name));
+        }
         if !selected.current() {
-            if let Err(msg) = result {
-                log(&format!("commands: /{} finished after unload/switch: {msg}", selected.command.name));
-            }
             return;
         }
         apply_outcome(&selected, result);
-    });
+    })
+    .is_ok()
 }
 
 unsafe extern "C" fn classify_passthrough(
@@ -404,7 +540,10 @@ unsafe extern "C" fn classify_passthrough(
     CLASSIFY_HOOK.get().unwrap().call(out, client, channel, data, len)
 }
 
-// Variant 3 jumps straight to cleanup and has no payload or drop glue.
+fn after(runs: bool, empties: bool) -> usize {
+    if runs && empties { EMPTY } else { LEAVE }
+}
+
 unsafe extern "C" fn classify_submit(
     out: *mut usize,
     client: *const u8,
@@ -416,8 +555,8 @@ unsafe extern "C" fn classify_submit(
         if (READY.load(Ordering::Acquire) || cfg!(test)) && len > 1 && len <= isize::MAX as usize && !data.is_null() && *data == b'/' {
             if let Ok(line) = std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
                 if let Some((selected, tail)) = local(line) {
-                    out.write(3);
-                    dispatch(selected, channel, tail);
+                    let runs = dispatch(selected, channel, tail);
+                    out.write(after(runs, EMPTIES.load(Ordering::Acquire)));
                     return true;
                 }
             }
@@ -463,24 +602,19 @@ fn fields(name: &str, description: &str, flags: usize) -> Descriptor {
 /// as `(max << 32) | 1`, and `row[0..3]` carries `[1, min.to_bits(), max.to_bits()]` for
 /// `Integer` / `Number` bounds.
 ///
-/// Note: `Parameter.choices` (requires binary-verifying `choices_from_preset` at `0x0cddecf0`
-/// and Phoenix's `Vec<Choice>` allocator ABI) and `Shape::Branches` (requires binary-verifying
-/// `CommandOption+0x68` nested `Vec<CommandOption>` allocation in `0x0bcaf350`) are intentionally
-/// kept out of Phoenix's built-in table until verified so non-choice commands remain crash-free;
-/// those commands continue working via Evi's settings panel.
+/// Phoenix's own lists of choices and subcommands aren't used (`choices_from_preset`, the options
+/// nested at `CommandOption+0x68`: their allocations aren't verified). Those are typed instead:
+/// a choice by its name, subcommands as one line of input. `arguments` checks both.
 fn options(command: &Command) -> Option<Vec<Descriptor>> {
-    if command.shape == Shape::Raw {
+    let Shape::Options(parameters) = &command.shape else {
         return Some(vec![fields("input", &command.description, 3 << 32)]);
-    }
-    let Shape::Options(parameters) = &command.shape else { return None };
+    };
     parameters
         .iter()
         .map(|param| {
-            if !param.choices.is_empty() {
-                return None;
-            }
             let kind: usize = match param.kind {
-                Kind::Text { autocomplete: false, .. } => 3,
+                _ if !param.choices.is_empty() => 3,
+                Kind::Text { .. } => 3,
                 Kind::Integer { .. } => 4,
                 Kind::Boolean => 5,
                 Kind::User => 6,
@@ -493,6 +627,7 @@ fn options(command: &Command) -> Option<Vec<Descriptor>> {
             };
             let mut row = fields(&param.name, &param.description, (kind << 32) | if param.required { 0x101 } else { 0 });
             match param.kind {
+                _ if !param.choices.is_empty() => {}
                 Kind::Text { max: Some(max), .. } if max > 0 => {
                     row[3] = ((max as usize) << 32) | 1;
                 }
@@ -565,20 +700,25 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
-    let collect_hook = GenericDetour::<Collect>::new(std::mem::transmute::<usize, Collect>(f.collect), collect)
-        .map_err(|e| format!("collect hook: {e}"))?;
-    let classify_hook = GenericDetour::<Classify>::new(std::mem::transmute::<usize, Classify>(f.classify), classify_entry)
-        .map_err(|e| format!("classify hook: {e}"))?;
     TABLE_INFO.set((f.table, f.builtins)).map_err(|_| "already installed")?;
     SUBMIT_RET.store(f.submit_site + 5, Ordering::Release);
-    COLLECT_HOOK.set(collect_hook).map_err(|_| "already installed")?;
-    CLASSIFY_HOOK.set(classify_hook).map_err(|_| "already installed")?;
-    COLLECT_HOOK.get().unwrap().enable().map_err(|e| e.to_string())?;
-    if let Err(e) = CLASSIFY_HOOK.get().unwrap().enable() {
+    crate::hook::install(&COLLECT_HOOK, std::mem::transmute::<usize, Collect>(f.collect), collect as Collect).map_err(|e| format!("collect {e}"))?;
+    if let Err(e) = crate::hook::install(&CLASSIFY_HOOK, std::mem::transmute::<usize, Classify>(f.classify), classify_entry as Classify) {
         let _ = COLLECT_HOOK.get().unwrap().disable();
-        return Err(e.to_string());
+        return Err(format!("classify {e}"));
     }
+    EMPTIES.store(f.empties, Ordering::Release);
     READY.store(true, Ordering::Release);
+    let shuts = match f.trigger {
+        Some(at) => crate::hook::install(&TRIGGER_HOOK, std::mem::transmute::<usize, Trigger>(at), trigger as Trigger),
+        None => Err("not found".into()),
+    };
+    if let Err(e) = shuts {
+        log(&format!("commands: the list stays open over a finished command ({e})"));
+    }
+    if !f.empties {
+        log("commands: the message box keeps a command that ran");
+    }
     log(&format!("commands: Phoenix built-in catalogue ready ({} built-ins)", f.builtins));
     Ok(())
 }
@@ -636,22 +776,31 @@ mod tests {
         );
         assert_eq!(&rows[4][..3], &[1, 0.5f64.to_bits() as usize, 1.5f64.to_bits() as usize]);
 
-        // Autocomplete, static choices, and branches remain gated out of Phoenix's built-in table.
+        // Autocomplete, choices and branches are typed: text to Phoenix, checked by `arguments`
         if let Shape::Options(params) = &mut command.shape {
             params[2].kind = Kind::Text { min: None, max: None, autocomplete: true };
         }
-        assert!(options(&command).is_none());
+        assert_eq!(options(&command).unwrap()[2][10], 0x300000000);
         if let Shape::Options(params) = &mut command.shape {
             params[2].kind = Kind::Text { min: None, max: None, autocomplete: false };
             params[2].choices = vec![("One".into(), Argument::Text("one".into()))];
+            params[0].choices = vec![("Small".into(), Argument::Integer(1))];
         }
-        assert!(options(&command).is_none());
+        let rows = options(&command).unwrap();
+        assert_eq!((rows[0][10], &rows[0][..4]), (0x300000101, &[0, 0, 0, 0][..]));
+        assert_eq!(rows[2][10], 0x300000000);
+        assert_eq!(arguments(&command, "size:Small label:One").as_deref(), Some("size=Small label=One"));
+        assert!(arguments(&command, "size:2").is_none());
         command.shape = Shape::Branches(vec![Branch {
             name: "run".into(),
             description: "Run branch".into(),
             children: Children::Options(vec![]),
         }]);
-        assert!(options(&command).is_none());
+        assert_eq!(options(&command).unwrap().len(), 1);
+        for line in ["run", "input:run", "input: run"] {
+            assert_eq!(arguments(&command, line).as_deref(), Some("run"));
+        }
+        assert!(arguments(&command, "").is_none());
     }
 
     #[test]
@@ -690,6 +839,32 @@ mod tests {
             }]),
         };
         assert_eq!(arguments(&branched, "user show who:<@999>").as_deref(), Some("user show who=999"));
+    }
+
+    #[test]
+    fn values_can_have_spaces() {
+        let option = |name: &str, choices: &[&str]| Parameter {
+            name: name.into(), description: name.into(), required: false,
+            kind: Kind::Text { min: None, max: None, autocomplete: false },
+            choices: choices.iter().map(|c| (c.to_string(), Argument::Text(c.to_lowercase()))).collect(),
+        };
+        let mut cmd = sample();
+        cmd.shape = Shape::Options(vec![option("when", &["Two", "Two words"]), option("list", &[]), option("text", &[])]);
+        for (line, args) in [
+            ("when:Two words", r#"when="Two words""#),
+            ("Two words", r#"when="Two words""#),
+            ("when:Two list:home", "when=Two list=home"),
+            (r#"when:"Two words" list:home"#, r#"when="Two words" list=home"#),
+            ("text:buy milk", r#"text="buy milk""#),
+            ("text:buy milk list:my home", r#"text="buy milk" list="my home""#),
+            ("Two home buy milk at 10:30", r#"when=Two list=home text="buy milk at 10:30""#),
+            (r#"text:say "hi" now"#, r#"text="say \"hi\" now""#),
+        ] {
+            assert_eq!(arguments(&cmd, line).as_deref(), Some(args), "{line}");
+        }
+        for line in ["when:Twos", "when:Three", "when:", "text:a text:b"] {
+            assert!(arguments(&cmd, line).is_none(), "{line}");
+        }
     }
 
     #[test]
@@ -747,10 +922,10 @@ mod tests {
         assert!(entry.current());
         assert_eq!(run(&entry, 101).unwrap(), Outcome::Reply("Total: 0".into()));
 
-        crate::uia::fixture_panel(Some("second"), Some(("14", false)));
+        crate::pages::fixture_panel(Some("second"), Some(("14", false)));
         assert!(!entry.current());
         assert!(run(&entry, 102).is_err());
-        crate::uia::fixture_panel(Some("first"), Some(("14", false)));
+        crate::pages::fixture_panel(Some("first"), Some(("14", false)));
         assert!(!entry.current());
         assert!(run(&entry, 101).is_err());
 
@@ -762,6 +937,32 @@ mod tests {
         assert!(local("/count").is_none());
         assert!(!fresh.current());
         assert!(run(&fresh, 101).is_err());
+    }
+
+    #[test]
+    fn enter_runs_a_finished_command_and_picks_from_the_list_otherwise() {
+        let mut quiet = sample();
+        quiet.name = "quiet".into();
+        quiet.shape = Shape::Options(vec![]);
+        assert!(reserve(&services::test_command(quiet)).is_some());
+        let mut sized = sample();
+        sized.name = "sized".into();
+        assert!(reserve(&services::test_command(sized)).is_some());
+        let mut say = sample();
+        say.name = "say".into();
+        say.shape = Shape::Raw;
+        assert!(reserve(&services::test_command(say)).is_some());
+        for line in ["/quiet ", "/quiet  ", "/sized 2", "/sized size:2", "/sized size:2 verbose:true ", "/say hello", "/say at 10:30", "/say thanks :)", "/say hi :D", "/say hello :smile:", "/say note:", "/say a@b", "/say mail:@al"] {
+            assert!(finished(line, line.len()), "{line}");
+        }
+        // Half a name, no space yet, not one of ours, missing or wrong options, other lists
+        for line in ["/qui", "/quiet", "/leave ", "/sized ", "/sized size:", "/sized size:99", "/quiet x", "/say hi @al", "/say (@al", "/say #gen", "/say :smi", "quiet ", "/"] {
+            assert!(!finished(line, line.len()), "{line}");
+        }
+        // Back in the name, and lists in the middle of a line
+        assert!(!finished("/quiet ", 4));
+        assert!(!finished("/say hi @al there", 11));
+        assert!(finished("/say hi @al there", 17) && finished("/say é", 7) && !finished("/say é", 6));
     }
 
     #[test]
@@ -785,7 +986,9 @@ mod tests {
             assert_eq!(submit(line), [99, 42]);
         }
         for line in ["/sample", "/sample size:2", "/sample invalid", "/sample\ntext"] {
-            assert_eq!(submit(line), [3, 42]);
+            assert_eq!(submit(line), [LEAVE, 42]);
         }
+        // Only what runs is taken out of the message box, and only where that's known to work
+        assert_eq!([(true, true), (true, false), (false, true)].map(|(runs, empties)| after(runs, empties)), [EMPTY, LEAVE, LEAVE]);
     }
 }

@@ -14,7 +14,8 @@
 //! the call is compared. Found from the
 //! text "struct Message with " (Message's map visitor, through a &str in a table), up the callers
 //! (small functions only) to the reader-shaped ones. Only an answer that is a list of messages is
-//! handed on; a reader of anything else that holds messages leaves its JSON as it is.
+//! handed on; a reader of anything else that holds messages leaves its JSON as it is. From
+//! 2.0.102203 on, one function reads every answer: badges/seeds.rs finds and hooks it.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -24,6 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use retour::GenericDetour;
 use serde_json::Value;
 
+use crate::badges::{Kind, Way};
 use crate::log;
 use crate::scan::Image;
 
@@ -35,7 +37,7 @@ static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 static CHANGED: AtomicUsize = AtomicUsize::new(0);
 
-const NEEDLE: &[u8] = b"struct Message with ";
+pub const NEEDLE: &[u8] = b"struct Message with ";
 pub const EVENT: &str = "LOAD_MESSAGES_SUCCESS";
 /// Functions on the way up are small (deserializers and their glue); the big ones are features
 const MAX_FN: usize = 0x400;
@@ -74,23 +76,24 @@ fn list_of(event: &[u8]) -> Option<Vec<u8>> {
 }
 
 unsafe fn read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let orig = READERS[slot].get().unwrap();
-    // Only what plugins add is timed, not Phoenix's own read
-    match crate::cost::time(&crate::cost::HISTORY, || to_plugins(json, len)) {
-        Some((p, l)) => orig.call(out, p, l),
-        None => orig.call(out, json, len),
-    }
+    let (json, len) = crate::badges::instead(json, len, || loaded_text(json, len));
+    READERS[slot].get().unwrap().call(out, json, len)
+}
+
+/// `to_plugins`, timed: only what plugins add, not Phoenix's own read
+pub unsafe fn loaded_text(json: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    crate::cost::time(&crate::cost::HISTORY, || to_plugins(json, len, crate::plugins::gateway))
 }
 
 /// The JSON Phoenix reads in place of Discord's answer, when a plugin changed it (kept in KEPT,
-/// so it outlives the read)
-unsafe fn to_plugins(json: *const u8, len: usize) -> Option<(*const u8, usize)> {
+/// so it outlives the read); `ask` hands them the event
+unsafe fn to_plugins(json: *const u8, len: usize, ask: impl FnOnce(&mut [u8]) -> Option<Vec<u8>>) -> Option<(*const u8, usize)> {
     if json.is_null() || len <= 2 || len >= 64 * 1024 * 1024 {
         return None;
     }
     let mut event = as_event(std::slice::from_raw_parts(json, len))?;
     let n = LOADS.fetch_add(1, Ordering::Relaxed);
-    let Some(new) = crate::plugins::gateway(&mut event).and_then(|r| list_of(&r)) else {
+    let Some(new) = ask(&mut event).and_then(|r| list_of(&r)) else {
         if n < 3 {
             log("history: Phoenix loaded a channel's messages (no plugin changed them)");
         }
@@ -101,9 +104,7 @@ unsafe fn to_plugins(json: *const u8, len: usize) -> Option<(*const u8, usize)> 
     }
     let new = new.into_boxed_slice();
     let at = (new.as_ptr(), new.len());
-    if let Ok(mut k) = KEPT.lock() {
-        k.push(new);
-    }
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(new);
     Some(at)
 }
 
@@ -115,9 +116,17 @@ macro_rules! hooks {
 }
 hooks!(read_0 = 0, read_1 = 1, read_2 = 2, read_3 = 3);
 
+/// Where Phoenix reads JSON holding messages
+pub fn find(img: &Image, way: &Way) -> Result<Vec<usize>, String> {
+    match way {
+        Way::Readers(profile) => find_readers(img, *profile),
+        Way::Seeds(s) => s.of(Kind::Messages),
+    }
+}
+
 /// Phoenix's readers of JSON holding messages: reader-shaped functions (as the profile reader
 /// `profile`), up Message's visitor's callers through small functions
-pub fn find(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
+fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
     let s = img.find_rdata(NEEDLE).ok_or("no \"struct Message with\" text")?;
     let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(NEEDLE.len()) < 16).collect();
     let mut visitors: Vec<usize> = entries.iter().filter_map(|&e| img.find_lea(e)).filter_map(|at| img.function_start(at)).collect();
@@ -157,15 +166,18 @@ pub fn find(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
     }
 }
 
-pub unsafe fn install(img: &Image, profile: usize) -> Result<(), String> {
-    let readers = find(img, profile)?;
-    for (i, &r) in readers.iter().enumerate() {
-        let d = GenericDetour::<ReadFn>::new(std::mem::transmute::<usize, ReadFn>(r), HOOKS[i]).map_err(|e| format!("hook: {e}"))?;
-        let _ = READERS[i].set(d);
-        READERS[i].get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
+pub unsafe fn install(img: &Image) -> Result<(), String> {
+    let way = crate::badges::find(img)?;
+    let readers = find(img, &way)?;
+    match &way {
+        Way::Readers(_) => {
+            for (i, &r) in readers.iter().enumerate() {
+                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), HOOKS[i])?;
+            }
+        }
+        Way::Seeds(s) => s.install(Kind::Messages)?,
     }
-    let at: Vec<String> = readers.iter().map(|r| format!("{:#x}", r - img.base)).collect();
-    log(&format!("history: Phoenix's loaded messages read at {}", at.join(", ")));
+    log(&format!("history: Phoenix's loaded messages read at {}", crate::badges::offsets(img, &readers)));
     Ok(())
 }
 
@@ -187,5 +199,16 @@ mod tests {
         assert!(as_event(br#"{"messages":[]}"#).is_none(), "not a list");
         assert!(as_event(b"[]").is_none(), "nothing to say which channel");
         assert!(as_event(br#"[{"name":"x"}]"#).is_none(), "not messages");
+        assert!(as_event(br#"{"message":"Missing Access","code":50001}"#).is_none(), "Discord's error");
+    }
+
+    #[test]
+    fn phoenix_reads_what_a_plugin_made_of_it() {
+        let list = br#"[{"id":"1","channel_id":"81"}]"#;
+        let read = |ask: fn(&mut [u8]) -> Option<Vec<u8>>| unsafe { to_plugins(list.as_ptr(), list.len(), ask).map(|(p, n)| std::slice::from_raw_parts(p, n)) };
+        assert!(read(|_| None).is_none(), "nothing changed");
+        assert!(read(|_| Some(b"{}".to_vec())).is_none(), "not a list of messages");
+        let new = read(|_| Some(br#"{"d":{"messages":[{"id":"1"},{"id":"2"}]}}"#.to_vec())).unwrap();
+        assert_eq!(new, br#"[{"id":"1"},{"id":"2"}]"#);
     }
 }

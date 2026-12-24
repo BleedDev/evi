@@ -106,6 +106,9 @@ pub enum Resource {
         #[serde(default)]
         device: Option<String>,
     },
+    /// While registered, Discord isn't told you're typing: Phoenix skips its "is typing" request.
+    /// Drop the handle to show it again. Probe first: only Evis that find that request take it.
+    HideTyping,
 }
 
 impl Resource {
@@ -126,7 +129,7 @@ impl Resource {
             Self::ViewerZoom(_) => Capability::Media,
             Self::VoiceJoin => Capability::Voice,
             Self::Command(_) => Capability::Commands,
-            Self::Subscribe { .. } | Self::IdentifyProperties { .. } => Capability::Gateway,
+            Self::Subscribe { .. } | Self::IdentifyProperties { .. } | Self::HideTyping => Capability::Gateway,
             Self::Look(_) => Capability::Appearance,
             Self::Sound { .. } => Capability::Sounds,
             Self::StoreSubscribe { .. } => Capability::Stores,

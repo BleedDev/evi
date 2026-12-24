@@ -683,3 +683,12 @@ fn identify_properties_and_quest_discord_ops_round_trip_and_validate() {
         assert!(op.validate().is_err(), "expected invalid timestamp {bad_ts}");
     }
 }
+
+#[test]
+fn hide_typing_wire_name() {
+    // The host reads this name: an Evi without it answers with an error, and nothing is hidden
+    assert_eq!(serde_json::to_string(&Resource::HideTyping).unwrap(), r#""hide_typing""#);
+    assert_eq!(serde_json::from_str::<Resource>(r#""hide_typing""#).unwrap(), Resource::HideTyping);
+    assert_eq!(Resource::HideTyping.capability(), Capability::Gateway);
+    Resource::HideTyping.validate().unwrap();
+}

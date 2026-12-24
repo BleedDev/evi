@@ -2,7 +2,7 @@
 # this file is for building it on your PC: cargo build --release
 [package]
 name = "message_logger"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 
 [lib]

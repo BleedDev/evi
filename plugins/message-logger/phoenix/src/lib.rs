@@ -41,6 +41,9 @@ const AUTHORS_MAX: usize = 50_000;
 const RAW_MAX: usize = 5_000;
 /// Bulk-deleted messages waiting for a gateway message to go in
 const PENDING_MAX: usize = 1_000;
+/// Logged messages Phoenix is asked to mark (tint, label, notes) at once: Evi reads them all again
+/// whenever one changes
+const MARKS_MAX: usize = 500;
 /// Kept pictures, videos and files, on this PC in all (the oldest go first)
 const FILES_MAX: u64 = 500 << 20;
 /// Files other than pictures are kept up to this size, as on desktop
@@ -63,6 +66,17 @@ impl State {
     fn mine(&self, id: &str) -> bool {
         self.seen.get(id).is_some_and(|s| self.me.as_deref() == Some(s.author.as_str()))
     }
+
+    /// A message was logged, or loaded again: it's marked, and past MARKS_MAX the one longest ago
+    /// no longer is. What's logged about that one stays, and it's marked again once its channel's
+    /// messages are loaded
+    fn mark(&mut self, id: &str) {
+        self.marked.retain(|i| i != id);
+        self.marked.push_back(id.to_string());
+        if self.marked.len() > MARKS_MAX {
+            self.marked.pop_front();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +97,8 @@ struct State {
     pending: VecDeque<Value>,
     /// channel id -> its logged messages (deleted or edited), oldest first, for the limit
     logged: HashMap<String, VecDeque<String>>,
+    /// The logged messages Phoenix is asked to mark, last logged or loaded last, at most MARKS_MAX
+    marked: VecDeque<String>,
 }
 
 /// Kept copies of attachments: (file name, bytes), oldest first; saved as "files" so the oldest
@@ -329,16 +345,18 @@ impl Plugin for MessageLogger {
 
     /// Deleted messages: Phoenix tints their rows red itself (so the tint scrolls with them)
     fn tinted(&self) -> Vec<String> {
-        self.state.lock().unwrap().deleted.keys().cloned().collect()
+        let g = self.state.lock().unwrap();
+        g.marked.iter().filter(|id| g.deleted.contains_key(*id)).cloned().collect()
     }
 
     /// A deleted message: "Deleted 1:05 AM" after its text, where Phoenix puts "(edited)", the full
     /// date on hover, and its text red
     fn labels(&self) -> Vec<Label> {
         let g = self.state.lock().unwrap();
-        g.deleted
+        g.marked
             .iter()
-            .filter(|(id, _)| !g.rewritten.contains(*id))
+            .filter(|id| !g.rewritten.contains(*id))
+            .filter_map(|id| Some((id, g.deleted.get(id)?)))
             .map(|(id, (at, long))| Label { id: id.clone(), text: format!("Deleted {at}"), tooltip: format!("Deleted {long}") })
             .collect()
     }
@@ -351,8 +369,9 @@ impl Plugin for MessageLogger {
         let rewrite = self.evi.has(Feature::Rewrite);
         let hide = self.evi.has(Feature::Hide);
         let g = self.state.lock().unwrap();
-        g.edits
+        g.marked
             .iter()
+            .filter_map(|id| Some((id, g.edits.get(id)?)))
             .filter(|(id, _)| !rewrite || !hide && g.mine(id) && !g.deleted.contains_key(*id))
             .flat_map(|(id, versions)| history(id, versions))
             .collect()
@@ -500,6 +519,7 @@ impl MessageLogger {
         g.rewritten.clear();
         g.pending.clear();
         g.logged.clear();
+        g.marked.clear();
         drop(g);
         self.evi.refresh();
         counts
@@ -547,6 +567,7 @@ impl MessageLogger {
             for list in g.logged.values_mut() {
                 list.retain(|i| !ids.contains(i));
             }
+            g.marked.retain(|i| !ids.contains(i));
         }
         for e in events {
             self.evi.dispatch(&e.to_string());
@@ -754,6 +775,17 @@ impl MessageLogger {
         let num = |m: &Value| m.get("id").and_then(|v| v.as_str()).and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
         let list = d.get_mut("messages")?.as_array_mut()?;
         let oldest = list.iter().map(num).filter(|&n| n > 0).min()?;
+        {
+            // About to be on screen: marked again, however long ago they were logged
+            let mut g = self.state.lock().unwrap();
+            let loaded = list.iter().rev().filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from));
+            let ids: Vec<String> = g.logged.get(channel).into_iter().flatten().cloned().chain(loaded).collect();
+            for id in ids {
+                if g.deleted.contains_key(&id) || g.edits.contains_key(&id) {
+                    g.mark(&id);
+                }
+            }
+        }
         let mut changed = false;
         if self.o.log_edits.load(Ordering::Relaxed) {
             for m in list.iter_mut() {
@@ -819,6 +851,9 @@ impl MessageLogger {
             self.record(id.to_string(), author, bot, Some(text), when);
         }
         let mut g = self.state.lock().unwrap();
+        if !versions.is_empty() || deleted.is_some() {
+            g.mark(id);
+        }
         if !versions.is_empty() {
             g.edits.entry(id.to_string()).or_insert(versions);
         }
@@ -880,6 +915,7 @@ impl MessageLogger {
         if versions.len() > 20 {
             versions.remove(0);
         }
+        g.mark(id);
         drop(g);
         self.evi.refresh();
     }
@@ -898,6 +934,7 @@ impl MessageLogger {
     fn remember(&self, id: &str, at: String, long: String, rewritten: bool) {
         let mut g = self.state.lock().unwrap();
         g.deleted.insert(id.to_string(), (at, long));
+        g.mark(id);
         if rewritten {
             g.rewritten.insert(id.to_string());
         }
@@ -1065,6 +1102,32 @@ mod tests {
         run(&p, r#"{"t":"MESSAGE_CREATE","s":4,"op":0,"d":{"id":"802","channel_id":"80","author":{"id":"222"},"content":"a"}}"#);
         let out = sent(&p, r#"{"t":"MESSAGE_UPDATE","s":5,"op":0,"d":{"id":"802","channel_id":"80","content":"b"}}"#);
         assert!(!out.contains(RED));
+    }
+
+    /// Phoenix is asked to mark the newest MARKS_MAX; the rest stay logged, and are marked again
+    /// when their channel is opened
+    #[test]
+    fn marks_are_capped_and_history_isnt() {
+        let p = plugin();
+        run(&p, r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"},"guilds":[]}}"#);
+        let total = MARKS_MAX + 40;
+        for i in 0..total {
+            let (id, channel) = (10_000 + i, 300 + i / 40);
+            run(&p, &format!(r#"{{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{{"id":"{id}","channel_id":"{channel}","author":{{"id":"222"}},"content":"x"}}}}"#));
+            sent(&p, &format!(r#"{{"t":"MESSAGE_DELETE","s":3,"op":0,"d":{{"id":"{id}","channel_id":"{channel}"}}}}"#));
+        }
+        let t = p.tinted();
+        assert_eq!(t.len(), MARKS_MAX);
+        assert!(!t.contains(&"10039".to_string()) && t.contains(&"10040".to_string()) && t.contains(&(10_000 + total - 1).to_string()));
+        assert_eq!(p.counts().0, total, "all still logged");
+        // The first channel again: its 40 are marked, the longest ago of the others aren't
+        let out = sent(&p, r#"{"t":"LOAD_MESSAGES_SUCCESS","s":null,"op":0,"d":{"channel_id":"300","messages":[{"id":"9000","channel_id":"300","author":{"id":"222"},"content":"old"}]}}"#);
+        assert_eq!(out.matches("Deleted").count(), 40);
+        let t = p.tinted();
+        assert_eq!(t.len(), MARKS_MAX);
+        assert!((10_000..10_040).all(|i| t.contains(&i.to_string())) && !t.contains(&"10040".to_string()));
+        p.pressed("clear");
+        assert!(p.tinted().is_empty() && p.state.lock().unwrap().marked.is_empty());
     }
 
     /// Opening the channel again: Discord's history leaves the deleted message out, and it goes

@@ -201,6 +201,40 @@ describe("Phoenix pulls", () => {
     });
 });
 
+describe("Evi's own hooks", () => {
+    const hooks = async () => (await phoenixHealth() as unknown as { hooks: unknown; }).hooks;
+
+    test("turned off by pulling their name, apart from plugins", async () => {
+        expect(await hooks()).toEqual([]);
+        expect((await phoenixPull("evi-hook-tint", { reason: "x", remove: false }, {})).status).toBe(401);
+        expect((await phoenixPull("evi-hook-native-menu-tree", { version: "0.4.0", reason: "Menus crash Discord", remove: false })).status).toBe(200);
+        expect((await phoenixPull("evi-hook-tint-on-2-0-102170", { reason: "Wrong rows", remove: false })).status).toBe(200);
+        expect((await phoenixPull("evi-hook-tint-on-078b3d5495255e1e", { reason: "Wrong rows", remove: false })).status).toBe(200);
+        expect(await hooks()).toEqual([
+            { id: "native-menu-tree", builds: "all", evi: ["0.4.0"], reason: "Menus crash Discord", at: clock - REBUILD_EVERY - 1 },
+            { id: "tint", builds: ["078b3d5495255e1e"], evi: "all", reason: "Wrong rows", at: clock - REBUILD_EVERY - 1 },
+            { id: "tint", builds: ["2.0.102170"], evi: "all", reason: "Wrong rows", at: clock - REBUILD_EVERY - 1 },
+        ]);
+        // Evis from before this only read `pulled`: nothing new in there
+        expect(await phoenixPulled()).toEqual({});
+        for (const id of ["evi-hook-native-menu-tree", "evi-hook-tint-on-2-0-102170", "evi-hook-tint-on-078b3d5495255e1e"]) expect((await phoenixLift(id)).status).toBe(200);
+        expect(await hooks()).toEqual([]);
+    });
+
+    test("an install says which didn't go in, by build and Evi version", async () => {
+        const sent = { plugin: "evi-hooks", version: "0.4.0", phoenixBuild: "2.0.103000", detail: ["tint: off", "native-gif-picker: off"] };
+        expect((await report(500, sent)).status).toBe(200);
+        expect((await report(501, sent, "198.51.100.9")).status).toBe(200);
+        const body = await (await call("GET", "/v1/admin/phoenix/health", { headers: admin })).json();
+        expect(body.plugins.find((p: { id: string; }) => p.id === "evi-hooks")).toMatchObject({
+            installsReporting: 2, phoenixBuilds: ["2.0.103000"],
+            problems: [{ kind: "load", detail: "native-gif-picker: off", installs: 2 }, { kind: "load", detail: "tint: off", installs: 2 }],
+        });
+        expect((await phoenixHealth()).plugins["evi-hooks"]).toBeUndefined();
+        app.db.query("DELETE FROM phoenix_health_reports WHERE plugin_id = 'evi-hooks'").run();
+    });
+});
+
 describe("the admin's Phoenix health", () => {
     test("every plugin with a Phoenix part, reported or not, and pulls", async () => {
         expect((await phoenixPull("message-logger", { version: "1.3.1", reason: "Crashes Phoenix", remove: false })).status).toBe(200);

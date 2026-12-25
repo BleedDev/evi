@@ -12,6 +12,7 @@ pub(super) fn group() -> Group {
         active: &READY,
         sites: vec![],
         hook: None,
+        slots: &[],
         data: &[(0x14932ffe, b"upload-file")],
         evidence: &[
             (0x08d4c069, &[0x49, 0x8b, 0x45, 0, 0x48, 0x83, 0xe8, 2, 0xb9, 1, 0, 0, 0, 0x48, 0xf, 0x42, 0xc1]),
@@ -45,16 +46,16 @@ pub(crate) unsafe fn allocate(len: usize) -> *mut u8 {
 }
 
 pub(crate) unsafe fn allocate_aligned(len: usize, align: usize) -> *mut u8 {
-    let alloc: unsafe extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(base() + 0x0699_01c0);
+    let alloc: unsafe extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(at(0x0699_01c0));
     alloc(len, align)
 }
 
 pub(crate) unsafe fn drop_items(items: *mut u8, n: usize) {
-    let release: unsafe extern "C" fn(*mut u8, usize) = std::mem::transmute(base() + 0x08bd_9ba2);
+    let release: unsafe extern "C" fn(*mut u8, usize) = std::mem::transmute(at(0x08bd_9ba2));
     release(items, n);
 }
 
 pub(crate) unsafe fn smol(out: *mut u8, txt: &str) {
-    let make: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(base() + 0x0dce_5663);
+    let make: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(at(0x0dce_5663));
     make(out, txt.as_ptr(), txt.len());
 }

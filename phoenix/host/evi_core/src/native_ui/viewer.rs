@@ -9,6 +9,12 @@ const ZOOM: usize = 0x0549_74f0;
 const TOGGLE: usize = 0x0548_7db6;
 const WHEEL: usize = 0x0f3e_e776;
 const MINUS: usize = 0x0f3e_ecc0;
+/// The viewer's current zoom
+static ZOOM_FIELD: AtomicUsize = AtomicUsize::new(0x55c);
+
+static SLOTS: [Slot; 1] = [
+    Slot::new(0x55c, &ZOOM_FIELD),
+];
 
 pub(super) fn group() -> Group {
     const DATA: &[Check] = &[
@@ -29,6 +35,7 @@ pub(super) fn group() -> Group {
             Site::new(0x0549_1f1d, ZOOM, keyboard as *const ()),
         ],
         hook: None,
+        slots: &SLOTS,
         data: DATA,
         evidence: &[
             (0x0546f677, &[0x4c, 0x8d, 0x45, 0xa4, 0xf3, 0x41, 0xf, 0x11, 0x70, 4, 0xf3, 0x41, 0xf, 0x11, 0x78, 8, 0x41, 0xc7, 0, 1, 0, 0, 0]),
@@ -89,10 +96,10 @@ fn delta(z: ViewerZoom, input: f32) -> f32 {
 
 type SetZoom = unsafe extern "C" fn(*mut u8, f32, *const u8, *mut u8);
 unsafe fn zoom() -> SetZoom {
-    std::mem::transmute(base() + ZOOM)
+    std::mem::transmute(at(ZOOM))
 }
 unsafe fn current(viewer: *const u8) -> f32 {
-    if viewer.is_null() { 1.0 } else { viewer.add(0x55c).cast::<f32>().read_unaligned() }
+    if viewer.is_null() { 1.0 } else { viewer.add(ZOOM_FIELD.load(Ordering::Relaxed)).cast::<f32>().read_unaligned() }
 }
 
 unsafe extern "C" fn click(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
@@ -103,7 +110,7 @@ unsafe extern "C" fn toggle(viewer: *mut u8, cursor: *const u8, cx: *mut u8) {
     if let Ok(Some(factor)) = std::panic::catch_unwind(|| policy().filter(|_| !viewer.is_null() && current(viewer) <= 1.001).map(first)) {
         return zoom()(viewer, factor, cursor, cx);
     }
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *mut u8) = std::mem::transmute(base() + TOGGLE);
+    let original: unsafe extern "C" fn(*mut u8, *const u8, *mut u8) = std::mem::transmute(at(TOGGLE));
     original(viewer, cursor, cx);
 }
 unsafe extern "C" fn keyboard(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
@@ -114,11 +121,11 @@ unsafe extern "C" fn minus(current: f32) -> f32 {
     if let Ok(Some(next)) = std::panic::catch_unwind(|| policy().filter(|z| z.first != 250 && current.is_finite()).map(|z| step_down(z, current))) {
         return next;
     }
-    let original: unsafe extern "C" fn(f32) -> f32 = std::mem::transmute(base() + MINUS);
+    let original: unsafe extern "C" fn(f32) -> f32 = std::mem::transmute(at(MINUS));
     original(current)
 }
 unsafe extern "C" fn wheel(current: f32, input: f32) -> f32 {
-    let original: unsafe extern "C" fn(f32, f32) -> f32 = std::mem::transmute(base() + WHEEL);
+    let original: unsafe extern "C" fn(f32, f32) -> f32 = std::mem::transmute(at(WHEEL));
     let adjusted = std::panic::catch_unwind(|| policy().map_or(input, |z| delta(z, input))).unwrap_or(input);
     original(current, adjusted)
 }

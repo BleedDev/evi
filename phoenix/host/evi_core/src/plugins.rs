@@ -214,6 +214,7 @@ fn unload_locked(id: &str) {
         ((*l.vt).stop)((*l.vt).state);
         let _ = FreeLibrary(l.module);
     }
+    crate::native_ui::custom_status::plugin_stopped(id);
     log(&format!("plugins: stopped {id}"));
     crate::render::wake();
 }
@@ -356,8 +357,14 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
     let event = event_name(buf)?;
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
     crate::discord::seen(&event, buf);
-    if event == "LOGOUT" {
-        crate::native_ui::history_ops::reset();
+    match event.as_str() {
+        "LOGOUT" => {
+            crate::native_ui::history_ops::reset();
+            crate::native_ui::custom_status::reset();
+            crate::native_ui::spotify::reset();
+        }
+        "USER_SETTINGS_PROTO_UPDATE" => crate::native_ui::custom_status::seen(buf),
+        _ => {}
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
     let store_deltas = crate::stores::observe_gateway(&event, buf);

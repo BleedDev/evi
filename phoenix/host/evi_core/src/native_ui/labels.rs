@@ -14,6 +14,24 @@ const ROW: usize = 0x03be_676b;
 const RETAINED: usize = 0x0004_3eb7;
 const FRIEND: usize = 0x0a41_b46e;
 
+// Where these row builders keep what the adapters below read (frame offsets, and the name's in the row)
+pub(super) static RETAINED_ID: AtomicUsize = AtomicUsize::new(0x560);
+static RETAINED_NAME: AtomicUsize = AtomicUsize::new(0x90);
+static FRIEND_INFO: AtomicUsize = AtomicUsize::new(0x3978);
+pub(super) static GUILD_ID: AtomicUsize = AtomicUsize::new(0x10a8);
+pub(super) static GUILD_INFO: AtomicUsize = AtomicUsize::new(0x1068);
+
+static SLOTS: [Slot; 8] = [
+    Slot::new(0x560, &RETAINED_ID),
+    Slot::new(0x90, &RETAINED_NAME),
+    Slot::new(0x3978, &FRIEND_INFO),
+    Slot::beside(0x3980, 0x3978),
+    Slot::beside(0x3988, 0x3978),
+    Slot::new(0x10a8, &GUILD_ID),
+    Slot::new(0x1068, &GUILD_INFO),
+    Slot::beside(0x1070, 0x1068),
+];
+
 pub(super) fn group() -> Group {
     Group {
         name: "lookup",
@@ -25,6 +43,7 @@ pub(super) fn group() -> Group {
             Site::new(0x02a7_ab8e, FRIEND, friend_label as *const ()),
         ],
         hook: None,
+        slots: &SLOTS,
         data: &[
             (0x1427_2d60, b"dm-name"),
             (0x1427_2df6, b"dm"),
@@ -250,7 +269,7 @@ unsafe fn keyed(key: *const u8, literal: usize) -> Option<u64> {
     if key.is_null()
         || *key != 5
         || *key.add(16) != 0x18
-        || key.add(24).cast::<usize>().read_unaligned() != base() + literal
+        || key.add(24).cast::<usize>().read_unaligned() != at(literal)
         || key.add(32).cast::<usize>().read_unaligned() != 2
     {
         return None;
@@ -259,7 +278,7 @@ unsafe fn keyed(key: *const u8, literal: usize) -> Option<u64> {
 }
 
 unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u8 {
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> *mut u8 = std::mem::transmute(base() + DM);
+    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> *mut u8 = std::mem::transmute(at(DM));
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1427_2df6) {
@@ -271,7 +290,7 @@ unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u
 }
 
 unsafe extern "C" fn channel(out: *mut u8, key: *const u8, rc: *const u8, len: usize) -> *mut u8 {
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize) -> *mut u8 = std::mem::transmute(base() + ROW);
+    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize) -> *mut u8 = std::mem::transmute(at(ROW));
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1463_8300) {
@@ -284,13 +303,18 @@ unsafe extern "C" fn channel(out: *mut u8, key: *const u8, rc: *const u8, len: u
 
 #[unsafe(naked)]
 unsafe extern "C" fn retained_label() {
-    std::arch::naked_asm!("mov r8, [rbp+0x560]", "lea r9, [rbx+0x90]", "jmp {}", sym retained)
+    std::arch::naked_asm!(
+        "mov r8, [rip + {id}]", "mov r8, [rbp + r8]",
+        "mov r9, [rip + {name}]", "add r9, rbx",
+        "jmp {then}",
+        id = sym RETAINED_ID, name = sym RETAINED_NAME, then = sym retained,
+    )
 }
 
 type Builder = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 
 unsafe extern "C" fn retained(row: *mut u8, text: *const u8, id: u64, name: *const u8) -> *mut u8 {
-    let original: Builder = std::mem::transmute(base() + RETAINED);
+    let original: Builder = std::mem::transmute(at(RETAINED));
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| small(Kind::Channel, id, name));
     }
@@ -299,11 +323,11 @@ unsafe extern "C" fn retained(row: *mut u8, text: *const u8, id: u64, name: *con
 
 #[unsafe(naked)]
 unsafe extern "C" fn friend_label() {
-    std::arch::naked_asm!("lea r8, [rbp+0x3978]", "jmp {}", sym friend)
+    std::arch::naked_asm!("mov r8, [rip + {info}]", "add r8, rbp", "jmp {then}", info = sym FRIEND_INFO, then = sym friend)
 }
 
 unsafe extern "C" fn friend(row: *mut u8, app: *const u8, info: *const u8) -> *mut u8 {
-    let original: Builder = std::mem::transmute(base() + FRIEND);
+    let original: Builder = std::mem::transmute(at(FRIEND));
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| {
             arc(Kind::User, info.add(16).cast::<u64>().read_unaligned(), info.cast::<*const u8>().read_unaligned(), info.add(8).cast::<usize>().read_unaligned());
@@ -361,7 +385,7 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), LIMIT);
         assert!(cache.get(2, 1, "channel", now).is_none());
-        let mut key = [5usize, 123, 0x18, base() + 0x1427_2df6, 2];
+        let mut key = [5usize, 123, 0x18, at(0x1427_2df6), 2];
         for i in 0..key.len() {
             assert_eq!(unsafe { keyed(key.as_ptr().cast(), 0x1427_2df6) }, Some(123));
             if i != 1 {

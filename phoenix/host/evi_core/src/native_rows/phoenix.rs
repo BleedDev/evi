@@ -2,10 +2,10 @@
 use super::{lists, marks, READY};
 use crate::{
     gpui_abi::PhxString,
-    native_ui::{base, Check, Group, Site},
+    native_ui::{at, Check, Group, Site, Slot as Moved},
 };
 use evi_plugin::{Place, Slot};
-use std::{ffi::c_void, sync::atomic::Ordering};
+use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
 
 const MEMBER_SITE: usize = 0x0ddd_7c52;
 const MEMBER_NAME: usize = 0x0dde_0c5d;
@@ -23,6 +23,25 @@ const RVA_ICON_BUILD: usize = 0x0a04_54ca;
 const RVA_ICON_INTO_ANY: usize = 0x0062_1a1a;
 const RVA_HEADER_FN: usize = 0x05f0_b874;
 const RVA_HEADER_SITE: usize = 0x05f0_e556;
+
+// Frame offsets of Phoenix's row builders that the adapters below read around, from its own code
+static MEMBER_ID: AtomicUsize = AtomicUsize::new(0x768);
+static HEADER_MESSAGE: AtomicUsize = AtomicUsize::new(0x5d0);
+static HEADER_CHILDREN: AtomicUsize = AtomicUsize::new(0x430);
+pub(super) static FRIEND_ID: AtomicUsize = AtomicUsize::new(0x3988);
+pub(super) static FRIEND_OUT: AtomicUsize = AtomicUsize::new(0x27c0);
+static SLOTS: [Moved; 5] = [
+    Moved::new(0x768, &MEMBER_ID),
+    Moved::new(0x5d0, &HEADER_MESSAGE),
+    Moved::new(0x430, &HEADER_CHILDREN),
+    Moved::new(0x3988, &FRIEND_ID),
+    Moved::new(0x27c0, &FRIEND_OUT),
+];
+
+/// How far one value is from another in the same frame
+pub(super) fn gap(to: &AtomicUsize, from: &AtomicUsize) -> usize {
+    to.load(Ordering::Relaxed).wrapping_sub(from.load(Ordering::Relaxed))
+}
 
 const EVIDENCE: &[Check] = &[
     // Chat header & retained div helpers
@@ -81,6 +100,7 @@ pub(crate) fn group() -> Group {
         name: "native_person_rows",
         active: &READY,
         evidence: EVIDENCE,
+        slots: &SLOTS,
         data: &[],
         hook: None,
         sites: vec![
@@ -102,21 +122,20 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
     if urls.is_empty() || (member && (*div_out).is_null()) || !crate::native_ui::menu::available() {
         return;
     }
-    let b = base();
-    let div_inner: DivInnerFn = std::mem::transmute(b + RVA_DIV_INNER);
-    let div_push: DivPushChildFn = std::mem::transmute(b + RVA_DIV_PUSH_CHILD);
-    let icon_build: IconBuildFn = std::mem::transmute(b + RVA_ICON_BUILD);
-    let icon_into_any: IconIntoAnyFn = std::mem::transmute(b + RVA_ICON_INTO_ANY);
-    let new_div: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(b + DIV_NEW);
-    let size_div: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_SIZE);
-    let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(b + DIV_APPEND);
-    let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_MIN_WIDTH);
+    let div_inner: DivInnerFn = std::mem::transmute(at(RVA_DIV_INNER));
+    let div_push: DivPushChildFn = std::mem::transmute(at(RVA_DIV_PUSH_CHILD));
+    let icon_build: IconBuildFn = std::mem::transmute(at(RVA_ICON_BUILD));
+    let icon_into_any: IconIntoAnyFn = std::mem::transmute(at(RVA_ICON_INTO_ANY));
+    let new_div: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(at(DIV_NEW));
+    let size_div: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_SIZE));
+    let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(DIV_APPEND));
+    let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_MIN_WIDTH));
     let badges = *div_out;
     if !member {
         type Transform = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-        let row: Transform = std::mem::transmute(b + DIV_ROW);
-        let center: Transform = std::mem::transmute(b + DIV_CENTER);
-        let gap: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(b + DIV_GAP);
+        let row: Transform = std::mem::transmute(at(DIV_ROW));
+        let center: Transform = std::mem::transmute(at(DIV_CENTER));
+        let gap: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_GAP));
         *div_out = gap(center(row(new_div())), 3.0);
         if !badges.is_null() {
             *div_out = append(*div_out, badges);
@@ -154,7 +173,7 @@ pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
 
 #[unsafe(naked)]
 unsafe extern "C" fn member_id() {
-    std::arch::naked_asm!("mov r8, [rbp+0x768]", "jmp {}", sym member_name)
+    std::arch::naked_asm!("mov r8, [rip + {id}]", "mov r8, [rbp + r8]", "jmp {then}", id = sym MEMBER_ID, then = sym member_name)
 }
 
 #[unsafe(naked)]
@@ -163,7 +182,7 @@ unsafe extern "C" fn dm_id() {
 }
 
 unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64) -> *mut c_void {
-    let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(base() + MEMBER_NAME);
+    let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(MEMBER_NAME));
     let mut name = original(div, tags);
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -175,10 +194,10 @@ unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64)
 }
 
 unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix: *mut c_void, children: *mut *mut c_void) -> *mut c_void {
-    let orig: HeaderFn = std::mem::transmute(base() + RVA_HEADER_FN);
+    let orig: HeaderFn = std::mem::transmute(at(RVA_HEADER_FN));
     if !children.is_null() && READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| {
-            let msg = children.cast::<u8>().wrapping_add(0x5d0 - 0x430).cast::<u64>().read_unaligned();
+            let msg = children.cast::<u8>().wrapping_add(gap(&HEADER_MESSAGE, &HEADER_CHILDREN)).cast::<u64>().read_unaligned();
             let Some(user) = crate::discord::people::header_author(msg) else { return };
             let (mut before, mut after) = (Vec::new(), Vec::new());
             for (slot, icon) in marks(user, Place::ChatHeader) {

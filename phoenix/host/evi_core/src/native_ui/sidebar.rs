@@ -25,6 +25,7 @@ pub(super) fn group() -> Group {
         active: &READY,
         sites,
         hook: None,
+        slots: &[],
         data: &[],
         evidence: &[
             (0x015a_dc5e, &[0x48, 0x8b, 0x8d, 0xd8, 0x16, 0, 0, 0x48, 0x8b, 0x41, 0x58]),
@@ -119,7 +120,7 @@ pub(crate) fn label(channel: u64) -> Option<String> {
 }
 
 unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64) {
-    let append: unsafe extern "C" fn(*mut u8, *const u64, *const u64) = std::mem::transmute(base() + KEYS);
+    let append: unsafe extern "C" fn(*mut u8, *const u64, *const u64) = std::mem::transmute(at(KEYS));
     let order = std::panic::catch_unwind(|| {
         if !READY.load(Ordering::Acquire) {
             return None;
@@ -153,21 +154,38 @@ unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64
     });
 }
 
+/// Phoenix's own list, whose (pointer, length) comes back in rax and rdx: its address is looked up
+/// and jumped to with this call's arguments put back
+#[unsafe(naked)]
+unsafe extern "C" fn ids() {
+    std::arch::naked_asm!(
+        "push rcx",
+        "push rdx",
+        "sub rsp, 40",
+        "call {find}",
+        "add rsp, 40",
+        "pop rdx",
+        "pop rcx",
+        "jmp rax",
+        find = sym ids_at,
+    )
+}
+unsafe extern "C" fn ids_at() -> usize {
+    at(IDS)
+}
+
 #[unsafe(naked)]
 unsafe extern "C" fn visible_ids() {
     std::arch::naked_asm!(
         "sub rsp, 40",
-        "mov rax, [rip + {base}]",
-        "add rax, {ids}",
-        "call rax",
+        "call {ids}",
         "mov rcx, rax",
         "lea r8, [rsp + 32]",
         "call {filter}",
         "mov rdx, [rsp + 32]",
         "add rsp, 40",
         "ret",
-        base = sym BASE,
-        ids = const IDS,
+        ids = sym ids,
         filter = sym visible,
     )
 }

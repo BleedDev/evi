@@ -6,6 +6,9 @@
 //! (`native_ui::quests`). Quest and message-mutation ops run in the background without
 //! foreground-focus gating (so owned plugin windows like Redactor+ can drive them cleanly) and use
 //! dedicated rate-limit buckets honoring Discord's real 429 `retry_after_ms`.
+//!
+//! Custom statuses (`native_ui::custom_status`) and the connected Spotify account's player
+//! (`native_ui::spotify`) work in the background too, one at a time each.
 use super::*;
 use crate::native_ui::{messages_http::HttpOpError, quests::QuestOpError};
 use evi_plugin::extensions::discord::DiscordOp;
@@ -23,6 +26,10 @@ const MSG_MUTATE_MAX_OPS_PER_WINDOW: usize = 10;
 const MSG_MUTATE_MIN_OP_SPACING: Duration = Duration::from_millis(200);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
+const STATUS_MAX_OPS_PER_WINDOW: usize = 8;
+const STATUS_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
+const LOOKUP_MAX_OPS_PER_WINDOW: usize = 5;
+const LOOKUP_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
@@ -30,6 +37,8 @@ enum Bucket {
     MessageMutate,
     QuestProgress,
     QuestAction,
+    Status,
+    Lookup,
 }
 
 impl Bucket {
@@ -40,6 +49,8 @@ impl Bucket {
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
             DiscordOp::EnrollQuest { .. } | DiscordOp::ClaimQuestReward { .. } => Self::QuestAction,
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Self::Status,
+            DiscordOp::SpotifyPlayer => Self::Lookup,
             _ => Self::Chat,
         }
     }
@@ -54,6 +65,8 @@ impl Bucket {
             Self::MessageMutate => MSG_MUTATE_MAX_OPS_PER_WINDOW,
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
+            Self::Status => STATUS_MAX_OPS_PER_WINDOW,
+            Self::Lookup => LOOKUP_MAX_OPS_PER_WINDOW,
         }
     }
 
@@ -62,11 +75,13 @@ impl Bucket {
             Self::Chat => CHAT_MIN_OP_SPACING,
             Self::MessageMutate => MSG_MUTATE_MIN_OP_SPACING,
             Self::QuestProgress | Self::QuestAction => Duration::ZERO,
+            Self::Status => STATUS_MIN_OP_SPACING,
+            Self::Lookup => LOOKUP_MIN_OP_SPACING,
         }
     }
 
     const fn single_inflight(self) -> bool {
-        matches!(self, Self::Chat)
+        matches!(self, Self::Chat | Self::Status | Self::Lookup)
     }
 }
 
@@ -109,6 +124,10 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
         DiscordOp::DeleteMessage { .. } | DiscordOp::EditMessage { .. } => {
             crate::native_ui::messages_http::available() || cfg!(test)
         }
+        DiscordOp::SetCustomStatus(_)
+        | DiscordOp::ClearCustomStatus
+        | DiscordOp::RestoreCustomStatus
+        | DiscordOp::SpotifyPlayer => crate::native_ui::messages_http::available() || cfg!(test),
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
         | DiscordOp::ClaimQuestReward { .. }
@@ -188,6 +207,10 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             | DiscordOp::ClaimQuestReward { .. }
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. }
+            | DiscordOp::SetCustomStatus(_)
+            | DiscordOp::ClearCustomStatus
+            | DiscordOp::RestoreCustomStatus
+            | DiscordOp::SpotifyPlayer
     ) {
         return Err(Error::Unsupported);
     }
@@ -326,6 +349,30 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             "terminal": terminal,
                         }))
                     }
+                    DiscordOp::SetCustomStatus(status) => crate::native_ui::custom_status::set(
+                        &worker_ctx.id,
+                        account,
+                        crate::native_ui::custom_status::Custom {
+                            text: status.text.unwrap_or_default(),
+                            emoji_id: status.emoji_id.map_or(0, |id| id.get()),
+                            emoji_name: status.emoji_name.unwrap_or_default(),
+                            expires_at_ms: status.expires_at_ms.unwrap_or(0),
+                        },
+                        || {
+                            crate::discord::confirmed() == Some(account)
+                                && worker_ctx.alive.read().is_ok_and(|alive| *alive)
+                        },
+                    )
+                    .map_err(format_http_error),
+                    DiscordOp::ClearCustomStatus => {
+                        crate::native_ui::custom_status::clear(&worker_ctx.id, account).map_err(format_http_error)
+                    }
+                    DiscordOp::RestoreCustomStatus => {
+                        crate::native_ui::custom_status::restore(&worker_ctx.id, account).map_err(format_http_error)
+                    }
+                    DiscordOp::SpotifyPlayer => {
+                        crate::native_ui::spotify::player(account).map_err(format_http_error)
+                    }
                     _ => Err(Error::Unsupported),
                 }
             })();
@@ -361,9 +408,10 @@ mod tests {
             platform: Some(0),
             location: Some(11),
         }));
-        assert!(!supports(&DiscordOp::ClearCustomStatus));
-        assert!(!supports(&DiscordOp::RestoreCustomStatus));
-        assert!(!supports(&DiscordOp::SetCustomStatus(CustomStatusInput {
+        assert!(supports(&DiscordOp::ClearCustomStatus));
+        assert!(supports(&DiscordOp::RestoreCustomStatus));
+        assert!(supports(&DiscordOp::SpotifyPlayer));
+        assert!(supports(&DiscordOp::SetCustomStatus(CustomStatusInput {
             text: Some("hi".into()),
             ..Default::default()
         })));
@@ -450,7 +498,13 @@ mod tests {
     fn perform_refuses_unsupported_and_unconfirmed() {
         let nz = |v| NonZeroU64::new(v).unwrap();
         let ctx = HostCtx::new("discord-op-test");
-        assert_eq!(perform(&ctx, 1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));
+        assert_eq!(perform(&ctx, 1, DiscordOp::ClearCustomStatus), Err(Error::Refused));
+        assert!(matches!(perform(&ctx, 1, DiscordOp::SetCustomStatus(CustomStatusInput::default())), Err(Error::Invalid(_))));
+        assert_eq!(perform(&ctx, 1, DiscordOp::SpotifyPlayer), Err(Error::Refused));
+        assert_eq!(
+            perform(&ctx, 1, DiscordOp::PinMessage { channel: nz(1), message: nz(2) }),
+            Err(Error::Unsupported)
+        );
         assert!(matches!(
             perform(&ctx, 1, DiscordOp::QuestVideoProgress { quest_id: nz(30), timestamp_secs: f64::NAN }),
             Err(Error::Invalid(_))

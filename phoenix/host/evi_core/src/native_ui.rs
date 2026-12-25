@@ -1,5 +1,6 @@
-//! Phoenix 2.0.101989 (stable, Windows x64). Each integration owns its own call sites and
-//! verifies the entire set before redirecting any of them onto a single `PAGE_EXECUTE_READ` page.
+//! Evi's parts inside Phoenix's own UI (Windows x64). Each integration names its places by their
+//! offsets in one build; `sigs` finds them in whichever build runs. A group checks its entire set
+//! before redirecting any call onto a single `PAGE_EXECUTE_READ` page, and stays off if one fails.
 use crate::{scan::Image, tint};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -13,6 +14,7 @@ use windows::Win32::System::{
 
 pub(crate) mod channels;
 pub(crate) mod composer_actions;
+pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -26,11 +28,14 @@ pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
 pub(crate) mod sidebar;
+pub(crate) mod sigs;
+pub(crate) mod spotify;
 pub(crate) mod targets;
 pub(crate) mod viewer;
 pub(crate) mod voice;
 
-pub(crate) const BUILD: u64 = 0x12b9_0a00_ca39_6af2;
+pub(crate) use sigs::{at, Slot};
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn base() -> usize {
@@ -55,47 +60,40 @@ pub(crate) struct Group {
     pub(crate) active: &'static AtomicBool,
     pub(crate) evidence: &'static [Check],
     pub(crate) data: &'static [Check],
+    pub(crate) slots: &'static [Slot],
     pub(crate) sites: Vec<Site>,
     /// Deferred detour installer run on the worker thread before plugins load.
     pub(crate) hook: Option<unsafe fn(&Image) -> Result<(), String>>,
 }
 
 impl Group {
-    pub(crate) fn verify_text(&self, build: u64, start: usize, text: &[u8]) -> Result<(), String> {
-        if build != BUILD {
-            return Err("unknown Phoenix image".into());
-        }
-        let check = |at: usize, bytes: &[u8]| {
-            if at.checked_sub(start).and_then(|i| text.get(i..)?.get(..bytes.len())) != Some(bytes) {
-                return Err(format!("{} differs at +{at:#x}", self.name));
-            }
-            Ok(())
-        };
-        for &(at, bytes) in self.evidence {
-            check(at, bytes)?;
+    /// Checks the code this group relies on, and reads the offsets it uses out of it
+    pub(crate) fn verify_text(&self, places: &sigs::Places, start: usize, text: &[u8]) -> Result<Vec<(&'static AtomicUsize, usize)>, String> {
+        let mut check = sigs::Checker::new(places, start, text, self.slots);
+        check.group(self.name)?;
+        for &(name, bytes) in self.evidence {
+            check.evidence(name, bytes)?;
         }
         for site in &self.sites {
-            check(site.at, &[0xe8])?;
-            let delta = tint::rel32(site.at + 5, site.target).ok_or("invalid relative call")?;
-            check(site.at + 1, &delta)?;
+            check.call(site.at, site.target)?;
         }
-        Ok(())
+        check.slots()
     }
 
-    unsafe fn verify_image(&self, img: &Image, text: &[u8]) -> Result<(), String> {
-        self.verify_text(img.id, img.text.0 - img.base, text)?;
-        for &(at, expected) in self.data {
-            let address = img.base + at;
+    unsafe fn verify_image(&self, places: &sigs::Places, img: &Image, text: &[u8]) -> Result<Vec<(&'static AtomicUsize, usize)>, String> {
+        let slots = self.verify_text(places, img.text.0 - img.base, text)?;
+        for &(name, expected) in self.data {
+            let address = img.base + places.get(name).ok_or_else(|| format!("{name:#x} isn't in this build"))?;
             if img.rdata_left(address) < expected.len()
                 || std::slice::from_raw_parts(address as *const u8, expected.len()) != expected
             {
-                return Err(format!("{} read-only data differs at +{at:#x}", self.name));
+                return Err(format!("read-only data {name:#x} differs"));
             }
         }
         if self.sites.is_empty() && self.evidence.is_empty() && self.hook.is_none() {
             return Err("empty integration group".into());
         }
-        Ok(())
+        Ok(slots)
     }
 }
 
@@ -127,15 +125,40 @@ struct Pending {
 
 static PENDING: OnceLock<Vec<Pending>> = OnceLock::new();
 
-/// Runs in `DllMain` before Phoenix starts threads: verifies all exact-build groups and
-/// patches verified call sites onto one `PAGE_EXECUTE_READ` page. Defers I/O, `host::able`,
-/// and `retour` detours to `finalize()` on the worker thread.
+/// Runs in `DllMain` before Phoenix starts threads, on a build whose places are known already.
+/// Another build is searched after its first frame (`install_new`).
 pub(crate) unsafe fn install(img: &Image) {
-    if img.id != BUILD || BASE.compare_exchange(0, img.base, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return;
+    BASE.store(img.base, Ordering::Release);
+    if let Some(places) = sigs::known(img.id) {
+        place(img, sigs::set(places));
     }
+}
+
+/// On the worker thread, once Phoenix is drawing: a build Evi hasn't met is searched, once.
+pub(crate) unsafe fn install_new(img: &Image) {
+    if PENDING.get().is_none() {
+        place(img, sigs::set(sigs::search(img)));
+        finalize(img);
+    }
+}
+
+/// Verifies every group and patches the verified call sites onto one `PAGE_EXECUTE_READ` page.
+/// Leaves `host::able` and `retour` detours to `finalize()` on the worker thread.
+unsafe fn place(img: &Image, places: &sigs::Places) {
     let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
-    let mut verified: Vec<_> = groups().into_iter().map(|g| { let r = g.verify_image(img, text); (g, r) }).collect();
+    let mut verified: Vec<_> = groups()
+        .into_iter()
+        .map(|mut g| {
+            let r = g.verify_image(places, img, text).map(|slots| slots.into_iter().for_each(|(slot, now)| slot.store(now, Ordering::Release)));
+            if r.is_ok() {
+                // From here on, where they are in this build
+                for site in &mut g.sites {
+                    site.at = places.get(site.at).unwrap_or(site.at);
+                }
+            }
+            (g, r)
+        })
+        .collect();
     let fail_sites = |v: &mut [(Group, Result<(), String>)], msg: &str| {
         for (g, r) in v {
             if r.is_ok() && !g.sites.is_empty() {
@@ -303,7 +326,7 @@ pub(crate) unsafe fn install_scanned(img: &Image) {
     }
 }
 
-/// For `lib.rs::check_build` / `bin/probe.rs`: verifies scanned + exact-build integrations without patching.
+/// For `lib.rs::check_build` / `bin/probe.rs`: verifies every integration without patching.
 pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
     let mut out = vec![
         ("native_commands", "native_commands", crate::native_commands::find(img).map(|f| crate::log(&format!("commands: table {:#x} ({}), collect {:#x}, classify {:#x}, submit {:#x}", f.table - img.base, f.builtins, f.collect - img.base, f.classify - img.base, f.submit_site - img.base)))),
@@ -315,6 +338,7 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
     ];
     let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
+    let places = sigs::known(img.id).unwrap_or_else(|| sigs::search(img));
     out.extend(groups().into_iter().map(|g| {
         let features = match g.name {
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
@@ -331,7 +355,7 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
             _ => "",
         };
-        let res = g.verify_image(img, text);
+        let res = g.verify_image(&places, img, text).map(|_| ());
         (g.name, features, res)
     }));
     out
@@ -342,12 +366,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unique_calls_and_version_gate() {
+    fn unique_calls_and_checks() {
         let mut seen = std::collections::HashSet::new();
         let mut total_sites = 0usize;
         for group in groups() {
-            assert!(group.verify_text(0, 0, &[]).is_err(), "{}", group.name);
-            assert!(group.verify_text(BUILD, 0, &[]).is_err(), "{}", group.name);
+            assert!(group.verify_text(&sigs::Places::reference(), 0, &[]).is_err(), "{}", group.name);
             total_sites += group.sites.len();
             for site in group.sites {
                 assert!(seen.insert(site.at), "duplicate site +{:#x}", site.at);
@@ -357,47 +380,51 @@ mod tests {
         assert!(total_sites <= 256, "all stubs must fit in one 4KB page");
     }
 
+    /// Static files only; nothing is run. Several builds, separated by `;`.
     #[test]
-    #[ignore = "set EVI_PHOENIX_STATIC to a disposable, unmodified 2.0.101989 file"]
+    #[ignore = "set EVI_PHOENIX_STATIC to unmodified Discord.exe files"]
     fn offline_image() {
-        let file = std::fs::read(std::env::var_os("EVI_PHOENIX_STATIC").unwrap()).unwrap();
-        let u32_at = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap()) as usize;
-        let u16_at = |i: usize| u16::from_le_bytes(file[i..i + 2].try_into().unwrap()) as usize;
-        let pe = u32_at(0x3c);
-        assert_eq!(u32_at(pe), 0x4550);
-        let first = pe + 24 + u16_at(pe + 20);
-        let end = first + 40 * u16_at(pe + 6);
-        let mut build = 0xcbf29ce484222325u64;
-        for bytes in [&file[pe + 8..pe + 12], &file[pe + 80..pe + 84], &file[pe + 88..pe + 92], &file[first..end]] {
-            for &b in bytes {
-                build = (build ^ b as u64).wrapping_mul(0x100000001b3);
+        use sigs::Code;
+        for path in std::env::split_paths(&std::env::var_os("EVI_PHOENIX_STATIC").unwrap()) {
+            let file = sigs::tests::File::open(&path);
+            let t = std::time::Instant::now();
+            let places = sigs::resolve(&file);
+            println!("{} (build {:016x}): searched in {} ms", path.display(), file.id, t.elapsed().as_millis());
+            if let Some(known) = sigs::known(file.id) {
+                for name in sigs::named() {
+                    assert_eq!(places.get(name), known.get(name), "{name:#x}");
+                }
             }
-        }
-        assert_eq!(build, BUILD);
-        let section = (first..end).step_by(40).find(|&i| file[i..].starts_with(b".text\0")).unwrap();
-        let (start, offset) = (u32_at(section + 12), u32_at(section + 20));
-        let mut text = file[offset..offset + u32_at(section + 8)].to_vec();
-        for group in groups() {
-            group.verify_text(build, start, &text).unwrap();
-            for &(rva, expected) in group.evidence {
-                let i = rva - start;
-                text[i] ^= 1;
-                assert!(group.verify_text(build, start, &text).is_err(), "unchanged at {rva:x}");
-                text[i] ^= 1;
-                assert!(!expected.is_empty());
+            let (start, text) = file.text();
+            let mut text = text.to_vec();
+            for group in groups() {
+                let slots = match group.verify_text(&places, start, &text) {
+                    Ok(slots) => slots,
+                    Err(e) => {
+                        println!("  {} off: {e}", group.name);
+                        assert!(sigs::known(file.id).is_none(), "{} is off on a build Evi knows", group.name);
+                        continue;
+                    }
+                };
+                for &(name, expected) in group.data {
+                    assert_eq!(file.bytes(places.get(name).unwrap(), expected.len()), Some(expected), "{name:#x}");
+                }
+                // One changed byte anywhere in a call, or in evidence, turns the group off
+                for site in &group.sites {
+                    let i = places.get(site.at).unwrap() - start + 1;
+                    text[i] ^= 1;
+                    assert!(group.verify_text(&places, start, &text).is_err());
+                    text[i] ^= 1;
+                }
+                for &(name, _) in group.evidence {
+                    let i = places.get(name).unwrap() - start;
+                    text[i] ^= 1;
+                    assert!(group.verify_text(&places, start, &text).is_err(), "unchanged at {name:x}");
+                    text[i] ^= 1;
+                }
+                let slots: Vec<String> = slots.iter().map(|s| format!("{:#x}", s.1)).collect();
+                println!("  {} on: {} calls, {} checks, slots [{}]", group.name, group.sites.len(), group.evidence.len() + group.data.len(), slots.join(", "));
             }
-            for &(rva, expected) in group.data {
-                let h = (first..end).step_by(40).find(|&i| (u32_at(i + 12)..u32_at(i + 12) + u32_at(i + 16)).contains(&rva)).unwrap();
-                let off = u32_at(h + 20) + rva - u32_at(h + 12);
-                assert_eq!(file[off..off + expected.len()], *expected, "+{rva:#x}");
-            }
-            for site in &group.sites {
-                let i = site.at - start + 1;
-                text[i] ^= 1;
-                assert!(group.verify_text(build, start, &text).is_err());
-                text[i] ^= 1;
-            }
-            println!("{}: {} calls, {} additional layout checks", group.name, group.sites.len(), group.evidence.len() + group.data.len());
         }
     }
 }

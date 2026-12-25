@@ -378,7 +378,7 @@ fn stage2c_features_probes_and_exchange_limits() {
         }))),
         Answer::Error(Error::Unsupported)
     );
-    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Error(Error::Unsupported));
+    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Ok);
 
     // PluginEnabled reads live loaded state and validates IDs.
     assert_eq!(ask(Call::Read(Query::PluginEnabled("not-loaded".into()))), Answer::Data(json!(false)));
@@ -495,14 +495,14 @@ fn wave3_composer_actions_and_mark_read_probes() {
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SetCustomStatus(CustomStatusInput {
             text: Some("busy".into()),
             ..Default::default()
         })))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SendMessage {

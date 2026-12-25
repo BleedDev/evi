@@ -445,6 +445,8 @@ pub(crate) fn panel_changed() {
     crate::under::refresh();
     crate::native_ui::voice::reset();
     crate::native_ui::history_ops::reset();
+    crate::native_ui::custom_status::reset();
+    crate::native_ui::spotify::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();
     history::cancel_all();

@@ -27,7 +27,7 @@ struct Store {
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
-fn local_dir() -> Option<PathBuf> {
+pub(crate) fn local_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Evi\phoenix\scans"))
 }
 

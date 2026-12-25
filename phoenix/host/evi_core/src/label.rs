@@ -98,11 +98,6 @@ const SETTER_HEAD: [u8; 29] = [
 const DISPLAY: u16 = 0x277;
 const DIRECTION: u16 = 0x275;
 
-/// The colour tokens Evi uses, by index in the theme's colours (2.0.101989's, if the token table
-/// isn't found)
-const MUTED_TOKEN: usize = 170;
-const CRITICAL_TOKEN: usize = 686;
-
 /// What patch C hands Phoenix for one message: its pair (two Rust Strings: cap, ptr, len) and the
 /// label as a SmolStr
 #[repr(C)]
@@ -471,8 +466,9 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
         return Err("the edited marker's text isn't where this was made for".into());
     }
     let muted = std::ptr::read_unaligned((colour + 2) as *const u32) as usize;
-    let index = |name: &[u8], default: usize| img.token_index(name).unwrap_or(default);
-    let (muted_i, critical_i) = (index(b"chat-text-muted", MUTED_TOKEN), index(b"text-feedback-critical", CRITICAL_TOKEN));
+    // Their places in this build's theme colours
+    let index = |name: &[u8]| img.token_index(name).ok_or("the theme's colour names weren't found");
+    let (muted_i, critical_i) = (index(b"chat-text-muted")?, index(b"text-feedback-critical")?);
     let colours = muted.checked_sub(muted_i * 4).ok_or("the edited marker's colour isn't chat-text-muted")?;
     let critical = u32::try_from(colours + critical_i * 4).map_err(|_| "colour offset")?;
     // The div the marker element starts from (`mov [rbp-0xb],bl; call div`, its first call), and

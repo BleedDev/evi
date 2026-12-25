@@ -10,8 +10,6 @@ pub(super) fn group() -> Group {
     const DATA: &[Check] = &[
         (0x1441_eb38, b"EDIT_GDM"),
         (0x1441_eb4b, b"LEAVE_GROUP_DM"),
-        (0x1492_2db9, b"reply"),
-        (0x1492_2dcb, b"copy-text"),
         (0x1492_2e4d, b"copy-link"),
         (0x1440_40c8, &8u64.to_le_bytes()),
         (0x1440_40f8, &8u64.to_le_bytes()),
@@ -28,6 +26,7 @@ pub(super) fn group() -> Group {
         active: &READY,
         sites: vec![],
         hook: None,
+        slots: &[],
         data: DATA,
         evidence: &[
             (0x02b8c92f, &[0x48, 0x89, 0xd7]),
@@ -77,14 +76,14 @@ enum Target {
     Message(Option<u64>, u64),
 }
 
-unsafe fn capture(row: *const u8, image: usize) -> Option<Target> {
-    let read = |at| row.add(at).cast::<usize>().read_unaligned();
+unsafe fn capture(row: *const u8) -> Option<Target> {
+    let read = |offset| row.add(offset).cast::<usize>().read_unaligned();
     let (rc, vt, submenu) = match read(0) {
         1 => (read(8), read(16), true),
         2 if read(8) == 0 => (read(16), read(24), false),
         _ => return None,
     };
-    let vt = vt.checked_sub(image)?;
+    let vt = [EDIT, LEAVE, REACTIONS, REPORT].into_iter().chain(SINGLE).find(|&name| at(name) == vt)?;
     let (offset, pair) = match vt {
         EDIT | LEAVE if !submenu => (0, false),
         REACTIONS if submenu => (0x58, true),
@@ -136,8 +135,7 @@ pub(crate) unsafe fn identify(items: *const u8, n: usize, size: usize) -> Option
     if !available() || size != super::menu::ITEM || items.is_null() || !(1..200).contains(&n) {
         return None;
     }
-    let image = base();
-    let mut rows = (0..n).filter_map(|i| capture(items.add(i * size), image)).peekable();
+    let mut rows = (0..n).filter_map(|i| capture(items.add(i * size))).peekable();
     let current = match rows.peek()? {
         Target::Message(..) => Some(crate::discord::id(&crate::uia::here()?.0)?),
         Target::Group(_) => None,
@@ -170,7 +168,7 @@ mod tests {
     fn only_a_known_handler_supplies_the_id() {
         let mut rc = [0u64; 18];
         (rc[0], rc[1], rc[2], rc[10], rc[11], rc[13], rc[14]) = (1, 1, 42, 14, 22, 14, 22);
-        let read = |item: &[usize; 4]| unsafe { capture(item.as_ptr().cast(), 0) };
+        let read = |item: &[usize; 4]| unsafe { capture(item.as_ptr().cast()) };
         let p = rc.as_ptr() as usize;
         assert_eq!(read(&[2, 0, p, EDIT]), Some(Target::Group(42)));
         assert_eq!(read(&[2, 0, p, LEAVE]), Some(Target::Group(42)));

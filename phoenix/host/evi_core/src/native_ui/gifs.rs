@@ -35,6 +35,7 @@ pub(super) fn group() -> Group {
             Site::new(0x0302_9e51, RESULTS, results as *const ()),
         ],
         hook: None,
+        slots: &[],
         data: &[
             (0x1445dd31, b"gif-picker-copy-link"),
             (0x1444f986, b"Remove from Favorites"),
@@ -98,7 +99,7 @@ unsafe fn tile(key: *const PhxString) -> Option<Gif> {
 }
 
 unsafe extern "C" fn star(set: usize, key: *const PhxString) -> u8 {
-    let check: unsafe extern "C" fn(usize, *const PhxString) -> u8 = std::mem::transmute(base() + SELECTED);
+    let check: unsafe extern "C" fn(usize, *const PhxString) -> u8 = std::mem::transmute(at(SELECTED));
     let yes = check(set, key);
     let _ = catch_unwind(|| {
         if available() && !key.is_null() && crate::discord::confirmed().is_some() {
@@ -136,9 +137,9 @@ unsafe fn append(menu_out: *mut u8, pick: Pick) {
     let (mut label, mut item, mut binding, mut updated) = ([0u64; 3], [0u64; ROW / 8], [0u64; 7], [0u64; MENU / 8]);
     let Some(owner) = OwnedRc::new(pick) else { return };
     menu::smol(label.as_mut_ptr().cast(), owner.data().label());
-    let new: unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u64) -> *mut u8 = std::mem::transmute(base() + NEW);
-    let bind: unsafe extern "C" fn(*mut u64, *mut u8, *mut RcOwner<Pick>, *const usize) -> *mut u8 = std::mem::transmute(base() + BIND);
-    let push: unsafe extern "C" fn(*mut u64, *mut u8, *mut u8) -> *mut u8 = std::mem::transmute(base() + PUSH);
+    let new: unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u64) -> *mut u8 = std::mem::transmute(at(NEW));
+    let bind: unsafe extern "C" fn(*mut u64, *mut u8, *mut RcOwner<Pick>, *const usize) -> *mut u8 = std::mem::transmute(at(BIND));
+    let push: unsafe extern "C" fn(*mut u64, *mut u8, *mut u8) -> *mut u8 = std::mem::transmute(at(PUSH));
     let row = item.as_mut_ptr().cast();
     new(row, id.as_ptr(), id.len(), label.as_mut_ptr());
     bind(binding.as_mut_ptr(), row.add(HANDLER), owner.into_raw(), table());
@@ -147,13 +148,13 @@ unsafe fn append(menu_out: *mut u8, pick: Pick) {
     std::ptr::copy_nonoverlapping(updated.as_ptr().cast::<u8>(), menu_out, MENU);
 }
 
-unsafe fn build(at: usize, out: *mut u8, link: *const PhxString) -> *mut u8 {
+unsafe fn build(builder: usize, out: *mut u8, link: *const PhxString) -> *mut u8 {
     let picks = catch_unwind(|| {
         if !available() || link.is_null() { return vec![]; }
         link_of(&*link).map(gifs::menu).unwrap_or_default()
     })
     .unwrap_or_default();
-    let original: unsafe extern "C" fn(*mut u8, *const PhxString) -> *mut u8 = std::mem::transmute(base() + at);
+    let original: unsafe extern "C" fn(*mut u8, *const PhxString) -> *mut u8 = std::mem::transmute(at(builder));
     let result = original(out, link);
     let _ = catch_unwind(|| for pick in picks { append(out, pick); });
     result

@@ -532,6 +532,7 @@ fn discord_ops_mounts_outcomes_and_validation() {
         DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Listening".into()), emoji_name: Some("🎵".into()), ..Default::default() }),
         DiscordOp::ClearCustomStatus,
         DiscordOp::RestoreCustomStatus,
+        DiscordOp::SpotifyPlayer,
     ];
     for op in &ops {
         op.validate().unwrap();

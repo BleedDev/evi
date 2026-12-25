@@ -11,11 +11,12 @@ use std::{
     mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-// Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
+// Offsets in 2.0.101989, used as names (sigs.rs finds them in the build that's running).
 const ENSURE_SITE_1: usize = 0x05f9_63e1;
 const ENSURE_SITE_2: usize = 0x0615_4270;
 const QUEST_BAR_SITE: usize = 0x10bd_2c08;
@@ -28,13 +29,19 @@ const FETCH_CHANNEL_MESSAGES_FN: usize = 0x0c8d_ee70;
 const UNLOCK_SHARED_SLOW_FN: usize = 0x13f4_cace;
 
 // Verified `ArcInner<ClientInner>` and `CacheLock<Cache>` field offsets.
-const CLIENT_CACHE_LOCK_OFF: usize = 0x7e8;
+// Phoenix adds to these structs from build to build, so they're read from its code (`Slot`).
+static CLIENT_CACHE_LOCK: AtomicUsize = AtomicUsize::new(0x7e8);
+/// The client's `HttpClient`, for messages_http and quests
+pub(super) static CLIENT_HTTP: AtomicUsize = AtomicUsize::new(0x7e0);
 const CLIENT_MIN_READABLE: usize = 0x2100;
 const CACHE_LOCK_INNER_OFF: usize = 0x10;
-const CACHE_LOCK_SELF_TAG_OFF: usize = 0x3880;
-const CACHE_LOCK_SELF_ID_OFF: usize = 0x38a8;
-const CACHE_LOCK_BARRIER_OFF: usize = 0xbd90;
-const CACHE_LOCK_MIN_READABLE: usize = CACHE_LOCK_INNER_OFF + CACHE_LOCK_BARRIER_OFF + 8;
+static CACHE_SELF_TAG: AtomicUsize = AtomicUsize::new(0x3880);
+static CACHE_SELF_ID: AtomicUsize = AtomicUsize::new(0x38a8);
+static CACHE_BARRIER: AtomicUsize = AtomicUsize::new(0xbd90);
+
+pub(super) fn slot(s: &AtomicUsize) -> usize {
+    s.load(Ordering::Relaxed)
+}
 
 /// Which native history fetch direction/anchor to trigger on Phoenix's `Client`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +84,13 @@ pub(crate) fn reset() {
     }
 }
 
+static SLOTS: [Slot; 4] = [
+    Slot::new(0x7e8, &CLIENT_CACHE_LOCK),
+    Slot::new(0x3880, &CACHE_SELF_TAG),
+    Slot::new(0x38a8, &CACHE_SELF_ID),
+    Slot::new(0xbd90, &CACHE_BARRIER),
+];
+
 pub(super) fn group() -> Group {
     Group {
         name: "native_history_ops",
@@ -90,6 +104,7 @@ pub(super) fn group() -> Group {
         ],
         hook: None,
         data: &[],
+        slots: &SLOTS,
         evidence: &[
             // Call site 1 context around `call ops::history::ensure_window`
             (0x05f9_63d2, &[0xe8, 0xb9, 0x5b, 0x43, 0x04, 0x90, 0x49, 0x8b, 0x16, 0x45, 0x8a, 0x07, 0x48, 0x89, 0xc1]),
@@ -124,15 +139,15 @@ pub(super) fn group() -> Group {
 /// Non-blocking shared read of Phoenix's `CacheLock<Cache>` via `parking_lot::RawRwLock`.
 /// Passes `lock_ptr` (`&Cache`) to `read` only when `barrier == 0` and guarantees unlock on unwind.
 pub(super) unsafe fn try_read_cache<R>(
-    img_base: usize,
     arc_inner: usize,
     read: impl FnOnce(usize) -> R,
 ) -> Option<R> {
-    if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, CLIENT_CACHE_LOCK_OFF + 8) {
+    if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, slot(&CLIENT_CACHE_LOCK) + 8) {
         return None;
     }
-    let cache_arc = ((arc_inner + CLIENT_CACHE_LOCK_OFF) as *const usize).read();
-    if cache_arc == 0 || cache_arc % 8 != 0 || !crate::frame::readable(cache_arc, CACHE_LOCK_MIN_READABLE) {
+    let cache_arc = ((arc_inner + slot(&CLIENT_CACHE_LOCK)) as *const usize).read();
+    let barrier_off = slot(&CACHE_BARRIER);
+    if cache_arc == 0 || cache_arc % 8 != 0 || !crate::frame::readable(cache_arc, CACHE_LOCK_INNER_OFF + barrier_off + 8) {
         return None;
     }
     let lock_ptr = cache_arc + CACHE_LOCK_INNER_OFF;
@@ -145,7 +160,7 @@ pub(super) unsafe fn try_read_cache<R>(
     if lock.compare_exchange(state, state + 0x10, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return None;
     }
-    let barrier = ((lock_ptr + CACHE_LOCK_BARRIER_OFF) as *const u64).read();
+    let barrier = ((lock_ptr + barrier_off) as *const u64).read();
     let result = if barrier == 0 {
         catch_unwind(AssertUnwindSafe(|| read(lock_ptr))).ok()
     } else {
@@ -153,24 +168,24 @@ pub(super) unsafe fn try_read_cache<R>(
     };
     let prev = lock.fetch_sub(0x10, Ordering::Release);
     if (prev & !0xd) == 0x12 {
-        let slow: unsafe extern "C" fn(usize) = transmute(img_base + UNLOCK_SHARED_SLOW_FN);
+        let slow: unsafe extern "C" fn(usize) = transmute(at(UNLOCK_SHARED_SLOW_FN));
         slow(lock_ptr);
     }
     result
 }
 
-/// Non-blocking read of `self_user_id` from `ArcInner<ClientInner>` via `parking_lot::RawRwLock`.
-unsafe fn try_read_self_user_id(img_base: usize, arc_inner: usize) -> Option<u64> {
-    try_read_cache(img_base, arc_inner, |lock_ptr| {
-        let tag = ((lock_ptr + CACHE_LOCK_SELF_TAG_OFF) as *const u64).read();
+/// Whose client this is, by a non-blocking read of its cache: `Some(None)` when it's signed out,
+/// `None` when the lock was busy.
+unsafe fn try_read_owner(arc_inner: usize) -> Option<Option<u64>> {
+    try_read_cache(arc_inner, |lock_ptr| {
+        let tag = ((lock_ptr + slot(&CACHE_SELF_TAG)) as *const u64).read();
         if tag != 2 {
-            let uid = ((lock_ptr + CACHE_LOCK_SELF_ID_OFF) as *const u64).read();
+            let uid = ((lock_ptr + slot(&CACHE_SELF_ID)) as *const u64).read();
             (uid != 0).then_some(uid)
         } else {
             None
         }
     })
-    .flatten()
 }
 
 /// Records an observed `ArcInner<ClientInner>` if it matches the currently confirmed account.
@@ -183,8 +198,12 @@ pub(crate) fn observe_client(arc_inner: usize) {
         return;
     }
     let Some(confirmed) = crate::discord::confirmed() else { return };
-    let img_base = base();
-    let Some(user_id) = (unsafe { try_read_self_user_id(img_base, arc_inner) }) else { return };
+    // This runs on Phoenix's own thread, so it can't sleep, but a reader coming or going is over in no time
+    let owner = (0..64).find_map(|_| unsafe { try_read_owner(arc_inner) }.or_else(|| {
+        std::hint::spin_loop();
+        None
+    }));
+    let Some(Some(user_id)) = owner else { return };
     if user_id != confirmed || crate::discord::revision() != revision {
         return;
     }
@@ -209,57 +228,137 @@ unsafe fn observe_client_slot(client: *const *const u8) {
 }
 
 unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: EnsureWindowFn = transmute(img_base + ENSURE_WINDOW_FN);
+    let orig: EnsureWindowFn = transmute(at(ENSURE_WINDOW_FN));
     orig(client, channel_id, flag)
 }
 
 unsafe extern "C" fn detour_quest_bar_state(client: *const *const u8) -> u8 {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: QuestBarStateFn = transmute(img_base + QUEST_BAR_STATE_FN);
+    let orig: QuestBarStateFn = transmute(at(QUEST_BAR_STATE_FN));
     orig(client)
 }
 
 unsafe extern "C" fn detour_refresh_quests(client: *const *const u8) {
-    let img_base = base();
     observe_client_slot(client);
-    let orig: RefreshQuestsFn = transmute(img_base + REFRESH_QUESTS_FN);
+    let orig: RefreshQuestsFn = transmute(at(REFRESH_QUESTS_FN));
     orig(client);
 }
 
-/// Runs `f(img_base, &client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
+/// Why the captured `Client` couldn't be used just now
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoClient {
+    /// The hooks are off
+    Off,
+    /// Phoenix shows another account, or none
+    Account,
+    /// No `Client` seen for this account yet
+    Unseen,
+    /// Phoenix is writing to its cache, so whose `Client` this is can't be read this instant
+    Busy,
+}
+
+impl NoClient {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::Off => "hooks are off",
+            Self::Account => "Phoenix shows another account, or none",
+            Self::Unseen => "no client seen for this account yet",
+            Self::Busy => "Phoenix's cache stayed busy",
+        }
+    }
+
+    /// Whether the next try can go differently. Waiting for a client to be seen only helps a caller with time.
+    fn passes(self, patient: bool) -> bool {
+        match self {
+            Self::Busy => true,
+            Self::Unseen => patient,
+            Self::Off | Self::Account => false,
+        }
+    }
+}
+
+/// What reading a captured client's account says about it. `None` is a lock that was busy, which says nothing.
+fn check_owner(read: Option<Option<u64>>, confirmed: u64) -> Result<(), NoClient> {
+    match read {
+        None => Err(NoClient::Busy),
+        Some(Some(id)) if id == confirmed => Ok(()),
+        Some(_) => Err(NoClient::Account),
+    }
+}
+
+/// Drops `stale`, unless a newer client was captured in the meantime
+fn forget(stale: CapturedClient) {
+    if let Ok(mut slot) = CAPTURED.lock() {
+        if *slot == Some(stale) {
+            *slot = None;
+        }
+    }
+}
+
+/// Runs `f(&client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
 /// (`strong >= 2` transient bump) and verified against `discord::confirmed()` + `revision()`.
 /// Returns `None` cleanly if hooks are unavailable, no validated `Client` has been captured, or an
 /// account switch is in progress.
-pub(crate) fn with_pinned_client<R>(f: impl FnOnce(usize, *const *const u8) -> R) -> Option<R> {
+pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Option<R> {
+    client_within(BUSY_WAIT, false, f).ok().flatten()
+}
+
+/// Long enough for Phoenix to finish a write to its cache, short enough for any thread
+const BUSY_WAIT: Duration = Duration::from_millis(20);
+
+/// `with_pinned_client` for a worker thread: waits up to `wait` for a client of the account that's shown now.
+/// `f` runs at most once, and never for another account. `Ok(None)` means it panicked.
+pub(crate) fn with_client_within<R>(wait: Duration, f: impl FnOnce(*const *const u8) -> R) -> Result<Option<R>, NoClient> {
+    client_within(wait, true, f)
+}
+
+fn client_within<R>(wait: Duration, patient: bool, f: impl FnOnce(*const *const u8) -> R) -> Result<Option<R>, NoClient> {
     if cfg!(test) || !available() {
-        return None;
+        return Err(NoClient::Off);
     }
-    let img_base = base();
+    let account = crate::discord::confirmed().ok_or(NoClient::Account)?;
+    let mut f = Some(f);
+    retry(wait, patient, || try_client(account, &mut f))
+}
+
+/// Tries until it works, can't work, or `wait` is over
+fn retry<R>(wait: Duration, patient: bool, mut attempt: impl FnMut() -> Result<R, NoClient>) -> Result<R, NoClient> {
+    let until = Instant::now() + wait;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        match attempt() {
+            Err(why) if why.passes(patient) && Instant::now() < until => {
+                std::thread::sleep(nap.min(until.saturating_duration_since(Instant::now())));
+                nap = (nap * 2).min(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// One try. Takes `f` only when it's about to run it.
+fn try_client<R, F: FnOnce(*const *const u8) -> R>(account: u64, f: &mut Option<F>) -> Result<Option<R>, NoClient> {
+    // The panel can be unreadable for a moment, which is no other account
+    match crate::discord::confirmed() {
+        Some(id) if id == account => {}
+        Some(_) => return Err(NoClient::Account),
+        None => return Err(NoClient::Unseen),
+    }
     let revision = crate::discord::revision();
     if revision % 2 != 0 {
-        return None;
+        return Err(NoClient::Busy);
     }
-    let confirmed = crate::discord::confirmed()?;
-
-    let captured = match CAPTURED.lock() {
-        Ok(mut slot) => match *slot {
-            Some(c) if c.user_id == confirmed && c.revision == revision => c,
-            Some(_) => {
-                *slot = None;
-                return None;
-            }
-            None => return None,
-        },
-        Err(_) => return None,
-    };
+    let captured = CAPTURED.lock().ok().and_then(|slot| *slot).ok_or(NoClient::Unseen)?;
+    if captured.user_id != account || captured.revision != revision {
+        forget(captured);
+        return Err(NoClient::Unseen);
+    }
 
     let arc_inner = captured.arc_inner;
     if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, CLIENT_MIN_READABLE) {
-        reset();
-        return None;
+        forget(captured);
+        return Err(NoClient::Unseen);
     }
 
     // Pin the Arc strong count (`ArcInner` offset +0x00) strictly while strong >= 2 so Phoenix
@@ -269,8 +368,8 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(usize, *const *const u8) -> R
         let mut cur = strong.load(Ordering::Acquire);
         loop {
             if cur < 2 || cur >= (isize::MAX as usize) / 2 {
-                reset();
-                return None;
+                forget(captured);
+                return Err(NoClient::Unseen);
             }
             match strong.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
@@ -288,16 +387,22 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(usize, *const *const u8) -> R
         }
         let _pin = PinGuard(strong);
 
-        if crate::discord::revision() != revision
-            || crate::discord::confirmed() != Some(confirmed)
-            || try_read_self_user_id(img_base, arc_inner) != Some(confirmed)
-        {
-            reset();
-            return None;
+        if crate::discord::revision() != revision || crate::discord::confirmed() != Some(account) {
+            return Err(NoClient::Busy);
+        }
+        // Only another account's client is thrown away: a busy lock is no reason to, and the next one
+        // is only seen when you open a channel.
+        if let Err(why) = check_owner(try_read_owner(arc_inner), account) {
+            if why == NoClient::Account {
+                forget(captured);
+                return Err(NoClient::Unseen);
+            }
+            return Err(why);
         }
 
+        let Some(f) = f.take() else { return Err(NoClient::Off) };
         let client_slot = arc_inner as *const u8;
-        catch_unwind(AssertUnwindSafe(|| f(img_base, &client_slot))).ok()
+        Ok(catch_unwind(AssertUnwindSafe(|| f(&client_slot))).ok())
     }
 }
 
@@ -316,9 +421,9 @@ pub(crate) fn trigger_fetch(channel_id: u64, trigger: FetchTrigger) -> bool {
     if channel_id == 0 {
         return false;
     }
-    with_pinned_client(|img_base, client| unsafe {
+    with_pinned_client(|client| unsafe {
         let preload_fn: unsafe extern "C" fn(*const *const u8, u64, u64, u64) -> u8 =
-            transmute(img_base + PRELOAD_CHANNEL_FN);
+            transmute(at(PRELOAD_CHANNEL_FN));
         preload_fn(client, channel_id, 0u64, 0u64) != 0
     })
     .unwrap_or(false)
@@ -329,19 +434,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_and_version_gate() {
+    fn group_structure_and_checks() {
         let g = group();
         assert_eq!(g.name, "native_history_ops");
         assert_eq!(g.sites.len(), 4);
         assert!(g.hook.is_none());
         assert!(!g.evidence.is_empty());
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
+        assert!(g.verify_text(&sigs::Places::reference(), 0, &[]).is_err());
         assert!(!available());
         assert!(!has_client());
         assert!(!trigger_fetch(42, FetchTrigger::Latest));
         assert!(!trigger_fetch(42, FetchTrigger::Around(100)));
         reset();
         assert!(!has_client());
+    }
+
+    #[test]
+    fn a_busy_lock_is_not_another_account() {
+        assert_eq!(check_owner(Some(Some(7)), 7), Ok(()));
+        assert_eq!(check_owner(None, 7), Err(NoClient::Busy));
+        assert_eq!(check_owner(Some(Some(8)), 7), Err(NoClient::Account));
+        assert_eq!(check_owner(Some(None), 7), Err(NoClient::Account));
+    }
+
+    #[test]
+    fn a_busy_client_is_tried_again() {
+        let run = |patient, answers: &[Result<u8, NoClient>]| {
+            let mut n = 0;
+            let out = retry(Duration::from_secs(5), patient, || {
+                n += 1;
+                answers[n - 1]
+            });
+            (out, n)
+        };
+        use NoClient::*;
+        assert_eq!(run(false, &[Err(Busy), Err(Busy), Ok(1)]), (Ok(1), 3));
+        assert_eq!(run(true, &[Err(Unseen), Err(Busy), Ok(1)]), (Ok(1), 3));
+        assert_eq!(run(false, &[Err(Unseen), Ok(1)]), (Err(Unseen), 1));
+        assert_eq!(run(true, &[Err(Account), Ok(1)]), (Err(Account), 1));
+        assert_eq!(run(true, &[Err(Off), Ok(1)]), (Err(Off), 1));
+        // and it gives up when the time is over
+        let start = Instant::now();
+        assert_eq!(retry(Duration::from_millis(20), true, || Err::<(), _>(Busy)), Err(Busy));
+        assert!(start.elapsed() >= Duration::from_millis(20) && start.elapsed() < Duration::from_secs(2));
     }
 }

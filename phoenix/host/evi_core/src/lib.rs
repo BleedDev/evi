@@ -10,7 +10,8 @@
 //! and rows itself, so hover, selection, focus and scrolling are native.
 //!
 //! Most addresses are discovered from strings and instruction shapes. Native row and UI
-//! adapters also require an exact build and their instruction/layout checks to match.
+//! adapters are found by code signatures (native_ui/sigs.rs) and require their instruction and
+//! layout checks to match.
 
 pub mod scan;
 pub mod scans;
@@ -804,8 +805,8 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         let base = unsafe { Image::current() }.map(|img| {
             // Themes first: Phoenix reads its colours early
             unsafe { colours::early(&img) };
-            // These small, versioned UI call sites include hot text layout paths.
-            // Verify and bind them before the launcher lets Phoenix draw a frame.
+            // These small UI call sites include hot text layout paths: on a build whose places are
+            // known, check and bind them before the launcher lets Phoenix draw a frame.
             unsafe { native_ui::install(&img) };
             if let Err(e) = unsafe { comp::hook_imports(&img) } {
                 log(&format!("pages: can't draw in Phoenix's windows: {e}"));
@@ -879,6 +880,8 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                     Ok(()) => log("settings section ready"),
                     Err(e) => log(&format!("settings section skipped: {e}")),
                 }
+                // On a Phoenix build Evi hasn't met: its own places in Phoenix's UI, found now, once
+                unsafe { native_ui::install_new(&img) };
                 if let Err(e) = unsafe { a11y::install(&img) } {
                     log(&format!("pages: chat marks follow Phoenix's throttled tree: {e}"));
                 }

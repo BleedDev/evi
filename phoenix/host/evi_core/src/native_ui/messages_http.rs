@@ -15,7 +15,7 @@
 //! `size = 0` so Tokio delegates deallocation exclusively to our Rust `drop_in_place`, while all
 //! Phoenix-owned buffers (`RequestOptions`, JSON `Map`/`String` body, `inner` `BoxFuture`, and
 //! response `bytes::Bytes`) are allocated and dropped exclusively through Phoenix's own helpers.
-use super::*;
+use super::{history_ops::{slot, CLIENT_HTTP}, *};
 use crate::gpui_abi::PhxString;
 use serde_json::Value;
 use std::{
@@ -27,7 +27,7 @@ use std::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-// Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
+// Offsets in 2.0.101989, used as names (sigs.rs finds them in the build that's running).
 const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
 const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
@@ -55,8 +55,6 @@ const SEARCH_GUILD_POLL_FN: usize = 0x0d5d_4fe0;
 const SEARCH_CHAN_POLL_FN: usize = 0x0d5d_54a0;
 const SEARCH_INNER_POLL_FN: usize = 0x0d5d_451b;
 
-// Verified `ArcInner<ClientInner>` offset for `HttpClient`.
-const CLIENT_HTTP_OFF: usize = 0x7e0;
 
 // Verified Phoenix `Method` enum values (jump table `0x180abf2c` inside `0x0d62_1bf0`).
 const METHOD_GET: u8 = 1;
@@ -179,6 +177,11 @@ impl HttpOpError {
         Self { status: None, code: None, retry_after_ms: None, message: msg.to_string() }
     }
 
+    /// Nothing was sent, so the same request can be made again in a moment
+    fn not_sent(why: &str) -> Self {
+        Self { status: Some(503), code: None, retry_after_ms: Some(2_000), message: format!("Discord isn't ready, nothing was sent: {why}") }
+    }
+
     pub(crate) fn format_for_plugin(&self) -> String {
         let mut msg = self.message.clone();
         if let Some(status) = self.status {
@@ -213,16 +216,15 @@ pub(crate) struct SearchResponse {
 }
 
 struct OwnedPhxOpts {
-    img_base: usize,
     raw: Box<[u8; REQUEST_OPTS_LEN]>,
 }
 
 impl OwnedPhxOpts {
-    unsafe fn new(img_base: usize) -> Self {
+    unsafe fn new() -> Self {
         let mut raw = Box::new([0u8; REQUEST_OPTS_LEN]);
-        let init: unsafe extern "C" fn(*mut u8, u8) = transmute(img_base + REQUEST_OPTS_NEW_FN);
+        let init: unsafe extern "C" fn(*mut u8, u8) = transmute(at(REQUEST_OPTS_NEW_FN));
         init(raw.as_mut_ptr(), REQUEST_PRIORITY_NORMAL);
-        Self { img_base, raw }
+        Self { raw }
     }
 
     fn as_ptr(&self) -> *const u8 {
@@ -233,45 +235,52 @@ impl OwnedPhxOpts {
 impl Drop for OwnedPhxOpts {
     fn drop(&mut self) {
         unsafe {
-            let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(self.img_base + REQUEST_OPTS_DROP_FN);
+            let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(at(REQUEST_OPTS_DROP_FN));
             drop_fn(self.raw.as_mut_ptr());
         }
     }
 }
 
+/// What `MAP_INSERT_FN` writes: `(index: usize, Option<Value>)`, the value it replaced last.
+#[repr(C, align(8))]
+struct PhxInsertOut {
+    index: usize,
+    old: PhxJsonVal,
+}
+
 struct OwnedPhxJsonMap {
-    img_base: usize,
-    val: PhxJsonVal,
+    // Boxed: the request keeps this address while the map's owner moves into the task.
+    val: Box<PhxJsonVal>,
 }
 
 impl OwnedPhxJsonMap {
-    unsafe fn new_content(img_base: usize, content: &str) -> Option<Self> {
-        let map_new: unsafe extern "C" fn(*mut PhxJsonVal) = transmute(img_base + MAP_NEW_FN);
+    /// `{key: content}`
+    unsafe fn new_text(key: &str, content: &str) -> Option<Self> {
+        let map_new: unsafe extern "C" fn(*mut PhxJsonVal) = transmute(at(MAP_NEW_FN));
         let phx_alloc: unsafe extern "C" fn(*mut PhxAllocResult, usize, usize, usize, usize) =
-            transmute(img_base + PHX_ALLOC_FN);
+            transmute(at(PHX_ALLOC_FN));
         let val_from_str: unsafe extern "C" fn(*mut PhxJsonVal, *const PhxStrSlice) =
-            transmute(img_base + VAL_FROM_STR_FN);
+            transmute(at(VAL_FROM_STR_FN));
         let map_insert: unsafe extern "C" fn(
-            *mut PhxJsonVal,
+            *mut PhxInsertOut,
             *mut PhxJsonVal,
             *const PhxString,
             *const PhxJsonVal,
-        ) = transmute(img_base + MAP_INSERT_FN);
-        let val_drop: unsafe extern "C" fn(*mut PhxJsonVal) = transmute(img_base + VAL_DROP_FN);
+        ) = transmute(at(MAP_INSERT_FN));
+        let val_drop: unsafe extern "C" fn(*mut PhxJsonVal) = transmute(at(VAL_DROP_FN));
 
-        let mut map = PhxJsonVal::empty();
-        map_new(&mut map);
-        let guard = Self { img_base, val: map };
+        let mut guard = Self { val: Box::new(PhxJsonVal::empty()) };
+        map_new(&mut *guard.val);
 
-        // Allocate key "content" (7 bytes) via Phoenix's own allocator.
-        const KEY: &[u8] = b"content";
+        // Allocate the key via Phoenix's own allocator.
+        let name = key.as_bytes();
         let mut key_alloc = PhxAllocResult { tag: 1, _pad: 0, cap: 0, ptr: std::ptr::null_mut() };
-        phx_alloc(&mut key_alloc, KEY.len(), 0, 1, 1);
+        phx_alloc(&mut key_alloc, name.len(), 0, 1, 1);
         if key_alloc.tag == 1 || key_alloc.ptr.is_null() {
             return None;
         }
-        std::ptr::copy_nonoverlapping(KEY.as_ptr(), key_alloc.ptr, KEY.len());
-        let key = PhxString { cap: key_alloc.cap, ptr: key_alloc.ptr, len: KEY.len() };
+        std::ptr::copy_nonoverlapping(name.as_ptr(), key_alloc.ptr, name.len());
+        let key = PhxString { cap: key_alloc.cap, ptr: key_alloc.ptr, len: name.len() };
 
         // Convert content &str into Phoenix-owned serde_json::Value::String.
         let slice = PhxStrSlice { ptr: content.as_ptr(), len: content.len() };
@@ -290,11 +299,10 @@ impl OwnedPhxJsonMap {
         }
 
         // Insert key/value; `map_insert` consumes both `key` and `val`.
-        let mut old = PhxJsonVal::empty();
-        let mut guard = guard;
-        map_insert(&mut old, &mut guard.val, &key, &val);
-        if !old.is_none() {
-            val_drop(&mut old);
+        let mut out = PhxInsertOut { index: 0, old: PhxJsonVal::empty() };
+        map_insert(&mut out, &mut *guard.val, &key, &val);
+        if !out.old.is_none() {
+            val_drop(&mut out.old);
         }
         Some(guard)
     }
@@ -309,8 +317,8 @@ impl Drop for OwnedPhxJsonMap {
         if !self.val.is_none() {
             unsafe {
                 let val_drop: unsafe extern "C" fn(*mut PhxJsonVal) =
-                    transmute(self.img_base + VAL_DROP_FN);
-                val_drop(&mut self.val);
+                    transmute(at(VAL_DROP_FN));
+                val_drop(&mut *self.val);
             }
         }
     }
@@ -321,7 +329,6 @@ struct RawPollOut([u8; 0x90]);
 
 struct MessageHttpFuture {
     method: u8,
-    img_base: usize,
     inner: Option<PhxBoxFuture>,
     // Keep borrowed inputs alive until after `BOX_FUTURE_DROP_FN(&mut inner)` runs.
     path: String,
@@ -335,14 +342,14 @@ impl Drop for MessageHttpFuture {
         if let Some(mut inner) = self.inner.take() {
             unsafe {
                 let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                    transmute(self.img_base + BOX_FUTURE_DROP_FN);
+                    transmute(at(BOX_FUTURE_DROP_FN));
                 drop_fn(&mut inner);
             }
         }
         if let Some(tx) = self.tx.take() {
             crate::log(&format!(
                 "messages_http: m={} {} cancelled on drop",
-                self.method, self.path
+                self.method, loggable(&self.path)
             ));
             let _ = tx.try_send(Err(HttpOpError::unavailable("native HTTP request cancelled")));
         }
@@ -428,6 +435,18 @@ fn classify_raw_poll(tag: i64) -> RawPoll {
     }
 }
 
+/// Whether what's at `out` is a response as this file knows it: an HTTP status, and a body whose
+/// functions are Phoenix's own (`in_phoenix`). Anything else isn't read, called or dropped.
+unsafe fn is_response(out_ptr: *const u8, in_phoenix: impl Fn(usize) -> bool) -> bool {
+    let status = std::ptr::read_unaligned(out_ptr.add(0x60) as *const u16);
+    let vtable = std::ptr::read_unaligned(out_ptr.add(0x68) as *const usize);
+    (100..600).contains(&status)
+        && vtable % 8 == 0
+        && in_phoenix(vtable)
+        && crate::frame::readable(vtable, std::mem::size_of::<BytesVtable>())
+        && (*(vtable as *const BytesVtable)).drop.is_some_and(|f| in_phoenix(f as usize))
+}
+
 /// Reads the response's status and body and drops the body. The caller drops the header map.
 unsafe fn read_and_drop_response(out_ptr: *const u8) -> HttpResponse {
     let status = std::ptr::read_unaligned(out_ptr.add(0x60) as *const u16);
@@ -478,20 +497,24 @@ unsafe extern "C" fn msg_http_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
             RawPoll::Failed => {
                 let err = out.add(RAW_ERR_OFF);
                 let parsed = parse_http_error(err);
-                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(fut.img_base + HTTP_ERR_DROP_FN);
+                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(at(HTTP_ERR_DROP_FN));
                 drop_fn(err);
                 Err(parsed)
             }
+            RawPoll::Response if !is_response(out, |a| crate::scan::Image::current().is_ok_and(|i| i.contains(a))) => {
+                crate::log("messages_http: Phoenix's response isn't shaped as expected; left alone");
+                Err(HttpOpError::unavailable("this Discord version answers differently; Evi needs an update for this"))
+            }
             RawPoll::Response => {
                 let resp = read_and_drop_response(out);
-                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(fut.img_base + HEADER_MAP_DROP_FN);
+                let drop_fn: unsafe extern "C" fn(*mut u8) = transmute(at(HEADER_MAP_DROP_FN));
                 drop_fn(out);
                 Ok(resp)
             }
         };
         if let Some(mut done) = fut.inner.take() {
             let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                transmute(fut.img_base + BOX_FUTURE_DROP_FN);
+                transmute(at(BOX_FUTURE_DROP_FN));
             drop_fn(&mut done);
         }
         if let Some(tx) = fut.tx.take() {
@@ -499,13 +522,13 @@ unsafe extern "C" fn msg_http_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
                 Ok(resp) => crate::log(&format!(
                     "messages_http: m={} {} -> {} ({}B)",
                     fut.method,
-                    fut.path,
+                    loggable(&fut.path),
                     resp.status,
                     resp.body.len()
                 )),
                 Err(e) => crate::log(&format!(
                     "messages_http: m={} {} err status={:?} code={:?} msg={}",
-                    fut.method, fut.path, e.status, e.code, e.message
+                    fut.method, loggable(&fut.path), e.status, e.code, e.message
                 )),
             }
             let _ = tx.try_send(outcome);
@@ -550,26 +573,29 @@ unsafe fn call_raw_http_box_new(func: usize, input: *mut RawHttpInput) -> PhxBox
     PhxBoxFuture { ptr, vtable }
 }
 
+/// How long a request waits for Phoenix's client. Callers are on worker threads.
+const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn spawn_raw_http(
     method: u8,
     path: String,
-    json_content: Option<&str>,
+    json_text: Option<(&'static str, &str)>,
 ) -> Result<HttpResponse, HttpOpError> {
     if cfg!(test) || !available() {
         return Err(HttpOpError::unavailable("native message HTTP ops unavailable"));
     }
-    crate::log(&format!("messages_http: m={method} {path} start"));
-    let content_owned = json_content.map(str::to_owned);
+    crate::log(&format!("messages_http: m={method} {} start", loggable(&path)));
+    let content_owned = json_text.map(|(key, text)| (key, text.to_owned()));
     let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, HttpOpError>>(1);
-    let spawned = super::history_ops::with_pinned_client(|img_base, client| unsafe {
+    let spawned = super::history_ops::with_client_within(CLIENT_WAIT, |client| unsafe {
         let arc_inner = client.read() as usize;
-        if arc_inner == 0 || !crate::frame::readable(arc_inner + CLIENT_HTTP_OFF, 8) {
+        if arc_inner == 0 || !crate::frame::readable(arc_inner + slot(&CLIENT_HTTP), 8) {
             return false;
         }
-        let http = (arc_inner + CLIENT_HTTP_OFF) as *const u8;
-        let opts = OwnedPhxOpts::new(img_base);
-        let body = match content_owned.as_deref() {
-            Some(c) => match OwnedPhxJsonMap::new_content(img_base, c) {
+        let http = (arc_inner + slot(&CLIENT_HTTP)) as *const u8;
+        let opts = OwnedPhxOpts::new();
+        let body = match &content_owned {
+            Some((key, text)) => match OwnedPhxJsonMap::new_text(key, text) {
                 Some(b) => Some(b),
                 None => return false,
             },
@@ -587,14 +613,13 @@ fn spawn_raw_http(
             state: 0,
             _pad_end: [0; 7],
         });
-        let inner = call_raw_http_box_new(img_base + RAW_HTTP_BOX_NEW_FN, &mut *input);
+        let inner = call_raw_http_box_new(at(RAW_HTTP_BOX_NEW_FN), &mut *input);
         if inner.ptr.is_null() || inner.vtable.is_null() {
-            crate::log(&format!("messages_http: m={method} {path} box_new returned null"));
+            crate::log(&format!("messages_http: m={method} {} box_new returned null", loggable(&path)));
             return false;
         }
         let wrapper = Box::new(MessageHttpFuture {
             method,
-            img_base,
             inner: Some(inner),
             path,
             _opts: opts,
@@ -602,14 +627,20 @@ fn spawn_raw_http(
             tx: Some(tx),
         });
         let raw = Box::into_raw(wrapper) as *mut u8;
-        let spawn: ClientSpawnFn = transmute(img_base + CLIENT_SPAWN_FN);
+        let spawn: ClientSpawnFn = transmute(at(CLIENT_SPAWN_FN));
         let _task = spawn(client, 0, raw, &MSG_HTTP_VTABLE, 0, &EVI_LOCATION);
         true
-    })
-    .unwrap_or(false);
-    if !spawned {
-        crate::log(&format!("messages_http: m={method} failed to spawn"));
-        return Err(HttpOpError::unavailable("no active Phoenix client observed for confirmed account"));
+    });
+    match spawned {
+        Ok(Some(true)) => {}
+        Ok(_) => {
+            crate::log(&format!("messages_http: m={method} failed to spawn"));
+            return Err(HttpOpError::unavailable("the request couldn't be made"));
+        }
+        Err(why) => {
+            crate::log(&format!("messages_http: m={method} not sent: {}", why.why()));
+            return Err(HttpOpError::not_sent(why.why()));
+        }
     }
     match rx.recv_timeout(HTTP_TIMEOUT) {
         Ok(res) => res,
@@ -628,6 +659,10 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && super::history_ops::available()
 }
 
+static SLOTS: [Slot; 1] = [
+    Slot::new(0x7e0, &CLIENT_HTTP),
+];
+
 pub(super) fn group() -> Group {
     Group {
         name: "native_messages_http",
@@ -635,7 +670,10 @@ pub(super) fn group() -> Group {
         sites: vec![],
         hook: None,
         data: &[],
+        slots: &SLOTS,
         evidence: &[
+            // A quest heartbeat's call: `mov ecx, 0x7e0; add rcx, [client]`, the client's `HttpClient`
+            (0x10bc_7520, &[0xb9, 0xe0, 0x07, 0x00, 0x00, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8]),
             (
                 CLIENT_SPAWN_FN,
                 &[
@@ -820,6 +858,34 @@ pub(crate) fn delete_message(channel_id: u64, message_id: u64) -> Result<(), Htt
     }
 }
 
+fn json_body(resp: HttpResponse) -> Result<Value, HttpOpError> {
+    if !(200..300).contains(&resp.status) {
+        return Err(HttpOpError {
+            status: Some(resp.status),
+            code: None,
+            retry_after_ms: None,
+            message: format!("HTTP {}", resp.status),
+        });
+    }
+    // Without the parser's words: they can quote the answer
+    serde_json::from_slice(&resp.body).map_err(|_| HttpOpError::unavailable("Discord's answer couldn't be read"))
+}
+
+/// `GET` of anything of your own that answers with JSON
+pub(super) fn get_json(path: String) -> Result<Value, HttpOpError> {
+    json_body(spawn_raw_http(METHOD_GET, path, None)?)
+}
+
+/// `PATCH` with one text in the body, `{key: text}`
+pub(super) fn patch_json(path: String, key: &'static str, text: &str) -> Result<Value, HttpOpError> {
+    json_body(spawn_raw_http(METHOD_PATCH, path, Some((key, text)))?)
+}
+
+/// The path as the log shows it: a connection's id is an account name elsewhere
+fn loggable(path: &str) -> &str {
+    path.find("/connections/").map_or(path, |i| &path[..i + "/connections".len()])
+}
+
 /// Edits a message's text content via `PATCH /channels/{channel_id}/messages/{message_id}`.
 pub(crate) fn edit_message(
     channel_id: u64,
@@ -833,7 +899,7 @@ pub(crate) fn edit_message(
         return Err(HttpOpError::unavailable("invalid message content"));
     }
     let path = format!("/channels/{channel_id}/messages/{message_id}");
-    let resp = spawn_raw_http(METHOD_PATCH, path, Some(content))?;
+    let resp = spawn_raw_http(METHOD_PATCH, path, Some(("content", content)))?;
     if !(200..300).contains(&resp.status) {
         return Err(HttpOpError {
             status: Some(resp.status),
@@ -973,14 +1039,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_layouts_and_version_gate() {
+    fn group_structure_layouts_and_checks() {
         let g = group();
         assert_eq!(g.name, "native_messages_http");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
-        assert_eq!(g.evidence.len(), 23);
-        assert!(g.verify_text(0, 0, &[]).is_err());
-        assert!(g.verify_text(BUILD, 0, &[]).is_err());
+        assert_eq!(g.evidence.len(), 24);
+        assert!(g.verify_text(&sigs::Places::reference(), 0, &[]).is_err());
 
         // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
         assert_eq!(std::mem::size_of::<RawHttpInput>(), RAW_HTTP_INPUT_LEN);
@@ -1007,6 +1072,22 @@ mod tests {
         assert!(search_messages(Some(1), None, "author_id=1").is_err());
     }
 
+    /// An edit's request keeps the body's address after the body moved into the task: a stale one
+    /// crashed Phoenix on the first edit.
+    #[test]
+    fn body_address_survives_moving_its_owner() {
+        let body = Some(OwnedPhxJsonMap { val: Box::new(PhxJsonVal::empty()) });
+        let sent = body.as_ref().unwrap().as_ptr();
+        let moved = Box::new((0u64, body));
+        assert_eq!(moved.1.as_ref().unwrap().as_ptr(), sent);
+    }
+
+    #[test]
+    fn insert_result_has_room_for_the_index_and_the_replaced_value() {
+        assert_eq!(std::mem::size_of::<PhxInsertOut>(), 0x50);
+        assert_eq!(std::mem::offset_of!(PhxInsertOut, old), 8);
+    }
+
     #[test]
     fn raw_poll_result_reads_success_and_failure_the_way_phoenix_does() {
         assert_eq!(classify_raw_poll(-2), RawPoll::Pending);
@@ -1022,6 +1103,29 @@ mod tests {
         out.0[0x78..0x80].copy_from_slice(&body.len().to_le_bytes());
         let resp = unsafe { read_and_drop_response(out.0.as_ptr()) };
         assert_eq!((resp.status, resp.body.as_slice()), (200, &body[..]));
+    }
+
+    #[test]
+    fn only_a_whole_response_is_read() {
+        unsafe extern "C" fn drop_body(_: *mut *mut u8, _: *const u8, _: usize) {}
+        let mut table: [usize; 8] = [0; 8];
+        let at = std::mem::offset_of!(BytesVtable, drop) / 8;
+        table[at] = drop_body as *const () as usize;
+        let ours = [table.as_ptr() as usize, table[at]];
+        let out = |status: u16, vtable: usize| {
+            let mut out = RawPollOut([0; 0x90]);
+            out.0[0x60..0x62].copy_from_slice(&status.to_le_bytes());
+            out.0[0x68..0x70].copy_from_slice(&vtable.to_le_bytes());
+            out
+        };
+        let ok = |o: &RawPollOut| unsafe { is_response(o.0.as_ptr(), |a| ours.contains(&a)) };
+        assert!(ok(&out(200, ours[0])));
+        assert!(!ok(&out(0, ours[0])), "no status");
+        assert!(!ok(&out(60_000, ours[0])), "no HTTP status");
+        assert!(!ok(&out(200, 0)), "no body functions");
+        assert!(!ok(&out(200, &ours as *const _ as usize)), "functions outside Phoenix");
+        let empty = [0usize; 8];
+        assert!(!unsafe { is_response(out(200, empty.as_ptr() as usize).0.as_ptr(), |_| true) }, "no drop function");
     }
 
     #[test]
@@ -1045,9 +1149,19 @@ mod tests {
     }
 
     #[test]
+    fn the_log_never_names_a_connected_account() {
+        assert_eq!(loggable("/users/@me/connections/spotify/someone/access-token"), "/users/@me/connections");
+        assert_eq!(loggable("/channels/1/messages/2"), "/channels/1/messages/2");
+    }
+
+    #[test]
     fn encodes_query_components_and_formats_errors() {
         assert_eq!(encode_query_value("hello world&a=b"), "hello%20world%26a%3Db");
         assert_eq!(encode_query_value("abc-123_4.5~"), "abc-123_4.5~");
+        assert_eq!(
+            HttpOpError::not_sent("x").format_for_plugin(),
+            "HTTP 503: Discord isn't ready, nothing was sent: x (retry_after_ms=2000)"
+        );
         let err = HttpOpError {
             status: Some(429),
             code: Some(50013),

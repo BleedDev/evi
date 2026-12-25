@@ -8,6 +8,13 @@ static READY: AtomicBool = AtomicBool::new(false);
 const ARENA_ANY: usize = 0x0cff_dc80;
 const ROW_BOX: usize = 0x0b52_25a0;
 const ROW_KEY: usize = 0x06c5_4879;
+/// Where the row builder keeps its channel's id in its frame
+static CHANNEL_ID: AtomicUsize = AtomicUsize::new(0x1560);
+
+static SLOTS: [Slot; 2] = [
+    Slot::new(0x1560, &CHANNEL_ID),
+    Slot::new(0x10a8, &super::labels::GUILD_ID),
+];
 
 pub(super) fn group() -> Group {
     Group {
@@ -19,6 +26,7 @@ pub(super) fn group() -> Group {
             Site::new(0x03c2_251e, ROW_KEY, retained as *const ()),
         ],
         hook: None,
+        slots: &SLOTS,
         data: &[],
         evidence: &[
             (0x026b_0af7, &[0x49, 0x8b, 0xb8, 0xf8, 0, 0, 0]),
@@ -92,18 +100,23 @@ fn rank(id: u64, guild: bool) -> Option<usize> {
 
 #[unsafe(naked)]
 unsafe extern "C" fn guild_id() {
-    std::arch::naked_asm!("mov r8, [rbp+0x10a8]", "lea r9, [rbp+0x1068]", "jmp {}", sym guild)
+    std::arch::naked_asm!(
+        "mov r8, [rip + {id}]", "mov r8, [rbp + r8]",
+        "mov r9, [rip + {info}]", "add r9, rbp",
+        "jmp {then}",
+        id = sym super::labels::GUILD_ID, info = sym super::labels::GUILD_INFO, then = sym guild,
+    )
 }
 
 #[unsafe(naked)]
 unsafe extern "C" fn channel_id() {
-    std::arch::naked_asm!("mov r8, [rbp+0x1560]", "jmp {}", sym channel)
+    std::arch::naked_asm!("mov r8, [rip + {id}]", "mov r8, [rbp + r8]", "jmp {then}", id = sym CHANNEL_ID, then = sym channel)
 }
 
 type Arena = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 
 unsafe extern "C" fn guild(out: *mut u8, div: *mut u8, id: u64, info: *const u8) -> *mut u8 {
-    let any: Arena = std::mem::transmute(base() + ARENA_ANY);
+    let any: Arena = std::mem::transmute(at(ARENA_ANY));
     let _ = std::panic::catch_unwind(|| {
         if READY.load(Ordering::Acquire) {
             super::labels::guild(id, info);
@@ -116,7 +129,7 @@ unsafe extern "C" fn guild(out: *mut u8, div: *mut u8, id: u64, info: *const u8)
 }
 
 unsafe extern "C" fn channel(out: *mut u8, div: *mut u8, id: u64) -> *mut u8 {
-    let build: Arena = std::mem::transmute(base() + ROW_BOX);
+    let build: Arena = std::mem::transmute(at(ROW_BOX));
     let row = build(out, div);
     let _ = std::panic::catch_unwind(|| {
         if let Some(priority) = rank(id, false) {
@@ -127,7 +140,7 @@ unsafe extern "C" fn channel(out: *mut u8, div: *mut u8, id: u64) -> *mut u8 {
 }
 
 unsafe extern "C" fn retained(div: *mut u8, key: *const u8, n: usize, id: u64) -> *mut u8 {
-    let tag: unsafe extern "C" fn(*mut u8, *const u8, usize, u64) -> *mut u8 = std::mem::transmute(base() + ROW_KEY);
+    let tag: unsafe extern "C" fn(*mut u8, *const u8, usize, u64) -> *mut u8 = std::mem::transmute(at(ROW_KEY));
     let row = tag(div, key, n, id);
     std::panic::catch_unwind(|| rank(id, false).map_or(row, |p| native_rows::retained_pin(row, p))).unwrap_or(row)
 }

@@ -93,8 +93,13 @@ pub enum DiscordOp {
     },
     SetCustomStatus(CustomStatusInput),
     ClearCustomStatus,
-    /// Restore the custom status snapshot the host captured before this plugin changed it.
+    /// Restore the custom status snapshot the host captured before this plugin changed it. The host
+    /// keeps the snapshot across restarts, leaves a status the user set meanwhile alone, and also
+    /// restores by itself when the plugin is turned off.
     RestoreCustomStatus,
+    /// What the Spotify account connected to Discord is playing, on any device. The result is
+    /// `{connected, is_playing, progress_ms, age_ms, track: {id, name, artists, album, duration_ms, explicit} | null}`.
+    SpotifyPlayer,
     /// Trigger Phoenix's native quest list refresh (`GET /quests/@me`).
     RefreshQuests,
     /// Report video playback progress in seconds (`0.0..=86_400.0`) for an enrolled quest.
@@ -177,6 +182,7 @@ impl DiscordOp {
             | Self::MarkRead { .. }
             | Self::ClearCustomStatus
             | Self::RestoreCustomStatus
+            | Self::SpotifyPlayer
             | Self::RefreshQuests
             | Self::EnrollQuest { .. }
             | Self::ClaimQuestReward { .. } => {}

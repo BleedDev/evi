@@ -446,3 +446,115 @@ impl Painter {
         r
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::*;
+
+    unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 400,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+        tex.unwrap()
+    }
+
+    /// Cards, icons and a switch, as the Plugins page has them
+    unsafe fn page(p: &Painter, tex: &ID3D11Texture2D) {
+        p.begin_surface(&tex.cast().unwrap(), 120.0).unwrap();
+        for i in 0..6 {
+            let r = Rect::new(8.0 + (i % 2) as f32 * 250.0, 8.0 + (i / 2) as f32 * 100.0, 240.0, 90.0);
+            p.fill(r, 12.0, Colour([1.0, 1.0, 1.0, 0.1]));
+            p.stroke(r, 12.0, 1.0, Colour([1.0, 1.0, 1.0, 0.2]));
+            p.icon("close", r.x + 180.0, r.y + 60.0, 20.0, Colour([1.0, 1.0, 1.0, 0.7]));
+            p.circle(r.x + 200.0, r.y + 20.0, 9.0, Colour([1.0, 1.0, 1.0, 1.0]));
+        }
+        p.end().unwrap();
+    }
+
+    unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut copy = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+        let (copy, ctx) = (copy.unwrap(), dev.GetImmediateContext().unwrap());
+        ctx.CopyResource(&copy, tex);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let mut out = Vec::new();
+        for y in 0..desc.Height {
+            out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), desc.Width as usize * 4));
+        }
+        ctx.Unmap(&copy, 0);
+        out
+    }
+
+    /// How many of `frames` frames of the page come out wrong while a wallpaper is drawn on `back`
+    unsafe fn wrong_frames(dev: &ID3D11Device, back: ID3D11Device, frames: usize) -> usize {
+        let img = Image::current().unwrap();
+        let p = Painter::new(&img, &dev.cast().unwrap()).unwrap();
+        let tex = target(dev);
+        page(&p, &tex);
+        let right = pixels(dev, &tex);
+        let stop = AtomicBool::new(false);
+        let back = std::sync::Mutex::new(Some(SendDevice(back)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let SendDevice(back) = back.lock().unwrap().take().unwrap();
+                let p = Painter::new(&Image::current().unwrap(), &back.cast().unwrap()).unwrap();
+                let tex = target(&back);
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = p.begin_surface(&tex.cast().unwrap(), 96.0);
+                    p.fill(Rect::new(0.0, 0.0, 640.0, 400.0), 0.0, Colour([0.1, 0.1, 0.1, 1.0]));
+                    let _ = p.end();
+                }
+            });
+            let mut wrong = 0;
+            for _ in 0..frames {
+                page(&p, &tex);
+                // Rarely (1 frame in 18,000) one edge pixel is a shade off for a single frame, also with
+                // two devices. The damage this looks for is whole shapes: hundreds of pixels and more
+                let off = pixels(dev, &tex).chunks(4).zip(right.chunks(4)).filter(|(a, b)| a != b).count();
+                wrong += (off > 16) as usize;
+            }
+            stop.store(true, Ordering::Relaxed);
+            wrong
+        })
+    }
+    struct SendDevice(ID3D11Device);
+    unsafe impl Send for SendDevice {}
+
+    #[test]
+    fn the_wallpaper_never_spoils_a_page() {
+        unsafe {
+            let (page, _) = crate::comp::new_device().unwrap();
+            let (back, _) = crate::comp::new_device().unwrap();
+            assert_eq!(wrong_frames(&page, back, 300), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "shows why: two threads drawing on one device spoil each other's shapes"]
+    fn one_device_for_two_threads() {
+        unsafe {
+            let (dev, _) = crate::comp::new_device().unwrap();
+            let wrong = wrong_frames(&dev, dev.clone(), 300);
+            println!("{wrong} of 300 frames came out wrong");
+            assert!(wrong > 0);
+        }
+    }
+}

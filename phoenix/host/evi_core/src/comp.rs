@@ -500,6 +500,8 @@ unsafe impl Send for Layer {}
 
 pub static LAYERS: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 pub static D3D: Mutex<Option<(ID3D11Device, IDXGIFactory2)>> = Mutex::new(None);
+/// The wallpaper's device: its own, since it draws on a thread of its own (backdrop.rs)
+pub static BACK_D3D: Mutex<Option<(ID3D11Device, IDXGIFactory2)>> = Mutex::new(None);
 
 /// Swaps a function pointer in place (an import slot or a vtable entry), returning the old one.
 unsafe fn swap_ptr(slot: *mut usize, new: usize) -> Result<usize, String> {
@@ -804,35 +806,44 @@ unsafe extern "system" fn set_root(this: *mut c_void, visual: *mut c_void) -> HR
     hr
 }
 
-/// Evi's own D3D11 device, for its layers' swap chains.
+/// Evi's own D3D11 device, for its pages' swap chains.
 fn d3d() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
-    let mut g = D3D.lock().unwrap();
+    kept(&D3D)
+}
+
+fn kept(place: &Mutex<Option<(ID3D11Device, IDXGIFactory2)>>) -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
+    let mut g = place.lock().unwrap();
     if let Some(d) = g.as_ref() {
         return Ok(d.clone());
     }
-    unsafe {
-        let mut dev = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            None,
-        )?;
-        let dev: ID3D11Device = dev.unwrap();
-        // Phoenix's UI thread makes swap chains on it, Evi's render thread draws with it
-        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        let dxgi: IDXGIDevice = dev.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        *g = Some((dev.clone(), factory.clone()));
-        Ok((dev, factory))
+    let made = unsafe { new_device()? };
+    *g = Some(made.clone());
+    Ok(made)
+}
+
+/// A D3D11 device one thread draws on. Another thread may make swap chains on it, but not draw:
+/// Direct2D keeps its state on the device, and two threads' drawing mixes it up for good
+pub(crate) unsafe fn new_device() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
+    let mut dev = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut dev),
+        None,
+        None,
+    )?;
+    let dev: ID3D11Device = dev.unwrap();
+    // Phoenix's UI thread makes swap chains on it, one of Evi's threads draws with it
+    if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
     }
+    let dxgi: IDXGIDevice = dev.cast()?;
+    let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+    Ok((dev, factory))
 }
 
 pub fn client_size(hwnd: isize) -> (u32, u32) {
@@ -897,6 +908,7 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
                 let dev: IDCompositionDevice2 = unk.cast().map_err(|e| e.to_string())?;
                 dev.CreateVisual().map_err(|e| e.to_string())?.cast().map_err(|e| e.to_string())?
             };
+            let (d3d, factory) = kept(&BACK_D3D).map_err(|e| e.to_string())?;
             let chain = our_chain(&factory, &d3d, &desc).map_err(|e| e.to_string())?;
             EVI_CHAINS.lock().unwrap().push(chain.as_raw() as usize);
             hook_presents(chain.as_raw(), "Evi");

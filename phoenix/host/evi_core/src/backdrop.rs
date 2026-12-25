@@ -166,7 +166,7 @@ struct Picture {
 
 unsafe fn run() -> windows::core::Result<()> {
     let (d3d, _) = loop {
-        if let Some(d) = crate::comp::D3D.lock().unwrap().clone() {
+        if let Some(d) = crate::comp::BACK_D3D.lock().unwrap().clone() {
             break d;
         }
         std::thread::sleep(Duration::from_millis(100));

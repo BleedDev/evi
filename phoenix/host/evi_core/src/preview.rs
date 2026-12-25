@@ -49,7 +49,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
-        "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
+        "people" | "counter" | "row" | "settings" => Some(people::Sample::load(&tokens, page)?),
         _ => None,
     };
     let mut ui = if _sample.is_some() {
@@ -59,10 +59,15 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     } else {
         Ui::new(painter, tokens)
     };
-    if matches!(page, "row" | "counter") {
-        let name = if page == "row" { "Row inspector" } else { "Message counter" };
+    if matches!(page, "row" | "counter" | "settings") {
+        // "settings": any plugin's page, called EVI_PLUGIN_NAME
+        let name = match page {
+            "row" => "Row inspector".to_string(),
+            "counter" => "Message counter".to_string(),
+            _ => std::env::var("EVI_PLUGIN_NAME").unwrap_or_else(|_| "Plugin".into()),
+        };
         ui.data.plugins.push(crate::data::Plugin {
-            id: people::ID.into(), name: name.into(), description: String::new(), version: "1".into(),
+            id: people::ID.into(), name, description: String::new(), version: "1".into(),
             authors: vec![], native: false, enabled_by_default: true, has_settings: true, store: false, changelog: vec![],
         });
         ui.open_dialog(crate::ui::Dialog::Settings(people::ID.into()));

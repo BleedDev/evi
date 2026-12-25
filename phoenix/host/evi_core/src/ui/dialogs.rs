@@ -29,6 +29,8 @@ const MAX_LEGACY_LINES: usize = 256;
 const MAX_LEGACY_LINE_BYTES: usize = 16 * 1024;
 const MAX_LEGACY_ITEMS: usize = 128;
 const MAX_LEGACY_BUTTONS: usize = 8;
+/// Between a `Widget::Card`'s edge and what's in it
+const CARD_PAD: f32 = 12.0;
 
 /// One parsed item in a legacy `Plugin::dialog` modal.
 #[derive(Clone, Debug, PartialEq)]
@@ -1037,13 +1039,15 @@ impl Ui {
 
     fn node_text_style(&self, style: UiTextStyle, rgb: Option<u32>) -> crate::paint::TextStyle {
         let base_col = match style {
-            UiTextStyle::Muted | UiTextStyle::Label => self.c.subtle,
+            UiTextStyle::Muted | UiTextStyle::Label | UiTextStyle::Caption => self.c.subtle,
             _ => self.c.strong,
         };
         let col = rgb.map_or(base_col, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match style {
             UiTextStyle::Heading => ts(18.0, 600, col, 22.0),
             UiTextStyle::Label => ts(12.0, 600, col, 16.0),
+            UiTextStyle::Title => ts(15.0, 600, col, 20.0),
+            UiTextStyle::Caption => ts(13.0, 400, col, 18.0),
             UiTextStyle::Code | UiTextStyle::HighlightedCode => ts(13.0, 400, col, 18.0).mono(),
             UiTextStyle::Muted => ts(14.0, 400, col, 18.0),
             _ => ts(14.0, 400, col, 20.0),
@@ -1157,6 +1161,12 @@ impl Ui {
                 }
             }
             Widget::Input { .. } => (140.0_f32.min(max_w), true),
+            // Buttons under each other are as wide as the widest of them
+            Widget::Stack { horizontal: false, .. }
+                if !node.children.is_empty() && node.children.iter().all(|c| matches!(c.widget, Widget::Button { .. })) =>
+            {
+                (node.children.iter().map(|c| self.widget_intrinsic_w(c, max_w).0).fold(0.0, f32::max), false)
+            }
             Widget::Stack { .. } => (max_w.min(140.0), true),
             _ => (max_w.min(120.0), true),
         }
@@ -1220,6 +1230,11 @@ impl Ui {
                 let g = f32::from(*gap).min(48.0);
                 self.hstack_layout(&node.children, g, w, *align).1
             }
+            Widget::Card { gap } => {
+                let sum: f32 = node.children.iter().map(|c| self.node_height(c, w - 2.0 * CARD_PAD)).sum();
+                sum + f32::from(*gap).min(48.0) * node.children.len().saturating_sub(1) as f32 + 2.0 * CARD_PAD
+            }
+            Widget::Text { style: UiTextStyle::Title, .. } => 20.0,
             Widget::Text { value, style, rgb } => {
                 let st = self.node_text_style(*style, *rgb);
                 self.p.layout(value, &st, w, true).2.max(18.0)
@@ -1242,12 +1257,19 @@ impl Ui {
     pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
         let mut out: Option<(u32, ExtInput)> = None;
         match &node.widget {
-            Widget::Stack { horizontal: false, gap, .. } => {
+            Widget::Stack { horizontal: false, gap, align, .. } => {
                 let g = f32::from(*gap).min(48.0);
                 let mut y = r.y;
                 for child in &node.children {
                     let h = self.node_height(child, r.w);
-                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x, y, r.w, h));
+                    // What has a width of its own goes where the stack says; the rest fills it anyway
+                    let free = match (align, self.widget_intrinsic_w(child, r.w)) {
+                        (Align::End, (w, false)) => r.w - w,
+                        (Align::Center, (w, false)) => (r.w - w) * 0.5,
+                        _ => 0.0,
+                    }
+                    .max(0.0);
+                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x + free, y, r.w - free, h));
                     if out.is_none() {
                         out = ev;
                     }
@@ -1264,6 +1286,17 @@ impl Ui {
                     if out.is_none() {
                         out = ev;
                     }
+                }
+            }
+            Widget::Card { gap } => {
+                self.p.fill(r, 8.0, self.c.hover);
+                let mut y = r.y + CARD_PAD;
+                for child in &node.children {
+                    let w = r.w - 2.0 * CARD_PAD;
+                    let h = self.node_height(child, w);
+                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x + CARD_PAD, y, w, h));
+                    out = out.or(ev);
+                    y += h + f32::from(*gap).min(48.0);
                 }
             }
             _ => {
@@ -1533,7 +1566,7 @@ impl Ui {
             }
             Widget::Text { value, style, rgb } => {
                 let st = self.node_text_style(*style, *rgb);
-                self.p.text(value, r.x, r.y, r.w, &st, true);
+                self.p.text(value, r.x, r.y, r.w, &st, *style != UiTextStyle::Title);
             }
             Widget::Badge { text, rgb } => {
                 let style = ts(13.0, 600, self.c.strong, 18.0);

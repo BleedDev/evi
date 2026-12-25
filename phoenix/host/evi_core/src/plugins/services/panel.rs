@@ -8,7 +8,7 @@ use std::sync::{Mutex, Weak};
 
 pub(super) fn supported(node: &Node) -> bool {
     match &node.widget {
-        Widget::Stack { .. } => node.children.iter().all(supported),
+        Widget::Stack { .. } | Widget::Card { .. } => node.children.iter().all(supported),
         Widget::Icon(image) | Widget::Image { image, .. } => match image {
             Image::Frames { svgs, .. } => image.valid() && svgs.iter().all(|svg| svg.len() <= 8192),
             Image::Svg(svg) => svg.len() <= 8192,
@@ -18,14 +18,14 @@ pub(super) fn supported(node: &Node) -> bool {
         Widget::Person(_) | Widget::Text { .. } | Widget::Badge { .. } | Widget::Toggle { .. }
         | Widget::Checkbox { .. } | Widget::Picker { .. } | Widget::Divider | Widget::Progress { .. }
         | Widget::Slider { .. } | Widget::Range { .. } | Widget::Input { .. } => true,
-        Widget::Button { icon: None, label, .. } => !label.is_empty() && label.chars().count() <= 32,
+        Widget::Button { icon: None, label, .. } => !label.is_empty() && label.chars().count() <= 48,
         _ => false,
     }
 }
 
 pub(super) fn dialog_supported(node: &Node) -> bool {
     match &node.widget {
-        Widget::Stack { .. } => node.children.iter().all(dialog_supported),
+        Widget::Stack { .. } | Widget::Card { .. } => node.children.iter().all(dialog_supported),
         _ => supported(node),
     }
 }
@@ -39,7 +39,7 @@ fn append(plugin_id: &str, out: &mut Vec<UiItem>, key: NonZeroU64, scope: u64, n
         Widget::Stack { horizontal: false, .. } => {
             for child in &node.children { append(plugin_id, out, key, scope, child); }
         }
-        Widget::Stack { horizontal: true, .. } => {
+        Widget::Stack { horizontal: true, .. } | Widget::Card { .. } => {
             crate::ui::dialogs::put_settings_stack(plugin_id, key, scope, node.clone());
             out.push(UiItem::Widget { key, scope, node: node.tag, widget: node.widget.clone() });
         }

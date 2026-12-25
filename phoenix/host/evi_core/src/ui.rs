@@ -1509,7 +1509,7 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
-                UiItem::Widget { key, scope, node, widget: evi_plugin::extensions::ui::Widget::Stack { horizontal: true, .. } } => {
+                UiItem::Widget { key, scope, node, widget: evi_plugin::extensions::ui::Widget::Stack { horizontal: true, .. } | evi_plugin::extensions::ui::Widget::Card { .. } } => {
                     dialogs::settings_stack(id, *key, *scope, *node)
                         .map_or(0.0, |stack| self.node_height(&stack, inner))
                 }
@@ -1576,7 +1576,7 @@ impl Ui {
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
-                UiItem::Widget { key, scope, node, widget: evi_plugin::extensions::ui::Widget::Stack { horizontal: true, .. } } => {
+                UiItem::Widget { key, scope, node, widget: evi_plugin::extensions::ui::Widget::Stack { horizontal: true, .. } | evi_plugin::extensions::ui::Widget::Card { .. } } => {
                     if let Some(stack) = dialogs::settings_stack(id, *key, *scope, *node) {
                         let saved_mouse = self.mouse;
                         if (!body.contains(self.press_at.0, self.press_at.1) && (self.down || self.released))

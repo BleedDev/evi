@@ -65,7 +65,13 @@ pub enum Align { Start, Center, End, Stretch }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum TextStyle { Body, Muted, Heading, Label, Code, HighlightedCode, Markup }
+pub enum TextStyle {
+    Body, Muted, Heading, Label, Code, HighlightedCode, Markup,
+    /// A card's title: one line, cut off with an ellipsis when it's too long
+    Title,
+    /// Small text under a title
+    Caption,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +122,8 @@ pub enum Widget {
     /// Draw this user in a plugin panel, including marks supplied by other plugins.
     Person(Person),
     Stack { horizontal: bool, gap: u16, align: Align, wrap: bool },
+    /// A panel with a background and padding of its own, its children under each other.
+    Card { gap: u16 },
     Text { value: String, style: TextStyle, rgb: Option<u32> },
     Button { label: String, icon: Option<Image>, style: ButtonStyle, active: bool, disabled: bool, active_rgb: Option<u32> },
     Input { value: String, placeholder: String, search: bool, multiline: bool },
@@ -152,7 +160,7 @@ impl Node {
             if depth >= 32 || !tags.insert(node.tag) || tags.len() > 4096 {
                 return Err(format!("duplicate tag or oversized tree at {}", node.tag));
             }
-            if !node.children.is_empty() && !matches!(node.widget, Widget::Stack { .. }) {
+            if !node.children.is_empty() && !matches!(node.widget, Widget::Stack { .. } | Widget::Card { .. }) {
                 return Err(format!("{} cannot contain children", node.tag));
             }
             let valid = match &node.widget {

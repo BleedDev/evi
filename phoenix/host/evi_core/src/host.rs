@@ -221,6 +221,7 @@ pub fn has(name: &str) -> bool {
             | "ext.http"
             | "ext.commands"
             | "ext.media"
+            | "ext.voice"
             | "ext.views"
             | "fields_v1"
             | "toasts"
@@ -244,6 +245,7 @@ pub fn has(name: &str) -> bool {
         "identify_properties" => crate::native_ui::identify::available() || able_has(name),
         // Told for the account shown, which the gateway names
         "channel_select" | "drafts" | "voice_select" => able_has(name) && able_has("gateway"),
+        "voice" => crate::native_ui::client_ops::available() && able_has("gateway"),
         "messages" => crate::messages::works() || able_has(name),
         "files" => crate::media::port().is_some() || able_has(name),
         _ => able_has(name),
@@ -334,8 +336,12 @@ unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *
 }
 // Evi doesn't mute you or write in the message box yet: both went through Phoenix's accessibility
 // tree, which costs every frame once it's asked for (pages.rs)
-unsafe extern "C" fn h_voice(_: *mut c_void, _line: Str) -> bool {
-    false
+unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
+    use crate::plugins::services::voice;
+    let Some(change) = voice::Change::parse(line.get()) else { return false };
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    voice::request(&Arc::from_raw(ptr), change)
 }
 unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
     false
@@ -355,10 +361,14 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
         "channel_select" => Some("channel_select"),
         "drafts" => Some("drafts"),
         "voice_select" => Some("voice_select"),
+        "voice" => Some("native_voice_ops"),
         _ => None,
     };
     if let Some(integration) = looked_for {
         crate::native_ui::asked(&ctx(c).id, integration);
+    }
+    if name == "voice" && has(name) {
+        crate::plugins::services::voice::VOICE.may_ask(ctx(c));
     }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }

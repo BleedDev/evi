@@ -1402,6 +1402,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    static JOINED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    struct Joins(#[allow(dead_code)] evi_plugin::extensions::Handle);
+    impl Plugin for Joins {
+        fn new(evi: Evi) -> Self {
+            Self(evi.register(9, evi_plugin::extensions::Resource::VoiceJoin).unwrap())
+        }
+        fn extension(&self, event: evi_plugin::extensions::Event) -> evi_plugin::extensions::Reply {
+            if let evi_plugin::extensions::Event::VoiceJoin { tag, channel } = event {
+                JOINED.lock().unwrap().push((tag, channel));
+            }
+            evi_plugin::extensions::Reply::Pass
+        }
+    }
+
     /// In processes of their own: they sign accounts in, and the other tests have none
     #[test]
     fn with_accounts_signed_in() {
@@ -1440,6 +1454,14 @@ mod tests {
                 assert_eq!(moved(1, "101", None), [r#"picked {"channel_id":null,"guild_id":"12"}"#, "VOICE_STATE_UPDATE"]);
                 crate::stores::voice_asks(Some(20));
                 assert_eq!(moved(2, "102", Some("20")), ["VOICE_STATE_UPDATE"], "an account that isn't shown");
+            });
+            with_plugin::<Joins>("joins-test", "", |_| {
+                drop(LOADED.read().unwrap().iter().find_map(services::account));
+                for channel in [Some("40"), Some("40"), None, Some("50")] {
+                    moved(1, "101", channel);
+                    moved(2, "102", channel);
+                }
+                assert_eq!(*JOINED.lock().unwrap(), [(9, 40), (9, 50)]);
             });
         }
     }

@@ -25,6 +25,7 @@ mod panel;
 pub(crate) mod review;
 pub(crate) mod sounds;
 pub(crate) mod viewer;
+pub(crate) mod voice;
 pub(super) use panel::items;
 #[cfg(test)]
 pub(crate) use panel::header_pressed;
@@ -208,8 +209,7 @@ fn supports_action(action: &Action) -> bool {
         // Navigation requires a live GPUI &mut App pointer on Phoenix's UI thread (available in menu handlers only).
         Action::Navigate(_) => false,
         Action::DiscordOp(op) => discord_ops::supports(op),
-        Action::Voice(_) | Action::OpenSharePicker | Action::InsertComposer(_) | Action::Choose { .. }
-        | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
+        Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
         _ => false,
     }

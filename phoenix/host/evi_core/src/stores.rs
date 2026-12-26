@@ -85,13 +85,20 @@ pub(crate) fn legacy_lookup(kind: &str, id: &str) -> Option<String> {
     found.or_else(|| crate::native_ui::labels::lookup(kind, id))
 }
 
+/// Where someone is in voice, by what Discord sent the account shown
+pub(crate) fn voice_channel(user: u64) -> Option<u64> {
+    let account = crate::discord::confirmed()?;
+    let live = live::read_guard()?;
+    live.matches_account(account).then(|| live.voice_state(user)).flatten()?.channel_id
+}
+
 /// Feed a gateway dispatch frame into the live store and return coalesced change deltas.
 pub(crate) fn observe_gateway(connection: usize, event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
     live::observe(connection, event, bytes)
 }
 
-pub(crate) use live::{end_use, start_use, voice_picked};
-pub(crate) use own_voice::asks as voice_asks;
+pub(crate) use live::{end_use, just_in, own_channel, start_use, voice_picked};
+pub(crate) use own_voice::{asks as voice_asks, hears_asks as hears_voice_asks};
 
 /// Bring the shown account's live store to the front on account change / panel switch.
 pub(crate) fn on_account_changed() {

@@ -250,7 +250,7 @@ impl Accounts {
     fn signed_in(&mut self, connection: usize, account: u64, session: Option<String>) {
         self.connections.retain(|_, a| *a != account);
         self.connections.insert(connection, account);
-        self.own_voice.signed_in(account, session, Instant::now());
+        own_voice::asked(|asked| self.own_voice.signed_in(account, session, asked, Instant::now()));
     }
 
     /// Your own join or leave, when that's what this `VOICE_STATE_UPDATE` is
@@ -336,6 +336,17 @@ pub(crate) fn voice_picked(connection: usize, bytes: &[u8]) -> Option<Value> {
     let choice = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).note_own_voice(connection, bytes)?;
     let shown = crate::discord::me().and_then(|me| crate::discord::id(&me));
     (shown == Some(choice.account)).then(|| choice.data())
+}
+
+/// The voice channel `account` is in from this Phoenix
+pub(crate) fn own_channel(account: u64) -> Option<u64> {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.channel(account)
+}
+
+/// Whether `account` was taken out of `channel` here within the last few minutes, by a moderator or a
+/// lost connection, and you've picked nothing since
+pub(crate) fn just_in(account: u64, channel: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.just_in(account, channel, Instant::now())
 }
 
 /// While no account is confirmed the last one's store stays; readers check whose it is.

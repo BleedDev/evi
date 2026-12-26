@@ -23,6 +23,7 @@ use windows::Win32::System::{
 
 pub(crate) mod blur;
 pub(crate) mod channels;
+pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
@@ -660,7 +661,7 @@ fn start_again(now_in: &[&str]) {
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 9] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 10] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
@@ -670,6 +671,7 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         ("channel_select", |i| drop(crate::composer::find_open(i)), crate::composer::install_open),
         ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
         ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
+        ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -711,6 +713,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("channel_select", "channel_select", crate::composer::find_open(img).map(|f| crate::log(&format!("composer: open {:#x}", f - img.base)))),
         ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
         ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
+        ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,

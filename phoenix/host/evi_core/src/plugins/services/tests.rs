@@ -138,9 +138,13 @@ fn action_and_query_probes_never_queue_work() {
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
     for action in [
         Action::Copy("no write".into()), Action::RecordShortcut,
-        Action::Voice(Voice::ToggleMute), Action::Voice(Voice::Leave), Action::ImportSound("plugin-alert".into()),
+        Action::ImportSound("plugin-alert".into()),
     ] {
         assert_eq!(ask(Call::ProbeAction(action)), Answer::Ok);
+    }
+    for action in [Action::Voice(Voice::ToggleMute), Action::Voice(Voice::Leave), Action::OpenSharePicker, Action::InsertComposer("x".into())] {
+        assert_eq!(ask(Call::ProbeAction(action.clone())), Answer::Error(Error::Unsupported));
+        assert_eq!(ask(Call::Perform { tag: 1, action }), Answer::Error(Error::Unsupported));
     }
     assert_eq!(ask(Call::ProbeQuery(Query::KeysHeld)), Answer::Ok);
     assert_eq!(ask(Call::ProbeQuery(Query::FavoriteGifs)), Answer::Error(Error::Unsupported));

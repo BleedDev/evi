@@ -15,23 +15,28 @@ use serde_json::{json, Value};
 const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 /// After a new `READY`, Phoenix asks for the call it was in again
 const RESTORED_WITHIN: Duration = Duration::from_secs(30);
+const JUST_IN: Duration = Duration::from_secs(5 * 60);
 
 /// The channels Phoenix asked for lately, None to leave voice. Apart from the accounts, so the
 /// thread that asks never waits for an event being read.
-static ASKED: Mutex<Asked> = Mutex::new(Asked(Vec::new()));
+static ASKED: Mutex<Asked> = Mutex::new(Asked { channels: Vec::new(), heard: false });
 
-pub(super) struct Asked(Vec<(Option<u64>, Instant)>);
+pub(super) struct Asked {
+    channels: Vec<(Option<u64>, Instant)>,
+    /// Evi hears what Phoenix asks for. Until then, leaving yourself looks like being taken out.
+    heard: bool,
+}
 
 impl Asked {
     fn note(&mut self, channel: Option<u64>, at: Instant) {
-        self.0.retain(|(c, t)| *c != channel && at.duration_since(*t) < ANSWERED_WITHIN);
-        self.0.push((channel, at));
+        self.channels.retain(|(c, t)| *c != channel && at.duration_since(*t) < ANSWERED_WITHIN);
+        self.channels.push((channel, at));
     }
 
     /// Whether Discord's `channel` answers one, which is then done
     fn answered(&mut self, channel: Option<u64>, at: Instant) -> bool {
-        let asked = self.0.iter().any(|(c, t)| *c == channel && at.duration_since(*t) < ANSWERED_WITHIN);
-        self.0.retain(|(c, _)| !asked || *c != channel);
+        let asked = self.channels.iter().any(|(c, t)| *c == channel && at.duration_since(*t) < ANSWERED_WITHIN);
+        self.channels.retain(|(c, _)| !asked || *c != channel);
         asked
     }
 }
@@ -43,6 +48,10 @@ pub(super) fn asked<R>(f: impl FnOnce(&mut Asked) -> R) -> R {
 /// Phoenix is sending an op 4 for this channel, None to leave voice
 pub(crate) fn asks(channel: Option<u64>) {
     asked(|a| a.note(channel, Instant::now()));
+}
+
+pub(crate) fn hears_asks() {
+    asked(|a| a.heard = true);
 }
 
 #[derive(Default)]
@@ -76,26 +85,56 @@ impl Choice {
 }
 
 #[derive(Default)]
-pub(super) struct Own(HashMap<u64, Account>);
+pub(super) struct Own {
+    accounts: HashMap<u64, Account>,
+    left: Left,
+}
+
+/// Where each account was taken out of, and when
+#[derive(Default)]
+struct Left(Vec<(u64, u64, Instant)>);
+
+impl Left {
+    fn note(&mut self, account: u64, channel: u64, at: Instant) {
+        self.0.retain(|(a, c, t)| (*a, *c) != (account, channel) && at.duration_since(*t) < JUST_IN);
+        self.0.push((account, channel, at));
+    }
+
+    fn forget(&mut self, account: u64) {
+        self.0.retain(|(a, ..)| *a != account);
+    }
+}
 
 impl Own {
-    pub(super) fn signed_in(&mut self, account: u64, session: Option<String>, at: Instant) {
-        let before = self.0.remove(&account).and_then(|a| a.channel());
-        self.0.insert(account, Account { session, before_ready: before.map(|c| (c, at)), ..Default::default() });
+    pub(super) fn signed_in(&mut self, account: u64, session: Option<String>, asked: &Asked, at: Instant) {
+        let before = self.accounts.remove(&account).and_then(|a| a.channel());
+        let hung_up = asked.channels.iter().any(|(c, t)| c.is_none() && at.duration_since(*t) < RESTORED_WITHIN);
+        if let Some(channel) = before.filter(|_| asked.heard && !hung_up) {
+            self.left.note(account, channel, at);
+        }
+        self.accounts.insert(account, Account { session, before_ready: before.map(|c| (c, at)), ..Default::default() });
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(u64) -> bool) {
-        self.0.retain(|a, _| keep(*a));
+        self.accounts.retain(|a, _| keep(*a));
+    }
+
+    pub(super) fn channel(&self, account: u64) -> Option<u64> {
+        self.accounts.get(&account)?.channel()
+    }
+
+    pub(super) fn just_in(&self, account: u64, channel: u64, at: Instant) -> bool {
+        self.left.0.iter().any(|(a, c, t)| (*a, *c) == (account, channel) && at.duration_since(*t) < JUST_IN)
     }
 
     /// On whichever device you are
     pub(super) fn state(&self, account: u64) -> Option<&VoiceState> {
-        self.0.get(&account)?.now.as_ref()
+        self.accounts.get(&account)?.now.as_ref()
     }
 
     pub(super) fn update(&mut self, state: VoiceState, session: Option<&str>, asked: &mut Asked, at: Instant) -> Option<Choice> {
         let (id, guild) = (state.user_id, state.guild_id);
-        let account = self.0.get_mut(&id)?;
+        let account = self.accounts.get_mut(&id)?;
         let ours = session == account.session.as_deref();
         if !ours && state.channel_id.is_none() {
             account.now = account.now.take().filter(|_| account.here);
@@ -108,6 +147,12 @@ impl Own {
         let restored = channel.is_some()
             && account.before_ready.is_some_and(|(c, t)| Some(c) == channel && at.duration_since(t) < RESTORED_WITHIN);
         let chosen = ours && asked.answered(channel, at);
+        if !ours || (chosen && was != channel) {
+            // Wherever you were taken out of before, you've chosen since, here or on another device
+            self.left.forget(id);
+        } else if let Some(was) = was.filter(|&was| asked.heard && Some(was) != channel) {
+            self.left.note(id, was, at);
+        }
         (chosen && was != channel && !restored).then_some(Choice { account: id, guild, channel })
     }
 }
@@ -125,13 +170,13 @@ mod tests {
 
     impl Phoenix {
         fn new(session: &str, at: Instant) -> Self {
-            let mut p = Self { own: Own::default(), asked: Asked(Vec::new()) };
+            let mut p = Self { own: Own::default(), asked: Asked { channels: Vec::new(), heard: true } };
             p.signs_in(session, at);
             p
         }
 
         fn signs_in(&mut self, session: &str, at: Instant) {
-            self.own.signed_in(ME, Some(session.into()), at);
+            self.own.signed_in(ME, Some(session.into()), &self.asked, at);
         }
 
         /// The channel of the choice plugins are told of
@@ -145,7 +190,7 @@ mod tests {
 
         /// Here, and on any device
         fn channels(&self) -> [Option<u64>; 2] {
-            [self.own.0[&ME].channel(), self.own.state(ME).and_then(|s| s.channel_id)]
+            [self.own.channel(ME), self.own.state(ME).and_then(|s| s.channel_id)]
         }
     }
 
@@ -165,11 +210,16 @@ mod tests {
         assert_eq!(p.hears("pc", Some(20), s(8)), Some(Some(20)), "you went back");
         assert_eq!(p.hears("pc", None, s(9)), None, "a moderator disconnected you");
         assert_eq!(p.channels(), [None, None]);
+        assert!(p.own.just_in(ME, 20, s(10)) && !p.own.just_in(ME, 30, s(10)), "you left 30 yourself");
+        assert!(!p.own.just_in(ME, 20, s(9) + JUST_IN) && !p.own.just_in(8, 20, s(10)));
 
         p.asked.note(Some(50), s(20));
         assert_eq!(p.hears("pc", Some(50), s(36)), None, "Discord never answered that one");
+        assert_eq!(p.hears("pc", Some(60), s(38)), None, "moved again");
+        assert!(p.own.just_in(ME, 50, s(39)));
         p.asked.note(None, s(40));
         assert_eq!(p.hears("pc", None, s(41)), Some(None), "you left");
+        assert!(!p.own.just_in(ME, 50, s(42)) && !p.own.just_in(ME, 60, s(42)), "nothing brings you back after that");
     }
 
     #[test]
@@ -185,6 +235,46 @@ mod tests {
         assert_eq!(p.channels(), [None, Some(40)]);
         p.hears("phone", None, t);
         assert_eq!(p.channels(), [None, None]);
+    }
+
+    #[test]
+    fn joining_on_your_phone_after_being_thrown_out_is_choosing() {
+        let t = Instant::now();
+        let mut p = Phoenix::new("pc", t);
+        p.asked.note(Some(20), t);
+        p.hears("pc", Some(20), t);
+        p.hears("pc", None, t);
+        assert!(p.own.just_in(ME, 20, t));
+        p.hears("phone", Some(20), t);
+        assert!(!p.own.just_in(ME, 20, t));
+    }
+
+    #[test]
+    fn nothing_brings_you_back_while_leaving_cant_be_told_from_being_taken_out() {
+        let t = Instant::now();
+        let mut p = Phoenix::new("pc", t);
+        p.asked.heard = false;
+        p.hears("pc", Some(20), t);
+        p.hears("pc", None, t);
+        assert!(!p.own.just_in(ME, 20, t));
+        p.hears("pc", Some(20), t);
+        p.signs_in("next", t);
+        assert!(!p.own.just_in(ME, 20, t));
+    }
+
+    #[test]
+    fn hanging_up_during_a_reconnect_is_leaving() {
+        let t = Instant::now();
+        let mut p = Phoenix::new("one", t);
+        p.asked.note(Some(20), t);
+        p.hears("one", Some(20), t);
+        p.signs_in("two", t);
+        assert!(p.own.just_in(ME, 20, t), "the connection was lost");
+        p.asked.note(Some(20), t);
+        p.hears("two", Some(20), t);
+        p.asked.note(None, t);
+        p.signs_in("three", t);
+        assert!(!p.own.just_in(ME, 20, t));
     }
 
     #[test]

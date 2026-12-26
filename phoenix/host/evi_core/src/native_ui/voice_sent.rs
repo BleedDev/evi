@@ -42,7 +42,9 @@ fn channel_at(img: &Image, f: usize) -> bool {
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, SerializeFn>(find(img)?), serialize as SerializeFn)
+    crate::hook::install(&HOOK, std::mem::transmute::<usize, SerializeFn>(find(img)?), serialize as SerializeFn)?;
+    crate::stores::hears_voice_asks();
+    Ok(())
 }
 
 unsafe extern "C" fn serialize(payload: *const u8, out: *mut c_void) -> *mut c_void {

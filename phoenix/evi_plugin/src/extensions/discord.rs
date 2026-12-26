@@ -45,6 +45,18 @@ impl CustomStatusInput {
     }
 }
 
+/// The status beside your name, as in Discord's own status menu: what you can set. What Discord
+/// reports of a person is `stores::Presence::status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Status {
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+}
+
 /// Typed, policy-gated Discord actions executed as the confirmed account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,9 +103,21 @@ pub enum DiscordOp {
         #[serde(default)]
         message: Option<NonZeroU64>,
     },
+    /// Evi asks the person first, once for each plugin, together with [`DiscordOp::SetStatus`].
     SetCustomStatus(CustomStatusInput),
+    /// Asks as [`DiscordOp::SetCustomStatus`] does.
     ClearCustomStatus,
-    /// Restore the custom status snapshot the host captured before this plugin changed it.
+    /// Set your status. With `expires_at_ms` (Unix milliseconds) the end is kept in your account's
+    /// settings, so it ends on every device, and you're `Online` again. Evi asks the person first, once
+    /// for each plugin.
+    SetStatus {
+        status: Status,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
+    },
+    /// Restore the custom status snapshot the host captured before this plugin changed it. The host
+    /// keeps the snapshot across restarts, leaves a status the user set meanwhile alone, and also
+    /// restores by itself when the plugin is turned off.
     RestoreCustomStatus,
     /// Trigger Phoenix's native quest list refresh (`GET /quests/@me`).
     RefreshQuests,
@@ -176,6 +200,7 @@ impl DiscordOp {
             | Self::UnpinMessage { .. }
             | Self::MarkRead { .. }
             | Self::ClearCustomStatus
+            | Self::SetStatus { .. }
             | Self::RestoreCustomStatus
             | Self::RefreshQuests
             | Self::EnrollQuest { .. }

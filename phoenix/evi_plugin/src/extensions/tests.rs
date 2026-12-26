@@ -262,7 +262,11 @@ fn resource_and_image_validation_enforces_invariants() {
     for r in bad_resources { assert!(r.validate().is_err(), "{r:?}"); }
     assert!(Image::Url("https://cdn.example.com/a.png".into()).valid());
     assert!(Image::Url("data:image/png;base64,iVBOR".into()).valid());
-    for bad in ["https://", "https://example.com/a b", "data:image/svg+xml,<svg/>"] {
+    assert!(Image::Url("http://127.0.0.1:50123/evi/sample/face_1.png".into()).valid());
+    for bad in [
+        "https://", "https://example.com/a b", "data:image/svg+xml,<svg/>", "http://127.0.0.1/evi/sample/a.png",
+        "http://127.0.0.1:50123/other/sample/a.png", "http://127.0.0.1:50123/evi/sample", "http://127.0.0.1:50123/evi/a/b/c",
+    ] {
         assert!(!Image::Url(bad.into()).valid(), "{bad}");
     }
 }
@@ -349,6 +353,22 @@ fn rich_marks_respect_the_same_reserved_names_as_plain_marks() {
     row.insert(Slot::AfterName, &mut room, 16., 4., |x| visible.push(x.clone()));
     assert_eq!(visible, ["Clock"]);
     assert_eq!(room, 80.);
+}
+
+#[test]
+fn a_popup_is_small_and_takes_no_typing() {
+    let popup = |node: Node| Rendered { popup: Some(node), ..Default::default() }.validate();
+    let list = |n: usize| Node::column(0).children((0..n).map(|_| Node::text(0, "Robin")));
+    assert!(popup(list(MAX_POPUP_NODES - 1)).is_ok() && popup(list(MAX_POPUP_NODES)).is_err());
+    assert!(popup(Node::row(1).beside(Side::Right, list(MAX_POPUP_NODES - 1))).is_err(), "its cards count");
+    let day = Node::date(1, "From", None, None, None);
+    for field in [Node::field(1, "", ""), day] {
+        assert!(popup(Node::row(0).child(field.clone())).is_err());
+        assert!(popup(Node::row(0).beside(Side::Right, field)).is_err());
+    }
+    assert!(popup(Node::row(1).child(Node::text(1, "").press())).is_err(), "as any other tree");
+    let old: Rendered = serde_json::from_str(r#"{"pieces":[],"tint":null}"#).unwrap();
+    assert_eq!(old, Rendered::default());
 }
 
 #[test]
@@ -531,6 +551,7 @@ fn discord_ops_mounts_outcomes_and_validation() {
         DiscordOp::MarkRead { channel: nz(1), message: Some(nz(2)) },
         DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Listening".into()), emoji_name: Some("🎵".into()), ..Default::default() }),
         DiscordOp::ClearCustomStatus,
+        DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: Some(1_800_000_000_000) },
         DiscordOp::RestoreCustomStatus,
     ];
     for op in &ops {
@@ -560,6 +581,8 @@ fn discord_ops_mounts_outcomes_and_validation() {
         Mount::MessageActions,
         Mount::Dialog { id: "review".into() },
         Mount::Popout { id: "quick".into() },
+        Mount::MemberList,
+        Mount::UserPanel,
     ] {
         Resource::View { at: mount, root: Node::text(1, "ok") }.validate().unwrap();
     }
@@ -691,4 +714,19 @@ fn hide_typing_wire_name() {
     assert_eq!(serde_json::from_str::<Resource>(r#""hide_typing""#).unwrap(), Resource::HideTyping);
     assert_eq!(Resource::HideTyping.capability(), Capability::Gateway);
     Resource::HideTyping.validate().unwrap();
+}
+
+#[test]
+fn formats_are_asked_for_within_limits() {
+    use intl::*;
+
+    let ok = |language: Option<&str>, formats: Vec<Format>| Query::Format { language: language.map(Into::into), formats }.validate().is_ok();
+    let day = || Format::date(0, Width::Medium).time(Width::Short);
+    assert!(ok(None, vec![day(); MAX_FORMATS]) && ok(Some("es-419"), vec![Format::ago(-1, Unit::Day), Format::number(1.5)]));
+    assert!(!ok(None, vec![day(); MAX_FORMATS + 1]) && !ok(Some("../de"), vec![]) && !ok(Some(""), vec![]));
+    let fields = |skeleton: &str| Format::Fields { at_ms: 0, skeleton: skeleton.into() };
+    assert!(ok(None, vec![fields("MMMdjm")]) && !ok(None, vec![fields("d 'x'")]));
+    for bad in [Format::Date { at_ms: 0, date: None, time: None }, Format::ago(1, Unit::Megabyte), Format::number(f64::NAN)] {
+        assert!(!ok(None, vec![bad]));
+    }
 }

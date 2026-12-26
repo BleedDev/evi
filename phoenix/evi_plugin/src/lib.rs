@@ -26,16 +26,26 @@
 //! `LOAD_MESSAGES_SUCCESS`, on Phoenix builds where Evi finds them. Changing one changes nothing,
 //! and `replace_event` answers false for it, except `MESSAGE_SEND`:
 //! - `VOICE_CHANNEL_SELECT` (`Feature::VoiceSelect`): `{guild_id, channel_id}` for a voice channel
-//!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`.
+//!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`,
+//!   which also follows each of these: Discord's answer comes after the event, never before it.
+//!   A join or leave a plugin asked for (`Evi::voice`) counts as yours.
 //! - `CHANNEL_SELECT` (`Feature::ChannelSelect`): `{guild_id, channel_id}` for a chat you opened,
-//!   `guild_id` null for a DM.
-//! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type, at most ten a second.
-//! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself made to
+//!   `guild_id` null for a DM and missing while Evi can't tell. Not sent again for the chat that's
+//!   open already, nor for a thread beside it.
+//! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type: the first change at
+//!   once, then one every half second at most, always ending with the last. `content` is what would
+//!   be sent (a mention is `<@id>`), and "" once it's sent or emptied. Evi asks the person before a
+//!   plugin's first one; until they allow it none arrive.
+//! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself is making to
 //!   Discord's API ("DELETE", "/users/@me/relationships/5"), the path without its query. Never a
 //!   body, never a route Evi refuses plugins (`Evi::discord`), and never a plugin's own requests.
+//!   It's told as the request leaves, so it may still fail, and once more each time Phoenix tries
+//!   again.
 //! - `MESSAGE_SEND` (`Feature::Sending`): `{channel_id, content}` of a message you're sending,
 //!   before it leaves. Discord gets the `content` that comes out of `gateway`, changed in place or
-//!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere.
+//!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere. Evi asks
+//!   the person first; until they allow it none arrive. The chat shows what they typed until
+//!   Discord answers, then what was sent.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -479,10 +489,12 @@ pub enum Feature {
     InterPlugin,
     /// Rewriting outbound gateway `IDENTIFY` client properties (`Resource::IdentifyProperties`).
     IdentifyProperties,
+    /// Clicks on a row's icons (`Rendered::clickable`) and a popup of your own over them (`Rendered::popup`)
+    RowPopups,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 52] = [
+    pub const ALL: [Feature; 53] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -535,6 +547,7 @@ impl Feature {
         Feature::DiscordOps,
         Feature::InterPlugin,
         Feature::IdentifyProperties,
+        Feature::RowPopups,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -591,6 +604,7 @@ impl Feature {
             Feature::DiscordOps => "discord_ops",
             Feature::InterPlugin => "inter_plugin",
             Feature::IdentifyProperties => "identify_properties",
+            Feature::RowPopups => "row_popups",
         }
     }
 }
@@ -768,13 +782,22 @@ impl Evi {
     /// Makes a request to Discord's API as you (the account `me` names), through Phoenix's own
     /// client, so it waits behind Phoenix's rate limits for its route. `req.url` is a path under
     /// the API, a query allowed ("/channels/5/messages?limit=100"); `done` gets the status,
-    /// Discord's headers (its rate limit ones too) and body, later, on another thread. The plugin
-    /// never holds your token: of its own headers only `Content-Type` and `X-Audit-Log-Reason` go.
+    /// Discord's headers (its rate limit ones, `Retry-After` and `Content-Type`) and body, later,
+    /// on another thread, whatever the status: a search that isn't indexed yet comes as Discord's
+    /// 202 with its `retry_after`. The next request can be made from `done`. The plugin never holds
+    /// your token: of its own headers only `X-Audit-Log-Reason` goes, and a body is JSON.
+    ///
+    /// Evi asks the person once per list of routes, in plain words, when the first request is made;
+    /// `done` waits for the answer. What can't be undone (a DELETE, a ban or a block, roles, a
+    /// member's or a channel's settings) is only made in a run they started: by pressing a button or
+    /// menu item of the plugin's or running its command, up to an hour ago, with no more than five
+    /// minutes between such requests since. Shortcuts don't count.
     ///
     /// False when Evi won't make it (then `done` isn't called): a request the plugin's `API`
-    /// doesn't list (`api_allows`); a route Evi never makes for a plugin, whatever it lists
-    /// (signing in and out, tokens, MFA, your email, phone and password, payments, deleting or
-    /// disabling the account, OAuth); while another of its requests is out; after Discord answered
+    /// doesn't list (`api_allows`); a route Evi makes for no plugin, whatever it lists. Messages,
+    /// reactions, channels, servers, members, expressions, relationships, notes and profiles are
+    /// open; signing in and out, tokens, MFA, your account and its settings, payments, purchases,
+    /// quests, OAuth and webhooks aren't. Also while another of its requests is out; after Discord answered
     /// one with 401 or asked for a captcha or a verification, when Evi stops the plugin's
     /// requests and tells you; or on an Evi without it (`Feature::Discord`).
     pub fn discord(&self, req: Request, done: impl FnOnce(Result<Response, String>) + Send + 'static) -> bool {
@@ -904,6 +927,14 @@ impl Evi {
     }
     /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
     /// On hosts that ask first, true means queued for approval, not that the mic changed.
+    /// `Voice::Join` needs the person's yes once, and then a reason to believe they want that channel,
+    /// by Evi's own knowledge rather than the plugin's:
+    /// - they were in it a few minutes ago and didn't leave by themselves, or
+    /// - their press just now was about it: `Event::IconClick` with `double` on someone who is in it, or
+    ///   an item in that person's or the channel's menu.
+    ///
+    /// For any other channel it has to follow a press on something of the plugin's, and Evi asks by the
+    /// channel's name each time. It never unmutes them, and Evi limits how often.
     pub fn voice(&self, v: Voice) -> bool {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
     }
@@ -1300,6 +1331,8 @@ pub enum OptKind {
     /// One of a few choices, each a value and the label shown for it, and the value it has until
     /// changed
     Select { default: String, choices: Vec<(String, String)> },
+    /// One of the others, which Evi doesn't show (`Opt::hidden`)
+    Hidden(Box<OptKind>),
 }
 
 impl Opt {
@@ -1333,6 +1366,15 @@ impl Opt {
     pub fn select(key: &str, label: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Opt {
         let choices = choices.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
         Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Select { default: default.into(), choices } }
+    }
+    /// Not shown by Evi, for a setting your own design in `Mount::SettingsPage` changes with
+    /// `Action::SetSetting`: Evi takes only what this setting's kind and limits allow, as for a shown
+    /// one. Last, after `max` and `secret`.
+    pub fn hidden(mut self) -> Opt {
+        if !matches!(self.kind, OptKind::Hidden(_)) {
+            self.kind = OptKind::Hidden(Box::new(self.kind));
+        }
+        self
     }
     /// Whether every Evi that shows settings shows this one (switches and numbers)
     #[doc(hidden)]
@@ -1472,7 +1514,7 @@ pub enum MenuKind {
     /// A menu Evi can't tell (plugins get no target ids for it)
     #[default]
     Other,
-    /// A chat message (`channel`, `message`)
+    /// A chat message (`channel`, `message`, and its author in `user` when Evi has seen it)
     Message,
     /// A channel, thread or group DM in the list (`channel`)
     Channel,
@@ -1606,6 +1648,11 @@ impl Opt {
                 fields.extend(choices.iter().flat_map(|(v, l)| [v.as_str(), l.as_str()]));
                 ui_line(&fields)
             }
+            // As the line of a shown one, under a name an older Evi passes over
+            OptKind::Hidden(kind) => {
+                let shown = Opt { kind: (**kind).clone(), ..self.clone() }.line();
+                format!("hidden{}", shown.trim_start_matches("opt"))
+            }
         }
     }
 }
@@ -1731,6 +1778,7 @@ impl Icon {
     pub const HEART: Icon = Icon("Heart");
     pub const BELL: Icon = Icon("Bell");
     pub const EYE: Icon = Icon("Eye");
+    pub const EYE_SLASH: Icon = Icon("EyeSlash");
     pub const PIN: Icon = Icon("Pin");
     pub const LOCK: Icon = Icon("Lock");
     pub const GLOBE: Icon = Icon("GlobeEarth");
@@ -1890,8 +1938,8 @@ impl Sound {
 pub enum Notice {
     /// One of Discord's toasts at the bottom of Phoenix's window
     Toast { text: String, tone: Tone, icon: Option<Icon> },
-    /// A Windows notification, shown only while Phoenix isn't in front; clicking it brings
-    /// Phoenix forward
+    /// A Windows notification, shown only while Phoenix isn't in front (`notice` is false while it
+    /// is, so a toast can stand in); clicking it brings Phoenix forward
     System { title: String, text: String },
     Sound(Sound),
 }
@@ -2627,7 +2675,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 52);
+        assert_eq!(Feature::ALL.len(), 53);
         let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
         assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
@@ -2741,6 +2789,8 @@ mod tests {
         assert!(Opt::switch("on", "On", "", true).basic());
         // `max` and `secret` are for text only
         assert_eq!(Opt::switch("on", "On", "", true).max(3).secret(), Opt::switch("on", "On", "", true));
+        let line = Opt::number("n", "N", "", 3, 1, 9, 2).hidden().hidden().line();
+        assert_eq!(line.split(LABEL_SEP).collect::<Vec<_>>(), ["hidden", "n", "number", "N", "", "3", "1", "9", "2"]);
     }
 
     #[test]

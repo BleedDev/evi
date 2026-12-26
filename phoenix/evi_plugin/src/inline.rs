@@ -14,9 +14,16 @@ pub enum Slot {
     AfterTimestamp,
     /// At the end of a profile's badge strip, separate from its display name.
     ProfileBadges,
+    /// With the round buttons at the row's end, before the first. After the name on a Discord version
+    /// where Evi can't. An Evi older than this place draws nothing: ask with `Evi::probe` of a
+    /// `Decorate::Person` there.
+    Actions,
 }
 
 impl Slot {
+    /// In a row's order
+    pub const ALL: [Slot; 6] = [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges, Slot::Actions];
+
     /// Whether the row has this position. Skip a missing timestamp rather than moving marks.
     pub fn fits(self, place: Place) -> bool {
         match self {
@@ -24,6 +31,7 @@ impl Slot {
             Self::AfterBadges => matches!(place, Place::DmList | Place::MemberList | Place::FriendsList | Place::ChatHeader),
             Self::BeforeTimestamp | Self::AfterTimestamp => place == Place::ChatHeader,
             Self::ProfileBadges => matches!(place, Place::Profile | Place::ProfilePopout),
+            Self::Actions => place == Place::FriendsList,
         }
     }
 
@@ -34,12 +42,12 @@ impl Slot {
             Self::BeforeTimestamp => "before_time",
             Self::AfterTimestamp => "after_time",
             Self::ProfileBadges => "profile_badges",
+            Self::Actions => "actions",
         }
     }
 
     fn parse(name: &str) -> Option<Self> {
-        const ALL: [Slot; 5] = [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges];
-        ALL.into_iter().find(|s| s.name() == name)
+        Self::ALL.into_iter().find(|s| s.name() == name)
     }
 }
 
@@ -190,6 +198,8 @@ mod tests {
         row.insert(Slot::AfterBadges, &mut room, 16.0, 4.0, |icon| children.push(icon.clone()));
         assert_eq!(children, ["Clock", "GlobeEarth"]);
         assert_eq!(room, 19.5);
+        assert!(Slot::ALL.into_iter().all(|s| Slot::parse(s.name()) == Some(s)));
+        assert!(Place::ALL.into_iter().filter(|p| Slot::Actions.fits(*p)).eq([Place::FriendsList]));
         for mut width in [0., 19.9, f32::NAN, f32::INFINITY] {
             row.insert(Slot::AfterBadges, &mut width, 16., 4., |_| panic!("no room"));
         }

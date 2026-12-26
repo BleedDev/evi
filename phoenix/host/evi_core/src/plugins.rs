@@ -609,6 +609,12 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
     let store_deltas = crate::stores::observe_gateway(connection, &event, buf);
+    // Before the event it's read from, so a plugin knows which channels you picked
+    if event == "VOICE_STATE_UPDATE" {
+        if let Some(picked) = crate::stores::voice_picked(connection, buf) {
+            local("VOICE_CHANNEL_SELECT", &picked);
+        }
+    }
     // `message` (host.rs) opens only the messages Discord's own event is about;
     // also tombstone deleted IDs in history so stale SQLite rows never resurrect.
     let about = crate::host::messages_about(&event, buf);
@@ -1394,6 +1400,48 @@ mod tests {
         services::consent::forget(id);
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// In processes of their own: they sign accounts in, and the other tests have none
+    #[test]
+    fn with_accounts_signed_in() {
+        for test in ["plugins::tests::voice_reaches_a_plugin"] {
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", test]).output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run by with_accounts_signed_in"]
+    fn voice_reaches_a_plugin() {
+        use serde_json::json;
+        crate::discord::fixture_accounts();
+        let send = |connection: usize, event: &str, d: Value| {
+            gateway_on(connection, &mut serde_json::to_vec(&json!({ "t": event, "d": d })).unwrap());
+        };
+        let moved = |connection: usize, user: &str, channel: Option<&str>| {
+            send(connection, "VOICE_STATE_UPDATE", json!({ "user_id": user, "session_id": format!("pc{user}"), "guild_id": "12", "channel_id": channel }));
+            std::mem::take(&mut *HEARD.lock().unwrap()).into_iter().map(|(event, payload)| match event.as_str() {
+                "VOICE_CHANNEL_SELECT" => format!("picked {}", serde_json::from_str::<Value>(&payload).unwrap()["d"]),
+                _ => event,
+            }).collect::<Vec<_>>()
+        };
+        unsafe {
+            with_plugin::<Listener>("voice-test", "VOICE_CHANNEL_SELECT,VOICE_STATE_UPDATE", |_| {
+                for (connection, user) in [(1, "101"), (2, "102")] {
+                    send(connection, "READY", json!({ "session_id": format!("pc{user}"), "user": { "id": user }, "guilds": [] }));
+                }
+                crate::stores::voice_asks(Some(20));
+                assert_eq!(moved(1, "101", Some("20")), [r#"picked {"channel_id":"20","guild_id":"12"}"#, "VOICE_STATE_UPDATE"], "before the event");
+                assert_eq!(moved(2, "101", Some("20")), ["VOICE_STATE_UPDATE"], "the other account hears of it too");
+                assert_eq!(moved(1, "101", Some("30")), ["VOICE_STATE_UPDATE"], "somebody moved you");
+                crate::stores::voice_asks(None);
+                assert_eq!(moved(1, "101", None), [r#"picked {"channel_id":null,"guild_id":"12"}"#, "VOICE_STATE_UPDATE"]);
+                crate::stores::voice_asks(Some(20));
+                assert_eq!(moved(2, "102", Some("20")), ["VOICE_STATE_UPDATE"], "an account that isn't shown");
+            });
+        }
     }
 
     /// pages.rs, woken by the plugin's `refresh`, reads the marks before the plugin has set its own:

@@ -21,6 +21,7 @@ use evi_plugin::extensions::{
 use serde_json::{json, Value};
 
 pub(crate) mod live;
+mod own_voice;
 pub(crate) mod sqlite;
 
 use live::LiveStore;
@@ -89,7 +90,8 @@ pub(crate) fn observe_gateway(connection: usize, event: &str, bytes: &[u8]) -> V
     live::observe(connection, event, bytes)
 }
 
-pub(crate) use live::{end_use, start_use};
+pub(crate) use live::{end_use, start_use, voice_picked};
+pub(crate) use own_voice::asks as voice_asks;
 
 /// Bring the shown account's live store to the front on account change / panel switch.
 pub(crate) fn on_account_changed() {

@@ -1492,6 +1492,7 @@ impl Ui {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
+                UiItem::Hidden(_) => 0.0,
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let tw = if let UiItem::Row { button, .. } = it { self.beside_button(inner, button.as_ref()) } else { tw };
@@ -1558,6 +1559,7 @@ impl Ui {
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
                     changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
                 }
+                UiItem::Hidden(_) => {}
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
                     let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);

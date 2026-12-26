@@ -761,6 +761,8 @@ pub enum UiItem {
     Viewer(services::viewer::Viewer),
     Review(Box<services::review::Review>),
     Field(evi_plugin::extensions::settings::Field),
+    /// A setting the plugin's own design shows (`Opt::hidden`); `ui` leaves these out
+    Hidden(Box<UiItem>),
     Widget { key: std::num::NonZeroU64, scope: u64, node: u32, widget: evi_plugin::extensions::ui::Widget },
     Switch { key: String, label: String, description: String, default: bool },
     Number { key: String, label: String, description: String, default: i64, min: i64, max: i64, step: i64 },
@@ -780,6 +782,10 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
             let s = |i: usize| f.get(i).map_or(String::new(), |v| v.to_string());
             let n = |i: usize| f.get(i).and_then(|v| v.parse::<i64>().ok());
             match (f.first().copied(), f.get(2).copied()) {
+                (Some("hidden"), Some(_)) => {
+                    let shown = format!("opt{}", l.strip_prefix("hidden")?);
+                    parse_ui(&[shown]).pop().map(|i| UiItem::Hidden(Box::new(i)))
+                }
                 (Some("opt"), Some("switch")) => Some(UiItem::Switch { key: s(1), label: s(3), description: s(4), default: s(5) == "1" }),
                 (Some("opt"), Some("number")) => {
                     let (min, max, default) = (n(6)?, n(7)?, n(5)?);
@@ -858,9 +864,25 @@ fn ui_cache(id: &str) -> PathBuf {
     dir().join(id).join(".options")
 }
 
-/// A plugin's settings and rows: asked of it when it runs (and its settings noted for when it
-/// doesn't), else its settings as last noted
+/// A plugin's settings and rows, without the settings its own design shows
 pub fn ui(id: &str) -> Vec<UiItem> {
+    let mut items = asked(id);
+    items.retain(|i| !matches!(i, UiItem::Hidden(_)));
+    note_ui(id, items)
+}
+
+/// The same with those it shows itself
+pub(crate) fn declared(id: &str) -> Vec<UiItem> {
+    asked(id).into_iter().map(shown_or_not).collect()
+}
+
+pub(crate) fn shown_or_not(item: UiItem) -> UiItem {
+    if let UiItem::Hidden(item) = item { *item } else { item }
+}
+
+/// Asked of the plugin when it runs (and its settings noted for when it doesn't), else its settings
+/// as last noted
+fn asked(id: &str) -> Vec<UiItem> {
     let mut lines: Vec<String> = Vec::new();
     let mut running = false;
     let mut extra = Vec::new();
@@ -877,13 +899,14 @@ pub fn ui(id: &str) -> Vec<UiItem> {
             let items = parse_ui(&lines);
             let options = items
                 .iter()
+                .cloned()
+                .map(shown_or_not)
                 .filter(|item| match item {
                     UiItem::Switch { .. } => true,
                     UiItem::Select { choices, .. } => choices.len() <= 32,
                     _ => false,
                 })
                 .take(64)
-                .cloned()
                 .collect();
             if let Ok(mut state) = l.ctx.people.lock() {
                 state.options = options;
@@ -901,7 +924,7 @@ pub fn ui(id: &str) -> Vec<UiItem> {
             disk
         });
         lines = text.lines().map(String::from).collect();
-        return note_ui(id, parse_ui(&lines));
+        return parse_ui(&lines);
     }
     let options: String = lines
         .iter()
@@ -922,7 +945,7 @@ pub fn ui(id: &str) -> Vec<UiItem> {
     }
     let mut items = parsed.unwrap_or_else(|| parse_ui(&lines));
     items.extend(extra);
-    note_ui(id, items)
+    items
 }
 
 /// A plugin's timer is due (timers.rs, on its thread). The list stays read meanwhile, so the plugin
@@ -1531,7 +1554,7 @@ mod tests {
         struct Rows;
         impl Plugin for Rows {
             fn new(_: Evi) -> Self { Self }
-            fn options(&self) -> Vec<Opt> { vec![Opt::switch("on", "On", "", true)] }
+            fn options(&self) -> Vec<Opt> { vec![Opt::switch("on", "On", "", true), Opt::switch("own", "Own", "", true).hidden()] }
             fn fields(&self) -> Vec<Field> {
                 [EVIS, "field"].map(|id| Field::new(id, "A field", Control::Button(None))).into()
             }
@@ -1544,6 +1567,7 @@ mod tests {
             with_plugin::<Rows>(id, "", |ctx| {
                 let items = shown(ui(id));
                 assert_eq!((items.len(), rows(&items)), (3, vec!["field".to_string(), "row".into()]));
+                assert_eq!(declared(id).len(), 4);
                 let question = services::review::confirm(ctx, "Let it?".into(), "It can then.".into(), "Allow", false).unwrap();
                 assert_eq!(ui(id).len(), 4);
                 assert!(matches!(&shown(ui(id))[..], [UiItem::Review(_)]));

@@ -252,7 +252,7 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     for Write { ticket, ctx, tag, key, value } in jobs {
         let Some(ctx) = ctx.upgrade() else { continue };
         if !ticket.valid(&ctx) { continue; }
-        let items = crate::plugins::ui(&ctx.id);
+        let items = crate::plugins::declared(&ctx.id);
         let Ok(g) = LOADED.try_read() else {
             complete(&ctx, ticket, tag, Err(Error::Refused));
             continue;
@@ -274,5 +274,18 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     }
     for (ctx, ticket, tag, valid) in replies {
         complete(&ctx, ticket, tag, if valid { saved.clone() } else { Err(Error::Refused) });
+    }
+}
+
+#[test]
+fn a_hidden_setting_keeps_its_limits() {
+    use evi_plugin::Opt;
+    let choices = [("a", "A"), ("b", "B")];
+    let lines = [Opt::switch("on", "On", "", true).line(), Opt::number("n", "N", "", 3, 1, 9, 2).hidden().line(), Opt::select("s", "S", "", "a", &choices).hidden().line()];
+    let items = crate::plugins::parse_ui(&lines);
+    assert!(matches!(&items[..], [UiItem::Switch { .. }, UiItem::Hidden(_), UiItem::Hidden(_)]));
+    let declared: Vec<_> = items.into_iter().map(crate::plugins::shown_or_not).collect();
+    for (key, value, taken) in [("n", json!(9), true), ("n", json!(10), false), ("n", json!("9"), false), ("s", json!("b"), true), ("s", json!("c"), false), ("other", json!(1), false)] {
+        assert_eq!(accepts(&declared, key, &value), taken, "{key} {value}");
     }
 }

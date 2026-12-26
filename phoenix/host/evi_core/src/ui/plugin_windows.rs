@@ -30,6 +30,8 @@ const SPRING: [f32; 17] = [0.0, 0.08, 0.252, 0.447, 0.625, 0.769, 0.875, 0.946, 
 enum Anchor {
     Client([i32; 4]),
     Css(Rect),
+    /// In a corner card, which lies over the windows
+    Card(Rect),
 }
 
 struct Window {
@@ -143,6 +145,10 @@ pub(crate) fn pressed_at(plugin: &str, r: Rect) {
     note_press(plugin, Anchor::Css(r));
 }
 
+pub(crate) fn pressed_in_card(plugin: &str, r: Rect) {
+    note_press(plugin, Anchor::Card(r));
+}
+
 fn has_field(node: &Node) -> bool {
     matches!(node.widget.plain(), Widget::Input { .. }) || node.parts().any(has_field)
 }
@@ -159,7 +165,7 @@ fn tell_closed(w: &Window) {
 /// `Evi::hide`: the plugin knows, so nothing is said. Popouts opened from it go too.
 pub(super) fn hide(plugin: &str, id: &str) -> bool {
     let mut open = open();
-    let Some(at) = open.windows.iter().position(|w| w.plugin == plugin && w.id == id) else { return false };
+    let Some(at) = open.windows.iter().position(|w| w.plugin == plugin && w.id == id) else { return super::corners::hide(plugin, id) };
     open.windows.remove(at);
     while open.windows.get(at).is_some_and(|w| w.popout) {
         open.windows.remove(at);
@@ -170,7 +176,7 @@ pub(super) fn hide(plugin: &str, id: &str) -> bool {
 pub(super) fn update(plugin: &str, scope: u64, key: NonZeroU64, root: &Node) -> bool {
     let typed = has_field(root);
     let mut open = open();
-    let Some(w) = open.windows.iter_mut().find(|w| w.plugin == plugin && w.key == key) else { return false };
+    let Some(w) = open.windows.iter_mut().find(|w| w.plugin == plugin && w.key == key) else { return super::corners::update(plugin, scope, key, root) };
     w.scope = scope;
     w.named |= typed;
     w.root = Arc::new(root.clone());
@@ -181,7 +187,7 @@ pub(super) fn release(plugin: &str, key: NonZeroU64) -> bool {
     let mut open = open();
     let before = open.windows.len();
     open.windows.retain(|w| w.plugin != plugin || w.key != key);
-    open.windows.len() != before
+    open.windows.len() != before || super::corners::release(plugin, key)
 }
 
 /// All of a plugin's (`Some`) or everyone's, without a word to them: they stop or change accounts
@@ -192,7 +198,7 @@ pub(super) fn clear(plugin: Option<&str>) -> bool {
     if plugin.is_none() {
         *PRESSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    open.windows.len() != before
+    super::corners::clear(plugin) || open.windows.len() != before
 }
 
 /// Which windows a press closes, and whether it does nothing else: the popouts over what it's on, or else a
@@ -205,7 +211,7 @@ fn left_by(windows: &[Window], at: &[Rect], press: (f32, f32)) -> (Vec<NonZeroU6
         return (Some(last).filter(|n| !windows[*n].popout && beside(n)).map(|n| windows[n].key).into_iter().collect(), false);
     }
     let gone: Vec<&Window> = popouts.into_iter().map(|n| &windows[n]).filter(|w| !w.fresh).collect();
-    let toggles = gone.iter().any(|w| matches!(w.anchor, Some(Anchor::Css(r)) if r.contains(press.0, press.1)));
+    let toggles = gone.iter().any(|w| matches!(w.anchor, Some(Anchor::Css(r) | Anchor::Card(r)) if r.contains(press.0, press.1)));
     (gone.iter().map(|w| w.key).collect(), toggles)
 }
 
@@ -229,7 +235,7 @@ pub(crate) fn state_for_tests() -> (Vec<String>, bool) {
 }
 
 /// The plugin Evi has a question about, and which question
-fn question() -> Option<(String, u64)> {
+pub(super) fn question() -> Option<(String, u64)> {
     let (asking, top) = {
         let open = open();
         (open.asking.clone(), open.windows.last().map(|w| w.plugin.clone()))
@@ -259,8 +265,15 @@ fn spring(t: f32) -> f32 {
 }
 
 /// The click going on only closes a popout: nothing else hears it
-fn toggling() -> bool {
+pub(super) fn toggling() -> bool {
     open().toggling
+}
+
+/// A press on a corner card, which lies over the windows
+pub(super) fn press_on_card(press: (f32, f32)) {
+    let mut open = open();
+    let nowhere = vec![Rect::default(); open.windows.len()];
+    (open.leaving, open.toggling) = if open.windows.last().is_some_and(|w| w.popout) { left_by(&open.windows, &nowhere, press) } else { (vec![], false) };
 }
 
 /// Under its anchor, starting where that does or ending there (`at_end`); over it without room below
@@ -322,7 +335,11 @@ impl Ui {
         let beside_all = |(x, y): &(f32, f32)| !at.iter().any(|r| r.contains(*x, *y));
         let mut told = if question.is_none() { self.settings_beneath(window, heard.filter(beside_all)) } else { vec![] };
         let mut named = None;
+        let from_card = shown.iter().position(|w| matches!(w.anchor, Some(Anchor::Card(_))));
         for (n, w) in shown.iter().enumerate() {
+            if from_card == Some(n) {
+                self.cards_under(window, &at[n..]);
+            }
             let live = n >= base && question.is_none();
             self.mouse = heard.filter(|_| n == on);
             let keys = (n < last).then(|| (std::mem::take(&mut self.input.keys), std::mem::take(&mut self.input.chars)));
@@ -440,7 +457,7 @@ impl Ui {
     }
 
     /// Closes what the click leaves but for those it ended on
-    fn end_click(&mut self, ended_on: impl Fn(NonZeroU64) -> bool) {
+    pub(super) fn end_click(&mut self, ended_on: impl Fn(NonZeroU64) -> bool) {
         let leaving = {
             let mut open = open();
             open.toggling = false;
@@ -454,7 +471,7 @@ impl Ui {
         let room = if w.popout { (window.w - 2.0 * POPOUT_MARGIN, window.h - 2.0 * POPOUT_MARGIN) } else { (window.w - DIALOG_MARGIN.0, window.h - DIALOG_MARGIN.1) };
         let size = self.lay_boxes(&w.name(), &w.root, (room.0.max(1.0), room.1.max(1.0)), w.age);
         let (x, y, over) = match w.anchor.filter(|_| w.popout) {
-            Some(Anchor::Css(r)) => beside(window, r, size, false),
+            Some(Anchor::Css(r) | Anchor::Card(r)) => beside(window, r, size, false),
             // As Discord's toolbar popouts
             Some(Anchor::Client(px)) => {
                 let [l, t, r, b] = px.map(|v| v as f32 / self.p.scale());
@@ -499,7 +516,7 @@ impl Ui {
         self.dialog_open = true;
     }
 
-    fn name_for(&self, window: Rect, plugin: &str, card: Rect, pill: bool, opacity: f32) -> Label {
+    pub(super) fn name_for(&self, window: Rect, plugin: &str, card: Rect, pill: bool, opacity: f32) -> Label {
         let name = self.data.plugins.iter().find(|p| p.id == plugin).map(|p| p.name.as_str()).filter(|n| services::review::plain(n) && !n.contains('\n')).unwrap_or(plugin);
         let text = format!("Plugin: {name}");
         let (pad, lift) = if pill { PILL } else { (0.0, 0.0) };
@@ -517,7 +534,7 @@ impl Ui {
     }
 
     /// A name's own plate, for where there's no scrim behind it
-    fn draw_label(&mut self, label: &Label) {
+    pub(super) fn draw_label(&mut self, label: &Label) {
         if label.pill {
             self.p.fill(label.at.inset(-8.0, -1.0), 9.0, self.c.tooltip.alpha(label.opacity));
         }

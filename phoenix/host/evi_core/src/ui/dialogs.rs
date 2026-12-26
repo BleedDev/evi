@@ -169,8 +169,19 @@ pub(super) fn hand_over() -> bool {
         *guard = None;
         bump_generation();
         drop(guard);
-        super::plugin_windows::adopt(&plugin, &id, matches!(at, Mount::Popout { .. }), scope, key, root);
+        // A card gets here when its plugin was too busy to be asked in `show`
+        match at {
+            Mount::Card { corner, ms, .. } => super::corners::show(&plugin, &id, scope, key, root, corner, ms),
+            _ => super::plugin_windows::adopt(&plugin, &id, matches!(at, Mount::Popout { .. }), scope, key, root),
+        }
     }
+    true
+}
+
+/// A card isn't a dialog and leaves the open one alone
+fn show_card(plugin: &str, id: &str) -> bool {
+    let Some((Mount::Card { corner, ms, .. }, scope, key, root)) = crate::plugins::services::window_mount(plugin, id).flatten() else { return false };
+    super::corners::show(plugin, id, scope, key, root, corner, ms);
     true
 }
 
@@ -196,6 +207,9 @@ pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     }
     if !open && super::plugin_windows::hide(plugin_id, dialog_id) {
         crate::render::wake();
+        return true;
+    }
+    if open && show_card(plugin_id, dialog_id) {
         return true;
     }
     let Ok(mut guard) = ACTIVE.lock() else { return false };

@@ -1,9 +1,10 @@
 //! Plugins' own windows as they're drawn and pressed, into a picture in memory.
 use super::cards::Float;
-use super::plugin_windows::{open_for_tests, pressed, pressed_at, state_for_tests};
+use super::corners::show_for_tests;
+use super::plugin_windows::{open_for_tests, pressed, pressed_at, pressed_in_card, state_for_tests};
 use super::{dialogs, Dialog, Input, Rect, Ui};
 use crate::paint::Painter;
-use crate::preview::{read_back, Canvas};
+use crate::preview::{read_back, window::layers, Canvas};
 use crate::scan::Image;
 use evi_plugin::extensions::{ui::{Node, Shadow, Side}, Input as Said};
 use std::num::NonZeroU64;
@@ -131,6 +132,46 @@ fn a_popout_opens_at_what_was_pressed_in_the_card_over_an_icon() {
     }
     let list = ui.measured().into_iter().skip_while(|l| l != "== a/list").nth(1).unwrap();
     assert!(list.contains(&format!("| {} {} 150 100 |", card.x + 10.0, card.y + 10.0 + 30.0 + 8.0)), "{list}, the card at {card:?}");
+    dialogs::clear_all();
+}
+
+#[test]
+fn a_popout_lies_over_the_card_it_came_from() {
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dialogs::clear_all();
+    let key = |n| NonZeroU64::new(n).unwrap();
+    let block = |w: f32, h: f32, colour: u32| Node::column(1).size(w, h).background(colour);
+    let (red, green, blue) = (0xffff_0000, 0xff00_ff00, 0xff00_00ff);
+    open_for_tests("a", "dialog", false, key(1), block(700.0, 500.0, blue));
+    show_for_tests("a", "card", key(2), block(300.0, 120.0, red).pad(20.0).child(Node::row(2).size(80.0, 32.0).press()));
+    ui.open_dialog(Dialog::Plugin);
+    let mut after = |input: Input| unsafe {
+        ui.painter().begin_surface(&canvas.surface, 96.0).unwrap();
+        layers(&mut ui, WINDOW, &input);
+        ui.painter().end().unwrap();
+        let px = canvas.pixels().unwrap();
+        let at = move |x: usize, y: usize| px[(y * 800 + x) * 4..][..3].iter().rfold(0xff, |c, v| c << 8 | u32::from(*v));
+        let (ids, pressed) = state_for_tests();
+        (at, ids.join(" "), pressed)
+    };
+    let mut click = |x: f32, y: f32| {
+        let mouse = Input { mouse: Some((x, y)), press_at: (x, y), ..Input::new() };
+        drop(after(mouse.clone()));
+        drop(after(Input { pressed: true, down: true, ..mouse.clone() }));
+        let (_, _, pressed) = after(Input { released: true, ..mouse });
+        if pressed {
+            pressed_in_card("a", Rect::new(504.0, 476.0, 80.0, 32.0));
+            open_for_tests("a", "list", true, key(3), block(150.0, 100.0, green));
+        }
+        (0..10).for_each(|_| drop(after(Input::new())));
+        let (at, ids, _) = after(Input::new());
+        ([at(600, 440), at(600, 460), at(600, 500), at(700, 500)], ids, pressed)
+    };
+    assert_eq!(click(100.0, 100.0), ([blue, red, red, red], "dialog".into(), false), "a card lies over a dialog");
+    assert_eq!(click(520.0, 490.0), ([green, green, red, red], "dialog list".into(), true), "its popout over it");
+    assert_eq!(click(520.0, 460.0), ([green, green, red, red], "dialog list".into(), false), "what's on top hears the click");
+    assert_eq!(click(520.0, 490.0), ([blue, red, red, red], "dialog".into(), false), "its own button only closes it");
     dialogs::clear_all();
 }
 

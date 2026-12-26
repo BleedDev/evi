@@ -72,7 +72,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
-        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::SettingsPage, root } if root.widget.style().is_some() => {
+        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. } | Mount::SettingsPage, root } if root.widget.style().is_some() => {
             crate::ui::boxes::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
@@ -229,7 +229,7 @@ pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(Mount, u
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
     let state = l.ctx.people.try_lock().ok()?;
     let found = state.registry.entries().find_map(|(key, _, r)| match r {
-        Resource::View { at: at @ (Mount::Dialog { id: own } | Mount::Popout { id: own }), root } if own == id && root.widget.style().is_some() => {
+        Resource::View { at: at @ (Mount::Dialog { id: own } | Mount::Popout { id: own } | Mount::Card { id: own, .. }), root } if own == id && root.widget.style().is_some() => {
             Some((at.clone(), state.scope.0, key, root.clone()))
         }
         _ => None,
@@ -408,13 +408,13 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                         ctx.moved();
                     }
                     match &call {
-                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id }, root } } => {
+                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id } | Mount::Card { id: dialog_id, .. }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
                         }
                         Call::Release(key) => {
                             dropped_hotkey = state.hotkeys.take_release(*key);
                             if state.registry.entries().any(|(k, _, r)| {
-                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. }, .. })
+                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. }, .. })
                             }) {
                                 dialog_release = Some(*key);
                             }

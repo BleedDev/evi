@@ -80,6 +80,18 @@ fn summary(mut times: Vec<f64>) -> String {
     format!("{:.2} ms, at most {:.2} ms", times[times.len() / 2], times[times.len() - 1])
 }
 
+/// The windows and cards as render.rs draws them, each with the mouse if it's on them
+pub(crate) unsafe fn layers(ui: &mut Ui, window: Rect, input: &Input) {
+    let on_card = input.mouse.is_some_and(|(x, y)| ui.corners.taken.has(x, y));
+    let part = |on: bool| Input { mouse: input.mouse.filter(|_| on), pressed: input.pressed && on, released: input.released && on, ..input.clone() };
+    ui.corners.begin(&part(on_card), true);
+    if ui.dialog.is_some() {
+        ui.chat_dialog(window, &part(!on_card), FRAME);
+    }
+    ui.dt = FRAME;
+    ui.corner_cards(window);
+}
+
 impl Stage<'_> {
     unsafe fn frame(&mut self, input: &Input) -> Result<(), String> {
         self.ui.clock += f64::from(FRAME);
@@ -91,9 +103,7 @@ impl Stage<'_> {
         } else if !open && self.ui.dialog == Some(Dialog::Plugin) {
             self.ui.windows_gone();
         }
-        if self.ui.dialog.is_some() {
-            self.ui.chat_dialog(self.window, input, FRAME);
-        }
+        layers(&mut self.ui, self.window, input);
         self.ui.painter().end().map_err(said)
     }
 
@@ -177,7 +187,7 @@ pub unsafe fn window(img: &Image, theme: &str, job: &Job, acts: &[Act], size: (f
         stage.first = start.elapsed();
     }
     stage.settle(mouse)?;
-    if ![SETTINGS, "-"].contains(&job.window) && !crate::ui::dialogs::is_open() {
+    if ![SETTINGS, "-"].contains(&job.window) && !crate::ui::dialogs::is_open() && !stage.ui.cards_visible() {
         return Err(format!("the plugin has no dialog or popout \"{}\", or Evi refused it (see the log)", job.window));
     }
     for act in acts {

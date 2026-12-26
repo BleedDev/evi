@@ -19,7 +19,7 @@ use crate::in_frame::Which;
 use crate::log;
 use crate::paint::{Painter, Rect};
 use crate::scan::Image;
-use crate::ui::{Input, Ui};
+use crate::ui::{corners::Taken, Input, Ui};
 use crate::pages;
 
 static WAKE: Mutex<bool> = Mutex::new(false);
@@ -64,8 +64,8 @@ static RING: AtomicBool = AtomicBool::new(false);
 const HELD_KEY: isize = 1 << 30;
 /// The mouse over Evi's pop-ups (notices.rs), in window CSS px
 static NOTICE_INPUT: Mutex<Input> = Mutex::new(Input::new());
-/// Where the pop-ups take the mouse: their window, its scale, and their cards in client px
-static NOTICE_RECTS: Mutex<(isize, f32, Vec<windows::Win32::Foundation::RECT>)> = Mutex::new((0, 1.0, Vec::new()));
+/// Where the pop-ups take the mouse: their window, its scale, and what's there
+static NOTICE_RECTS: Mutex<(isize, f32, Taken)> = Mutex::new((0, 1.0, Taken::new()));
 /// The pointer is a hand over a pop-up's button
 static NOTICE_HAND: AtomicBool = AtomicBool::new(false);
 
@@ -74,7 +74,7 @@ static NOTICE_HAND: AtomicBool = AtomicBool::new(false);
 unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     let over = |x: i32, y: i32| -> Option<f32> {
         let g = NOTICE_RECTS.try_lock().ok()?;
-        (g.0 == hwnd.0 as isize && g.2.iter().any(|r| x >= r.left && y >= r.top && x < r.right && y < r.bottom)).then_some(g.1)
+        (g.0 == hwnd.0 as isize && g.2.has(x as f32 / g.1, y as f32 / g.1)).then_some(g.1)
     };
     match msg {
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
@@ -461,7 +461,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             }
             // A pop-up's clock running out (notices.rs)
-            if let Some(d) = ui.notices_wait() {
+            for d in [ui.notices_wait(), ui.cards_wait()].into_iter().flatten() {
                 wait = wait.min(d);
             }
             if let Some(d) = crate::native_rows::tips::wait() {
@@ -543,7 +543,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         crate::plugins::services::appearance::flush(&mut ui.p);
         crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
-        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *pages::MAIN.lock().unwrap() } else { None };
+        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() || ui.cards_visible() { *pages::MAIN.lock().unwrap() } else { None };
         crate::native_rows::tips::tell_clicks();
         let tip = if open.is_none() && closing.is_none() && !chat_dialog {
             crate::native_rows::tips::showing()
@@ -621,6 +621,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         last_frame = now;
         ui.painter().begin(&layer.swapchain, dpi * zoom)?;
         let window = Rect::new(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+        let notice_in = take_input(&NOTICE_INPUT);
+        let front = GetForegroundWindow().0 as isize == layer.hwnd;
+        ui.corners.begin(&notice_in, front);
         // Settings closed while a page was shown at rest, with its frames not known:
         // finish the close from halfway rather than vanish
         if !follow && open.is_none() && closing.is_none() && last_s >= 0.999 {
@@ -812,9 +815,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
         }
         // The pop-ups, over whatever was drawn
-        let notice_in = take_input(&NOTICE_INPUT);
-        let front = GetForegroundWindow().0 as isize == layer.hwnd;
-        let mut rects = Vec::new();
         if chat_dialog {
             ui.chat_dialog(window, &take_input(&INPUT), dt);
             chat_dialog = ui.modal();
@@ -835,11 +835,12 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             TYPING.store(false, Ordering::Relaxed);
         }
         if chat_dialog { shown_on = Some(layer.hwnd); }
-        rects.extend(ui.notices(window, &notice_in, front));
-        let noticed = ui.notices_visible();
-        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.notices_busy() && ui.hand(), Ordering::Relaxed);
-        let px = |v: f32| (v * scale).round() as i32;
-        *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
+        ui.corners.taken.notices = ui.notices(window, &notice_in, front);
+        let hand = ui.notices_busy() && ui.hand();
+        ui.corner_cards(window);
+        let noticed = ui.notices_visible() || ui.cards_visible();
+        NOTICE_HAND.store(notice_in.mouse.is_some() && (hand || ui.corners.hand), Ordering::Relaxed);
+        *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, ui.corners.taken.clone());
         if let Some((spot, popup)) = row_tip.as_ref().filter(|_| !chat_dialog) {
             let [l, t, r, b] = spot.bounds.map(|v| v / scale);
             let floated = ui.row_tip(window, Rect::new(l, t, r - l, b - t), popup, &crate::native_rows::tips::popup_input(spot.tag, scale));

@@ -32,6 +32,7 @@ pub struct Input {
 
 pub(crate) mod boxes;
 pub(crate) mod cards;
+pub(crate) mod corners;
 pub(crate) mod dialogs;
 mod drops;
 mod extensions;
@@ -225,6 +226,9 @@ pub struct Ui {
     question: extensions::Question,
     /// Seconds, which go on while nothing is drawn; `dt` is for what moves
     pub(crate) clock: f64,
+    /// `clock` when the corner cards were last drawn
+    cards_seen: f64,
+    pub(crate) corners: corners::Corners,
     /// Plugins' own designs; out while they're drawn
     boxes: Option<Box<boxes::Boxes>>,
     /// The tooltip of what's pointed at in one, drawn over all of them
@@ -232,6 +236,8 @@ pub struct Ui {
     /// The plugin whose settings its popouts lie over, and while those are drawn, what they hear
     under: Option<String>,
     beneath: Option<panels::Beneath>,
+    /// How much of its time the card being drawn has left (`Motion::RunOut`)
+    running_out: f32,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -299,10 +305,13 @@ impl Ui {
             image_clock: extensions::ImageClock::default(),
             question: extensions::Question::default(),
             clock: 0.0,
+            cards_seen: 0.0,
+            corners: corners::Corners::new(),
             boxes: Some(boxes::Boxes::new(tokens)),
             box_tip: None,
             under: None,
             beneath: None,
+            running_out: 1.0,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,

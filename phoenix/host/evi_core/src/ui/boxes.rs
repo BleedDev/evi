@@ -903,6 +903,10 @@ impl Ui {
                     let there = if way as u32 % 2 == 0 { way.fract() } else { 1.0 - way.fract() };
                     opacity *= 1.0 - (1.0 - low) * bezier(EASE_IN_OUT, there);
                 }
+                Motion::RunOut => {
+                    r.w *= self.running_out;
+                    running = false;
+                }
                 Motion::Spin { ms } => own = own * Matrix3x2::rotation(360.0 * (t / (f32::from(ms) / 1000.0)).fract(), r.x + r.w / 2.0, r.y + r.h / 2.0),
                 _ => running = false,
             }
@@ -921,7 +925,7 @@ impl Ui {
             self.p.layer(r.inset(-OUT, -OUT), None, opacity);
         }
 
-        let snapped = self.snap(r);
+        let snapped = if style.motion == Some(Motion::RunOut) { Rect { w: r.w, ..self.snap(r) } } else { self.snap(r) };
         let radius = round(style);
         match &style.shadow {
             Some(Shadow::Low) => self.p.shadow(snapped, radius, 1.0, 4.0, Colour([0.0, 0.0, 0.0, if boxes.light() { 0.08 } else { 0.14 }])),

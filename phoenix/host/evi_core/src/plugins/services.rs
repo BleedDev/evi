@@ -22,6 +22,7 @@ pub(crate) mod gifs;
 pub(crate) mod gestures;
 pub(crate) mod history;
 pub(crate) mod hotkeys;
+mod intl;
 mod panel;
 pub(crate) mod rest;
 pub(crate) mod review;
@@ -340,6 +341,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 Answer::Ok
             }
         }
+        Some(Call::ProbeQuery(ref query @ Query::Format { .. })) if query.validate().is_ok() => operation(intl::available()),
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
         Some(Call::ProbeQuery(query)) => {
             if let Err(e) = query.validate() {
@@ -347,7 +349,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else {
                 operation(matches!(
                     query,
-                    Query::Version | Query::LocalOffset(_) | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
+                    Query::Version | Query::LocalOffset(_) | Query::Region | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
                     | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
                     | Query::InlineMarks { .. } | Query::Entity(_) | Query::Entities(_) | Query::StoreSnapshot(_)
                     | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_)
@@ -407,8 +409,8 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
 }
 
 fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
+    query.validate()?;
     if chats::reads(&query) {
-        query.validate()?;
         chats::check(ctx)?;
     }
     Ok(match query {
@@ -418,6 +420,11 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::OnlineFriends => json!(crate::discord::friends::online()),
         Query::Version => json!(env!("CARGO_PKG_VERSION")),
         Query::LocalOffset(ms) => json!(offset(ms).ok_or_else(|| Error::Invalid("timestamp outside Windows range".into()))?),
+        Query::Region => json!(region().ok_or(Error::Missing)?),
+        Query::Format { language, formats } => {
+            let language = language.or_else(region).ok_or(Error::Missing)?;
+            json!(intl::write(&language, &formats).ok_or(Error::Missing)?)
+        }
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
@@ -434,6 +441,17 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         }
         _ => return Err(Error::Unsupported),
     })
+}
+
+/// The language and country Windows writes dates in, as "de-DE"
+fn region() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+    }
+    let mut name = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&name[..len as usize - 1]))
 }
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {

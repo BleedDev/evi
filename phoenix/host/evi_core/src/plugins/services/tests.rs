@@ -633,6 +633,24 @@ fn wave4_identify_properties_and_quest_ops_probes() {
 }
 
 #[test]
+fn formats_and_the_region_are_answered() {
+    use evi_plugin::extensions::intl::{Format, Unit};
+    let ctx = HostCtx::new("formats");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let format = |language: Option<&str>| Query::Format { language: language.map(Into::into), formats: vec![Format::ago(-1, Unit::Day)] };
+    for query in [Query::Region, format(None), format(Some("de"))] {
+        assert_eq!(ask(Call::ProbeQuery(query)), Answer::Ok);
+    }
+    assert_eq!(ask(Call::Read(format(Some("de")))), Answer::Data(json!(["gestern"])));
+    for call in [Call::ProbeQuery, Call::Read] {
+        assert!(matches!(ask(call(format(Some("../de")))), Answer::Error(Error::Invalid(_))));
+    }
+    let region = region().unwrap();
+    assert!(region.len() >= 2 && region.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)), "{region}");
+    assert_eq!(ask(Call::Read(Query::Region)), Answer::Data(json!(region)));
+}
+
+#[test]
 fn only_store_calls_keep_the_store() {
     use evi_plugin::extensions::stores::*;
     assert!(!uses_stores(&Call::Read(Query::Version)));

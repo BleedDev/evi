@@ -577,6 +577,12 @@ impl Ui {
         2.0 + 24.0 + text.ceil() + icon.map_or(0.0, |_| 22.0)
     }
 
+    /// How wide a row's text can be with its button to the right
+    pub(crate) fn beside_button(&self, w: f32, button: Option<&String>) -> f32 {
+        let taken = button.map_or(0.0, |label| self.button_w(label, None)).max(132.0);
+        (w - 16.0 - taken).max(80.0)
+    }
+
     /// Evi's Button: secondary (or accent), 34 tall with its border
     pub(crate) fn button(&mut self, id: &str, label: &str, icon: Option<&str>, x: f32, y: f32, accent: bool, disabled: bool) -> bool {
         let w = self.button_w(label, icon);
@@ -1487,6 +1493,7 @@ impl Ui {
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
+                    let tw = if let UiItem::Row { button, .. } = it { self.beside_button(inner, button.as_ref()) } else { tw };
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     lh + if description.is_empty() { 0.0 } else { 4.0 + self.p.layout(description, &desc_s, tw, true).2 }
                 }
@@ -1628,6 +1635,7 @@ impl Ui {
                     }
                 }
                 UiItem::Row { id: row, title, text, button, danger, enabled } => {
+                    let tw = self.beside_button(inner, button.as_ref());
                     self.p.text(title, x + 16.0, by, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {

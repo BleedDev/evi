@@ -104,6 +104,60 @@ pub(super) struct SqliteReader {
     conn: Connection,
 }
 
+fn varint(b: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = b.split_first()?;
+        *b = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The bytes of a field of a protobuf message (none for a number)
+fn field(mut message: &[u8], wanted: u64) -> Option<&[u8]> {
+    while !message.is_empty() {
+        let key = varint(&mut message)?;
+        let len = match key & 7 {
+            0 => {
+                varint(&mut message)?;
+                0
+            }
+            1 => 8,
+            2 => usize::try_from(varint(&mut message)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        let bytes = message.get(..len)?;
+        message = &message[len..];
+        if key >> 3 == wanted {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// `localization.locale` in Discord's PreloadedUserSettings, a wrapped string
+fn locale(settings: &[u8]) -> Option<String> {
+    let text = field(field(field(settings, 12)?, 1)?, 1)?;
+    let known = (2..=8).contains(&text.len()) && text.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    known.then(|| String::from_utf8_lossy(text).into_owned())
+}
+
+#[test]
+fn reads_discords_packed_settings() {
+    let message = |number: u8, body: &[u8]| [&[number << 3 | 2, body.len() as u8], body].concat();
+    let locale_of = |text: &str| locale(&[b"\x08\x96\x01".to_vec(), message(11, b"\x0a\x05\x0a\x03dnd"), message(12, &message(1, &message(1, text.as_bytes())))].concat());
+    assert_eq!(locale_of("pt-BR").as_deref(), Some("pt-BR"));
+    assert_eq!(locale_of("no/good"), None);
+    for broken in [&b"\x62"[..], b"\x62\xff", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", b"\x63"] {
+        assert_eq!(locale(broken), None);
+    }
+}
+
 impl SqliteReader {
     fn kv_get(&self, table: &str, key_a: &str, key_b: &str) -> Option<Value> {
         let sql = format!("SELECT v FROM \"{table}\" WHERE k = ?1 OR k = ?2 LIMIT 1");
@@ -145,7 +199,8 @@ impl SqliteReader {
             .collect()
     }
 
-    pub(super) fn user(&self, user_id: u64) -> Option<UserSummary> {
+    /// `guild`, a server they may be in, is looked in first: looking through every member takes a while
+    pub(super) fn user(&self, user_id: u64, guild: Option<u64>) -> Option<UserSummary> {
         if user_id == 0 {
             return None;
         }
@@ -163,6 +218,12 @@ impl SqliteReader {
             .and_then(|v| v.get("user").and_then(|u| parse_user(u, Some(user_id))))
         {
             return Some(u);
+        }
+        if let Some(guild) = guild {
+            let member = self.kv_get("members", &format!("{}:{padded}", pad_id(guild)), &format!("{guild}:{raw}"));
+            if let Some(u) = member.and_then(|m| parse_user(m.get("user")?, Some(user_id))) {
+                return Some(u);
+            }
         }
         let suffix = format!("%:{padded}");
         self.conn
@@ -372,7 +433,7 @@ impl SqliteReader {
         let v = self.kv_get("relationships", &padded, &raw)?;
         let mut rel = parse_relationship(&v, Some(user_id))?;
         if rel.user.is_none() {
-            rel.user = self.user(rel.user_id);
+            rel.user = self.user(rel.user_id, None);
         }
         Some(rel)
     }
@@ -385,9 +446,9 @@ impl SqliteReader {
                 let mut rel = parse_relationship(&v, parse_key_u64(&k))?;
                 if rel.user.is_none() {
                     let uid = rel.user_id;
-                    rel.user = users_cache.entry(uid).or_insert_with(|| self.user(uid)).clone();
+                    rel.user = users_cache.entry(uid).or_insert_with(|| self.user(uid, None)).clone();
                 } else if let Some(u) = rel.user.take() {
-                    let enriched = match users_cache.entry(u.id).or_insert_with(|| self.user(u.id)) {
+                    let enriched = match users_cache.entry(u.id).or_insert_with(|| self.user(u.id, None)) {
                         Some(base) => merge_user(base.clone(), u),
                         None => u,
                     };
@@ -463,7 +524,16 @@ impl SqliteReader {
                 });
             }
         }
+        if merged.as_ref().is_none_or(|m| m.locale.is_none()) {
+            if let Some(locale) = self.packed_settings().and_then(|s| locale(&s)) {
+                merged.get_or_insert_with(UserSettings::default).locale = Some(locale);
+            }
+        }
         merged
+    }
+
+    fn packed_settings(&self) -> Option<Vec<u8>> {
+        self.conn.query_row("SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'", [], |r| r.get(0)).optional().ok()?
     }
 
     pub(super) fn user_guild_setting(&self, guild_id: Option<u64>) -> Option<UserGuildSetting> {

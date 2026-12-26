@@ -124,9 +124,10 @@ fn resolve_user(
     reader: Option<&SqliteReader>,
     live: &LiveStore,
     id: u64,
+    guild: Option<u64>,
 ) -> Option<UserSummary> {
     let live_u = live.matches_account(account).then(|| live.user(id)).flatten();
-    let sql_u = reader.and_then(|r| r.user(id));
+    let sql_u = reader.and_then(|r| r.user(id, guild));
     match (sql_u, live_u) {
         (Some(base), Some(overlay)) => Some(merge_user(base, overlay)),
         (None, Some(u)) | (Some(u), None) => Some(u),
@@ -236,7 +237,7 @@ fn resolve_relationship(
         (None, None) => return None,
     };
     if rel.user.is_none() {
-        rel.user = resolve_user(account, reader, live, rel.user_id);
+        rel.user = resolve_user(account, reader, live, rel.user_id, None);
     }
     Some(rel)
 }
@@ -316,7 +317,7 @@ fn entity_with(
     let id = lookup.id.get();
     let active = live.matches_account(account);
     match lookup.kind {
-        EntityKind::User => to_json(&resolve_user(account, reader, live, id)),
+        EntityKind::User => to_json(&resolve_user(account, reader, live, id, lookup.guild.map(NonZeroU64::get))),
         EntityKind::Guild => to_json(&resolve_guild(account, reader, live, id)),
         EntityKind::Channel => to_json(&resolve_channel(account, reader, live, id)),
         EntityKind::Member => {
@@ -432,7 +433,7 @@ fn snapshot_with(
             for uid in user_ids {
                 let id = uid.get();
                 if seen.insert(id) {
-                    if let Some(u) = resolve_user(account, reader, live, id) {
+                    if let Some(u) = resolve_user(account, reader, live, id, None) {
                         out.push(u);
                     }
                 }
@@ -531,7 +532,7 @@ fn snapshot_with(
             let mut list: Vec<Relationship> = by_id.into_values().collect();
             for rel in &mut list {
                 if rel.user.is_none() {
-                    rel.user = resolve_user(account, reader, live, rel.user_id);
+                    rel.user = resolve_user(account, reader, live, rel.user_id, None);
                 }
             }
             to_json(&list)
@@ -702,7 +703,7 @@ fn legacy_lookup_with(
             let ch = resolve_channel(account, reader, live, cid)?;
             let name = ch.name.clone().or_else(|| {
                 if ch.is_dm() && ch.recipient_ids.len() == 1 {
-                    resolve_user(account, reader, live, ch.recipient_ids[0])
+                    resolve_user(account, reader, live, ch.recipient_ids[0], None)
                         .map(|u| u.display_name().to_owned())
                 } else {
                     None
@@ -745,7 +746,7 @@ fn legacy_lookup_with(
         }
         "user" => {
             let uid = crate::discord::id(id)?;
-            let u = resolve_user(account, reader, live, uid)?;
+            let u = resolve_user(account, reader, live, uid, None)?;
             let mut obj = json!({
                 "id": u.id.to_string(),
                 "username": u.username,
@@ -2242,6 +2243,24 @@ mod tests {
         )
         .unwrap();
         assert!(guilds_after.is_empty());
+    }
+
+    #[test]
+    fn language_from_packed_settings_and_users_by_their_server() {
+        let tmp = TempStore::new("packed");
+        let store = tmp.create_db(101, |c| {
+            c.execute("INSERT INTO user_settings_proto (k, v) VALUES ('settings.preloaded', ?1)", [b"\x62\x06\x0a\x04\x0a\x02de".to_vec()]).unwrap();
+            put(c, "members", &format!("{}:{}", pad(10), pad(303)), json!({"user":{"id":"303","username":"carol"}}));
+        });
+        let reader = store.open().unwrap();
+        let live = LiveStore::default();
+        assert_eq!(resolve_user_settings(101, Some(&reader), &live).locale.as_deref(), Some("de"));
+
+        let carol = |guild: Option<u64>| {
+            let lookup = EntityLookup { kind: EntityKind::User, id: nz(303), guild: guild.map(nz) };
+            entity_with(101, Some(&reader), &live, &lookup).unwrap()["username"].clone()
+        };
+        assert_eq!([carol(None), carol(Some(10)), carol(Some(11))], ["carol"; 3].map(|n| json!(n)));
     }
 
     #[test]

@@ -286,7 +286,7 @@ pub(super) fn icons(caller: &HostCtx, user: u64, place: Place) -> Result<Vec<Inl
     let row = collect_row(user, place, Some(caller))?;
     let mut icons = Vec::new();
     let mut left = 8.0;
-    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges] {
+    for slot in Slot::ALL {
         row.insert(slot, &mut left, 1.0, 0.0, |m| {
             if let Some(data_url) = m.data_url() {
                 icons.push(InlineIcon { slot, tooltip: m.tip.clone(), data_url });

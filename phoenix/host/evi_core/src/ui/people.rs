@@ -70,7 +70,7 @@ impl Ui {
         let tag_w = person.badge.as_ref().map_or(0., |b| (p.measure(b, &tag).ceil() + 17.).max(42.)).min(r.w - min_name - time_w);
         let mut room = r.w - tag_w - time_w - min_name;
         let row = plugins::people::row(person.user, person.place);
-        let slots = [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges];
+        let slots = Slot::ALL;
         let mut icons = Vec::new();
         for slot in slots {
             if time_w <= 8. && matches!(slot, Slot::BeforeTimestamp | Slot::AfterTimestamp) { continue; }

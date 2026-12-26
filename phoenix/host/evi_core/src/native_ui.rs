@@ -349,6 +349,7 @@ fn groups() -> Vec<Group> {
     vec![
         menu::group(),
         crate::native_rows::group(),
+        crate::native_rows::actions::group(),
         crate::native_rows::places::popout_group(),
         crate::native_rows::places::profile_group(),
         crate::native_rows::places::voice_group(),
@@ -590,6 +591,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_quests"
                 | "native_rest"
                 | "native_page"
+                | "native_friend_actions"
                 | "native_profile_popout"
                 | "native_profile_full"
                 | "native_voice_rows"
@@ -766,6 +768,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
     out.extend(groups().into_iter().map(|g| {
         let features = match g.name {
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
+            "native_friend_actions" => "icons with a friend's round buttons",
             "native_profile_popout" => "decorate_profile_popouts",
             "native_profile_full" => "icons after the name on a full profile",
             "native_voice_rows" => "decorate_voice",

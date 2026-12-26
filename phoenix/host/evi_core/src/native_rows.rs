@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+pub(crate) mod actions;
 pub(crate) mod lists;
 mod phoenix;
 pub(crate) mod places;
@@ -131,19 +132,33 @@ fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
         _ => 8,
     };
     let mut budget = (count * 19) as f32;
-    let size = if place == Place::ChatHeader { phoenix::HEADER_ICON } else { ICON };
     let mut out = Vec::new();
-    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges] {
+    for slot in Slot::ALL {
         // badges.rs puts a profile's badges in its JSON
         if (place, slot) == (Place::Profile, Slot::ProfileBadges) {
             continue;
         }
-        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size))));
+        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size(place, slot)))));
     }
     out
 }
 
+fn size(place: Place, slot: Slot) -> f32 {
+    match (place, slot) {
+        (_, Slot::Actions) if actions::ready() => unsafe { actions::picture() },
+        (Place::ChatHeader, _) => phoenix::HEADER_ICON,
+        _ => ICON,
+    }
+}
+
+/// What goes on the row's name line
 fn marks(user: u64, place: Place) -> Vec<(Slot, Arc<Art>)> {
+    let mut icons = all_marks(user, place);
+    icons.retain(|(slot, _)| *slot != Slot::Actions || !actions::ready());
+    icons
+}
+
+fn all_marks(user: u64, place: Place) -> Vec<(Slot, Arc<Art>)> {
     if user == 0 || !owns(place) {
         return vec![];
     }
@@ -206,6 +221,17 @@ mod tests {
             assert!(sum.abs_diff(255 * side * side / 2) < side * side);
         }
         assert_eq!(shrink(&px, 48).unwrap().data(), px.data());
+    }
+
+    #[test]
+    fn an_action_goes_after_the_name_where_buttons_cant_take_it() {
+        let mut row = InlineRow::new(Place::FriendsList);
+        for slot in [Slot::Actions, Slot::AfterName] {
+            row.push_resolved(slot, Mark::named("Clock", "icon-muted", "late").unwrap());
+        }
+        let marks = ordered(&row, Place::FriendsList);
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), [Slot::AfterName, Slot::Actions]);
+        assert!(!actions::ready() && Arc::ptr_eq(&marks[0].1, &marks[1].1), "as large as the others there");
     }
 
     #[test]

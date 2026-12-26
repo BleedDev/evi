@@ -178,6 +178,9 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
 ];
 
 const PAGE_SIZE: usize = 12;
+/// A plugin's settings dialog, as wide as the desktop's, whose 24px of space starts inside its border
+const SETTINGS_W: f32 = 560.0;
+const SETTINGS_PAD: f32 = 25.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -1541,8 +1544,8 @@ impl Ui {
         let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
         let mouse = self.begin_panels(&items);
-        let w = 520.0_f32.min(window.w - 32.0);
-        let inner = w - 32.0;
+        let w = SETTINGS_W.min(window.w - 32.0);
+        let inner = w - 2.0 * SETTINGS_PAD;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let note_s = ts(14.0, 400, self.c.subtle, 18.0);
@@ -1598,7 +1601,7 @@ impl Ui {
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 12.0, self.c.popout);
         self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
-        self.p.text(&p.name, x + 16.0, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
+        self.p.text(&p.name, x + SETTINGS_PAD, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
         if self.icon_button("dialog-close", "close", x + w - 16.0 - 32.0 + 6.0, y + 12.0) {
             self.close_dialog();
         }
@@ -1617,20 +1620,20 @@ impl Ui {
         self.p.clip(body);
         let mut by = body.y - scroll;
         if !running {
-            self.p.text("Turn it on to use these. Changes are kept for then.", x + 16.0, by, inner, &note_s, true);
+            self.p.text("Turn it on to use these. Changes are kept for then.", x + SETTINGS_PAD, by, inner, &note_s, true);
             by += off;
         }
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
-                UiItem::Styled { key, scope, root } => self.draw_panel(id, (*scope, *key, root), Rect::new(x + 16.0, by, inner, *ih), body, transform),
+                UiItem::Styled { key, scope, root } => self.draw_panel(id, (*scope, *key, root), Rect::new(x + SETTINGS_PAD, by, inner, *ih), body, transform),
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
-                    changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
+                    changed |= self.extension_item(id, it, Rect::new(x + SETTINGS_PAD, by, inner, *ih));
                 }
                 UiItem::Hidden(_) => {}
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
-                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
+                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + SETTINGS_PAD, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
                     if clicked && body.contains(self.press_at.0, self.press_at.1) {
                         self.data.set_plugin_setting(id, key, serde_json::json!(!on));
                         changed = true;
@@ -1638,15 +1641,15 @@ impl Ui {
                 }
                 UiItem::Number { key, label, description, default, min, max, step } => {
                     let v = self.data.plugin_setting(id, key).and_then(|v| v.as_i64()).unwrap_or(*default).clamp(*min, *max);
-                    self.p.text(label, x + 16.0, by, tw, &label_s, true);
+                    self.p.text(label, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     if !description.is_empty() {
-                        self.p.text(description, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(description, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     // − value +
                     let bw = self.button_w("+", None);
                     let vw = 56.0;
-                    let bx = x + 16.0 + inner - bw * 2.0 - vw;
+                    let bx = x + SETTINGS_PAD + inner - bw * 2.0 - vw;
                     let byy = by + (ih - 34.0) / 2.0;
                     let inside = body.contains(self.press_at.0, self.press_at.1);
                     if self.button(&format!("ps:{id}:{key}:-"), "\u{2212}", None, bx, byy, false, v <= *min) && inside {
@@ -1666,7 +1669,7 @@ impl Ui {
                     let fid = format!("ps:{id}:{key}");
                     let stored = self.data.plugin_setting(id, key).cloned();
                     let value = stored.as_ref().and_then(|v| if *secret { crate::secret::reveal(v) } else { v.as_str().map(String::from) }).unwrap_or_else(|| default.clone());
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     // The field shows what's saved, except while it's being typed in
                     if self.focus.as_deref() != Some(fid.as_str()) {
                         self.text.insert(fid.clone(), value.clone());
@@ -1680,7 +1683,7 @@ impl Ui {
                             t.truncate(cut);
                         }
                     }
-                    self.field_masked(&fid, placeholder, Rect::new(x + 16.0, fy, inner, 40.0), None, *secret);
+                    self.field_masked(&fid, placeholder, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0), None, *secret);
                     let now = self.text.get(&fid).cloned().unwrap_or_default();
                     if now != value {
                         let saved = if *secret { crate::secret::protect(&now) } else { Some(serde_json::json!(now)) };
@@ -1696,9 +1699,9 @@ impl Ui {
                 UiItem::Select { key, label, description, default, choices } => {
                     let cur = self.data.plugin_setting(id, key).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| default.clone());
                     let sel = choices.iter().position(|c| c.0 == cur).unwrap_or(0);
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     let labels: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
-                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + 16.0, fy, inner, 40.0)) {
+                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0)) {
                         if let Some(c) = choices.get(i).filter(|c| c.0 != cur) {
                             self.data.set_plugin_setting(id, key, serde_json::json!(c.0));
                             changed = true;
@@ -1707,14 +1710,14 @@ impl Ui {
                 }
                 UiItem::Row { id: row, title, text, button, danger, enabled } => {
                     let tw = self.beside_button(inner, button.as_ref());
-                    self.p.text(title, x + 16.0, by, tw, &label_s, true);
+                    self.p.text(title, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {
-                        self.p.text(text, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(text, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     if let Some(b) = button {
                         let bw = self.button_w(b, None);
-                        let (bx, byy) = (x + 16.0 + inner - bw, by + (ih - 34.0) / 2.0);
+                        let (bx, byy) = (x + SETTINGS_PAD + inner - bw, by + (ih - 34.0) / 2.0);
                         let usable = *enabled && running;
                         let pressed = if *danger && usable { self.danger_button(&format!("pr:{id}:{row}"), b, bx, byy) } else { self.button(&format!("pr:{id}:{row}"), b, None, bx, byy, false, !usable) };
                         if pressed && usable && body.contains(self.press_at.0, self.press_at.1) {
@@ -1732,7 +1735,7 @@ impl Ui {
         }
         let fy = y + h - 16.0 - 34.0;
         let cw = self.button_w("Done", None);
-        if self.button("dialog-done", "Done", None, x + w - 16.0 - cw, fy, true, false) {
+        if self.button("dialog-done", "Done", None, x + w - SETTINGS_PAD - cw, fy, true, false) {
             self.close_dialog();
         }
         unsafe {

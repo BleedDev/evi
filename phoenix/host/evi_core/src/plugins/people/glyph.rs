@@ -7,6 +7,22 @@ type Raster = (String, Option<u32>, Arc<Pixmap>);
 // Only geometry and resolved colour are shared. Never cache user tooltips here.
 static IMAGES: Mutex<Vec<Raster>> = Mutex::new(Vec::new());
 
+/// The SDK's icons that Evi's own pages don't have, as outlines
+const OUTLINES: [(&str, &str); 12] = [
+    ("VoiceNormal", r#"<path d="M4 9.5h3l5-4.5v14l-5-4.5H4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6"/><path d="M18.5 6a8.5 8.5 0 0 1 0 12"/>"#),
+    ("MicrophoneSlash", r#"<path d="M9 9.5V6a3 3 0 0 1 6 0v3"/><path d="M9.6 13.2A3 3 0 0 0 12 14.5"/><path d="M5.5 11.5a6.5 6.5 0 0 0 9.6 5.7"/><path d="M18.5 11.5a6.4 6.4 0 0 1-.6 2.7"/><path d="M12 18v3"/><path d="M4 21 20 3"/>"#),
+    ("Headphones", r#"<path d="M4 17v-5a8 8 0 0 1 16 0v5"/><rect x="4" y="14" width="4" height="6.5" rx="1.5"/><rect x="16" y="14" width="4" height="6.5" rx="1.5"/>"#),
+    ("HeadphonesSlash", r#"<path d="M4 15.5V12a8 8 0 0 1 12.7-6.5"/><path d="M19.4 9a8 8 0 0 1 .6 3v5"/><rect x="16" y="14" width="4" height="6.5" rx="1.5"/><path d="M4 21 20 3"/>"#),
+    ("ScreenStream", r#"<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8.5 21h7"/><path d="M10.5 8v5l4-2.5z"/>"#),
+    ("Video", r#"<rect x="2.5" y="6" width="12.5" height="12" rx="2.5"/><path d="m15 11 6-3.5v9L15 13"/>"#),
+    ("Calendar", r#"<rect x="3.5" y="5" width="17" height="16" rx="2.5"/><path d="M3.5 10.5h17"/><path d="M8 3v4"/><path d="M16 3v4"/>"#),
+    ("Eye", r#"<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/>"#),
+    ("EyeSlash", r#"<path d="M4.9 15.5C3 13.8 2 12 2 12C2 12 5.6 5.5 12 5.5C12.6 5.5 13.1 5.5 13.6 5.6"/><path d="M19.1 8.5C21 10.2 22 12 22 12C22 12 18.4 18.5 12 18.5C11.4 18.5 10.9 18.5 10.4 18.4"/><path d="M15.2 12A3.2 3.2 0 0 1 12.4 15.2"/><path d="M11.6 8.8A3.2 3.2 0 0 0 8.8 12"/><path d="M4 21 20 3"/>"#),
+    ("Pin", r#"<path d="M9 3h6l-.8 7 3.3 3.5h-11L9.8 10z"/><path d="M12 13.5V21"/>"#),
+    ("Lock", r#"<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>"#),
+    ("GlobeEarth", r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c-5.5 5.5-5.5 12.5 0 18"/><path d="M12 3c5.5 5.5 5.5 12.5 0 18"/>"#),
+];
+
 pub(crate) struct Mark { pub pixels: Arc<Pixmap>, pub tip: String }
 
 impl Mark {
@@ -29,13 +45,21 @@ impl Mark {
     }
 
     fn from_name(name: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
+        let tint = Some(tint.unwrap_or(0xffb5bac1));
+        if let Some((_, shapes)) = OUTLINES.iter().find(|(n, _)| *n == name) {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{shapes}</g></svg>"#);
+            return Self::svg(&svg, tint, tip);
+        }
         let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
-        let (_, even_odd, paths) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
+        let Some((_, even_odd, paths)) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) else {
+            say_missing(name);
+            return None;
+        };
         let rule = if *even_odd { "evenodd" } else { "nonzero" };
         let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
         for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
         svg.push_str("</svg>");
-        Self::svg(&svg, Some(tint.unwrap_or(0xffb5bac1)), tip)
+        Self::svg(&svg, tint, tip)
     }
 
     pub(crate) fn glyph(glyph: &Glyph, text: &str) -> Option<Self> {
@@ -103,6 +127,16 @@ impl Mark {
     }
 }
 
+fn say_missing(name: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let name: String = name.chars().take(40).collect();
+    let Ok(mut said) = SAID.lock() else { return };
+    if said.len() < 64 && !said.contains(&name) {
+        crate::log(&format!("icons: a plugin asked for {name:?}, which Evi doesn't have"));
+        said.push(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +149,17 @@ mod tests {
         }
         assert!(Mark::named("NotAnIcon", "icon-muted", "").is_none());
         assert!(Mark::from_name("Clock", Some(0), "").is_none());
+    }
+
+    #[test]
+    fn every_icon_the_sdk_names_has_a_picture() {
+        use evi_plugin::Icon;
+        for icon in [
+            Icon::VOICE, Icon::MICROPHONE, Icon::MUTED, Icon::HEADPHONES, Icon::DEAFENED, Icon::STREAMING, Icon::VIDEO, Icon::CLOCK, Icon::CALENDAR, Icon::STAR,
+            Icon::HEART, Icon::BELL, Icon::EYE, Icon::PIN, Icon::LOCK, Icon::GLOBE, Icon::INFO, Icon::CHECK, Icon::WARNING,
+        ] {
+            assert!(Mark::from_name(icon.name(), None, "").is_some(), "{icon:?}");
+        }
     }
 
     #[test]

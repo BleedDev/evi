@@ -471,7 +471,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     let trash = staging.join(format!("{id}-removed-{n:x}"));
     std::fs::rename(&folder, &trash).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&trash);
-    services::chats::forget(id);
+    services::consent::forget(id);
     // What it saved goes with it
     if let Some(data) = crate::host::data_dir(id) {
         let _ = std::fs::remove_dir_all(data);
@@ -902,6 +902,10 @@ pub fn any_running(id: &str) -> bool {
     LOADED.try_read().is_ok_and(|g| g.iter().any(|l| l.id == id))
 }
 
+pub(crate) fn ctx_of(id: &str) -> Option<Arc<HostCtx>> {
+    LOADED.try_read().ok()?.iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx))
+}
+
 /// Queries a running plugin's legacy `Vtable::dialog` callback (non-blocking on `LOADED`).
 pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<String>> {
     let g = LOADED.try_read().ok()?;
@@ -924,8 +928,7 @@ pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, valu
 
 /// A panel row's button was pressed
 pub fn press(id: &str, row: &str) {
-    if row == services::chats::ROW {
-        services::chats::pressed(id);
+    if services::consent::pressed(id, row) {
         return;
     }
     if let Ok(g) = LOADED.read() {
@@ -1348,7 +1351,7 @@ mod tests {
     #[test]
     fn a_question_stands_alone_and_evis_rows_are_its_own() {
         use evi_plugin::{extensions::settings::{Control, Field}, Opt, Row};
-        const EVIS: &str = services::chats::ROW;
+        const EVIS: &str = "evi.chat-access";
         struct Rows;
         impl Plugin for Rows {
             fn new(_: Evi) -> Self { Self }

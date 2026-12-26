@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,10 @@ pub struct HostCtx {
     press: Mutex<Option<Press>>,
     /// When its buttons among Phoenix's own last came, went or changed in number
     moved: Mutex<Option<Instant>>,
+    /// Questions asked since it started, or since you last pressed something of its (`Consent::bit`)
+    pub(crate) asked: AtomicU8,
+    /// What it may ask you for (`Consent::bit`)
+    pub(crate) may_ask: AtomicU8,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
     said_slow: AtomicBool,
@@ -74,7 +78,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -105,6 +109,7 @@ impl HostCtx {
 
     pub(crate) fn pressed_about(&self, about: Option<Subject>) {
         *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
+        self.asked.store(0, Ordering::Release);
     }
 
     pub(crate) fn moved(&self) {

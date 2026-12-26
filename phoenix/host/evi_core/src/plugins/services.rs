@@ -57,7 +57,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
                 && m.children.len() <= 8 && valid_choice(&m.row) && m.children.iter().all(valid_choice)
         }
         Resource::View { at: Mount::HeaderActions, root } => {
-            (crate::native_ui::header::available() || cfg!(test))
+            (crate::native_ui::header::available() || crate::preview::window::on() || cfg!(test))
                 && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
                 && panel::supported(root)
         }
@@ -72,7 +72,9 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
-        Resource::View { at: Mount::Dialog { .. }, root } if root.widget.style().is_some() => crate::ui::boxes::supported(root),
+        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. }, root } if root.widget.style().is_some() => {
+            crate::ui::boxes::supported(root)
+        }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
         Resource::StoreSubscribe { .. } => true,
@@ -220,14 +222,16 @@ pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, Non
     found
 }
 
-/// A view that is a window of its plugin's own design: (scope, key and root). The outer None: that can't be
-/// told right now
-pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(u64, NonZeroU64, Node)>> {
+/// A view that is a window of its plugin's own design: (its mount, scope, key and root). The outer None: that
+/// can't be told right now
+pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(Mount, u64, NonZeroU64, Node)>> {
     let g = LOADED.try_read().ok()?;
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
     let state = l.ctx.people.try_lock().ok()?;
     let found = state.registry.entries().find_map(|(key, _, r)| match r {
-        Resource::View { at: Mount::Dialog { id: own }, root } if own == id && root.widget.style().is_some() => Some((state.scope.0, key, root.clone())),
+        Resource::View { at: at @ (Mount::Dialog { id: own } | Mount::Popout { id: own }), root } if own == id && root.widget.style().is_some() => {
+            Some((at.clone(), state.scope.0, key, root.clone()))
+        }
         _ => None,
     });
     Some(found.filter(|_| state.current()))
@@ -404,13 +408,13 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                         ctx.moved();
                     }
                     match &call {
-                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id }, root } } => {
+                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
                         }
                         Call::Release(key) => {
                             dropped_hotkey = state.hotkeys.take_release(*key);
                             if state.registry.entries().any(|(k, _, r)| {
-                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. }, .. })
+                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. }, .. })
                             }) {
                                 dialog_release = Some(*key);
                             }

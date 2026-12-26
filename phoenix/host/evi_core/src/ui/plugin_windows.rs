@@ -1,5 +1,5 @@
-//! Windows whose whole surface is a plugin's: dialogs in the middle, one over the other, with Evi's own
-//! questions over all of them.
+//! Windows whose whole surface is a plugin's: dialogs in the middle and popouts under what opened them,
+//! one over the other, with Evi's own questions over all of them.
 use super::boxes::{bezier, EASE_OUT};
 use super::layout::blinks;
 use super::{dialogs, ts, Colour, Dialog, Rect, Ui};
@@ -7,6 +7,7 @@ use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{ui::{Node, Widget}, Input};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use windows::Foundation::Numerics::Matrix3x2;
 
 /// What Phoenix's window keeps around a dialog, on both sides together, and around what opens under something
@@ -18,15 +19,29 @@ const LABEL_GAP: f32 = 8.0;
 const LABEL_H: f32 = 16.0;
 /// Around one that has a plate of its own
 const PILL: (f32, f32) = (8.0, 1.0);
+/// How long after a press a popout still opens where that was, and how soon it opens because of it
+const PRESS_KEPT: Duration = Duration::from_secs(10);
+const JUST_PRESSED: Duration = Duration::from_secs(1);
 /// Evi's desktop toolkit moves its dialogs with these (`--evi-spring-in`)
 const SPRING: [f32; 17] = [0.0, 0.08, 0.252, 0.447, 0.625, 0.769, 0.875, 0.946, 0.99, 1.014, 1.024, 1.026, 1.023, 1.018, 1.013, 1.009, 1.0];
+
+/// The box something was pressed in: client pixels for what Phoenix drew, CSS px in Evi's windows
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Anchor {
+    Client([i32; 4]),
+    Css(Rect),
+}
 
 struct Window {
     plugin: String,
     id: String,
+    popout: bool,
     scope: u64,
     key: NonZeroU64,
     root: Arc<Node>,
+    anchor: Option<Anchor>,
+    /// Its plugin's name goes under it
+    named: bool,
     /// How long it has been open
     age: f32,
     fresh: bool,
@@ -52,18 +67,37 @@ struct Open {
     windows: Vec<Window>,
     /// A plugin other than the topmost window's that Evi has a question about
     asking: Option<String>,
-    /// The window that the click that has begun closes: it's beside it
-    leaving: Option<NonZeroU64>,
+    /// What the click that has begun closes: windows it's beside, but none that open meanwhile
+    leaving: Vec<NonZeroU64>,
+    /// It began on the button one of them opened from, and does nothing else
+    toggling: bool,
 }
 
-static OPEN: Mutex<Open> = Mutex::new(Open { windows: Vec::new(), asking: None, leaving: None });
+/// The plugin whose button was pressed last, and where that is. Phoenix's UI thread writes it, so nothing is
+/// done while it's held.
+static PRESSED: Mutex<Option<(String, Anchor, Instant)>> = Mutex::new(None);
+static OPEN: Mutex<Open> = Mutex::new(Open { windows: Vec::new(), asking: None, leaving: Vec::new(), toggling: false });
 
 fn open() -> MutexGuard<'static, Open> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn note_press(plugin: &str, at: Anchor) {
+    let press = Some((plugin.into(), at, Instant::now()));
+    *PRESSED.lock().unwrap_or_else(|e| e.into_inner()) = press;
+}
+
+fn last_press() -> Option<(String, Anchor, Instant)> {
+    PRESSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(crate) fn any() -> bool {
     !open().windows.is_empty()
+}
+
+/// Where a plugin's button among Phoenix's own was pressed, in client pixels
+pub(crate) fn pressed(plugin: &str, at: [i32; 4]) {
+    note_press(plugin, Anchor::Client(at));
 }
 
 /// A question of Evi's about this plugin goes over the windows that are open
@@ -76,12 +110,16 @@ pub(crate) fn ask_over(plugin: &str) -> bool {
     over
 }
 
-/// Takes over a view with a styled root: over the plugin's other windows, instead of anyone else's
-pub(super) fn adopt(plugin: &str, id: &str, scope: u64, key: NonZeroU64, root: Node) {
+/// Takes over a view with a styled root: over the plugin's other windows, instead of anyone else's.
+/// A dialog closes the popouts it was opened from.
+pub(super) fn adopt(plugin: &str, id: &str, popout: bool, scope: u64, key: NonZeroU64, root: Node) {
     let mut open = open();
-    let gone: Vec<Window> = open.windows.extract_if(.., |w| w.plugin != plugin || w.id == id).collect();
-    open.leaving = None;
-    open.windows.push(Window { plugin: plugin.into(), id: id.into(), scope, key, root: Arc::new(root), age: 0.0, fresh: true });
+    let gone: Vec<Window> = open.windows.extract_if(.., |w| w.plugin != plugin || w.id == id || !popout && w.popout).collect();
+    let press = last_press().filter(|(who, _, when)| popout && who == plugin && when.elapsed() < PRESS_KEPT);
+    let named = !popout || has_field(&root) || press.as_ref().is_none_or(|(_, _, when)| when.elapsed() >= JUST_PRESSED);
+    let anchor = press.map(|(_, at, _)| at);
+    open.leaving.retain(|k| *k != key);
+    open.windows.push(Window { plugin: plugin.into(), id: id.into(), popout, scope, key, root: Arc::new(root), anchor, named, age: 0.0, fresh: true });
     drop(open);
     gone.iter().filter(|w| w.id != id || w.plugin != plugin).for_each(tell_closed);
 }
@@ -94,6 +132,21 @@ fn focused_in(node: &Node) -> Option<(u32, &str)> {
     }
 }
 
+/// Its popouts are all that's open
+pub(super) fn popouts_of(plugin: &str) -> bool {
+    let open = open();
+    !open.windows.is_empty() && open.windows.iter().all(|w| w.popout && w.plugin == plugin)
+}
+
+/// A press on something of the plugin's in Evi's windows: its popout opens there
+pub(crate) fn pressed_at(plugin: &str, r: Rect) {
+    note_press(plugin, Anchor::Css(r));
+}
+
+fn has_field(node: &Node) -> bool {
+    matches!(node.widget.plain(), Widget::Input { .. }) || node.parts().any(has_field)
+}
+
 /// As if every plugin had sent its trees again (for the preview's timing)
 pub(crate) fn send_again() {
     open().windows.iter_mut().for_each(|w| w.root = Arc::new((*w.root).clone()));
@@ -103,18 +156,23 @@ fn tell_closed(w: &Window) {
     services::window_input(&w.plugin, w.scope, w.key, w.root.tag, Input::Closed, false);
 }
 
-/// `Evi::hide`: the plugin knows, so nothing is said
+/// `Evi::hide`: the plugin knows, so nothing is said. Popouts opened from it go too.
 pub(super) fn hide(plugin: &str, id: &str) -> bool {
     let mut open = open();
     let Some(at) = open.windows.iter().position(|w| w.plugin == plugin && w.id == id) else { return false };
     open.windows.remove(at);
+    while open.windows.get(at).is_some_and(|w| w.popout) {
+        open.windows.remove(at);
+    }
     true
 }
 
 pub(super) fn update(plugin: &str, scope: u64, key: NonZeroU64, root: &Node) -> bool {
+    let typed = has_field(root);
     let mut open = open();
     let Some(w) = open.windows.iter_mut().find(|w| w.plugin == plugin && w.key == key) else { return false };
     w.scope = scope;
+    w.named |= typed;
     w.root = Arc::new(root.clone());
     true
 }
@@ -131,7 +189,24 @@ pub(super) fn clear(plugin: Option<&str>) -> bool {
     let mut open = open();
     let before = open.windows.len();
     open.windows.retain(|w| plugin.is_some_and(|p| w.plugin != p));
+    if plugin.is_none() {
+        *PRESSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     open.windows.len() != before
+}
+
+/// Which windows a press closes, and whether it does nothing else: the popouts over what it's on, or else a
+/// dialog it's beside. `at` is where each is; one that only just came can't be meant.
+fn left_by(windows: &[Window], at: &[Rect], press: (f32, f32)) -> (Vec<NonZeroU64>, bool) {
+    let beside = |n: &usize| !at[*n].contains(press.0, press.1);
+    let popouts: Vec<usize> = (0..windows.len()).rev().take_while(|&n| windows[n].popout).take_while(beside).collect();
+    if popouts.is_empty() {
+        let last = windows.len() - 1;
+        return (Some(last).filter(|n| !windows[*n].popout && beside(n)).map(|n| windows[n].key).into_iter().collect(), false);
+    }
+    let gone: Vec<&Window> = popouts.into_iter().map(|n| &windows[n]).filter(|w| !w.fresh).collect();
+    let toggles = gone.iter().any(|w| matches!(w.anchor, Some(Anchor::Css(r)) if r.contains(press.0, press.1)));
+    (gone.iter().map(|w| w.key).collect(), toggles)
 }
 
 /// The user closed them all, as leaving the page they're over does
@@ -142,8 +217,15 @@ pub(super) fn close_all() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn open_for_tests(plugin: &str, id: &str, key: NonZeroU64, root: Node) {
-    adopt(plugin, id, 1, key, root);
+pub(crate) fn open_for_tests(plugin: &str, id: &str, popout: bool, key: NonZeroU64, root: Node) {
+    adopt(plugin, id, popout, 1, key, root);
+}
+
+/// The windows' ids, and whether something was pressed since this was last asked
+#[cfg(test)]
+pub(crate) fn state_for_tests() -> (Vec<String>, bool) {
+    let pressed = PRESSED.lock().unwrap().take().is_some();
+    (open().windows.iter().map(|w| w.id.clone()).collect(), pressed)
 }
 
 /// The plugin Evi has a question about, and which question
@@ -164,18 +246,30 @@ fn question() -> Option<(String, u64)> {
     found
 }
 
+/// Popouts leave the keys to Discord, where typing goes to the message box, unless one can type in one
+pub(super) fn leaves_keys() -> bool {
+    let open = open();
+    !open.windows.is_empty() && open.windows.iter().all(|w| w.popout && !has_field(&w.root))
+}
+
 fn spring(t: f32) -> f32 {
     let at = t.clamp(0.0, 1.0) * (SPRING.len() - 1) as f32;
     let (n, part) = (at as usize, at.fract());
     SPRING[n] + SPRING.get(n + 1).map_or(0.0, |next| (next - SPRING[n]) * part)
 }
 
-/// Under its anchor, starting where that does; over it without room below
-pub(super) fn beside(window: Rect, anchor: Rect, (w, h): (f32, f32)) -> (f32, f32, bool) {
+/// The click going on only closes a popout: nothing else hears it
+fn toggling() -> bool {
+    open().toggling
+}
+
+/// Under its anchor, starting where that does or ending there (`at_end`); over it without room below
+pub(super) fn beside(window: Rect, anchor: Rect, (w, h): (f32, f32), at_end: bool) -> (f32, f32, bool) {
+    let x = if at_end { anchor.right() - w } else { anchor.x };
     let (below, above) = (anchor.bottom() + POPOUT_GAP, anchor.y - POPOUT_GAP - h);
     let over = below + h > window.bottom() - POPOUT_MARGIN && above >= window.y + POPOUT_MARGIN;
     let y = if over { above } else { below.min(window.bottom() - POPOUT_MARGIN - h).max(window.y + POPOUT_MARGIN) };
-    (anchor.x.min(window.right() - w - POPOUT_MARGIN).max(window.x + POPOUT_MARGIN), y, over)
+    (x.min(window.right() - w - POPOUT_MARGIN).max(window.x + POPOUT_MARGIN), y, over)
 }
 
 impl Ui {
@@ -203,9 +297,13 @@ impl Ui {
             self.start_typing(w);
         }
         let question = question();
+        if shown.iter().any(|w| !w.popout) {
+            self.under = None;
+        }
         let (still, light) = self.boxes.as_ref().map_or((false, false), |b| (b.still, b.light()));
         let mouse = self.mouse;
-        let at: Vec<Rect> = shown.iter().map(|w| self.place_window(window, w)).collect();
+        let places: Vec<(Rect, bool)> = shown.iter().map(|w| self.place_window(window, w)).collect();
+        let at: Vec<Rect> = places.iter().map(|p| p.0).collect();
         self.leave_drop();
         let shut = self.boxes.as_ref().is_some_and(|b| b.shut.is_some());
         let dropped = self.boxes.as_ref().and_then(|b| b.drop.as_ref()).is_some();
@@ -213,32 +311,48 @@ impl Ui {
         let last = shown.len() - 1;
         if self.pressed {
             let aside = dropped || shut || carded || question.is_some() || self.menu.is_some();
-            open().leaving = (!aside && !at[last].contains(self.press_at.0, self.press_at.1)).then_some(shown[last].key);
+            let (leaving, toggling) = if aside { (vec![], false) } else { left_by(&shown, &at, self.press_at) };
+            let mut open = open();
+            (open.leaving, open.toggling) = (leaving, toggling);
         }
-        let heard = mouse.filter(|_| question.is_none() && !carded);
+        // A popout leaves the mouse to the plugin's own window under it, as on the desktop
+        let base = shown.iter().rposition(|w| !w.popout).unwrap_or(0);
+        let on = mouse.and_then(|(x, y)| (base..=last).rev().find(|&n| at[n].contains(x, y))).unwrap_or(last);
+        let heard = mouse.filter(|_| question.is_none() && !carded && !toggling());
+        if question.is_none() {
+            self.settings_beneath(window);
+        }
         let mut told = vec![];
         let mut named = None;
         for (n, w) in shown.iter().enumerate() {
-            let live = n == last && question.is_none();
-            self.mouse = heard.filter(|_| n == last);
+            let live = n >= base && question.is_none();
+            self.mouse = heard.filter(|_| n == on);
             let keys = (n < last).then(|| (std::mem::take(&mut self.input.keys), std::mem::take(&mut self.input.chars)));
             let name = w.name();
             let age = if still { 10.0 } else { w.age };
-            let scrim = self.boxes.as_ref().map_or(Colour([0.0, 0.0, 0.0, 0.7]), |b| b.token("background-scrim", 0xb800_0000));
-            self.p.set_transform(&Matrix3x2::identity());
-            self.p.fill(window, 0.0, scrim.alpha(bezier(EASE_OUT, age / 0.2)));
-            let card = at[n];
-            let t = spring((age - 0.064) / 0.23);
-            let s = 0.9 + 0.1 * t;
-            let (cx, cy) = (window.x + window.w / 2.0, window.y + window.h / 2.0);
-            let (opacity, transform) = (t.clamp(0.0, 1.0), Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) });
+            if !w.popout {
+                let scrim = self.boxes.as_ref().map_or(Colour([0.0, 0.0, 0.0, 0.7]), |b| b.token("background-scrim", 0xb800_0000));
+                self.p.set_transform(&Matrix3x2::identity());
+                self.p.fill(window, 0.0, scrim.alpha(bezier(EASE_OUT, age / 0.2)));
+            }
+            let (card, over) = places[n];
+            let (opacity, transform) = if w.popout {
+                let t = age / 0.2;
+                let away = 10.0 * (1.0 - bezier(EASE_OUT, t)) * if over { -1.0 } else { 1.0 };
+                (bezier(EASE_OUT, t * 2.0), Matrix3x2::translation(0.0, away))
+            } else {
+                let t = spring((age - 0.064) / 0.23);
+                let s = 0.9 + 0.1 * t;
+                let (cx, cy) = (window.x + window.w / 2.0, window.y + window.h / 2.0);
+                (t.clamp(0.0, 1.0), Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) })
+            };
             let settled = age >= 0.3;
             self.animating |= !settled;
             if !settled {
                 self.p.layer(window, None, opacity);
             }
             let transform = if settled { Matrix3x2::identity() } else { transform };
-            let out = self.draw_boxes(&w.plugin, &name, (card.x, card.y), live, w.age, transform, window);
+            let (out, pressed) = self.draw_boxes(&w.plugin, &name, (card.x, card.y), live, w.age, transform, window);
             if let Some((keys, chars)) = keys {
                 (self.input.keys, self.input.chars) = (keys, chars);
             }
@@ -246,9 +360,14 @@ impl Ui {
                 self.p.unlayer();
             }
             self.p.set_transform(&Matrix3x2::identity());
+            if let Some(r) = pressed {
+                pressed_at(&w.plugin, r);
+            }
             told.extend(out.into_iter().map(|(node, input, meant)| (w.plugin.clone(), w.scope, w.key, node, input, meant)));
-            // A light theme's muted grey can't be read on the scrim
-            named = Some((w.plugin.clone(), card, light, opacity));
+            if w.named {
+                // A light theme's muted grey can't be read on the scrim
+                named = Some((w.plugin.clone(), card, w.popout || light, opacity));
+            }
         }
         self.mouse = mouse.filter(|_| question.is_none());
         let top = &shown[last];
@@ -263,23 +382,28 @@ impl Ui {
         }
         let label = named.filter(|_| question.is_none()).map(|(plugin, card, pill, opacity)| self.name_for(window, &plugin, card, pill, opacity));
         self.boxes.iter_mut().for_each(|b| b.label.clone_from(&label));
+        let asked = question.is_some();
         if let Some((plugin, token)) = question {
             self.menu = None;
             self.mouse = mouse;
             self.ask(window, &plugin, token);
         }
+        // On letting go: Phoenix would hear that of a press this took, and open the popout again
         if self.released {
-            let leaving = open().leaving.take();
-            leaving.filter(|_| mouse.is_none_or(|(x, y)| !at[last].contains(x, y))).into_iter().for_each(|key| self.close_window(key));
+            self.end_click(|key| shown.iter().zip(&at).any(|(w, r)| w.key == key && mouse.is_some_and(|(x, y)| r.contains(x, y))));
         }
         for (plugin, scope, key, node, input, meant) in told {
             services::window_input(&plugin, scope, key, node, input, meant);
         }
-        if self.released {
-            self.boxes.iter_mut().for_each(|b| b.shut = None);
+        if let Some(boxes) = &mut self.boxes {
+            // What's under them doesn't hear the end of a press that began here. Evi's question does
+            boxes.captured = self.down && !asked;
+            if self.released {
+                boxes.shut = None;
+            }
         }
         if !any() {
-            (self.dialog, self.dialog_open) = (None, false);
+            self.windows_gone();
         }
         true
     }
@@ -291,7 +415,7 @@ impl Ui {
 
     /// `Node::focused`. A window that comes up by itself doesn't take what's being typed elsewhere.
     fn start_typing(&mut self, w: &Window) {
-        if !crate::plugins::ctx_of(&w.plugin).is_some_and(|c| c.just_asked()) {
+        if w.popout || !crate::plugins::ctx_of(&w.plugin).is_some_and(|c| c.just_asked()) {
             return;
         }
         let Some((tag, value)) = focused_in(&w.root) else { return };
@@ -299,6 +423,11 @@ impl Ui {
         self.text.insert(id.clone(), value.into());
         self.boxes.iter_mut().for_each(|b| b.edit = super::field::Edit::all_of(value));
         (self.focus, self.caret_t) = (Some(id), 0.0);
+    }
+
+    /// Tab has got to something, which Enter and Space press
+    pub(crate) fn has_ring(&self) -> bool {
+        self.boxes.as_ref().is_some_and(|b| b.has_ring())
     }
 
     /// The topmost window goes, as on a click outside it
@@ -312,10 +441,30 @@ impl Ui {
         crate::render::wake();
     }
 
-    fn place_window(&mut self, window: Rect, w: &Window) -> Rect {
-        let room = ((window.w - DIALOG_MARGIN.0).max(1.0), (window.h - DIALOG_MARGIN.1).max(1.0));
-        let (width, height) = self.lay_boxes(&w.name(), &w.root, room, w.age);
-        Rect::new(blinks(window.x + (window.w - width) / 2.0), blinks(window.y + (window.h - height) / 2.0), width, height)
+    /// Closes what the click leaves but for those it ended on
+    fn end_click(&mut self, ended_on: impl Fn(NonZeroU64) -> bool) {
+        let leaving = {
+            let mut open = open();
+            open.toggling = false;
+            std::mem::take(&mut open.leaving)
+        };
+        leaving.into_iter().filter(|key| !ended_on(*key)).for_each(|key| self.close_window(key));
+    }
+
+    /// Where a window is, and whether that's over its anchor
+    fn place_window(&mut self, window: Rect, w: &Window) -> (Rect, bool) {
+        let room = if w.popout { (window.w - 2.0 * POPOUT_MARGIN, window.h - 2.0 * POPOUT_MARGIN) } else { (window.w - DIALOG_MARGIN.0, window.h - DIALOG_MARGIN.1) };
+        let size = self.lay_boxes(&w.name(), &w.root, (room.0.max(1.0), room.1.max(1.0)), w.age);
+        let (x, y, over) = match w.anchor.filter(|_| w.popout) {
+            Some(Anchor::Css(r)) => beside(window, r, size, false),
+            // As Discord's toolbar popouts
+            Some(Anchor::Client(px)) => {
+                let [l, t, r, b] = px.map(|v| v as f32 / self.p.scale());
+                beside(window, Rect::new(l, t, r - l, b - t), size, true)
+            }
+            None => (window.x + (window.w - size.0) / 2.0, window.y + (window.h - size.1) / 2.0, false),
+        };
+        (Rect::new(blinks(x), blinks(y), size.0, size.1), over)
     }
 
     /// Escape closes what's on top: Evi's question, a menu, a calendar, or a window
@@ -372,6 +521,24 @@ impl Ui {
         }
         self.p.text_lines(&label.text, label.at.x, label.at.y, label.at.w + 1.0, &ts(12.0, 400, self.c.muted.alpha(label.opacity), label.at.h), 1);
     }
+
+    /// The plugin's popouts lie over its settings: draws the dialog under them
+    fn settings_beneath(&mut self, window: Rect) {
+        let Some(id) = self.under.clone() else { return };
+        self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7]));
+        let mouse = self.mouse.take();
+        self.dialog = Some(Dialog::Settings(id.clone()));
+        self.settings_dialog(window, &id, 1.0);
+        (self.dialog, self.dialog_open) = (Some(Dialog::Plugin), true);
+        self.mouse = mouse;
+    }
+
+    /// The last of a plugin's windows is gone. The settings they were opened from are back, if any.
+    pub(crate) fn windows_gone(&mut self) -> bool {
+        self.dialog = self.under.take().map(Dialog::Settings);
+        self.dialog_open = self.dialog.is_some();
+        self.dialog_open
+    }
 }
 
 #[cfg(test)]
@@ -379,13 +546,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_opens_under_something_stays_in_the_window() {
+    fn popouts_stay_by_their_button_and_in_the_window() {
         let window = Rect::new(0.0, 0.0, 1000.0, 600.0);
-        let under = |x: f32, y: f32, size| beside(window, Rect::new(x, y, 32.0, 32.0), size);
-        assert_eq!(under(600.0, 8.0, (320.0, 200.0)), (600.0, 48.0, false), "starts where that does");
-        assert_eq!(under(900.0, 8.0, (320.0, 200.0)).0, 672.0, "but stays in the window");
-        assert_eq!(under(100.0, 500.0, (320.0, 200.0)), (100.0, 292.0, true));
-        assert_eq!(under(100.0, 100.0, (320.0, 560.0)).1, 32.0, "no room on either side");
+        let icon = |x: f32, y: f32| Rect::new(x, y, 32.0, 32.0);
+        assert_eq!(beside(window, icon(900.0, 8.0), (320.0, 200.0), true), (612.0, 48.0, false), "ends where the button does");
+        let beside = |window, anchor, size| beside(window, anchor, size, false);
+        assert_eq!(beside(window, icon(600.0, 8.0), (320.0, 200.0)), (600.0, 48.0, false), "starts where the button does");
+        assert_eq!(beside(window, icon(900.0, 8.0), (320.0, 200.0)).0, 672.0, "but stays in the window");
+        assert_eq!(beside(window, icon(100.0, 500.0), (320.0, 200.0)), (100.0, 292.0, true));
+        assert_eq!(beside(window, icon(100.0, 100.0), (320.0, 560.0)).1, 32.0, "no room on either side");
     }
 
     #[test]
@@ -394,15 +563,37 @@ mod tests {
         clear(None);
         let key = |n| NonZeroU64::new(n).unwrap();
         let names = || open().windows.iter().map(Window::name).collect::<Vec<_>>();
-        let add = |plugin: &str, id: &str, n| adopt(plugin, id, 1, key(n), Node::column(1));
-        add("a", "list", 2);
-        add("a", "viewer", 3);
-        assert_eq!(names(), ["a/list", "a/viewer"]);
+        let add = |plugin: &str, id: &str, popout, n| adopt(plugin, id, popout, 1, key(n), Node::column(1));
+        pressed("a", [900, 8, 932, 40]);
+        add("a", "bin", true, 1);
+        assert!(open().windows[0].anchor == Some(Anchor::Client([900, 8, 932, 40])));
+        add("a", "list", false, 2);
+        assert_eq!(names(), ["a/list"], "a dialog closes the popout it was opened from");
+        add("a", "viewer", false, 3);
+        add("a", "menu", true, 4);
+        assert_eq!(names(), ["a/list", "a/viewer", "a/menu"]);
         assert!(update("a", 1, key(2), &Node::column(9)) && open().windows[0].root.tag == 9 && !update("b", 1, key(2), &Node::column(9)));
         assert!(hide("a", "viewer") && !hide("a", "viewer"));
-        assert_eq!(names(), ["a/list"]);
-        add("b", "other", 5);
+        assert_eq!(names(), ["a/list"], "with the popouts over it");
+        add("b", "other", false, 5);
         assert_eq!(names(), ["b/other"], "one plugin at a time");
+        add("b", "typed", true, 6);
+        let popout = |root: Node, just: bool| {
+            *PRESSED.lock().unwrap() = Some(("b".into(), Anchor::Css(Rect::default()), Instant::now() - if just { Duration::ZERO } else { JUST_PRESSED }));
+            adopt("b", "typed", true, 1, key(6), root);
+            open().windows.last().is_some_and(|w| w.named)
+        };
+        assert!(!popout(Node::column(1), true) && popout(Node::column(1), false), "one that opens by itself says whose it is");
+        assert!(popout(Node::column(1).child(Node::bare_field(2, "", "")), true) && open().windows[0].named, "so does one you can type in");
+        assert!(hide("b", "other") && !leaves_keys(), "nothing is open");
+        add("b", "typed", true, 6);
+        assert!(any() && leaves_keys(), "typing goes to Discord under a popout");
+        popout(Node::column(1).child(Node::bare_field(2, "", "")), true);
+        assert!(!leaves_keys(), "but not when one can type in it");
+        add("b", "other", false, 5);
+        assert!(!leaves_keys());
+        add("b", "typed", true, 6);
+        assert!(hide("b", "typed"));
         assert!(ask_over("a") && release("b", key(5)) && !any() && !ask_over("a"));
         clear(None);
     }

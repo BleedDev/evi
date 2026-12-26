@@ -5,13 +5,13 @@
 //! own that has Discord\phoenix-2.0.102170\Discord.exe as a hard link to a kept copy, so it stays out of
 //! the real one. Not a junction to that: deleting the folder would delete Discord through it.
 //!
-//! preview <out.png> window <plugin.dll> <dialog id, - for none> [options and steps, in order]
+//! preview <out.png> window <plugin.dll> <dialog or popout id, - for none> [options and steps, in order]
 //! A plugin's own window, without Discord and with an empty folder for the plugin's files. Positions
 //! are CSS px from the window's top left.
 //!   options  --size 1000x700  --scale 1  --theme midnight  --backdrop 1f1f23  --settings file.json
-//!            --here channel | --here channel,dm  --measure (prints every box)
+//!            --here channel | --here channel,dm  --icon-at x,y  --measure (prints every box)
 //!   steps    --click x,y  --hover x,y  --down x,y (and holds it)  --wheel n  --type text  --key 9 (Tab; 13 Enter, 27 Escape)
-//!            --show id  --wait ms  --frames n (to stop mid-movement)
+//!            --icon (a click on its toolbar icon)  --show id  --wait ms  --frames n (to stop mid-movement)
 //!            --events file (one gateway event a line)  --shot more.png  --bench n (times n frames)
 use evi_core::paint::{Colour, Rect};
 use evi_core::preview::{render, window::{self, Act}, Step};
@@ -87,7 +87,7 @@ fn plugin_window(out: &str, mut args: impl Iterator<Item = String>) {
         (a.parse::<f32>().expect("a number"), b.parse::<f32>().expect("a number"))
     };
     let (mut size, mut scale, mut theme) = ((1000.0, 700.0), 1.0f32, "midnight".to_string());
-    let (mut settings, mut here, mut backdrop, mut measure) = ("{}".to_string(), None, None, false);
+    let (mut settings, mut here, mut backdrop, mut measure, mut icon) = ("{}".to_string(), None, None, false, None);
     let mut acts = Vec::new();
     let mut last = None;
     let read = |path: String| std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -101,6 +101,7 @@ fn plugin_window(out: &str, mut args: impl Iterator<Item = String>) {
             "--backdrop" => backdrop = Some(Colour::hex(&value())),
             "--settings" => settings = read(value()),
             "--here" => here = Some(value()),
+            "--icon-at" => icon = Some(pair(value(), ',')),
             "--measure" => measure = true,
             "--hover" | "--click" => {
                 last = Some(pair(value(), ','));
@@ -115,6 +116,7 @@ fn plugin_window(out: &str, mut args: impl Iterator<Item = String>) {
             "--key" => acts.push(Act::Key(value().parse().expect("a key's number"))),
             "--wait" => acts.push(Act::Wait(value().parse().expect("ms"))),
             "--frames" => acts.push(Act::Frames(value().parse().expect("a number"))),
+            "--icon" => acts.push(Act::Icon),
             "--show" => acts.push(Act::Show(value())),
             "--bench" => acts.push(Act::Bench(value().parse().expect("a number"))),
             "--shot" => acts.push(Act::Shot(value().into())),
@@ -128,8 +130,9 @@ fn plugin_window(out: &str, mut args: impl Iterator<Item = String>) {
     std::env::set_var("APPDATA", &home);
     let log = home.join("log.txt");
     std::env::set_var("EVI_PHOENIX_LOG", &log);
+    let (x, y) = icon.unwrap_or((size.0 - 140.0, 8.0));
     let here = here.as_deref().map(|h: &str| h.split_once(',').map_or((h, false), |(channel, _)| (channel, true)));
-    let job = window::Job { dll: &dll, window: &id, settings: &settings, here, backdrop, measure };
+    let job = window::Job { dll: &dll, window: &id, settings: &settings, here, backdrop, icon: Rect::new(x, y, 32.0, 32.0), measure };
     let mut result = Ok(());
     with_phoenix(|img| {
         result = unsafe { window::window(img, &theme, &job, &acts, size, scale, std::path::Path::new(out)) };

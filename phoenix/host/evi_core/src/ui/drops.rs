@@ -300,7 +300,7 @@ impl Ui {
         }
         let root = drop.root.take().unwrap_or_else(|| Arc::new(drop.tree(light)));
         let size = self.lay_boxes(KEY, &root, (window.w - 2.0 * POPOUT_MARGIN, window.h - 2.0 * POPOUT_MARGIN), drop.age);
-        let (x, y, over) = beside(window, drop.anchor, size);
+        let (x, y, over) = beside(window, drop.anchor, size, false);
         drop.at = Rect::new(x, y, size.0, size.1);
         let t = if still { 1.0 } else { (drop.age / 0.2).min(1.0) };
         self.animating |= t < 1.0;
@@ -308,7 +308,7 @@ impl Ui {
             self.p.layer(window, None, bezier(EASE_OUT, t * 2.0));
         }
         let away = 10.0 * (1.0 - bezier(EASE_OUT, t)) * if over { -1.0 } else { 1.0 };
-        let said = self.draw_boxes("", KEY, (x, y), true, drop.age, Matrix3x2::translation(0.0, away), window);
+        let (said, _) = self.draw_boxes("", KEY, (x, y), true, drop.age, Matrix3x2::translation(0.0, away), window);
         if t < 1.0 {
             self.p.unlayer();
         }

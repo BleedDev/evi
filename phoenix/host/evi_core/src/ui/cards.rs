@@ -1,5 +1,6 @@
 //! Boxes of a plugin's that lie over something: the card beside what's pointed at (`Node::beside`), and one
 //! the host puts beside an anchor of its own.
+use super::plugin_windows::pressed_at;
 use crate::paint::rich::{Span, Type};
 use super::{Colour, Input, Rect, Ui};
 use evi_plugin::extensions::ui::{Beside, Node, Side, Size};
@@ -112,7 +113,10 @@ impl Ui {
         }
         let over = self.on_card(mouse);
         self.mouse = mouse.filter(|_| !over);
-        let mut said = self.draw_boxes(f.plugin, f.key, placed.at, true, f.age, Matrix3x2::identity(), window);
+        let (mut said, pressed) = self.draw_boxes(f.plugin, f.key, placed.at, true, f.age, Matrix3x2::identity(), window);
+        if let Some(r) = pressed {
+            pressed_at(f.plugin, r);
+        }
         self.mouse = mouse;
         said.extend(self.draw_cards(window, true).into_iter().map(|(_, node, input, meant)| (node, input, meant)));
         if let Some((rect, text)) = self.box_tip.take() {
@@ -166,8 +170,11 @@ impl Ui {
                 self.tooltip_card(at, placed, side);
             }
             self.mouse = mouse.filter(|_| live && top && on(&at));
-            let said = self.draw_boxes(&plugin, &key, placed.at, live && top, age, Matrix3x2::identity(), window);
+            let (said, pressed) = self.draw_boxes(&plugin, &key, placed.at, live && top, age, Matrix3x2::identity(), window);
             self.mouse = mouse;
+            if let Some(r) = pressed {
+                pressed_at(&plugin, r);
+            }
             out.extend(said.into_iter().map(|(node, input, meant)| (key.clone(), node, input, meant)));
             if let Some(card) = self.boxes.as_mut().and_then(|b| b.cards.get_mut(n)) {
                 card.at = at;

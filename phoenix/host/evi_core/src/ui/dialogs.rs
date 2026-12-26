@@ -14,7 +14,7 @@ use std::sync::{
 };
 
 use evi_plugin::extensions::{
-    ui::{ButtonStyle, Glyph, Image, Node, Scale, TextStyle as UiTextStyle, Widget},
+    ui::{ButtonStyle, Glyph, Image, Mount, Node, Scale, TextStyle as UiTextStyle, Widget},
     Input as ExtInput,
 };
 use evi_plugin::{covers, Str, Vtable, LABEL_SEP};
@@ -160,7 +160,7 @@ pub(super) fn hand_over() -> bool {
         },
         None => None,
     };
-    let Some(((scope, key, root), plugin, id)) = view else {
+    let Some(((at, scope, key, root), plugin, id)) = view else {
         super::plugin_windows::close_all();
         return true;
     };
@@ -169,7 +169,7 @@ pub(super) fn hand_over() -> bool {
         *guard = None;
         bump_generation();
         drop(guard);
-        super::plugin_windows::adopt(&plugin, &id, scope, key, root);
+        super::plugin_windows::adopt(&plugin, &id, matches!(at, Mount::Popout { .. }), scope, key, root);
     }
     true
 }

@@ -314,6 +314,8 @@ pub(crate) struct Boxes {
     pub(super) drop: Option<super::drops::Drop>,
     /// The node whose calendar or list this press closed: letting go there doesn't open it again
     pub(super) shut: Option<u32>,
+    /// This press began on something over the settings dialog, which mustn't take the end of it for a click
+    pub(super) captured: bool,
     pub(super) cards: Vec<super::cards::Card>,
     /// Whose window is on top
     pub(super) label: Option<super::plugin_windows::Label>,
@@ -327,7 +329,7 @@ pub(crate) struct Boxes {
 impl Boxes {
     pub(crate) fn new(tokens: Tokens) -> Box<Self> {
         Box::new(Self {
-            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, cards: vec![], label: None, halves: vec![], named: None, still: reduced_motion(),
+            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, captured: false, cards: vec![], label: None, halves: vec![], named: None, still: reduced_motion(),
         })
     }
 
@@ -356,6 +358,11 @@ impl Boxes {
     /// A date that has the focus or its calendar open
     fn picking(&self, key: &str, node: &Node, i: usize) -> bool {
         matches!(node.widget.plain(), Widget::Date { .. }) && (self.tabbed(key, id_of(node, i)) || self.drop.as_ref().is_some_and(|d| d.owner == key && d.tag == node.tag))
+    }
+
+    /// Tab has got to something
+    pub(super) fn has_ring(&self) -> bool {
+        self.ring.is_some()
     }
 
     /// The tag of what a click at this point would be for, where the tree was last drawn
@@ -486,6 +493,8 @@ pub(super) struct Pass<'a> {
     clip: Rect,
     /// (node, what to tell the plugin, whether that was a click meant for it)
     pub out: Vec<(u32, Input, bool)>,
+    /// A press on a node, for popouts to open under: its box
+    pub pressed: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -527,28 +536,28 @@ impl Ui {
 
     /// Draws the window's tree with its root at `at`, and says what the user did in it
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_boxes(&mut self, plugin: &str, key: &str, at: (f32, f32), live: bool, age: f32, transform: Matrix3x2, window: Rect) -> Vec<(u32, Input, bool)> {
-        let Some(mut boxes) = self.boxes.take() else { return vec![] };
+    pub(super) fn draw_boxes(&mut self, plugin: &str, key: &str, at: (f32, f32), live: bool, age: f32, transform: Matrix3x2, window: Rect) -> (Vec<(u32, Input, bool)>, Option<Rect>) {
+        let Some(mut boxes) = self.boxes.take() else { return (vec![], None) };
         let Some(mut view) = boxes.views.remove(key) else {
             self.boxes = Some(boxes);
-            return vec![];
+            return (vec![], None);
         };
         let Some(laid) = view.laid.take() else {
             self.boxes = Some(boxes);
-            return vec![];
+            return (vec![], None);
         };
         let root = laid.root.clone();
-        let mut pass = Pass { plugin, key, at, live, age, transform, laid: &laid, over: vec![], target: None, clip: window, out: vec![] };
+        let mut pass = Pass { plugin, key, at, live, age, transform, laid: &laid, over: vec![], target: None, clip: window, out: vec![], pressed: None };
         self.point(&mut boxes, &mut view, &mut pass, &root);
         let ink = Ink { colour: boxes.token("text-default", 0xffdb_dee1), underline: false, off: false, lit: false, framed: false };
         self.p.set_transform(&pass.transform);
         self.draw_box(&mut boxes, &mut view, &mut pass, &root, 0, at, ink);
-        let out = pass.out;
+        let (out, pressed) = (pass.out, pass.pressed);
         view.at = at;
         view.laid = Some(laid);
         boxes.views.insert(key.to_string(), view);
         self.boxes = Some(boxes);
-        out
+        (out, pressed)
     }
 
     /// Every box of the open windows for the preview, as the reference pages' tool prints theirs
@@ -670,6 +679,7 @@ impl Ui {
             Widget::Input { .. } => return,
             _ => Input::Press,
         };
+        pass.pressed = Some(shown);
         pass.out.push((node.tag, input, meant));
     }
 
@@ -1039,6 +1049,7 @@ impl Ui {
         let saved = std::mem::replace(&mut self.view, pass.clip);
         let identity = pass.transform == Matrix3x2::identity();
         if let Some((tag, input)) = self.draw_node(pass.plugin, pass.key, node, r).filter(|_| identity) {
+            pass.pressed = Some(r);
             pass.out.push((tag, input, true));
         }
         self.view = saved;

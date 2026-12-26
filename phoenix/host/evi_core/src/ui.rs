@@ -228,6 +228,8 @@ pub struct Ui {
     boxes: Option<Box<boxes::Boxes>>,
     /// The tooltip of what's pointed at in one, drawn over all of them
     box_tip: Option<(Rect, String)>,
+    /// The plugin whose settings its popouts lie over
+    under: Option<String>,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -297,6 +299,7 @@ impl Ui {
             clock: 0.0,
             boxes: Some(boxes::Boxes::new(tokens)),
             box_tip: None,
+            under: None,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -365,9 +368,9 @@ impl Ui {
         self.hand
     }
 
-    /// Evi has the keyboard: a text field or a dialog
+    /// Evi has the keyboard: a text field or a dialog, but no popout without one
     pub fn typing(&self) -> bool {
-        self.focus.is_some() || self.dialog.is_some()
+        self.focus.is_some() || self.dialog.is_some() && !plugin_windows::leaves_keys()
     }
 
     // ---- frame ------------------------------------------------------------------------------
@@ -1347,7 +1350,14 @@ impl Ui {
         if d == Dialog::Plugin {
             dialogs::hand_over();
         }
-        if self.dialog.as_ref() != Some(&d) {
+        let over_settings = matches!(&self.dialog, Some(Dialog::Settings(id)) if d == Dialog::Plugin && plugin_windows::popouts_of(id));
+        if over_settings {
+            self.under = self.dialog.take().and_then(|d| if let Dialog::Settings(id) = d { Some(id) } else { None });
+            self.boxes.iter_mut().for_each(|b| b.cards.clear());
+        } else {
+            self.under = None;
+        }
+        if self.dialog.as_ref() != Some(&d) && !over_settings {
             self.anim.remove("dialog:scroll");
         }
         self.dialog = Some(d);
@@ -1363,6 +1373,7 @@ impl Ui {
         if matches!(self.dialog, Some(Dialog::Plugin)) {
             dialogs::close_from_ui();
         }
+        self.under = None;
         self.dialog_open = false;
         self.mark_bitmaps.sweep();
         self.anim
@@ -1513,6 +1524,10 @@ impl Ui {
         };
         let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
+        // The rest of a press that began in a popout over this
+        if self.boxes.as_ref().is_some_and(|b| b.captured) {
+            self.mouse = None;
+        }
         let w = 520.0_f32.min(window.w - 32.0);
         let inner = w - 32.0;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
@@ -1703,6 +1718,9 @@ impl Ui {
         unsafe {
             self.p.ctx.PopLayer();
             self.p.set_transform(&Matrix3x2::identity());
+        }
+        if self.released {
+            self.boxes.iter_mut().for_each(|b| b.captured = false);
         }
         if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();

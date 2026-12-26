@@ -1,6 +1,6 @@
 //! Plugins' own windows as they're drawn and pressed, into a picture in memory.
 use super::cards::Float;
-use super::plugin_windows::open_for_tests;
+use super::plugin_windows::{open_for_tests, pressed, pressed_at, state_for_tests};
 use super::{dialogs, Dialog, Input, Rect, Ui};
 use crate::paint::Painter;
 use crate::preview::{read_back, Canvas};
@@ -34,7 +34,7 @@ fn the_deepest_tree_fits_the_render_thread() {
         let (canvas, mut ui) = bare()?;
         let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dialogs::clear_all();
-        open_for_tests("deep", "deep", NonZeroU64::MIN, root);
+        open_for_tests("deep", "deep", false, NonZeroU64::MIN, root);
         ui.open_dialog(Dialog::Plugin);
         for n in 0..30 {
             ui.painter().begin_surface(&canvas.surface, 96.0).unwrap();
@@ -50,6 +50,88 @@ fn the_deepest_tree_fits_the_render_thread() {
     let boxes: Vec<_> = lines.iter().filter(|l| l.starts_with('#')).collect();
     assert_eq!(boxes.len(), 32);
     assert!(boxes[31].ends_with("| deep") && lines.last().unwrap().contains("Plugin: deep"));
+}
+
+#[test]
+fn a_click_beside_a_popout_closes_it_and_still_counts() {
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dialogs::clear_all();
+    let button = |tag| Node::row(tag).size(80.0, 32.0).press();
+    let row = Node::row(0).justify(evi_plugin::extensions::ui::Justify::Between).child(button(2)).child(button(3));
+    let (left, right) = ((130.0, 180.0), (610.0, 180.0));
+    let show = |id: &str, n: u64| open_for_tests("a", id, true, NonZeroU64::new(n).unwrap(), Node::column(1).size(150.0, 100.0));
+    open_for_tests("a", "dialog", false, NonZeroU64::MIN, Node::column(1).size(600.0, 300.0).pad(20.0).child(row));
+    ui.open_dialog(Dialog::Plugin);
+    let mut frame = |input: Input| {
+        unsafe { ui.painter().begin_surface(&canvas.surface, 96.0).unwrap() };
+        ui.chat_dialog(WINDOW, &input, 0.05);
+        unsafe { ui.painter().end().unwrap() };
+        // Where the topmost window is
+        let place = |id: &str| ui.measured().iter().skip_while(|l| **l != format!("== a/{id}")).nth(1).map(|l| l.split(" | ").nth(1).unwrap().to_string());
+        let (ids, pressed) = state_for_tests();
+        let at = ids.last().and_then(|id| place(id)).unwrap_or_default();
+        (ids.join(" "), pressed, at)
+    };
+    let down = |at| Input { mouse: Some(at), press_at: at, pressed: true, down: true, ..Input::new() };
+    let up = |at| Input { mouse: Some(at), press_at: at, released: true, ..Input::new() };
+
+    assert_eq!(frame(Input::new()).2, "100 150 600 300");
+    pressed("a", [600, 0, 632, 32]);
+    show("bin", 2);
+    assert_eq!(frame(Input::new()).2, "482 40 150 100", "one from the toolbar ends where its icon does");
+    frame(down(right));
+    assert_eq!(frame(up(right)).0, "dialog", "it was beside it");
+    frame(down(right));
+    pressed_at("a", Rect::new(600.0, 170.0, 80.0, 32.0));
+    show("right", 3);
+    assert_eq!(frame(Input::new()).2, "600 210 150 100", "one from a window starts where its button does");
+
+    frame(down(right));
+    let (ids, pressed, _) = frame(up(right));
+    assert_eq!((ids.as_str(), pressed), ("dialog", false), "its own button only closes it");
+
+    show("right", 3);
+    frame(Input::new());
+    assert_eq!(frame(down(left)).0, "dialog right", "nothing goes before the button is let go");
+    let (ids, pressed, _) = frame(up(left));
+    assert_eq!((ids.as_str(), pressed), ("dialog", true), "the other button hears the click that closed it");
+
+    show("right", 3);
+    frame(Input::new());
+    frame(down(left));
+    show("left", 4);
+    assert_eq!(frame(up(left)).0, "dialog left", "what opened meanwhile stays");
+    dialogs::clear_all();
+}
+
+#[test]
+fn a_popout_opens_at_what_was_pressed_in_the_card_over_an_icon() {
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dialogs::clear_all();
+    let node = Arc::new(Node::column(1).size(180.0, 100.0).pad(10.0).child(Node::row(2).height(30.0).press()));
+    let mut draw = |ui: &mut Ui, input: Input| unsafe {
+        ui.painter().begin_surface(&canvas.surface, 96.0).unwrap();
+        let shown = ui.float(WINDOW, Float { plugin: "a", key: "k", node: &node, anchor: Rect::new(400.0, 400.0, 16.0, 16.0), side: Side::Above, max_w: 200.0, age: 1.0, input: &input });
+        ui.painter().end().unwrap();
+        shown.areas[0]
+    };
+    let card = draw(&mut ui, Input::new());
+    let on = (card.x + 50.0, card.y + 20.0);
+    let mouse = Input { mouse: Some(on), press_at: on, ..Input::new() };
+    draw(&mut ui, Input { pressed: true, down: true, ..mouse.clone() });
+    draw(&mut ui, Input { released: true, ..mouse });
+    open_for_tests("a", "list", true, NonZeroU64::MIN, Node::column(1).size(150.0, 100.0));
+    ui.open_dialog(Dialog::Plugin);
+    unsafe {
+        ui.painter().begin_surface(&canvas.surface, 96.0).unwrap();
+        ui.chat_dialog(WINDOW, &Input::new(), 0.05);
+        ui.painter().end().unwrap();
+    }
+    let list = ui.measured().into_iter().skip_while(|l| l != "== a/list").nth(1).unwrap();
+    assert!(list.contains(&format!("| {} {} 150 100 |", card.x + 10.0, card.y + 10.0 + 30.0 + 8.0)), "{list}, the card at {card:?}");
+    dialogs::clear_all();
 }
 
 /// Evi's question about a plugin lies over that plugin's window, and a click answers it
@@ -82,7 +164,7 @@ fn a_question_over_a_window_takes_a_click() {
     let ms = std::time::Duration::from_millis;
     unsafe {
         with_plugin::<Quiet>(id, "", |ctx| {
-            open_for_tests(id, "w", NonZeroU64::MIN, Node::column(1).size(300.0, 200.0));
+            open_for_tests(id, "w", false, NonZeroU64::MIN, Node::column(1).size(300.0, 200.0));
             let question = review::confirm(ctx, "Let it?".into(), "It can then.".into(), "Allow", false).unwrap();
             frame(Input::new());
             std::thread::sleep(ms(650));
@@ -108,7 +190,7 @@ fn a_window_over_evis_page_looks_as_over_a_chat() {
     dialogs::clear_all();
     let row = Node::row(2).pad(9.5).radius((12.0, 4.0, 0.0, 12.0)).border(0xff80_8080).background(0x80ff_0000).child(Node::text(0, "A row of words").font(15.5, 600, 19.0));
     let root = Node::column(1).size(301.0, 201.0).pad(20.0).radius(16.0).background(0xff20_2024).shadow(Shadow::High).child(row);
-    open_for_tests("a", "w", NonZeroU64::MIN, root);
+    open_for_tests("a", "w", false, NonZeroU64::MIN, root);
     ui.open_dialog(Dialog::Plugin);
     ui.show_tab("plugins", 0);
     unsafe {
@@ -137,7 +219,7 @@ fn a_window_keeps_its_half_pixel() {
     let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
     let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     dialogs::clear_all();
-    open_for_tests("a", "odd", NonZeroU64::MIN, Node::column(1).size(601.0, 301.0));
+    open_for_tests("a", "odd", false, NonZeroU64::MIN, Node::column(1).size(601.0, 301.0));
     ui.open_dialog(Dialog::Plugin);
     unsafe { ui.painter().begin_surface(&canvas.surface, 96.0).unwrap() };
     ui.chat_dialog(WINDOW, &Input::new(), 0.05);

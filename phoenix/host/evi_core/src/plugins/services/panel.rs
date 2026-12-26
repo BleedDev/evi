@@ -85,6 +85,7 @@ pub(crate) fn mount_icon_pressed(
     if plugin.ctx.steady() {
         plugin.ctx.pressed();
     }
+    crate::ui::plugin_windows::pressed(&icon.id, [anchor.left, anchor.top, anchor.right, anchor.bottom]);
     Some(unsafe { send(plugin.vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
 }
 

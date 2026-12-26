@@ -58,6 +58,8 @@ static HAND: AtomicBool = AtomicBool::new(false);
 static MODAL: AtomicBool = AtomicBool::new(false);
 /// Evi's text field has the keyboard
 pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// Tab has got to something in Evi's dialog or popout, which Enter and Space press
+static RING: AtomicBool = AtomicBool::new(false);
 /// In a key message's `lParam`: it was down already
 const HELD_KEY: isize = 1 << 30;
 /// The mouse over Evi's pop-ups (notices.rs), in window CSS px
@@ -330,14 +332,31 @@ unsafe extern "system" fn before_phoenix(code: i32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe fn take_key(msg: &mut MSG) {
-    if msg.message != WM_KEYDOWN || !TYPING.load(Ordering::Relaxed) {
+    let typing = TYPING.load(Ordering::Relaxed);
+    // A popout leaves the keys to Discord but for these
+    let popouts = match (msg.wParam.0, RING.load(Ordering::Relaxed)) {
+        (0x1b, _) => Some('\u{1b}'),
+        (0x09, _) => Some('\t'),
+        (0x0d, true) => Some('\r'),
+        (0x20, true) => Some(' '),
+        _ => None,
+    };
+    if msg.message != WM_KEYDOWN || !(typing || MODAL.load(Ordering::Relaxed) && popouts.is_some()) {
         return;
     }
     if !PANE.lock().is_ok_and(|p| p.is_some_and(|(hwnd, ..)| hwnd == msg.hwnd.0 as isize)) {
         return;
     }
-    INPUT.lock().unwrap().keys.push(msg.wParam.0 as u32);
-    let _ = TranslateMessage(msg);
+    let mut input = INPUT.lock().unwrap();
+    input.keys.push(msg.wParam.0 as u32);
+    if !typing {
+        input.chars.extend(popouts);
+        input.held = msg.lParam.0 & HELD_KEY != 0;
+    }
+    drop(input);
+    if typing {
+        let _ = TranslateMessage(msg);
+    }
     msg.message = WM_NULL;
     wake();
 }
@@ -554,8 +573,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             if plugin_dialog_open && ui.dialog != Some(crate::ui::Dialog::Plugin) {
                 ui.open_dialog(crate::ui::Dialog::Plugin);
             } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
-                ui.dialog = None;
-                ui.dialog_open = false;
+                ui.windows_gone();
             }
         } else if closing.is_none() {
             if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog && !crate::ui::plugin_windows::any() {
@@ -575,11 +593,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 chat_dialog = true;
                 *INPUT.lock().unwrap() = Input::new();
             } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
-                ui.dialog = None;
-                ui.dialog_open = false;
                 ui.focus = None;
                 ui.menu = None;
-                chat_dialog = false;
+                chat_dialog = ui.windows_gone();
             }
         }
         let dialog_on = chat_dialog.then(|| *pages::MAIN.lock().unwrap()).flatten();
@@ -659,6 +675,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 }
                 ui.frame(o.page, pane, window, &input, dt);
                 (ui.canvas, handed_over) = (None, ui.over.take().is_some() && ui.modal());
+                RING.store(ui.has_ring(), Ordering::Relaxed);
                 HAND.store(ui.hand(), Ordering::Relaxed);
                 TYPING.store(ui.typing(), Ordering::Relaxed);
                 MODAL.store(ui.modal(), Ordering::Relaxed);
@@ -759,6 +776,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     ui.p.base.set(windows::Foundation::Numerics::Matrix3x2::identity());
                     ui.p.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
                 }
+                RING.store(ui.has_ring(), Ordering::Relaxed);
                 HAND.store(ui.hand(), Ordering::Relaxed);
                 TYPING.store(ui.typing(), Ordering::Relaxed);
                 MODAL.store(ui.modal(), Ordering::Relaxed);
@@ -809,7 +827,8 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if chat_dialog {
             *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
             MODAL.store(true, Ordering::Relaxed);
-            TYPING.store(true, Ordering::Relaxed);
+            TYPING.store(ui.typing(), Ordering::Relaxed);
+            RING.store(ui.has_ring(), Ordering::Relaxed);
             HAND.store(ui.hand(), Ordering::Relaxed);
         } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
             *PANE.lock().unwrap() = None;
@@ -1003,6 +1022,24 @@ mod tests {
             assert_eq!(next().map(|m| m.0), Some(WM_NULL));
             assert_eq!((next(), next()), (Some((WM_CHAR, 0x1b)), None), "what the dialog closes on, once");
             assert_eq!(std::mem::take(&mut INPUT.lock().unwrap().keys), [0x1b]);
+            TYPING.store(false, Ordering::Relaxed);
+            MODAL.store(true, Ordering::Relaxed);
+            let popout_takes = |key: usize, held: isize| {
+                PostMessageW(window, WM_KEYDOWN, WPARAM(key), LPARAM(1 | held)).unwrap();
+                let taken = next().map(|m| m.0) == Some(WM_NULL);
+                while next().is_some() {}
+                let mut input = INPUT.lock().unwrap();
+                (taken, std::mem::take(&mut input.keys), std::mem::take(&mut input.chars), std::mem::take(&mut input.held))
+            };
+            assert_eq!(popout_takes(0x1b, 0), (true, vec![0x1b], vec!['\u{1b}'], false));
+            assert_eq!(popout_takes(0x09, HELD_KEY), (true, vec![0x09], vec!['\t'], true));
+            assert_eq!(popout_takes(0x0d, 0), (false, vec![], vec![], false), "Enter sends what's in the message box");
+            RING.store(true, Ordering::Relaxed);
+            assert_eq!(popout_takes(0x0d, 0), (true, vec![0x0d], vec!['\r'], false), "or presses what Tab has got to");
+            assert_eq!(popout_takes(0x41, 0), (false, vec![], vec![], false));
+            RING.store(false, Ordering::Relaxed);
+            MODAL.store(false, Ordering::Relaxed);
+            TYPING.store(true, Ordering::Relaxed);
             *PANE.lock().unwrap() = None;
             passes("not over this window");
             TYPING.store(false, Ordering::Relaxed);

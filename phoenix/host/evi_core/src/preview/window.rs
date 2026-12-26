@@ -6,6 +6,7 @@ use crate::plugins;
 use crate::scan::Image;
 use crate::ui::{Dialog, Input, Ui};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 
@@ -14,6 +15,12 @@ const ACCOUNT: &str = "111";
 const FRAME: f32 = 1.0 / 60.0;
 /// Longer than any window or row takes to appear
 const SETTLE: usize = 60;
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// A preview is running, so parts of Phoenix that aren't there are taken for granted
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
 
 pub enum Act {
     Mouse(Step),
@@ -25,6 +32,8 @@ pub enum Act {
     Wait(u64),
     /// This many frames, to stop in the middle of a movement
     Frames(usize),
+    /// A click on the plugin's icon in Phoenix's toolbar
+    Icon,
     /// One gateway event, as Discord sends it
     Event(String),
     Show(String),
@@ -35,12 +44,14 @@ pub enum Act {
 
 pub struct Job<'a> {
     pub dll: &'a Path,
-    /// The dialog to open; "settings" is the plugin's settings dialog, "-" opens none
+    /// The dialog or popout to open; "settings" is the plugin's settings dialog, "-" opens none
     pub window: &'a str,
     pub settings: &'a str,
     /// The open chat, and whether it's a DM
     pub here: Option<(&'a str, bool)>,
     pub backdrop: Option<Colour>,
+    /// Where Phoenix's toolbar would have the icon, in CSS px
+    pub icon: Rect,
     /// Print where every box is
     pub measure: bool,
 }
@@ -78,7 +89,7 @@ impl Stage<'_> {
         if open && self.ui.dialog != Some(Dialog::Plugin) {
             self.ui.open_dialog(Dialog::Plugin);
         } else if !open && self.ui.dialog == Some(Dialog::Plugin) {
-            (self.ui.dialog, self.ui.dialog_open) = (None, false);
+            self.ui.windows_gone();
         }
         if self.ui.dialog.is_some() {
             self.ui.chat_dialog(self.window, input, FRAME);
@@ -124,6 +135,7 @@ impl Stage<'_> {
 }
 
 pub unsafe fn window(img: &Image, theme: &str, job: &Job, acts: &[Act], size: (f32, f32), scale: f32, out: &Path) -> Result<(), String> {
+    ON.store(true, Ordering::Relaxed);
     let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
     let canvas = Canvas::new(w, h).map_err(said)?;
     let painter = Painter::new(img, &canvas.dev.cast().map_err(said)?).map_err(said)?;
@@ -147,7 +159,9 @@ pub unsafe fn window(img: &Image, theme: &str, job: &Job, acts: &[Act], size: (f
         authors: vec![], native: false, enabled_by_default: true, has_settings: true, store: false, changelog: vec![],
     });
     let mut stage = Stage { canvas, ui, window: Rect::new(0.0, 0.0, size.0, size.1), scale, job, first: Duration::ZERO, held: None };
+    let icon = [job.icon.x, job.icon.y, job.icon.right(), job.icon.bottom()].map(|v| (v * scale).round() as i32);
     let show = |id: &str| {
+        crate::ui::plugin_windows::pressed(ID, icon);
         plugins::ctx_of(ID).iter().for_each(|c| c.pressed());
         if !crate::ui::dialogs::show(ID, id, true) {
             eprintln!("preview: {id} isn't a window's name");
@@ -164,7 +178,7 @@ pub unsafe fn window(img: &Image, theme: &str, job: &Job, acts: &[Act], size: (f
     }
     stage.settle(mouse)?;
     if ![SETTINGS, "-"].contains(&job.window) && !crate::ui::dialogs::is_open() {
-        return Err(format!("the plugin has no dialog \"{}\", or Evi refused it (see the log)", job.window));
+        return Err(format!("the plugin has no dialog or popout \"{}\", or Evi refused it (see the log)", job.window));
     }
     for act in acts {
         match act {
@@ -193,6 +207,14 @@ pub unsafe fn window(img: &Image, theme: &str, job: &Job, acts: &[Act], size: (f
                 stage.settle(mouse)?;
             }
             Act::Frames(count) => stage.frames(mouse, *count)?,
+            Act::Icon => {
+                let icons = plugins::services::header_icons().unwrap_or_default();
+                let pressed = icons.first().ok_or("the plugin has no icon in the toolbar")?;
+                let [left, top, right, bottom] = icon;
+                let anchor = evi_plugin::extensions::HeaderAnchor { window: 0, left, top, right, bottom };
+                plugins::services::mount_icon_pressed(evi_plugin::extensions::ui::Mount::HeaderActions, pressed, anchor);
+                stage.settle(mouse)?;
+            }
             Act::Event(event) => {
                 send(event);
                 stage.settle(mouse)?;

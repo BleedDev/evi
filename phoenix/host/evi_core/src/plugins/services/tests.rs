@@ -211,11 +211,14 @@ fn a_design_of_its_own_goes_where_windows_do() {
     let ctx = HostCtx::new("designs");
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
     let probe = |at: Mount, root: Node| ask(Call::Probe(Resource::View { at, root }));
-    let dialog = || Mount::Dialog { id: "a".into() };
+    let (dialog, popout) = (|| Mount::Dialog { id: "a".into() }, || Mount::Popout { id: "a".into() });
     let own = || Node::column(1).child(Node::row(2).press().tip("Go")).child(Node::check(3, "", true)).child(Node::button(4, "Done", ButtonStyle::Primary));
     let no = Answer::Error(Error::Unsupported);
-    assert_eq!(probe(dialog(), own()), Answer::Ok);
+    for at in [dialog(), popout()] {
+        assert_eq!(probe(at.clone(), own()), Answer::Ok, "{at:?}");
+    }
     assert_eq!(probe(dialog(), Node::column(1).child(Node::field(2, "", "")).child(Node::date(3, "", None, None, None))), Answer::Ok);
+    assert_eq!(probe(popout(), Node::text(1, "no design")), no);
     assert_eq!(probe(Mount::HeaderActions, own()), no);
     assert_eq!(probe(dialog(), Node::column(1).child(Node::button(2, "", ButtonStyle::Primary))), no, "what dialogs don't draw isn't drawn in a design either");
 

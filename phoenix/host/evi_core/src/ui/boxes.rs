@@ -314,8 +314,12 @@ pub(crate) struct Boxes {
     pub(super) drop: Option<super::drops::Drop>,
     /// The node whose calendar or list this press closed: letting go there doesn't open it again
     pub(super) shut: Option<u32>,
+    /// The trees in the settings dialog, and how long they've been there
+    pub(super) panels: HashMap<String, f32>,
     /// This press began on something over the settings dialog, which mustn't take the end of it for a click
     pub(super) captured: bool,
+    /// What's pointed at scrolls by itself
+    pub(super) scrolls_here: bool,
     pub(super) cards: Vec<super::cards::Card>,
     /// Whose window is on top
     pub(super) label: Option<super::plugin_windows::Label>,
@@ -329,7 +333,7 @@ pub(crate) struct Boxes {
 impl Boxes {
     pub(crate) fn new(tokens: Tokens) -> Box<Self> {
         Box::new(Self {
-            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, captured: false, cards: vec![], label: None, halves: vec![], named: None, still: reduced_motion(),
+            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, panels: HashMap::new(), captured: false, scrolls_here: false, cards: vec![], label: None, halves: vec![], named: None, still: reduced_motion(),
         })
     }
 
@@ -512,6 +516,15 @@ struct Ink {
 impl Ui {
     /// The window's size, laid out afresh if anything about it changed
     pub(super) fn lay_boxes(&mut self, key: &str, root: &Arc<Node>, room: (f32, f32), age: f32) -> (f32, f32) {
+        self.lay_out(key, root, room, false, age)
+    }
+
+    /// As wide as it's told and as high as it is: its height
+    pub(super) fn lay_panel(&mut self, key: &str, root: &Arc<Node>, w: f32, age: f32) -> f32 {
+        self.lay_out(key, root, (w, f32::INFINITY), true, age).1
+    }
+
+    fn lay_out(&mut self, key: &str, root: &Arc<Node>, room: (f32, f32), fills: bool, age: f32) -> (f32, f32) {
         let Some(mut boxes) = self.boxes.take() else { return (0.0, 0.0) };
         let scale = self.p.scale();
         let view = boxes.views.entry(key.to_string()).or_default();
@@ -519,7 +532,7 @@ impl Ui {
         if known.is_none() {
             let fonts = Font::all(root);
             let mut layout = Layout::new(root);
-            let size = layout.run(room, &mut Measure { ui: self, texts: &mut boxes.texts, fonts: &fonts });
+            let size = layout.run(room, fills, &mut Measure { ui: self, texts: &mut boxes.texts, fonts: &fonts });
             boxes.texts.sweep();
             let cells = layout.cells;
             let before = view.laid.take().map(|l| l.since).unwrap_or_default();
@@ -608,7 +621,7 @@ impl Ui {
         let target = nodes.iter().find(|(n, _)| takes_clicks(n)).filter(|_| !disabled).copied();
         pass.target = target.map(|(n, i)| id_of(n, i));
         self.hand |= target.is_some();
-        self.wheel(view, pass, &nodes);
+        boxes.scrolls_here = self.wheel(view, pass, &nodes);
 
         let tip = nodes.iter().find(|(n, _)| n.widget.style().is_some_and(|s| s.tip.is_some())).map(|(n, i)| id_of(n, *i));
         boxes.resting = match (boxes.resting.take(), tip) {
@@ -683,9 +696,10 @@ impl Ui {
         pass.out.push((node.tag, input, meant));
     }
 
-    fn wheel(&mut self, view: &mut View, pass: &Pass, nodes: &[(&Node, usize)]) {
-        if self.menu.is_some() || self.input.wheel == 0.0 {
-            return;
+    /// Whether there's something to scroll there
+    fn wheel(&mut self, view: &mut View, pass: &Pass, nodes: &[(&Node, usize)]) -> bool {
+        if self.menu.is_some() {
+            return false;
         }
         for &(node, i) in nodes {
             let scroll = node.widget.style().map_or(Scroll::No, |s| s.scroll);
@@ -698,10 +712,13 @@ impl Ui {
             if most <= 0.5 {
                 continue;
             }
-            let at = view.motions.scrolls.entry(id_of(node, i)).or_default();
-            at.1 = (at.1 - self.input.wheel / 120.0 * NOTCH).clamp(0.0, most);
-            return;
+            if self.input.wheel != 0.0 {
+                let at = view.motions.scrolls.entry(id_of(node, i)).or_default();
+                at.1 = (at.1 - self.input.wheel / 120.0 * NOTCH).clamp(0.0, most);
+            }
+            return true;
         }
+        false
     }
 
     fn tell_sizes(&self, view: &mut View, pass: &mut Pass, root: &Node) {

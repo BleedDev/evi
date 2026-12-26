@@ -37,6 +37,7 @@ mod drops;
 mod extensions;
 mod field;
 mod layout;
+pub(crate) mod panels;
 pub(crate) mod people;
 pub(crate) mod pictures;
 pub(crate) mod plugin_windows;
@@ -228,8 +229,9 @@ pub struct Ui {
     boxes: Option<Box<boxes::Boxes>>,
     /// The tooltip of what's pointed at in one, drawn over all of them
     box_tip: Option<(Rect, String)>,
-    /// The plugin whose settings its popouts lie over
+    /// The plugin whose settings its popouts lie over, and while those are drawn, what they hear
     under: Option<String>,
+    beneath: Option<panels::Beneath>,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -300,6 +302,7 @@ impl Ui {
             boxes: Some(boxes::Boxes::new(tokens)),
             box_tip: None,
             under: None,
+            beneath: None,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -1356,6 +1359,7 @@ impl Ui {
             self.boxes.iter_mut().for_each(|b| b.cards.clear());
         } else {
             self.under = None;
+            self.forget_panels();
         }
         if self.dialog.as_ref() != Some(&d) && !over_settings {
             self.anim.remove("dialog:scroll");
@@ -1374,6 +1378,7 @@ impl Ui {
             dialogs::close_from_ui();
         }
         self.under = None;
+        self.forget_panels();
         self.dialog_open = false;
         self.mark_bitmaps.sweep();
         self.anim
@@ -1524,10 +1529,7 @@ impl Ui {
         };
         let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
-        // The rest of a press that began in a popout over this
-        if self.boxes.as_ref().is_some_and(|b| b.captured) {
-            self.mouse = None;
-        }
+        let mouse = self.begin_panels(&items);
         let w = 520.0_f32.min(window.w - 32.0);
         let inner = w - 32.0;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
@@ -1539,6 +1541,10 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
+                UiItem::Styled { key, root, .. } => {
+                    heights.push(self.panel_height(*key, root, inner));
+                    continue;
+                }
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
                 UiItem::Hidden(_) => 0.0,
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
@@ -1565,8 +1571,9 @@ impl Ui {
         let y = window.y + (window.h - h) / 2.0;
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let transform = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy };
         unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
+            self.p.set_transform(&transform);
             self.p.ctx.PushLayer(
                 &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
                     contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
@@ -1588,7 +1595,8 @@ impl Ui {
         let body = Rect::new(x, y + head, w, body_h);
         let max_scroll = (content_h + 24.0 - body_h).max(0.0);
         let mut scroll = *self.anim.get("dialog:scroll").unwrap_or(&0.0);
-        if self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
+        let scrolls_inside = self.boxes.as_ref().is_some_and(|b| b.scrolls_here && !b.panels.is_empty());
+        if !scrolls_inside && self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
             scroll -= self.input.wheel / 120.0 * 60.0;
         }
         scroll = scroll.clamp(0.0, max_scroll);
@@ -1604,6 +1612,7 @@ impl Ui {
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
+                UiItem::Styled { key, scope, root } => self.draw_panel(id, (*scope, *key, root), Rect::new(x + 16.0, by, inner, *ih), body, transform),
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
                     changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
                 }
@@ -1719,10 +1728,9 @@ impl Ui {
             self.p.ctx.PopLayer();
             self.p.set_transform(&Matrix3x2::identity());
         }
-        if self.released {
-            self.boxes.iter_mut().for_each(|b| b.captured = false);
-        }
-        if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
+        let shut = self.boxes.as_ref().is_some_and(|b| b.shut.is_some());
+        self.end_panels(window, id, &items, mouse);
+        if self.released && !self.clicked_any && !shut && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
     }

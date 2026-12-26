@@ -50,10 +50,14 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
     if let Some(review) = &s.review { items.push(UiItem::Review(Box::new(review.clone()))); }
     for (key, _, r) in s.registry.entries() {
         match r {
+            Resource::View { at: Mount::SettingsPage, root } if root.widget.style().is_some() => {
+                items.push(UiItem::Styled { key, scope: s.scope.0, root: crate::ui::panels::shared(&ctx.id, key, root) });
+            }
             Resource::View { at: Mount::SettingsPage, root } => append(&mut items, key, s.scope.0, root),
             _ => (),
         }
     }
+    crate::ui::panels::keep(&ctx.id, &items);
     items.extend(consent::rows(ctx));
     items
 }

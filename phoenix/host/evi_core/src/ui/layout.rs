@@ -137,10 +137,11 @@ impl<'a> Layout<'a> {
         self.cells[i].end = self.cells.len();
     }
 
-    /// Lays out the window: its root's own size, or what's in it, up to `room`
-    pub fn run(&mut self, room: (f32, f32), leaves: &mut impl Leaves) -> (f32, f32) {
-        let w = self.width_in(0, Some(room.0), room.0, leaves).min(room.0);
-        let h = self.height_at(0, w, Some(room.1), leaves).min(room.1);
+    /// Lays out the window: its root's own size, or what's in it, up to `room`. `fills`: without a width of
+    /// its own it takes all of it.
+    pub fn run(&mut self, room: (f32, f32), fills: bool, leaves: &mut impl Leaves) -> (f32, f32) {
+        let w = if fills && self.cells[0].width == Size::Auto { self.clamp_w(0, room.0, Some(room.0)) } else { self.width_in(0, Some(room.0), room.0, leaves) }.min(room.0);
+        let h = self.height_at(0, w, Some(room.1).filter(|h| h.is_finite()), leaves).min(room.1);
         self.place(0, Rect::new(0.0, 0.0, w, h), leaves);
         (w, h)
     }
@@ -544,7 +545,7 @@ mod tests {
     /// The places of all nodes, in the order of the tree
     fn lay(root: Node, w: f32, h: f32) -> Vec<[f32; 4]> {
         let mut layout = Layout::new(&root);
-        layout.run((w, h), &mut Letters);
+        layout.run((w, h), false, &mut Letters);
         layout.cells.iter().map(|c| [c.rect.x, c.rect.y, c.rect.w, c.rect.h]).collect()
     }
     fn text(value: &str) -> Node { Node::text(0, value).with(|_| ()) }

@@ -2,7 +2,7 @@
 //! one over the other, with Evi's own questions over all of them.
 use super::boxes::{bezier, EASE_OUT};
 use super::layout::blinks;
-use super::{dialogs, ts, Colour, Dialog, Rect, Ui};
+use super::{dialogs, panels, ts, Colour, Dialog, Rect, Ui};
 use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{ui::{Node, Widget}, Input};
 use std::num::NonZeroU64;
@@ -138,7 +138,7 @@ pub(super) fn popouts_of(plugin: &str) -> bool {
     !open.windows.is_empty() && open.windows.iter().all(|w| w.popout && w.plugin == plugin)
 }
 
-/// A press on something of the plugin's in Evi's windows: its popout opens there
+/// A press on something of the plugin's in its settings: its popout opens there
 pub(crate) fn pressed_at(plugin: &str, r: Rect) {
     note_press(plugin, Anchor::Css(r));
 }
@@ -319,10 +319,8 @@ impl Ui {
         let base = shown.iter().rposition(|w| !w.popout).unwrap_or(0);
         let on = mouse.and_then(|(x, y)| (base..=last).rev().find(|&n| at[n].contains(x, y))).unwrap_or(last);
         let heard = mouse.filter(|_| question.is_none() && !carded && !toggling());
-        if question.is_none() {
-            self.settings_beneath(window);
-        }
-        let mut told = vec![];
+        let beside_all = |(x, y): &(f32, f32)| !at.iter().any(|r| r.contains(*x, *y));
+        let mut told = if question.is_none() { self.settings_beneath(window, heard.filter(beside_all)) } else { vec![] };
         let mut named = None;
         for (n, w) in shown.iter().enumerate() {
             let live = n >= base && question.is_none();
@@ -469,6 +467,10 @@ impl Ui {
 
     /// Escape closes what's on top: Evi's question, a menu, a calendar, or a window
     pub(super) fn escape_window(&mut self) -> bool {
+        if matches!(self.dialog, Some(Dialog::Settings(_))) {
+            let typing = self.focus.take_if(|f| f.starts_with(super::field::PREFIX)).is_some();
+            return self.boxes.as_mut().is_some_and(|b| b.drop.take().is_some()) || typing;
+        }
         if !any() || self.dialog != Some(Dialog::Plugin) {
             return false;
         }
@@ -522,15 +524,17 @@ impl Ui {
         self.p.text_lines(&label.text, label.at.x, label.at.y, label.at.w + 1.0, &ts(12.0, 400, self.c.muted.alpha(label.opacity), label.at.h), 1);
     }
 
-    /// The plugin's popouts lie over its settings: draws the dialog under them
-    fn settings_beneath(&mut self, window: Rect) {
-        let Some(id) = self.under.clone() else { return };
+    /// The plugin's popouts lie over its settings: draws the dialog under them. `heard` is the mouse where none
+    /// of them is.
+    pub(super) fn settings_beneath(&mut self, window: Rect, heard: Option<(f32, f32)>) -> Vec<panels::Told> {
+        let Some(id) = self.under.clone() else { return vec![] };
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7]));
         let mouse = self.mouse.take();
-        self.dialog = Some(Dialog::Settings(id.clone()));
+        (self.beneath, self.dialog) = (Some(panels::Beneath { mouse: heard, told: vec![] }), Some(Dialog::Settings(id.clone())));
         self.settings_dialog(window, &id, 1.0);
         (self.dialog, self.dialog_open) = (Some(Dialog::Plugin), true);
         self.mouse = mouse;
+        self.beneath.take().map_or(vec![], |b| b.told)
     }
 
     /// The last of a plugin's windows is gone. The settings they were opened from are back, if any.

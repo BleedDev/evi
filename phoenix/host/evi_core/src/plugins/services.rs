@@ -72,7 +72,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
-        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. }, root } if root.widget.style().is_some() => {
+        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::SettingsPage, root } if root.widget.style().is_some() => {
             crate::ui::boxes::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),

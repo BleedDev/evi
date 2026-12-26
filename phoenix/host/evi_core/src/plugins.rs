@@ -764,6 +764,8 @@ pub enum UiItem {
     /// A setting the plugin's own design shows (`Opt::hidden`); `ui` leaves these out
     Hidden(Box<UiItem>),
     Widget { key: std::num::NonZeroU64, scope: u64, node: u32, widget: evi_plugin::extensions::ui::Widget },
+    /// A design of the plugin's own (`Mount::SettingsPage` with a styled root)
+    Styled { key: std::num::NonZeroU64, scope: u64, root: Arc<evi_plugin::extensions::ui::Node> },
     Switch { key: String, label: String, description: String, default: bool },
     Number { key: String, label: String, description: String, default: i64, min: i64, max: i64, step: i64 },
     /// One line of text, at most `max` bytes; a secret one shows dots and is kept encrypted (secret.rs)

@@ -214,7 +214,7 @@ fn a_design_of_its_own_goes_where_windows_do() {
     let (dialog, popout) = (|| Mount::Dialog { id: "a".into() }, || Mount::Popout { id: "a".into() });
     let own = || Node::column(1).child(Node::row(2).press().tip("Go")).child(Node::check(3, "", true)).child(Node::button(4, "Done", ButtonStyle::Primary));
     let no = Answer::Error(Error::Unsupported);
-    for at in [dialog(), popout()] {
+    for at in [dialog(), popout(), Mount::SettingsPage] {
         assert_eq!(probe(at.clone(), own()), Answer::Ok, "{at:?}");
     }
     assert_eq!(probe(dialog(), Node::column(1).child(Node::field(2, "", "")).child(Node::date(3, "", None, None, None))), Answer::Ok);

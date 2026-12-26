@@ -368,6 +368,7 @@ pub(crate) fn close_from_ui() {
 
 /// Auto-closes any modal owned by `plugin_id` on plugin unload (no callback into unloading DLL).
 pub(crate) fn clear_plugin(plugin_id: &str) {
+    super::panels::keep(plugin_id, &[]);
     if super::plugin_windows::clear(Some(plugin_id)) {
         crate::render::wake();
     }

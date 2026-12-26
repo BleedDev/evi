@@ -591,10 +591,15 @@ pub fn sync_preview(id: &str, json: &str) {
 /// A gateway message on its way to Phoenix, to the plugins that asked for its event; what Phoenix
 /// should get instead when a plugin replaced it (`Evi::replace_event`)
 pub fn gateway(buf: &mut [u8]) -> Option<Vec<u8>> {
-    crate::cost::time(&crate::cost::GATEWAY, || gateway_now(buf))
+    gateway_on(0, buf)
 }
 
-fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
+/// `connection` tells the signed-in accounts' gateway connections apart, 0 when it's not known
+pub(crate) fn gateway_on(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+    crate::cost::time(&crate::cost::GATEWAY, || gateway_now(connection, buf))
+}
+
+fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     let event = event_name(buf)?;
     crate::feel::gateway(&event);
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
@@ -603,7 +608,7 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
         crate::native_ui::history_ops::reset();
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
-    let store_deltas = crate::stores::observe_gateway(&event, buf);
+    let store_deltas = crate::stores::observe_gateway(connection, &event, buf);
     // `message` (host.rs) opens only the messages Discord's own event is about;
     // also tombstone deleted IDs in history so stale SQLite rows never resurrect.
     let about = crate::host::messages_about(&event, buf);

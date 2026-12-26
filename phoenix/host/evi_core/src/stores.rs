@@ -85,15 +85,15 @@ pub(crate) fn legacy_lookup(kind: &str, id: &str) -> Option<String> {
 }
 
 /// Feed a gateway dispatch frame into the live store and return coalesced change deltas.
-pub(crate) fn observe_gateway(event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
-    live::observe(event, bytes)
+pub(crate) fn observe_gateway(connection: usize, event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
+    live::observe(connection, event, bytes)
 }
 
 pub(crate) use live::{end_use, start_use};
 
-/// Clear all live store state on account change / panel switch.
+/// Bring the shown account's live store to the front on account change / panel switch.
 pub(crate) fn on_account_changed() {
-    live::reset();
+    live::show_account();
 }
 
 fn confirmed_snapshot() -> Result<(u64, u64), Error> {

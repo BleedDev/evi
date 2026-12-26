@@ -128,7 +128,7 @@ unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *
         let o = &*r;
         if o.tag == 0 && (o.cap as isize) >= 0 && !o.ptr.is_null() && o.len > 0 && o.len <= o.cap {
             PLUGINS_STARTED.pass(LONGEST_HOLD);
-            if let Some(v) = crate::plugins::gateway(std::slice::from_raw_parts_mut(o.ptr, o.len)) {
+            if let Some(v) = crate::plugins::gateway_on(this as usize, std::slice::from_raw_parts_mut(o.ptr, o.len)) {
                 put(&mut *r, &v);
             }
         }

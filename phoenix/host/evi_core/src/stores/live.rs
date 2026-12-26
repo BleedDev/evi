@@ -351,6 +351,8 @@ fn is_tracked_event(event: &str) -> bool {
             | "THREAD_DELETE"
             | "THREAD_LIST_SYNC"
             | "GUILD_CREATE"
+            | "INITIAL_GUILD"
+            | "PASSIVE_UPDATE_V2"
             | "GUILD_UPDATE"
             | "GUILD_DELETE"
             | "GUILD_MEMBER_UPDATE"
@@ -772,6 +774,9 @@ impl LiveStore {
             return;
         };
         let uid = vs.user_id;
+        if let Some(member) = v.get("member") {
+            self.apply_member_value(member, vs.guild_id, deltas);
+        }
         if vs.channel_id.is_some() {
             self.voice_states.insert(uid, vs);
         } else {
@@ -1122,6 +1127,35 @@ impl LiveStore {
                 self.apply_guild_body(d, &mut deltas);
             }
 
+            "INITIAL_GUILD" => {
+                if let (Some(gid), Some(states)) = (d.get("id").and_then(parse_snowflake), d.get("voice_states").and_then(Value::as_array)) {
+                    self.voice_states.retain(|_, vs| vs.guild_id != Some(gid));
+                    deltas.reset(StoreDomain::VoiceStates);
+                    for vs in states {
+                        self.apply_voice_state_value(vs, Some(gid), &mut deltas);
+                    }
+                }
+            }
+
+            // Voice in servers you haven't opened only comes in these
+            "PASSIVE_UPDATE_V2" => {
+                if let Some(gid) = d.get("guild_id").and_then(parse_snowflake) {
+                    for gone in d.get("removed_voice_states").and_then(Value::as_array).into_iter().flatten() {
+                        let user = parse_snowflake(gone).or_else(|| gone.get("user_id").and_then(parse_snowflake));
+                        if let Some(uid) = user.filter(|u| self.voice_states.get(u).is_some_and(|vs| vs.guild_id == Some(gid))) {
+                            self.voice_states.remove(&uid);
+                            deltas.push(StoreDomain::VoiceStates, uid);
+                        }
+                    }
+                    for m in d.get("updated_members").and_then(Value::as_array).into_iter().flatten() {
+                        self.apply_member_value(m, Some(gid), &mut deltas);
+                    }
+                    for vs in d.get("updated_voice_states").and_then(Value::as_array).into_iter().flatten() {
+                        self.apply_voice_state_value(vs, Some(gid), &mut deltas);
+                    }
+                }
+            }
+
             "GUILD_UPDATE" => {
                 if let Some(guild) = parse_guild(d, None) {
                     let gid = self.upsert_guild(guild);
@@ -1361,5 +1395,24 @@ mod tests {
         assert!(live.guild(10).is_none(), "nothing is kept while no plugin uses it");
         accounts.observe(&mut live, 2, "READY", &ready(1, 10), None);
         assert_eq!(accounts.connections, HashMap::from([(2, 1)]));
+    }
+
+    #[test]
+    fn voice_in_servers_you_havent_opened() {
+        let mut live = LiveStore::default();
+        live.reset_for(Some(1));
+        let mut voice = |event: &str, d: &str| {
+            assert!(is_tracked_event(event));
+            live.observe_event(event, format!(r#"{{"t":"{event}","d":{d}}}"#).as_bytes(), Some(1));
+            [202, 203].map(|u| live.voice_state(u).and_then(|v| v.channel_id))
+        };
+        assert_eq!(voice("INITIAL_GUILD", r#"{"id":"10","voice_states":[{"user_id":"202","channel_id":"100"}]}"#), [Some(100), None]);
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"10","updated_voice_states":[{"user_id":"203","channel_id":"102"}],"updated_members":[{"nick":"Ann","roles":[],"user":{"id":"203","username":"five"}}]}"#), [Some(100), Some(102)]);
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"11","removed_voice_states":["202"]}"#), [Some(100), Some(102)], "another server's");
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"10","removed_voice_states":["202"]}"#), [None, Some(102)]);
+        assert_eq!(voice("INITIAL_GUILD", r#"{"id":"10","voice_states":[{"user_id":"202","channel_id":"103"}]}"#), [Some(103), None], "all there are in it");
+        voice("VOICE_STATE_UPDATE", r#"{"guild_id":"10","channel_id":"104","user_id":"204","member":{"nick":"Zed","roles":[],"user":{"id":"204","username":"four"}}}"#);
+        assert_eq!([203, 204].map(|u| live.member(10, u).and_then(|m| m.nick)), [Some("Ann".into()), Some("Zed".into())]);
+        assert_eq!(live.user(204).map(|u| u.username), Some("four".into()));
     }
 }

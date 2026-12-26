@@ -443,7 +443,6 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
 pub(crate) fn fixture_id(name: &str) -> Option<u64> {
     let g = STATE.read().unwrap();
     id(&g.as_ref()?.users.iter().find(|u| u.names.iter().any(|n| n == name))?.id)

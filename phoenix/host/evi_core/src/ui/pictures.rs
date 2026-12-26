@@ -134,6 +134,11 @@ pub(crate) fn forget(file: &Path) {
     }
 }
 
+/// Whether any is still on its way (for the preview)
+pub(crate) fn loading() -> bool {
+    cache().entries.values().any(|e| matches!(e.state, State::Loading))
+}
+
 fn work() {
     loop {
         let job = {

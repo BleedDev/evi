@@ -2,6 +2,7 @@
 //! Discord.exe, so they can be looked at without restarting Phoenix.
 
 mod people;
+pub mod window;
 
 use std::path::Path;
 
@@ -79,7 +80,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
         _ => None,
     };
-    let mut ui = if _sample.is_some() {
+    let mut ui = if _sample.is_some() || page == "popup" {
         // Data::load syncs plugins. The sample isn't installed, so that would unload it.
         let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
         Ui::with_data(painter, tokens, data)
@@ -97,7 +98,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         preview_plugin();
     } else if page == "notices" {
         ui.preview_notices();
-    } else {
+    } else if page != "popup" {
         ui.show_tab(page, tab);
     }
     // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs)
@@ -147,6 +148,8 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
             if page == "people" {
                 people::draw(&ui, win, step.mouse)?;
+            } else if page == "popup" {
+                preview_popup(&mut ui, win, &Input { mouse: step.mouse, ..input })?;
             } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
@@ -307,6 +310,18 @@ fn preview_plugin() {
     ] {
         crate::plugins::gateway(&mut e.as_bytes().to_vec());
     }
+}
+
+/// The tree in the JSON file at EVI_POPUP, over an icon in the middle
+fn preview_popup(ui: &mut Ui, win: Rect, input: &Input) -> Result<(), String> {
+    use crate::ui::cards::{room, Float};
+    use evi_plugin::extensions::ui::{Node, Side};
+    let path = std::env::var("EVI_POPUP").map_err(|_| "EVI_POPUP names no file")?;
+    let node = std::sync::Arc::new(serde_json::from_slice::<Node>(&std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?);
+    ui.p.fill(win, 0.0, ui.c.pane);
+    let anchor = Rect::new(win.w / 2.0 - 8.0, win.h / 2.0 - 8.0, 16.0, 16.0);
+    ui.float(win, Float { plugin: "preview", key: "popup", node: &node, anchor, side: Side::Above, max_w: room(&node), input, age: 1.0 });
+    Ok(())
 }
 
 /// A stand-in for Phoenix's chat (four messages), then the plugin draws over it

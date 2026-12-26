@@ -94,6 +94,11 @@ fn focused_in(node: &Node) -> Option<(u32, &str)> {
     }
 }
 
+/// As if every plugin had sent its trees again (for the preview's timing)
+pub(crate) fn send_again() {
+    open().windows.iter_mut().for_each(|w| w.root = Arc::new((*w.root).clone()));
+}
+
 fn tell_closed(w: &Window) {
     services::window_input(&w.plugin, w.scope, w.key, w.root.tag, Input::Closed, false);
 }

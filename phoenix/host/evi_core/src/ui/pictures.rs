@@ -46,14 +46,14 @@ fn source(plugin: &str, hosts: &[String], url: &str) -> Option<Source> {
 /// A plugin's `HOSTS` are read once its `new` returned, so a view registered in there is only checked
 /// for them when it's drawn.
 pub(crate) fn permitted(ctx: &HostCtx, root: &Node) -> bool {
-    let own = match &root.widget {
+    let own = match root.widget.plain() {
         Widget::Icon(Image::Url(url)) | Widget::Image { image: Image::Url(url), .. } => match ctx.hosts.get() {
             Some(hosts) => source(&ctx.id, hosts, url).is_some(),
             None => source(&ctx.id, &[], url).is_some() || host::url_host(url).is_ok(),
         },
         _ => true,
     };
-    own && root.children.iter().all(|c| permitted(ctx, c))
+    own && root.parts().all(|c| permitted(ctx, c))
 }
 
 enum State {

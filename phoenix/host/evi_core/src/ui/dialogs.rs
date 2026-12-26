@@ -142,7 +142,36 @@ fn sanitize_title(raw: &str, fallback: &str) -> String {
 
 /// Whether any plugin modal dialog is currently active.
 pub(crate) fn is_open() -> bool {
-    ACTIVE.lock().is_ok_and(|g| g.is_some())
+    super::plugin_windows::any() || ACTIVE.lock().is_ok_and(|g| g.is_some())
+}
+
+/// Before each frame: a view with a design of its own goes to `plugin_windows.rs`, any other dialog takes the
+/// place of what's open there. False when its plugin was too busy to say which: ask again.
+pub(super) fn hand_over() -> bool {
+    let (asked, before) = {
+        let Ok(guard) = ACTIVE.lock() else { return true };
+        let Some(state) = guard.as_ref() else { return true };
+        (matches!(state.kind, DialogKind::Pending).then(|| (state.plugin_id.clone(), state.dialog_id.clone())), generation())
+    };
+    let view = match asked {
+        Some((plugin, id)) => match crate::plugins::services::window_mount(&plugin, &id) {
+            Some(mount) => mount.map(|m| (m, plugin, id)),
+            None => return false,
+        },
+        None => None,
+    };
+    let Some(((scope, key, root), plugin, id)) = view else {
+        super::plugin_windows::close_all();
+        return true;
+    };
+    let Ok(mut guard) = ACTIVE.lock() else { return true };
+    if generation() == before {
+        *guard = None;
+        bump_generation();
+        drop(guard);
+        super::plugin_windows::adopt(&plugin, &id, scope, key, root);
+    }
+    true
 }
 
 /// Monotonic generation counter bumped whenever the active plugin dialog changes.
@@ -164,6 +193,10 @@ pub(crate) fn active() -> Option<DialogState> {
 pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     if plugin_id.is_empty() || !valid_dialog_id(dialog_id) {
         return false;
+    }
+    if !open && super::plugin_windows::hide(plugin_id, dialog_id) {
+        crate::render::wake();
+        return true;
     }
     let Ok(mut guard) = ACTIVE.lock() else { return false };
     if !open {
@@ -274,6 +307,10 @@ pub(crate) fn update_mount(plugin_id: &str, dialog_id: &str, scope: u64, key: No
     if root.validate().is_err() {
         return;
     }
+    if super::plugin_windows::update(plugin_id, scope, key, &root) {
+        crate::render::wake();
+        return;
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if let Some(state) = guard.as_mut() {
         let same_mount = state.plugin_id == plugin_id
@@ -293,6 +330,9 @@ pub(crate) fn update_mount(plugin_id: &str, dialog_id: &str, scope: u64, key: No
 
 /// Auto-closes an open `Mount::Dialog` when its `Handle` is released.
 pub(crate) fn release_mount(plugin_id: &str, key: NonZeroU64) {
+    if super::plugin_windows::release(plugin_id, key) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     let matched = guard.as_ref().is_some_and(|state| {
         state.plugin_id == plugin_id
@@ -309,6 +349,7 @@ pub(crate) fn release_mount(plugin_id: &str, key: NonZeroU64) {
 /// Closes the active plugin modal from user interaction (Escape, X button, backdrop, or Close).
 /// Idempotent: notifies legacy plugins with `item_id == ""` at most once.
 pub(crate) fn close_from_ui() {
+    super::plugin_windows::close_all();
     let removed = {
         let Ok(mut guard) = ACTIVE.lock() else { return };
         let prev = guard.take();
@@ -327,6 +368,9 @@ pub(crate) fn close_from_ui() {
 
 /// Auto-closes any modal owned by `plugin_id` on plugin unload (no callback into unloading DLL).
 pub(crate) fn clear_plugin(plugin_id: &str) {
+    if super::plugin_windows::clear(Some(plugin_id)) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.as_ref().is_some_and(|d| d.plugin_id == plugin_id) {
         *guard = None;
@@ -338,6 +382,9 @@ pub(crate) fn clear_plugin(plugin_id: &str) {
 
 /// Auto-closes any active plugin modal on account switch (`services::panel_changed`).
 pub(crate) fn clear_all() {
+    if super::plugin_windows::clear(None) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.take().is_some() {
         bump_generation();
@@ -1022,7 +1069,18 @@ impl Ui {
         (places, bottom)
     }
 
-    fn node_height(&self, node: &Node, w: f32) -> f32 {
+    /// How wide a widget without a style is by itself, None for one that takes what there is
+    pub(super) fn own_w(&self, widget: &Widget) -> Option<f32> {
+        match widget {
+            Widget::Button { label, .. } => Some(self.button_w(label, None)),
+            Widget::Badge { text, .. } => Some(self.p.measure(text, &ts(13.0, 600, self.c.strong, 18.0)).ceil() + 16.0),
+            Widget::Image { width, .. } => Some((*width).clamp(16, 160) as f32),
+            Widget::Icon(_) => Some(24.0),
+            _ => None,
+        }
+    }
+
+    pub(super) fn node_height(&self, node: &Node, w: f32) -> f32 {
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
                 let g = f32::from(*gap).min(48.0);
@@ -1048,7 +1106,7 @@ impl Ui {
         }
     }
 
-    fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
+    pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
         let mut out: Option<(u32, ExtInput)> = None;
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {

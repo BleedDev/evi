@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub(super) struct ImageClock { start: Option<Instant>, deadline: Option<Instant> }
 
 impl ImageClock {
-    fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
+    pub(super) fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
         let Image::Frames { svgs, frame_ms } = image else { return Some(image.clone()) };
         if svgs.len() <= 1 { return svgs.first().cloned().map(Image::Svg); }
         let elapsed = now.duration_since(*self.start.get_or_insert(now)).as_millis();

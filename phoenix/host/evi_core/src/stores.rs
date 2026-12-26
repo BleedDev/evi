@@ -85,6 +85,32 @@ pub(crate) fn legacy_lookup(kind: &str, id: &str) -> Option<String> {
     found.or_else(|| crate::native_ui::labels::lookup(kind, id))
 }
 
+/// Discord's language, as "en-US"
+pub(crate) fn language() -> Option<String> {
+    let account = crate::discord::confirmed()?;
+    let store = SqliteStore::for_account(account);
+    let reader = store.as_ref().and_then(SqliteStore::open);
+    let live = live::read_guard()?;
+    resolve_user_settings(account, reader.as_ref(), &live).locale
+}
+
+/// Their nickname in the server they're in voice in, or else their own name
+pub(crate) fn person_name(user: u64) -> Option<String> {
+    let rev = crate::discord::revision();
+    let account = crate::discord::confirmed().filter(|_| rev % 2 == 0)?;
+    let store = SqliteStore::for_account(account);
+    let reader = store.as_ref().and_then(SqliteStore::open);
+    let live = live::read_guard()?;
+    let name = person_name_with(account, reader.as_ref(), &live, user);
+    (rev == crate::discord::revision()).then_some(name)?
+}
+
+fn person_name_with(account: u64, reader: Option<&SqliteReader>, live: &LiveStore, user: u64) -> Option<String> {
+    let guild = live.matches_account(account).then(|| live.voice_state(user)).flatten().and_then(|v| v.guild_id);
+    let nick = guild.and_then(|g| resolve_member(account, reader, live, g, user)?.nick);
+    nick.or_else(|| Some(resolve_user(account, reader, live, user, guild)?.display_name().to_string())).filter(|n| !n.trim().is_empty())
+}
+
 /// Where someone is in voice, by what Discord sent the account shown
 pub(crate) fn voice_channel(user: u64) -> Option<u64> {
     let account = crate::discord::confirmed()?;
@@ -2384,6 +2410,19 @@ mod tests {
         );
         assert!(supp.iter().any(|(d, ids, _)| *d == StoreDomain::Presences && ids == &[202]));
         assert!(supp.iter().any(|(d, ids, _)| *d == StoreDomain::VoiceStates && ids == &[202]));
+
+        live.observe_event(
+            "VOICE_STATE_UPDATE",
+            br#"{"t":"VOICE_STATE_UPDATE","d":{"guild_id":"10","channel_id":"104","user_id":"204","member":{"nick":"Zed","roles":[],"user":{"id":"204","username":"four"}}}}"#,
+            Some(101),
+        );
+        live.observe_event(
+            "PASSIVE_UPDATE_V2",
+            br#"{"t":"PASSIVE_UPDATE_V2","d":{"guild_id":"10","updated_voice_states":[{"user_id":"205","channel_id":"104"}],"updated_members":[{"roles":[],"user":{"id":"205","username":"five","global_name":"Ann"}}]}}"#,
+            Some(101),
+        );
+        assert_eq!([204, 205, 206].map(|u| person_name_with(101, None, &live, u)), [Some("Zed".into()), Some("Ann".into()), None]);
+        assert_eq!(person_name_with(202, None, &live, 204), None, "another account's");
 
         // Background account's READY is ignored while 101 is confirmed.
         let ignored = live.observe_event(

@@ -24,29 +24,55 @@ pub struct Step {
     pub wheel: f32,
 }
 
+/// A picture in memory to draw into
+pub(crate) struct Canvas {
+    pub dev: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub tex: ID3D11Texture2D,
+    pub desc: D3D11_TEXTURE2D_DESC,
+    pub surface: IDXGISurface,
+}
+
+impl Canvas {
+    pub unsafe fn new(w: u32, h: u32) -> windows::core::Result<Self> {
+        let mut dev = None;
+        let mut ctx = None;
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.unwrap();
+        let surface: IDXGISurface = tex.cast()?;
+        Ok(Self { dev, ctx, tex, desc, surface })
+    }
+
+    /// BGRA
+    pub unsafe fn pixels(&self) -> windows::core::Result<Vec<u8>> {
+        read_back(&self.dev, &self.ctx, &self.tex, self.desc)
+    }
+}
+
+fn save(out: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    std::fs::write(out, png(w, h, &rgba)).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, steps: &[Step], window: (f32, f32), pane: Rect, scale: f32, out: &Path) -> Result<(), String> {
     let e = |e: windows::core::Error| e.to_string();
     let (pw, ph) = ((window.0 * scale).round() as u32, (window.1 * scale).round() as u32);
-    let mut dev = None;
-    let mut ctx = None;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).map_err(e)?;
-    let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: pw,
-        Height: ph,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        ..Default::default()
-    };
-    let mut tex = None;
-    dev.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(e)?;
-    let tex = tex.unwrap();
-    let surface: IDXGISurface = tex.cast().map_err(e)?;
+    let Canvas { dev, ctx, tex, desc, surface } = Canvas::new(pw, ph).map_err(e)?;
     let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
@@ -193,12 +219,11 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             }
         }
     }
-    let rgba: Vec<u8> = px.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-    std::fs::write(out, png(pw, ph, &rgba)).map_err(|e| e.to_string())
+    save(out, pw, ph, &px)
 }
 
 /// A texture's pixels, BGRA
-unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
+pub(crate) unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
     (sd.Usage, sd.BindFlags, sd.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
     let mut staging = None;
     dev.CreateTexture2D(&sd, None, Some(&mut staging))?;

@@ -23,7 +23,7 @@ pub(super) fn supported(node: &Node) -> bool {
     }
 }
 
-pub(super) fn dialog_supported(node: &Node) -> bool {
+pub(crate) fn dialog_supported(node: &Node) -> bool {
     match &node.widget {
         Widget::Stack { .. } => node.children.iter().all(dialog_supported),
         _ => supported(node),
@@ -31,7 +31,7 @@ pub(super) fn dialog_supported(node: &Node) -> bool {
 }
 
 fn find_node(root: &Node, tag: u32) -> bool {
-    root.tag == tag || root.children.iter().any(|child| find_node(child, tag))
+    root.tag == tag || root.parts().any(|child| find_node(child, tag))
 }
 
 fn append(out: &mut Vec<UiItem>, key: NonZeroU64, scope: u64, node: &Node) {
@@ -94,6 +94,11 @@ pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::
 }
 
 pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input) {
+    window_input(id, scope, key, node, input, true);
+}
+
+/// `meant`: a click on what had been there long enough, or Enter on what Tab had got to that long before
+pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input, meant: bool) {
     let Ok(g) = LOADED.try_read() else { return };
     let Some(l) = g.iter().find(|l| l.id == id) else { return };
     let tag = {
@@ -108,7 +113,7 @@ pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Inp
         found
     };
     if let Some((tag, native)) = tag {
-        if input == Input::Press && (!native || l.ctx.steady()) {
+        if meant && input == Input::Press && (!native || l.ctx.steady()) {
             l.ctx.pressed();
         }
         unsafe { send(l.vt, &Event::Input { tag, node, input, here: here() }) };
@@ -200,8 +205,7 @@ pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, se
     }
     let event = state.registry.invoke(&cmd.name, call, here).map_err(|_| "Command changed. Try again.")?;
     drop(state);
-    l.ctx.asked.store(0, Ordering::Release);
-    rest::pressed(&l.ctx);
+    l.ctx.ran_command();
     match unsafe { send(l.vt, &event) } {
         Reply::Command(outcome) => Ok(outcome),
         _ => Err("No reply".into()),

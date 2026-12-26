@@ -35,7 +35,7 @@ pub(super) use panel::items;
 pub(crate) use panel::header_pressed;
 #[cfg(test)]
 pub(crate) use panel::run;
-pub(crate) use panel::{flush, input, mount_icon_pressed, run_local, valid_arguments};
+pub(crate) use panel::{dialog_supported, flush, input, mount_icon_pressed, run_local, valid_arguments, window_input};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -72,6 +72,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
+        Resource::View { at: Mount::Dialog { .. }, root } if root.widget.style().is_some() => crate::ui::boxes::supported(root),
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
         Resource::StoreSubscribe { .. } => true,
@@ -213,10 +214,23 @@ pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, Non
         return None;
     }
     let found = s.registry.entries().find_map(|(key, _, r)| match r {
-        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id => Some((s.scope.0, key, root.clone())),
+        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id && root.widget.style().is_none() => Some((s.scope.0, key, root.clone())),
         _ => None,
     });
     found
+}
+
+/// A view that is a window of its plugin's own design: (scope, key and root). The outer None: that can't be
+/// told right now
+pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(u64, NonZeroU64, Node)>> {
+    let g = LOADED.try_read().ok()?;
+    let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
+    let state = l.ctx.people.try_lock().ok()?;
+    let found = state.registry.entries().find_map(|(key, _, r)| match r {
+        Resource::View { at: Mount::Dialog { id: own }, root } if own == id && root.widget.style().is_some() => Some((state.scope.0, key, root.clone())),
+        _ => None,
+    });
+    Some(found.filter(|_| state.current()))
 }
 
 #[cfg(test)]
@@ -248,6 +262,8 @@ fn operation(available: bool) -> Answer {
 
 const MAX_EXCHANGE_BYTES: usize = 64 * 1024;
 const MAX_SAVE_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
+/// A window of 4096 nodes with short texts takes about 1 MB
+const MAX_VIEW_EXCHANGE_BYTES: usize = 4 * 1024 * 1024;
 
 fn parse_call(request: &str) -> Option<Call> {
     if request.len() <= MAX_EXCHANGE_BYTES {
@@ -256,8 +272,13 @@ fn parse_call(request: &str) -> Option<Call> {
     if request.len() > MAX_SAVE_EXCHANGE_BYTES {
         return None;
     }
-    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON).
+    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON), and views (up to 4 MiB).
     let head = &request.as_bytes()[..request.len().min(256)];
+    if request.len() <= MAX_VIEW_EXCHANGE_BYTES && head.windows(8).any(|w| w == b"\"view\":{") {
+        return serde_json::from_str(request).ok().filter(|call| {
+            matches!(call, Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } if matches!(r, Resource::View { .. }))
+        });
+    }
     if !head.windows(9).any(|w| w == b"\"perform\"") || !head.windows(11).any(|w| w == b"\"save_file\"") {
         return None;
     }

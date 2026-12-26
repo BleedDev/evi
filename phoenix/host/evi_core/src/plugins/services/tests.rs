@@ -207,6 +207,35 @@ fn voice_join_is_scoped_and_deduplicated() {
 }
 
 #[test]
+fn a_design_of_its_own_goes_where_windows_do() {
+    let ctx = HostCtx::new("designs");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let probe = |at: Mount, root: Node| ask(Call::Probe(Resource::View { at, root }));
+    let dialog = || Mount::Dialog { id: "a".into() };
+    let own = || Node::column(1).child(Node::row(2).press().tip("Go")).child(Node::check(3, "", true)).child(Node::button(4, "Done", ButtonStyle::Primary));
+    let no = Answer::Error(Error::Unsupported);
+    assert_eq!(probe(dialog(), own()), Answer::Ok);
+    assert_eq!(probe(dialog(), Node::column(1).child(Node::field(2, "", "")).child(Node::date(3, "", None, None, None))), Answer::Ok);
+    assert_eq!(probe(Mount::HeaderActions, own()), no);
+    assert_eq!(probe(dialog(), Node::column(1).child(Node::button(2, "", ButtonStyle::Primary))), no, "what dialogs don't draw isn't drawn in a design either");
+
+    let long = Node::column(1).children((0..4000).map(|_| Node::text(0, "a".repeat(200)).pad(4.0)));
+    assert!(serde_json::to_string(&long).unwrap().len() > 1 << 20);
+    assert_eq!(probe(dialog(), long), Answer::Ok);
+    assert!(parse_call(&serde_json::to_string(&Call::Perform { tag: 0, action: Action::Copy("a".repeat(MAX_EXCHANGE_BYTES)) }).unwrap()).is_none(), "only views and files are that long");
+}
+
+#[test]
+fn a_command_asks_for_a_window_but_says_no_yes() {
+    let ctx = HostCtx::new("asked");
+    assert!(!ctx.just_asked());
+    ctx.ran_command();
+    assert!(ctx.just_asked() && !ctx.take_press());
+    ctx.pressed();
+    assert!(ctx.just_asked() && ctx.take_press());
+}
+
+#[test]
 fn action_and_query_probes_never_queue_work() {
     use evi_plugin::extensions::Voice;
     let ctx = HostCtx::new("probe");

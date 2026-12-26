@@ -14,7 +14,7 @@ use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, RwLock};
 use std::time::{Duration, Instant};
 
 mod glyph;
-pub(crate) use glyph::{Mark, Popup, Tree};
+pub(crate) use glyph::{named_svg, svg_tree, Mark, Popup, Tree};
 
 pub(crate) fn sample_presence() {
     let mut msg = br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"friends":[{"user_id":"42","client_status":{"desktop":"online","mobile":"idle"}}]}}}"#.to_vec();

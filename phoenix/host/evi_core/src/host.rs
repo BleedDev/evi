@@ -32,6 +32,8 @@ pub struct HostCtx {
     press: Mutex<Option<Press>>,
     /// When its buttons among Phoenix's own last came, went or changed in number
     moved: Mutex<Option<Instant>>,
+    /// When you last ran a command of the plugin's
+    ran: Mutex<Option<Instant>>,
     /// Questions asked since it started, or since you last pressed something of its (`Consent::bit`)
     pub(crate) asked: AtomicU8,
     /// What it may ask you for (`Consent::bit`)
@@ -79,7 +81,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -112,6 +114,21 @@ impl HostCtx {
         *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
         self.asked.store(0, Ordering::Release);
         crate::plugins::services::rest::pressed(self);
+    }
+
+    /// You ran a command of the plugin's. That may open a window you type in, but it's no press: only those
+    /// stand for a yes.
+    pub(crate) fn ran_command(&self) {
+        *self.ran.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.asked.store(0, Ordering::Release);
+        crate::plugins::services::rest::pressed(self);
+    }
+
+    /// Whether you just asked for something, by a press or a command: a window that opens now is yours
+    pub(crate) fn just_asked(&self) -> bool {
+        let ran = *self.ran.lock().unwrap_or_else(|e| e.into_inner());
+        let pressed = self.press.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.at);
+        ran.max(pressed).is_some_and(|at| at.elapsed() < PRESS_FOR)
     }
 
     pub(crate) fn moved(&self) {

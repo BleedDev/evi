@@ -22,6 +22,18 @@ impl Place {
     }
 }
 
+/// For your click on something Evi drew: no plugin gets a press out of it
+pub(crate) fn open_yourself(to: Place) {
+    if crate::discord::confirmed().is_none() || cfg!(test) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("evi open".into()).spawn(move || {
+        if !crate::data::try_open(Path::new(&to.link())) {
+            crate::log("Windows didn't take the link to what you clicked");
+        }
+    });
+}
+
 pub(crate) fn go(ctx: &Arc<HostCtx>, tag: u32, to: Place) -> Result<(), Error> {
     if !ctx.take_press() || crate::discord::confirmed().is_none() {
         crate::log(&format!("{}: didn't open anything: that takes your click on something of its own, just before", ctx.id));

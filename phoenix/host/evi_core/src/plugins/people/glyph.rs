@@ -77,21 +77,7 @@ impl Mark {
     }
 
     fn from_name(name: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
-        let tint = Some(tint.unwrap_or(0xffb5bac1));
-        if let Some((_, shapes)) = OUTLINES.iter().find(|(n, _)| *n == name) {
-            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{shapes}</g></svg>"#);
-            return Self::svg(&svg, tint, tip);
-        }
-        let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
-        let Some((_, even_odd, paths)) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) else {
-            say_missing(name);
-            return None;
-        };
-        let rule = if *even_odd { "evenodd" } else { "nonzero" };
-        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
-        for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
-        svg.push_str("</svg>");
-        Self::svg(&svg, tint, tip)
+        Self::svg(&named_svg(name)?, Some(tint.unwrap_or(0xffb5bac1)), tip)
     }
 
     pub(crate) fn glyph(glyph: &Glyph, text: &str) -> Option<Self> {
@@ -135,22 +121,7 @@ impl Mark {
     }
 
     fn rasterize(svg: &str, tint: Option<u32>) -> Option<Pixmap> {
-        let doc = usvg::roxmltree::Document::parse(svg).ok()?;
-        for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
-            if i >= 64 || node.ancestors().count() > 12
-                || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc")
-            {
-                return None;
-            }
-        }
-        let options = usvg::Options {
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: Box::new(|_, _, _| None),
-                resolve_string: Box::new(|_, _| None),
-            },
-            ..Default::default()
-        };
-        let tree = usvg::Tree::from_xmltree(&doc, &options).ok()?;
+        let tree = svg_tree(svg)?;
         let (w, h) = (tree.size().width(), tree.size().height());
         let scale = 48.0 / w.max(h);
         if !scale.is_finite() { return None; }
@@ -176,6 +147,44 @@ fn say_missing(name: &str) {
         crate::log(&format!("icons: a plugin asked for {name:?}, which Evi doesn't have"));
         said.push(name);
     }
+}
+
+/// An icon by the name plugins ask for it with, black
+pub(crate) fn named_svg(name: &str) -> Option<String> {
+    if let Some((_, shapes)) = OUTLINES.iter().find(|(n, _)| *n == name) {
+        return Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{shapes}</g></svg>"#));
+    }
+    let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
+    let Some((_, even_odd, paths)) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) else {
+        say_missing(name);
+        return None;
+    };
+    let rule = if *even_odd { "evenodd" } else { "nonzero" };
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
+    for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
+    svg.push_str("</svg>");
+    Some(svg)
+}
+
+/// Only shapes: nothing that reads files, repeats itself or takes long
+pub(crate) fn svg_tree(svg: &str) -> Option<usvg::Tree> {
+    if svg.len() > 8192 { return None; }
+    let doc = usvg::roxmltree::Document::parse(svg).ok()?;
+    for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
+        if i >= 64 || node.ancestors().count() > 12
+            || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc" | "linearGradient" | "radialGradient" | "stop")
+        {
+            return None;
+        }
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    usvg::Tree::from_xmltree(&doc, &options).ok()
 }
 
 #[cfg(test)]
@@ -215,6 +224,14 @@ mod tests {
         let at = |x| lit.pixel(x, 24).unwrap().demultiply();
         assert_eq!((at(40).red(), at(40).green(), at(40).blue()), (255, 0, 0), "its own colour stays");
         assert_ne!(at(8), at(40));
+    }
+
+    #[test]
+    fn gradients_are_drawn() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient><path fill="url(#g)" d="M0 0h8v8H0Z"/></svg>"##;
+        let mark = Mark::glyph(&Glyph::svg(svg, None), "").unwrap();
+        let at = |x| mark.pixels.pixel(x, 24).unwrap();
+        assert!(at(2).red() > 200 && at(2).blue() < 50 && at(45).blue() > 200 && at(45).red() < 50);
     }
 
     #[test]

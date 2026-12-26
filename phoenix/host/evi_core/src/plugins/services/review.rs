@@ -158,6 +158,14 @@ pub(crate) fn confirm(ctx: &Arc<HostCtx>, title: String, body: String, label: &s
     Ok(ConfirmGuard { ctx: Arc::downgrade(ctx), token, rx })
 }
 
+/// The question Evi has about a plugin now, None while that can't be told
+pub(crate) fn pending(plugin: &str) -> Option<Option<u64>> {
+    let loaded = LOADED.try_read().ok()?;
+    let Some(l) = loaded.iter().find(|l| l.id == plugin) else { return Some(None) };
+    let state = l.ctx.people.try_lock().ok()?;
+    Some(state.review.as_ref().filter(|_| state.current()).map(|r| r.token))
+}
+
 #[cfg(test)]
 pub(crate) fn reply(token: u64, yes: bool) {
     CONFIRMS.lock().unwrap().remove(&token).unwrap().try_send(yes).unwrap();

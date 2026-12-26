@@ -1290,7 +1290,7 @@ pub fn installed_ids() -> HashMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use evi_plugin::{Evi, Plugin};
 
@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     /// Runs `f` with a plugin in the list, as if its DLL had been loaded
-    unsafe fn with_plugin<P: Plugin>(id: &str, events: &str, f: impl FnOnce(&Arc<HostCtx>)) {
+    pub(crate) unsafe fn with_plugin<P: Plugin>(id: &str, events: &str, f: impl FnOnce(&Arc<HostCtx>)) {
         let ctx = HostCtx::new(id);
         let host = crate::host::table(&ctx);
         let vt = evi_plugin::__export::<P>(&*host);

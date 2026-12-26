@@ -210,6 +210,8 @@ pub struct Painter {
     fallback: Option<IDWriteFontFallback>,
     ascents: RefCell<HashMap<(u16, Font), (f32, f32)>>,
     glyphs: RefCell<glyphs::Glyphs>,
+    shadows: RefCell<Vec<([u32; 8], ID2D1Effect)>>,
+    shapes: RefCell<HashMap<String, Option<std::rc::Rc<rich::Shape>>>>,
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: std::cell::Cell<windows::Foundation::Numerics::Matrix3x2>,
@@ -231,7 +233,7 @@ impl Painter {
         let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
         let collection = Self::fonts(img, &dwrite).map_err(|e| crate::log(&format!("pages: fonts: {e}"))).ok();
         let fallback = rich::fallback(&dwrite).map_err(|e| crate::log(&format!("pages: font fallback: {e}"))).ok();
-        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), fallback, ascents: Default::default(), glyphs: Default::default(), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
+        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), fallback, ascents: Default::default(), glyphs: Default::default(), shadows: Default::default(), shapes: Default::default(), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
     }
 
     /// gg sans and gg mono, straight from Phoenix's image (no copy: the image stays mapped).

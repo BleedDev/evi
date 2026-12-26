@@ -58,6 +58,8 @@ static HAND: AtomicBool = AtomicBool::new(false);
 static MODAL: AtomicBool = AtomicBool::new(false);
 /// Evi's text field has the keyboard
 pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// In a key message's `lParam`: it was down already
+const HELD_KEY: isize = 1 << 30;
 /// The mouse over Evi's pop-ups (notices.rs), in window CSS px
 static NOTICE_INPUT: Mutex<Input> = Mutex::new(Input::new());
 /// Where the pop-ups take the mouse: their window, its scale, and their cards in client px
@@ -291,7 +293,10 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                 }
                 WM_CHAR if TYPING.load(Ordering::Relaxed) => {
                     if let Some(c) = char::from_u32(wp.0 as u32) {
-                        INPUT.lock().unwrap().chars.push(c);
+                        let mut input = INPUT.lock().unwrap();
+                        input.chars.push(c);
+                        input.held = lp.0 & HELD_KEY != 0;
+                        drop(input);
                         wake();
                     }
                     return Some(LRESULT(0));
@@ -553,10 +558,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 ui.dialog_open = false;
             }
         } else if closing.is_none() {
-            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog {
+            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog && !crate::ui::plugin_windows::any() {
                 ui.close_dialog();
             }
-            if let Some(id) = PENDING_DIALOG.lock().unwrap().take() {
+            if let Some(id) = PENDING_DIALOG.lock().unwrap().take().filter(|id| !crate::ui::plugin_windows::ask_over(id)) {
                 if plugin_dialog_open {
                     crate::ui::dialogs::close_from_ui();
                 }
@@ -596,6 +601,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // An animation starting after a quiet spell moves one frame's worth, not the whole quiet time
         // (that made toggles and hovers jump straight to their end)
         let dt = if ui.animating { (now - last_frame).as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
+        ui.clock += (now - last_frame).as_secs_f64();
         last_frame = now;
         ui.painter().begin(&layer.swapchain, dpi * zoom)?;
         let window = Rect::new(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);

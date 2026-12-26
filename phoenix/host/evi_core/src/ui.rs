@@ -26,17 +26,27 @@ pub struct Input {
     pub wheel: f32,
     pub chars: Vec<char>,
     pub keys: Vec<u32>,
+    /// The last of `chars` comes from a key held down
+    pub held: bool,
 }
 
+pub(crate) mod boxes;
+pub(crate) mod cards;
 pub(crate) mod dialogs;
+mod drops;
 mod extensions;
+mod field;
+mod layout;
 pub(crate) mod people;
 pub(crate) mod pictures;
+pub(crate) mod plugin_windows;
 pub(crate) mod tips;
+#[cfg(test)]
+mod window_tests;
 
 impl Input {
     pub const fn new() -> Input {
-        Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new() }
+        Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new(), held: false }
     }
 }
 
@@ -75,6 +85,7 @@ pub(crate) struct Dl {
     pub(crate) danger: Colour,
     pub(crate) popout: Colour,
     pub(crate) popout_border: Colour,
+    pub(crate) tooltip: Colour,
     pub(crate) thumb: Colour,
     pub(crate) on_accent: Colour,
 }
@@ -112,6 +123,7 @@ impl Dl {
             danger: hex("status-danger", "#da373c"),
             popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
+            tooltip: solid(t.get("background-surface-high")),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
         }
@@ -210,6 +222,12 @@ pub struct Ui {
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
     question: extensions::Question,
+    /// Seconds, which go on while nothing is drawn; `dt` is for what moves
+    pub(crate) clock: f64,
+    /// Plugins' own designs; out while they're drawn
+    boxes: Option<Box<boxes::Boxes>>,
+    /// The tooltip of what's pointed at in one, drawn over all of them
+    box_tip: Option<(Rect, String)>,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -276,6 +294,9 @@ impl Ui {
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
             question: extensions::Question::default(),
+            clock: 0.0,
+            boxes: Some(boxes::Boxes::new(tokens)),
+            box_tip: None,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -306,6 +327,7 @@ impl Ui {
     /// Phoenix's theme or colours changed
     pub(crate) fn set_tokens(&mut self, tokens: &Tokens) {
         self.c = Dl::new(tokens);
+        self.boxes.iter_mut().for_each(|b| b.set_tokens(tokens));
     }
 
     /// For previews: opens `page` on its `tab`, and never writes Evi's settings
@@ -467,6 +489,7 @@ impl Ui {
                 self.mark_tooltip(window, rect, &tip);
             }
             self.draw_menu();
+            self.draw_window_name();
             if let Some(t) = turned {
                 self.p.turn_back(t);
             }
@@ -515,6 +538,9 @@ impl Ui {
     }
 
     pub(crate) fn typing_input(&mut self, input: &Input) {
+        if input.chars.contains(&'\u{1b}') && self.escape_window() {
+            return;
+        }
         if self.focus.is_none() && self.dialog.is_some() && input.chars.contains(&'\u{1b}') {
             self.close_dialog();
             return;
@@ -1318,6 +1344,9 @@ impl Ui {
         // It grows in from nothing (ease starts a new key at its target, so without this the
         // dialog appeared at once); opened again while closing, it turns back from where it is
         self.anim.entry("dialog".into()).or_insert(0.0);
+        if d == Dialog::Plugin {
+            dialogs::hand_over();
+        }
         if self.dialog.as_ref() != Some(&d) {
             self.anim.remove("dialog:scroll");
         }
@@ -1353,6 +1382,9 @@ impl Ui {
         if !self.dialog_open && t <= 0.01 {
             self.dialog = None;
             self.anim.remove("dialog");
+            return;
+        }
+        if d == Dialog::Plugin && self.own_windows(window) {
             return;
         }
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7 * t]));

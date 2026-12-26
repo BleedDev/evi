@@ -16,6 +16,7 @@ pub(crate) mod actions;
 pub(crate) mod lists;
 mod phoenix;
 pub(crate) mod places;
+pub(crate) mod tips;
 
 pub(crate) use lists::pin;
 pub(crate) use phoenix::{group, retained_pin};
@@ -126,7 +127,14 @@ pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph) -> Option<Arc
     artwork(&Mark::glyph(glyph, "")?, ICON).url()
 }
 
-fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
+struct RowIcon {
+    slot: Slot,
+    url: Arc<str>,
+    /// Names it while the mouse is on it (tips.rs), 0 if there's nothing to show
+    tag: u32,
+}
+
+fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, &Mark)> {
     let count = match place {
         Place::DmList | Place::MemberList | Place::VoiceList => 4,
         _ => 8,
@@ -138,9 +146,14 @@ fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
         if (place, slot) == (Place::Profile, Slot::ProfileBadges) {
             continue;
         }
-        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size(place, slot)))));
+        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, m)));
     }
     out
+}
+
+/// What opens over a hovered icon
+pub(crate) fn popup(icon: tips::Icon) -> Option<people::Popup> {
+    ordered(&people::row(icon.user, icon.place), icon.place).get(icon.nth)?.1.popup()
 }
 
 fn size(place: Place, slot: Slot) -> f32 {
@@ -152,17 +165,22 @@ fn size(place: Place, slot: Slot) -> f32 {
 }
 
 /// What goes on the row's name line
-fn marks(user: u64, place: Place) -> Vec<(Slot, Arc<Art>)> {
+fn marks(user: u64, place: Place) -> Vec<RowIcon> {
     let mut icons = all_marks(user, place);
-    icons.retain(|(slot, _)| *slot != Slot::Actions || !actions::ready());
+    icons.retain(|i| i.slot != Slot::Actions || !actions::ready());
     icons
 }
 
-fn all_marks(user: u64, place: Place) -> Vec<(Slot, Arc<Art>)> {
+fn all_marks(user: u64, place: Place) -> Vec<RowIcon> {
     if user == 0 || !owns(place) {
         return vec![];
     }
-    ordered(&people::row(user, place), place)
+    let row = people::row(user, place);
+    let icons = ordered(&row, place).into_iter().enumerate();
+    icons.filter_map(|(nth, (slot, mark))| {
+        let tag = if mark.tip.is_empty() || !crate::frame::on() { 0 } else { tips::tag(tips::Icon { user, place, nth, click: mark.click }) };
+        Some(RowIcon { slot, url: artwork(mark, size(place, slot)).url()?, tag })
+    }).collect()
 }
 
 #[cfg(test)]
@@ -191,13 +209,14 @@ mod tests {
         }
         people::sample_presence();
         for place in [Place::DmList, Place::FriendsList, Place::MemberList, Place::ChatHeader] {
-            let results = ordered(&people::row(42, place), place);
+            let row = people::row(42, place);
+            let results = ordered(&row, place);
             assert_eq!(results.len(), 4, "{place:?}");
             if place != Place::ChatHeader {
                 assert_eq!(results[0].0, Slot::AfterName);
                 assert_eq!(results[2].0, Slot::AfterBadges);
             }
-            assert!(results.iter().all(|(_, art)| art.url().is_some()));
+            assert!(results.iter().all(|(_, mark)| artwork(mark, ICON).url().is_some()));
             assert!(ordered(&people::row(43, place), place).is_empty());
         }
         plugins::unload("second");
@@ -231,7 +250,7 @@ mod tests {
         }
         let marks = ordered(&row, Place::FriendsList);
         assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), [Slot::AfterName, Slot::Actions]);
-        assert!(!actions::ready() && Arc::ptr_eq(&marks[0].1, &marks[1].1), "as large as the others there");
+        assert!(!actions::ready() && size(Place::FriendsList, Slot::Actions) == ICON, "as large as the others there");
     }
 
     #[test]
@@ -245,8 +264,8 @@ mod tests {
         assert_eq!(marks.len(), 4);
         assert_eq!(marks[0].0, Slot::AfterName);
         assert_eq!(marks[3].0, Slot::AfterBadges);
-        assert!(Arc::ptr_eq(&marks[0].1, &marks[3].1));
-        assert!(marks[0].1.url().unwrap().starts_with("data:image/png;base64,"));
+        assert!(Arc::ptr_eq(&artwork(marks[0].1, ICON), &artwork(marks[3].1, ICON)));
+        assert!(artwork(marks[0].1, ICON).url().unwrap().starts_with("data:image/png;base64,"));
         row.push_resolved(Slot::AfterName, Mark::named("Clock", "icon-muted", "d").unwrap());
         assert!(ordered(&row, Place::DmList).iter().all(|m| m.0 == Slot::AfterName));
     }

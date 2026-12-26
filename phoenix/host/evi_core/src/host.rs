@@ -251,6 +251,7 @@ pub fn has(name: &str) -> bool {
         "channel_select" | "drafts" | "voice_select" => able_has(name) && able_has("gateway"),
         "voice" => crate::native_ui::client_ops::available() && able_has("gateway"),
         "messages" => crate::messages::works() || able_has(name),
+        "row_popups" => crate::ui::tips::TREES,
         "files" => crate::media::port().is_some() || able_has(name),
         _ => able_has(name),
     }

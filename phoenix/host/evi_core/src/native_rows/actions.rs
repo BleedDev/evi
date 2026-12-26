@@ -2,6 +2,7 @@
 use super::{
     all_marks,
     lists::{fill, px, Arena, Div, CORNER_RADII},
+    tips, RowIcon,
 };
 use crate::{
     gpui_abi::rgb_to_hsla,
@@ -143,9 +144,8 @@ unsafe extern "C" fn friend(out: *mut Div, container: *mut Div, buttons: *mut c_
     if ready() {
         let _ = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let frame = Frame { user };
-            let icons = all_marks(*user, Place::FriendsList).into_iter().filter(|(slot, _)| *slot == Slot::Actions);
-            for url in icons.filter_map(|(_, art)| art.url()) {
-                button(&Arena::get(), container, &url, &frame);
+            for icon in all_marks(*user, Place::FriendsList).iter().filter(|i| i.slot == Slot::Actions) {
+                button(&Arena::get(), container, icon, &frame);
             }
         }));
     }
@@ -163,23 +163,30 @@ pub(super) unsafe fn picture() -> f32 {
     PICTURE * zoom()
 }
 
-unsafe fn button(arena: &Arena, container: *mut Div, url: &str, frame: &Frame) {
+/// frame.rs makes what has a tag invisible, so the circle that's seen is around the cell that has it
+unsafe fn button(arena: &Arena, container: *mut Div, icon: &RowIcon, frame: &Frame) {
     let side = SIDE * zoom();
-    let mut circle = arena.cell(side, side);
+    let (mut circle, mut cell) = (arena.cell(side, side), arena.cell(side, side));
     let s = arena.style_mut(&mut circle);
     px(s, 0x1f8, side);
     for corner in 0..4 {
         px(s, CORNER_RADII + 8 * corner, side / 2.0);
     }
-    *s.add(0x277) = 1;
-    *s.add(0x279) = 4;
-    *s.add(0x27c) = 4;
     fill(s, rgb_to_hsla(frame.colour(frame.resting()).to_be_bytes()));
-    arena.image_box((&mut circle as *mut Div).cast(), url, picture(), 0.0);
     let group_hover: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize, u32) -> *mut Div = transmute(at(GROUP_HOVER));
     let mut hovering = MaybeUninit::<Div>::uninit();
     group_hover(hovering.as_mut_ptr(), &mut circle, ROW.as_ptr(), ROW.len(), frame.colour(BACKGROUND_ACTIVE));
-    arena.child(container.cast(), hovering.assume_init_mut());
+    let s = arena.style_mut(&mut cell);
+    *s.add(0x277) = 1;
+    *s.add(0x279) = 4;
+    *s.add(0x27c) = 4;
+    if icon.tag != 0 {
+        fill(s, tips::background(icon.tag));
+    }
+    arena.image_box((&mut cell as *mut Div).cast(), &icon.url, picture(), 0.0);
+    let circle = hovering.assume_init_mut();
+    arena.child((circle as *mut Div).cast(), &mut cell);
+    arena.child(container.cast(), circle);
 }
 
 /// Around the user's id in the frame of the function that builds the row

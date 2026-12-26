@@ -1,8 +1,8 @@
 //! The plugin owns the answer until the sink returns. Everything kept for layout belongs to Evi.
-use super::{registry::{Registry, Render}, LOADED};
-use crate::host::HostCtx;
+use super::{registry::{Kept, Registry, Render}, LOADED};
+use crate::host::{HostCtx, Subject};
 use crate::paint::Tokens;
-use evi_plugin::extensions::{ui::{Decorate, InlineIcon, Rendered}, Answer, Call, Capability, Error, Event, Reply, Resource};
+use evi_plugin::extensions::{ui::{Decorate, InlineIcon}, Answer, Call, Capability, Error, Event, Input, Reply, Resource};
 use evi_plugin::{covers, InlineRow, Place, Slot, Str, Vtable};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
@@ -10,11 +10,11 @@ use std::num::NonZeroU64;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{atomic::{AtomicU64, Ordering}, RwLock};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, RwLock};
 use std::time::{Duration, Instant};
 
 mod glyph;
-pub(crate) use glyph::Mark;
+pub(crate) use glyph::{Mark, Popup, Tree};
 
 pub(crate) fn sample_presence() {
     let mut msg = br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"friends":[{"user_id":"42","client_status":{"desktop":"online","mobile":"idle"}}]}}}"#.to_vec();
@@ -48,14 +48,18 @@ pub(crate) fn token_argb(names: &[&str]) -> u32 {
 
 /// Host-only identity. Registration keys restart on every DLL load, and
 /// returning to the same account must not re-enable a stale click or dialog.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Scope(pub u64);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Scope(pub u64);
 impl Default for Scope {
     fn default() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
+
+/// Which decorator hears of a click on an icon, and in which of its pieces that is
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Click { scope: Scope, key: NonZeroU64, piece: u32 }
 
 #[derive(Default)]
 pub(crate) struct People {
@@ -152,11 +156,11 @@ impl People {
 }
 
 #[derive(Default)]
-struct Lines { values: Vec<String>, invalid: bool, menu: bool }
+struct Lines { values: Vec<String>, invalid: bool, long: bool }
 
 unsafe extern "C" fn collect(sink: *mut c_void, line: Str) {
     let lines = &mut *sink.cast::<Lines>();
-    let max = if lines.menu { 64 * 1024 } else { 16 * 1024 };
+    let max = if lines.long { 64 * 1024 } else { 16 * 1024 };
     if line.len > max || lines.values.len() >= 16 { lines.invalid = true; } else { lines.values.push(line.get().to_owned()); }
 }
 
@@ -211,11 +215,11 @@ pub(super) unsafe fn subtitle(ctx: &HostCtx, vt: *const Vtable, user: u64) -> Op
 pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return Reply::Pass; }
     let Ok(json) = serde_json::to_string(event) else { return Reply::Pass };
-    let mut result = Lines { menu: matches!(event, Event::Menu { .. }), ..Default::default() };
+    let mut result = Lines { long: matches!(event, Event::Menu { .. } | Event::Render { .. }), ..Default::default() };
     let what = if matches!(event, Event::Gateway { .. }) { "gateway" } else { "extension" };
     super::called(vt, what, || ((*vt).extension)((*vt).state, Str::new(&json), (&mut result as *mut Lines).cast(), collect));
     if matches!(event, Event::Input { .. } | Event::MenuCommand { .. } | Event::Shortcut { .. } | Event::Completed { .. } | Event::AccountChanged(_)
-        | Event::Run { .. } | Event::Gif { .. } | Event::DoubleTap { .. } | Event::MessageClick { .. } | Event::ChannelPin { .. } | Event::HistoryPage { .. } | Event::HistoryDone { .. }) {
+        | Event::Run { .. } | Event::Gif { .. } | Event::DoubleTap { .. } | Event::MessageClick { .. } | Event::IconClick { .. } | Event::PopupInput { .. } | Event::ChannelPin { .. } | Event::HistoryPage { .. } | Event::HistoryDone { .. }) {
         super::changed();
     }
     match result.values.as_slice() {
@@ -224,7 +228,7 @@ pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     }
 }
 
-unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) -> Option<Rendered> {
+unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) -> Option<Kept> {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return None; }
     let (pending, scope) = {
         let state = ctx.people.try_lock().ok()?;
@@ -234,7 +238,16 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
             Render::Request(pending) => (pending, state.scope),
         }
     };
-    let Reply::Render(value) = send(vt, &pending.event()) else { return None };
+    let Reply::Render(mut value) = send(vt, &pending.event()) else { return None };
+    let refused = value.validate().err().or_else(|| value.popup.as_ref().filter(|p| !crate::ui::tips::draws(p)).map(|_| "Evi can't draw it".into()));
+    if let Some(why) = refused {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::log(&format!("row icons: {}'s popup isn't shown: {why}", ctx.id));
+        }
+        value.popup = None;
+    }
+    let value = Kept::from(value);
     let mut state = ctx.people.try_lock().ok()?;
     (state.current() && state.scope == scope && state.registry.remember(pending, value.clone())).then_some(value)
 }
@@ -251,13 +264,56 @@ unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, us
             if !in_strip.contains(&line) { row.push(&line, Mark::named); }
         }
     }
-    let jobs = {
+    let (scope, jobs) = {
         let Ok(state) = ctx.people.try_lock() else { return };
-        state.decorators(place, native_badges)
+        (state.scope, state.decorators(place, native_badges))
     };
     for (_, id, slot) in jobs {
-        if let Some(value) = render(ctx, vt, id, user) { value.add_to(row, slot, Mark::glyph); }
+        let Some(value) = render(ctx, vt, id, user) else { continue };
+        let tree = value.popup.map(|root| Tree { plugin: ctx.id.as_str().into(), root, from: Click { scope, key: id, piece: 0 } });
+        for (piece, from) in value.row.pieces.iter().zip(0..) {
+            for glyph in piece.icons.iter().filter(|g| g.image.valid()) {
+                let Some(mark) = Mark::glyph(glyph, &piece.text) else { continue };
+                // A press can allow a deletion, so an icon that takes one has to say it's there
+                let click = (value.row.clickable && !mark.tip.trim().is_empty()).then_some(Click { scope, key: id, piece: from });
+                row.push_resolved(slot, Mark { popup: tree.clone(), click, ..mark });
+            }
+        }
     }
+}
+
+/// The tag a decorator is still registered under
+fn heard_by(ctx: &HostCtx, click: Click) -> Option<u32> {
+    let state = ctx.people.lock().ok()?;
+    if state.scope != click.scope || !state.current() { return None; }
+    let found = state.registry.entries().find_map(|(key, tag, r)| (key == click.key && matches!(r, Resource::Decorator { .. })).then_some(tag));
+    found
+}
+
+unsafe fn deliver(ctx: &HostCtx, vt: *const Vtable, click: Click, user: u64, double: bool) -> bool {
+    let Some(tag) = heard_by(ctx, click) else { return false };
+    // The first click of two may be for something else: only the second is about the person
+    ctx.pressed_about(double.then_some(Subject::Person(user)));
+    send(vt, &Event::IconClick { tag, user, piece: click.piece, double });
+    true
+}
+
+unsafe fn deliver_popup(ctx: &HostCtx, vt: *const Vtable, from: Click, user: u64, (node, input, meant): &(u32, Input, bool)) -> bool {
+    let Some(tag) = heard_by(ctx, from) else { return false };
+    if *meant { ctx.pressed_about(Some(Subject::Person(user))); }
+    send(vt, &Event::PopupInput { tag, user, node: *node, input: input.clone() });
+    true
+}
+
+/// What you did in the popup over `user`'s icon
+pub(crate) fn popup_said(from: Click, user: u64, said: &(u32, Input, bool)) {
+    let Ok(loaded) = LOADED.try_read() else { return };
+    loaded.iter().any(|l| unsafe { deliver_popup(&l.ctx, l.vt, from, user, said) });
+}
+
+pub(crate) fn clicked(click: Click, user: u64, double: bool) {
+    let Ok(loaded) = LOADED.try_read() else { return };
+    loaded.iter().any(|l| unsafe { deliver(&l.ctx, l.vt, click, user, double) });
 }
 
 thread_local! { static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -299,6 +355,7 @@ pub(super) fn icons(caller: &HostCtx, user: u64, place: Place) -> Result<Vec<Inl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evi_plugin::extensions::ui::{Node, Piece, Rendered};
     use evi_plugin::{Decoration, Evi, Plugin};
 
     struct LastSeen;
@@ -399,6 +456,62 @@ mod tests {
         assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 2);
     }
 
+    static CLICKS: std::sync::Mutex<Vec<(u32, u64, bool)>> = std::sync::Mutex::new(Vec::new());
+    struct Clickable;
+    impl Plugin for Clickable {
+        fn new(_: Evi) -> Self { Self }
+        fn extension(&self, event: Event) -> Reply {
+            match event {
+                Event::Render { id, .. } => {
+                    let icons = vec![evi_plugin::extensions::ui::Glyph { image: evi_plugin::Icon::CLOCK.into(), argb: None, fallback: None }];
+                    let text = if id == 44 { " " } else { "In voice" }.into();
+                    let popup = if id == 45 { Node::field(1, "", "") } else { Node::text(1, "Open").press() };
+                    Reply::Render(Rendered { pieces: vec![Piece { text, icons, ..Default::default() }], clickable: id != 43, popup: Some(popup), ..Default::default() })
+                }
+                Event::IconClick { tag, user, piece: 0, double } => { CLICKS.lock().unwrap().push((tag, user, double)); Reply::Handled }
+                Event::PopupInput { tag, user, node: 1, input: Input::Press } => { CLICKS.lock().unwrap().push((tag, user, false)); Reply::Handled }
+                _ => Reply::Pass,
+            }
+        }
+    }
+
+    #[test]
+    fn a_clicked_icon_is_a_press_for_its_own_plugin() {
+        let ctx = HostCtx::new("clickable");
+        let host = crate::host::table(&ctx);
+        unsafe {
+            let vt = evi_plugin::__export::<Clickable>(&*host);
+            ctx.people.lock().unwrap().revision = crate::discord::revision();
+            let Answer::Registered(key) = ctx.people.lock().unwrap().apply(registration(Place::DmList, Slot::AfterName)) else { panic!() };
+            let click = |user| {
+                let mut row = InlineRow::new(Place::DmList);
+                append(&mut row, &ctx, vt, user, Place::DmList);
+                let mut found = None;
+                row.insert(Slot::AfterName, &mut 100.0, 16.0, 3.0, |m| found = Some((m.click, m.popup.clone())));
+                found.expect("an icon")
+            };
+            assert!(click(45).1.is_none(), "it could collect what's typed");
+            let from = click(43).1.expect("a popup needs no click").from;
+            let click = |user| click(user).0;
+            assert_eq!(click(43), None);
+            assert_eq!(click(44), None, "nothing would tell you it's there");
+            let made = click(42).unwrap();
+            assert_eq!(made.key, key);
+            assert!(deliver(&ctx, vt, made, 42, true) && ctx.take_press_about() == Some(Some(Subject::Person(42))));
+            assert!(deliver(&ctx, vt, made, 42, false) && ctx.take_press_about() == Some(None));
+            let said = |meant| (1, Input::Press, meant);
+            assert!(deliver_popup(&ctx, vt, from, 43, &said(true)) && ctx.take_press_about() == Some(Some(Subject::Person(43))));
+            assert!(deliver_popup(&ctx, vt, from, 43, &said(false)) && !ctx.take_press());
+            assert_eq!(CLICKS.lock().unwrap().drain(2..).collect::<Vec<_>>(), [(1, 43, false); 2]);
+            assert_eq!(*CLICKS.lock().unwrap(), [(1, 42, true), (1, 42, false)]);
+            assert!(!deliver(&ctx, vt, Click { scope: Scope::default(), ..made }, 42, false), "another plugin's, or from before a restart");
+            ctx.people.lock().unwrap().apply(Call::Release(key));
+            assert!(!deliver(&ctx, vt, made, 42, false) && !ctx.take_press());
+            assert_eq!(CLICKS.lock().unwrap().len(), 2);
+            ((*vt).stop)((*vt).state);
+        }
+    }
+
     struct EverywhereAndPopout;
     impl Plugin for EverywhereAndPopout {
         fn new(_: Evi) -> Self { Self }
@@ -447,6 +560,6 @@ mod tests {
         let Answer::Registered(id) = state.apply(registration(Place::Profile, Slot::ProfileBadges)) else { panic!() };
         let Render::Request(job) = state.registry.render(id, 42).unwrap() else { panic!() };
         state.clear_cache();
-        assert!(!state.registry.remember(job, Rendered::default()));
+        assert!(!state.registry.remember(job, Kept::default()));
     }
 }

@@ -3,9 +3,9 @@
 //!
 //! Joining turns a microphone on. With your yes, given once, a plugin may bring you back to a channel
 //! you were taken out of within the last few minutes, never one you left yourself, or take you where
-//! your press was about (`host::Subject`): the channel of the person whose menu it was, or the channel
-//! whose menu it was. Any other channel it may only ask for right after a press on something of its,
-//! and Evi asks you about it by name each time. Phoenix keeps you muted if you were.
+//! your press was about (`host::Subject`): the channel of the person whose icon or menu it was, or the
+//! channel whose menu it was. Any other channel it may only ask for right after a press on something
+//! of its, and Evi asks you about it by name each time. Phoenix keeps you muted if you were.
 use super::{consent::{self, Consent}, review, Ticket};
 use crate::{host::{HostCtx, Subject}, native_ui::client_ops, stores};
 use std::{
@@ -19,7 +19,7 @@ pub(crate) static VOICE: Consent = Consent {
     row: "evi.voice-access",
     title: "Joining voice",
     asks: "join and leave voice for you?",
-    allowed: |_| "It can bring you back to a voice channel you were just moved or disconnected from, take you to the one someone is in when you pick its item in their menu, or to the one whose menu you pick it in, and disconnect you. People there hear you unless you're muted. Evi still asks before it takes you to any other channel.".into(),
+    allowed: |_| "It can bring you back to a voice channel you were just moved or disconnected from, take you to the one someone is in when you double-click its icon by their name or pick its item in their menu, or to the one whose menu you pick it in, and disconnect you. People there hear you unless you're muted. Evi still asks before it takes you to any other channel.".into(),
     refused: "It can't bring you into a voice channel or disconnect you.",
     scope: |_| "",
     bit: 4,

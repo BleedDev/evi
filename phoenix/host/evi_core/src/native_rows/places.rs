@@ -39,14 +39,15 @@ const GAP: f32 = 4.0;
 /// The person's icons in one spaced element, or null. Phoenix frees it with the row it's added to.
 unsafe fn strip(user: u64, place: Place, slot: Slot) -> Element {
     catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
-        let urls: Vec<_> = marks(user, place).into_iter().filter(|(s, _)| *s == slot).filter_map(|(_, art)| art.url()).collect();
-        if urls.is_empty() {
+        let mut icons = marks(user, place);
+        icons.retain(|i| i.slot == slot);
+        if icons.is_empty() {
             return null_mut();
         }
         let new: unsafe extern "C" fn() -> Element = transmute(at(DIV_NEW));
         // An empty element first: the space after it keeps the icons off the name
         let mut strip = new();
-        append_marks(&mut strip, &urls, ICON, Some(GAP));
+        append_marks(&mut strip, &icons, ICON, Some(GAP));
         strip
     }))
     .unwrap_or(null_mut())
@@ -330,15 +331,15 @@ pub(crate) fn active_now_group() -> Group {
 
 unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64; 4], kind: u64) -> *mut Div {
     let child: unsafe extern "C" fn(*mut Div, *mut Div, *mut [u64; 4]) -> *mut Div = transmute(at(ACTIVE_CHILD));
-    let urls: Vec<_> = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
+    let icons = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
         if kind != 2 {
             return vec![];
         }
         let user = column.byte_offset((offset(PARTY_FIRST, 0x2440) - offset(ACTIVE_COLUMN, 0x1810)) as isize).cast::<u64>().read_unaligned();
-        marks(user, Place::ActiveNow).into_iter().filter_map(|(_, art)| art.url()).collect()
+        marks(user, Place::ActiveNow)
     }))
     .unwrap_or_default();
-    if urls.is_empty() {
+    if icons.is_empty() {
         return child(out, column, name);
     }
     let mut named = crate::cost::ui(crate::cost::Group::Rows, || {
@@ -351,8 +352,8 @@ unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64
         arena.push_any(&mut holder, name);
         let row_ptr = (&mut row as *mut Div).cast();
         arena.child(row_ptr, &mut holder);
-        for url in &urls {
-            arena.image_box(row_ptr, url, ICON, GAP);
+        for icon in &icons {
+            arena.tagged_box(row_ptr, &icon.url, ICON, GAP, icon.tag);
         }
         arena.any(&mut row)
     });

@@ -139,6 +139,39 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
+/// Clicks on plugins' icons in Phoenix's rows, which the rows would take for their own, and the
+/// mouse on an icon's popup
+unsafe fn row_icon_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    use crate::native_rows::tips;
+    const HELD: usize = 0x0001 | 0x0002 | 0x0010;
+    let taken = match msg {
+        WM_MOUSEMOVE => {
+            tips::moved(lparam_point(lp), wp.0 & HELD != 0);
+            tips::on_popup()
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if tips::on_popup() => {
+            tips::popup_press();
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => tips::press(lparam_point(lp)),
+        WM_LBUTTONUP => tips::release(lparam_point(lp)) || tips::popup_release(),
+        WM_RBUTTONUP if tips::on_popup() => {
+            tips::popup_right_click();
+            true
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => tips::on_popup(),
+        WM_SETCURSOR if tips::on_popup() || tips::over_clickable() => {
+            SetCursor(LoadCursorW(None, if tips::on_target() || !tips::on_popup() { IDC_HAND } else { IDC_ARROW }).ok()?);
+            return Some(LRESULT(1));
+        }
+        _ => false,
+    };
+    if !taken && matches!(msg, MOUSE_LEFT | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        tips::mouse(None);
+    }
+    taken.then_some(LRESULT(0))
+}
+
 fn take_input(source: &Mutex<Input>) -> Input {
     let mut g = source.lock().unwrap();
     let input = std::mem::take(&mut *g);
@@ -174,6 +207,15 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
         return Some(r);
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
+    if pages::main_hwnd() == Some(hwnd.0 as isize) {
+        if pane.is_none() && !MODAL.load(Ordering::Relaxed) {
+            if let Some(r) = row_icon_msg(msg, wp, lp) {
+                return Some(r);
+            }
+        } else if msg == WM_MOUSEMOVE {
+            crate::native_rows::tips::mouse(None);
+        }
+    }
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
     }
@@ -368,6 +410,8 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut over: Option<PageCanvas> = None;
     let mut over_idle: Option<Instant> = None;
     let mut over_unseen: Option<Instant> = None;
+    // What's open over a plugin's icon in one of Phoenix's rows
+    let mut row_tip: Option<(crate::native_rows::tips::Spot, crate::plugins::people::Popup)> = None;
     loop {
         followed = false;
         {
@@ -394,6 +438,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             // A pop-up's clock running out (notices.rs)
             if let Some(d) = ui.notices_wait() {
+                wait = wait.min(d);
+            }
+            if let Some(d) = crate::native_rows::tips::wait() {
                 wait = wait.min(d);
             }
             if !*w {
@@ -473,6 +520,20 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
         let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *pages::MAIN.lock().unwrap() } else { None };
+        crate::native_rows::tips::tell_clicks();
+        let tip = if open.is_none() && closing.is_none() && !chat_dialog {
+            crate::native_rows::tips::showing()
+        } else {
+            // Its wait would keep this loop awake
+            crate::native_rows::tips::mouse(None);
+            None
+        };
+        row_tip = tip.and_then(|spot| match crate::native_rows::tips::icon(spot.tag).and_then(crate::native_rows::popup) {
+            Some(popup) => Some((spot, popup)),
+            // The plugin was busy for a moment: what it said last stays
+            None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
+        });
+        let tip_on = if row_tip.is_some() { *pages::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
         let plugin_dialog_open = crate::ui::dialogs::is_open();
         if open.is_some() {
@@ -517,7 +578,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
         }
         let dialog_on = chat_dialog.then(|| *pages::MAIN.lock().unwrap()).flatten();
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on);
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on).or(tip_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -754,6 +815,17 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         NOTICE_HAND.store(notice_in.mouse.is_some() && ui.notices_busy() && ui.hand(), Ordering::Relaxed);
         let px = |v: f32| (v * scale).round() as i32;
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
+        if let Some((spot, popup)) = row_tip.as_ref().filter(|_| !chat_dialog) {
+            let [l, t, r, b] = spot.bounds.map(|v| v / scale);
+            let floated = ui.row_tip(window, Rect::new(l, t, r - l, b - t), popup, &crate::native_rows::tips::popup_input(spot.tag, scale));
+            let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
+            crate::native_rows::tips::popup_shown(spot.tag, floated.areas.into_iter().map(px).collect(), floated.hand);
+            if let (Some(tree), Some(icon)) = (&popup.tree, crate::native_rows::tips::icon(spot.tag)) {
+                floated.said.iter().for_each(|said| crate::plugins::people::popup_said(tree.from, icon.user, said));
+            }
+            // Its window gets one more frame when the popup ends, an empty one
+            shown_on = Some(layer.hwnd);
+        }
         ui.painter().end()?;
         // (the dialog first: the frame the page asks for then has both)
         match over.as_mut().filter(|_| handed_over) {

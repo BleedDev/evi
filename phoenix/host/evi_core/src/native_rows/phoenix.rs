@@ -1,5 +1,5 @@
 //! Phoenix 2.0.101989. Only the host knows the two representations of a row.
-use super::{lists, marks, ICON, READY};
+use super::{lists, marks, tips, RowIcon, ICON, READY};
 use crate::{
     gpui_abi::PhxString,
     native_ui::{at, offset, Arg, Check, Extra, Group, Layout, Site},
@@ -18,6 +18,7 @@ pub(super) const DIV_CENTER: usize = 0x1254_e0cb;
 const DIV_GAP: usize = 0x0824_36d5;
 pub(super) const DIV_APPEND: usize = 0x1250_c5e7;
 pub(super) const DIV_MIN_WIDTH: usize = 0x1253_46fd;
+const DIV_BACKGROUND: usize = 0x1253_0e8b;
 
 const RVA_DIV_INNER: usize = 0x0b01_ece0;
 const RVA_DIV_PUSH_CHILD: usize = 0x0ae2_e1a0;
@@ -33,6 +34,8 @@ const EVIDENCE: &[Check] = &[
     (0x05f0_e520, &[0x49, 0x89, 0x41, 0x10, 0x49, 0x89, 0x49, 0x18]),
     (DIV_MIN_WIDTH, &[0x55, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x6c, 0x24, 0x40]),
     (DIV_MIN_WIDTH + 0x32, &[0x48, 0x89, 0x88, 0xf8, 1, 0, 0]),
+    (DIV_BACKGROUND, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x6c, 0x24, 0x30]),
+    (DIV_BACKGROUND + 0x26, &[0x48, 0xc7, 0x80, 0x50, 1, 0, 0, 0, 0, 0, 0, 0x0f, 0x10, 6, 0x0f, 0x11, 0x80, 0x58, 1, 0, 0]),
     (DIV_ROW, &[0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30]),
     (DIV_CENTER, &[0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30]),
     (DIV_GAP, &[0x55, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x6c, 0x24, 0x40]),
@@ -66,6 +69,7 @@ const EVIDENCE: &[Check] = &[
     (lists::NEW, &[0x55, 0x56, 0x57, 0x48, 0x81, 0xec, 0x40, 5, 0, 0]),
     (lists::STYLE, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 1, 0x48, 0x85, 0xc0]),
     (lists::STYLE + 0x12, &[0x48, 0x8b, 0x41, 8, 0x48, 0x8b, 0x80, 0x48, 4, 0, 0]),
+    (0x0cff_ae35, &[0xc7, 0x80, 0x54, 1, 0, 0, 2, 0, 0, 0]),
     (0x0cff_ade5, &[0xc7, 0x80, 0x10, 1, 0, 0, 2, 0, 0, 0]),
     (0x0cff_aea3, &[0xc7, 0x80, 0xe8, 1, 0, 0, 0xfe, 0xff, 0xff, 0xff]),
     (0x0cff_af1a, &[0xc7, 0x80, 0x50, 2, 0, 0, 0, 0, 0, 0]),
@@ -97,7 +101,7 @@ pub(crate) fn group() -> Group {
             ..Default::default()
         },
         uses: &[
-            DIV_NEW, DIV_SIZE, DIV_ROW, DIV_CENTER, DIV_GAP, DIV_APPEND, DIV_MIN_WIDTH, RVA_DIV_INNER, RVA_DIV_PUSH_CHILD, RVA_ICON_BUILD, RVA_ICON_INTO_ANY,
+            DIV_NEW, DIV_SIZE, DIV_ROW, DIV_CENTER, DIV_GAP, DIV_APPEND, DIV_MIN_WIDTH, DIV_BACKGROUND, RVA_DIV_INNER, RVA_DIV_PUSH_CHILD, RVA_ICON_BUILD, RVA_ICON_INTO_ANY,
             lists::NEW, lists::STYLE, lists::INTO_ANY, lists::PUSH, lists::SHARED_STR_NEW, lists::IMG_NEW, lists::IMG_SIZE_FULL, lists::IMG_INTO_ANY,
         ],
         evidence: EVIDENCE,
@@ -122,8 +126,8 @@ type IconIntoAnyFn = unsafe extern "C" fn(*mut [u8; 32], *mut [u8; 0xa8]) -> *mu
 pub(super) const HEADER_ICON: f32 = 17.0;
 
 /// `spaced`: how far apart they are in a row of their own, after what's in `div_out`. None: into `div_out` itself
-pub(super) unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], size_px: f32, spaced: Option<f32>) {
-    if urls.is_empty() || (spaced.is_none() && (*div_out).is_null()) || !crate::native_ui::menu::available() {
+pub(super) unsafe fn append_marks(div_out: &mut *mut c_void, icons: &[RowIcon], size_px: f32, spaced: Option<f32>) {
+    if icons.is_empty() || (spaced.is_none() && (*div_out).is_null()) || !crate::native_ui::menu::available() {
         return;
     }
     let div_inner: DivInnerFn = std::mem::transmute(at(RVA_DIV_INNER));
@@ -134,6 +138,7 @@ pub(super) unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::
     let size_div: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_SIZE));
     let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(DIV_APPEND));
     let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_MIN_WIDTH));
+    let background: unsafe extern "C" fn(*mut c_void, *const [f32; 4]) -> *mut c_void = std::mem::transmute(at(DIV_BACKGROUND));
     let badges = *div_out;
     if let Some(space) = spaced {
         type Transform = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -145,16 +150,19 @@ pub(super) unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::
             *div_out = append(*div_out, badges);
         }
     }
-    for uri in urls {
+    for icon in icons {
         // Allocate a genuine Phoenix-owned Rust `String` so Phoenix frees its own buffer.
-        let Some(src) = PhxString::clone_to_phoenix(uri) else { continue };
+        let Some(src) = PhxString::clone_to_phoenix(&icon.url) else { continue };
         let mut slot = min_width(size_div(new_div(), size_px), size_px);
+        if icon.tag != 0 {
+            slot = background(slot, &tips::background(icon.tag));
+        }
         let holder = div_inner(&mut slot);
-        let mut icon = [0u8; 0xa8];
-        icon_build(&mut icon, &src, size_px, 0);
-        icon[0x9d] = 1; // Matches Phoenix's SVG icon builder at 0x906c55a.
+        let mut image = [0u8; 0xa8];
+        icon_build(&mut image, &src, size_px, 0);
+        image[0x9d] = 1; // Matches Phoenix's SVG icon builder at 0x906c55a.
         let mut any_elem = [0u8; 32];
-        icon_into_any(&mut any_elem, &mut icon);
+        icon_into_any(&mut any_elem, &mut image);
         div_push(holder, &any_elem);
         *div_out = append(*div_out, slot);
     }
@@ -166,8 +174,8 @@ pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
     }
     std::panic::catch_unwind(|| {
         let mut row = div.cast();
-        if let Some(uri) = super::pin_url(priority) {
-            append_marks(&mut row, std::slice::from_ref(&uri), ICON, None);
+        if let Some(url) = super::pin_url(priority) {
+            append_marks(&mut row, &[RowIcon { slot: Slot::AfterName, url, tag: 0 }], ICON, None);
         }
         row.cast()
     })
@@ -179,8 +187,7 @@ unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64)
     let mut name = original(div, tags);
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cost::ui(crate::cost::Group::Rows, || {
-            let urls: Vec<_> = marks(user, Place::MemberList).into_iter().filter_map(|(_, m)| m.url()).collect();
-            append_marks(&mut name, &urls, ICON, None);
+            append_marks(&mut name, &marks(user, Place::MemberList), ICON, None);
         })));
     }
     name
@@ -192,12 +199,7 @@ unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix
         let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let msg = children.cast::<u8>().wrapping_offset((offset(0x05f0_dc4c, 0x5d0) - offset(0x05f0_e50b, 0x430)) as isize).cast::<u64>().read_unaligned();
             let Some(user) = crate::discord::people::header_author(msg) else { return };
-            let (mut before, mut after) = (Vec::new(), Vec::new());
-            for (slot, icon) in marks(user, Place::ChatHeader) {
-                if let Some(url) = icon.url() {
-                    if slot == Slot::AfterTimestamp { after.push(url); } else { before.push(url); }
-                }
-            }
+            let (after, before): (Vec<_>, Vec<_>) = marks(user, Place::ChatHeader).into_iter().partition(|i| i.slot == Slot::AfterTimestamp);
             append_marks(&mut *children, &before, HEADER_ICON, Some(3.0));
             let timestamp = children.add(1);
             if !(*timestamp).is_null() {

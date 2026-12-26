@@ -142,11 +142,18 @@ impl Arena {
     }
 
     pub(crate) unsafe fn image_box(&self, parent: *mut u8, uri: &str, size: f32, ml: f32) {
+        self.tagged_box(parent, uri, size, ml, 0);
+    }
+
+    pub(super) unsafe fn tagged_box(&self, parent: *mut u8, uri: &str, size: f32, ml: f32, tag: u32) {
         let mut slot = self.cell(size, size);
         let s = (self.style)(&mut slot);
         px(s, 0x1f8, size);
         if ml != 0.0 {
             px(s, 0x230, ml);
+        }
+        if tag != 0 {
+            fill(s, tips::background(tag));
         }
         self.push_image((&mut slot as *mut Div).cast(), uri);
         self.child(parent, &mut slot);
@@ -221,10 +228,8 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
             } else {
                 (key, Place::FriendsList)
             };
-            for (_, art) in marks(user, place) {
-                if let Some(url) = art.url() {
-                    arena.image_box(result, &url, 16.0, 3.0);
-                }
+            for icon in marks(user, place) {
+                arena.tagged_box(result, &icon.url, 16.0, 3.0, icon.tag);
             }
         }));
     }

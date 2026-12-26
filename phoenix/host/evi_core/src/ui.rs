@@ -731,7 +731,9 @@ impl Ui {
         let value = if masked { "\u{2022}".repeat(value.chars().count()) } else { value };
         let tx = r.x + if icon.is_some() { 36.0 } else { 13.0 };
         let tw = r.right() - 12.0 - tx;
-        let style = ts(16.0, 400, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
+        // As Discord's light theme has every input
+        let weight = if self.boxes.as_ref().is_some_and(|b| b.light()) { 500 } else { 400 };
+        let style = ts(16.0, weight, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
         let shown = if value.is_empty() { placeholder } else { &value };
         self.p.clip(Rect::new(tx, r.y, tw, r.h));
         let (w, _) = self.p.text(shown, tx, r.y + 10.0, tw, &style, false);

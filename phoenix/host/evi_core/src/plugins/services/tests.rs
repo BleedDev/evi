@@ -366,14 +366,9 @@ fn stage2c_features_probes_and_exchange_limits() {
     assert_eq!(ask(Call::ProbeAction(Action::HistoryFetch(HistoryRequest::latest(nz(10), 20)))), Answer::Ok);
     assert_eq!(ask(Call::ProbeAction(Action::HistorySearch(SearchQuery::new(SearchScope::AllLocal, 20)))), Answer::Ok);
     assert_eq!(ask(Call::ProbeAction(Action::HistoryCancel { tag: 1 })), Answer::Ok);
-    assert_eq!(
-        ask(Call::ProbeAction(Action::Navigate(evi_plugin::links::Destination {
-            guild: None,
-            channel: nz(10),
-            message: None,
-        }))),
-        Answer::Error(Error::Unsupported)
-    );
+    let open = Action::Navigate(evi_plugin::links::Destination { guild: None, channel: nz(10), message: None });
+    assert_eq!(ask(Call::ProbeAction(open.clone())), Answer::Ok);
+    assert_eq!(ask(Call::Perform { tag: 1, action: open }), Answer::Error(Error::Refused), "it takes your click");
     assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Error(Error::Unsupported));
 
     // PluginEnabled reads live loaded state and validates IDs.

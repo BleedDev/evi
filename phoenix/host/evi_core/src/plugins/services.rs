@@ -206,9 +206,7 @@ fn supports_action(action: &Action) -> bool {
         Action::ImportSound(name) => choices::enabled() && sounds::supported(name),
         Action::RecordShortcut => choices::enabled(),
         Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
-        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } => true,
-        // Navigation requires a live GPUI &mut App pointer on Phoenix's UI thread (available in menu handlers only).
-        Action::Navigate(_) => false,
+        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } | Action::Navigate(_) => true,
         Action::DiscordOp(op) => discord_ops::supports(op),
         Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
@@ -383,7 +381,7 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
         Action::HistoryFetch(_) | Action::HistorySearch(_) => chats::start(ctx, tag, action),
         Action::HistoryCancel { tag: target } => history::cancel(ctx, target),
         Action::DiscordOp(op) => discord_ops::perform(ctx, tag, op),
-        Action::Navigate(_) => Err(Error::Unsupported),
+        Action::Navigate(to) => crate::handoff::go(ctx, tag, to),
         _ => Err(Error::Unsupported),
     }
 }

@@ -29,6 +29,7 @@ mod menus;
 mod stand_in;
 mod gpui_text;
 mod bars;
+mod handoff;
 mod host;
 mod label;
 mod messages;

@@ -442,6 +442,8 @@ fn unload_locked(id: &str) {
     CRASHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != id);
     changed();
     log(&format!("plugins: stopped {id}"));
+    // Its buttons and icons in Phoenix's own views go now
+    crate::redraw::everything();
     crate::render::wake();
 }
 

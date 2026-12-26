@@ -121,6 +121,10 @@ fn artwork(mark: &Mark, size: f32) -> Arc<Art> {
 /// Logical pixels
 const ICON: f32 = 16.0;
 
+pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph) -> Option<Arc<str>> {
+    artwork(&Mark::glyph(glyph, "")?, ICON).url()
+}
+
 fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
     let count = match place {
         Place::DmList | Place::MemberList | Place::VoiceList => 4,

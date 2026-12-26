@@ -21,6 +21,7 @@ use windows::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
+pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod client_ops;
@@ -33,6 +34,7 @@ pub(crate) mod history_ops;
 pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
+mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
@@ -353,6 +355,8 @@ fn groups() -> Vec<Group> {
         channels::group(),
         header::group(),
         composer_actions::group(),
+        mounts::text_group(),
+        above_composer::group(),
         gifs::group(),
         viewer::group(),
         labels::group(),
@@ -584,6 +588,8 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_profile_full"
                 | "native_voice_rows"
                 | "native_active_now"
+                | "native_line_text"
+                | "native_above_composer"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -599,6 +605,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("native_channel_pins", channels_ready && rows_ready);
     crate::host::able("native_header_actions", header_ready && rows_ready);
     crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
+    crate::host::able("native_above_composer", above_composer::available());
     crate::host::able("native_discord_ops", discord_ops_live);
     crate::host::able("native_quests", quests_live);
     crate::host::able("discord_ops", any_discord_ops);
@@ -745,6 +752,8 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
             "native_composer_actions" => "native_composer_actions",
+            "native_line_text" => "the text in native_above_composer",
+            "native_above_composer" => "native_above_composer",
             "native_gif_picker" => "native_gif_picker",
             "native_viewer_zoom" => "native_viewer_zoom",
             "native_menu_tree" => "attach_menu",

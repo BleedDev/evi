@@ -39,6 +39,35 @@ fn header_accepts_only_local_icons() {
 }
 
 #[test]
+fn only_a_button_that_changed_draws_phoenix_again() {
+    let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
+    let mut now = crate::plugins::registry::Registry::default();
+    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer] {
+        assert!(redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(at.clone(), "Eye") }));
+        let Answer::Registered(id) = now.apply(Call::Register { tag: 1, resource: view(at.clone(), "Eye") }, |_| true) else { panic!("{at:?}") };
+        assert!(redraws_phoenix(&now, &Call::Update { id, resource: view(at.clone(), "Star") }), "{at:?}");
+        assert!(!redraws_phoenix(&now, &Call::Update { id, resource: view(at, "Eye") }), "the same again");
+        assert!(redraws_phoenix(&now, &Call::Release(id)));
+    }
+    assert!(!redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(Mount::SettingsPage, "Eye") }), "Evi draws that itself");
+}
+
+#[test]
+fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
+    let button = |tag, label: &str| Node::new(tag, Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Secondary, active: false, disabled: false, active_rgb: None });
+    let row = |horizontal, children| Node { children, ..Node::new(1, Widget::Stack { horizontal, gap: 8, align: Align::Center, wrap: false }) };
+    let accepts = |root: Node| supported(&Resource::View { at: Mount::AboveComposer, root });
+    assert!(accepts(button(1, "17:30, short")) && accepts(row(true, vec![])));
+    assert!(accepts(Node::new(1, Widget::Icon(Image::Named("Clock".into())))));
+    let four = row(true, (2..6).map(|t| button(t, "x")).collect());
+    assert_eq!(bar(&four).unwrap().iter().map(|b| b.0).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    assert!(accepts(four));
+    assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
+    assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
+    for label in ["", "two\nlines", "bidi\u{202e}", &"x".repeat(41)] { assert!(!accepts(button(1, label)), "{label:?}"); }
+}
+
+#[test]
 #[ignore = "set EVI_PLUGIN to a DLL with a channel toolbar icon and a panel"]
 fn toolbar_through_plugin_dll() {
     let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());

@@ -63,6 +63,9 @@ pub(super) fn supported(resource: &Resource) -> bool {
                 && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
                 && panel::supported(root)
         }
+        Resource::View { at: Mount::AboveComposer, root } => {
+            (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
+        }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
         Resource::StoreSubscribe { .. } => true,
@@ -119,6 +122,58 @@ pub(crate) fn header_icons() -> Option<Vec<HeaderIcon>> {
 
 pub(crate) fn composer_icons() -> Option<Vec<HeaderIcon>> {
     mount_icons(Mount::ComposerActions)
+}
+
+/// A button of a plugin's bar above the message box
+#[derive(Clone)]
+pub(crate) struct BarButton {
+    pub plugin: String,
+    pub label: String,
+    pub image: Option<Image>,
+    pub style: ButtonStyle,
+    pub disabled: bool,
+    scope: super::people::Scope,
+    key: NonZeroU64,
+    node: u32,
+}
+
+impl BarButton {
+    pub(crate) fn press(&self) {
+        let b = self.clone();
+        // Off Phoenix's UI thread: the plugin may take its time
+        let _ = std::thread::Builder::new().name("evi bar".into()).spawn(move || input(&b.plugin, b.scope.0, b.key, b.node, evi_plugin::extensions::Input::Press));
+    }
+}
+
+/// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
+fn bar(root: &Node) -> Option<Vec<(u32, &str, Option<&Image>, ButtonStyle, bool)>> {
+    let nodes = match &root.widget {
+        Widget::Stack { horizontal: true, .. } if root.children.len() <= 4 => root.children.as_slice(),
+        Widget::Stack { .. } => return None,
+        _ => std::slice::from_ref(root),
+    };
+    nodes.iter().map(|n| {
+        let (label, image, style, disabled) = match &n.widget {
+            Widget::Button { label, icon, style, active, disabled, .. } => (label.as_str(), icon.as_ref(), if *active { ButtonStyle::Primary } else { *style }, *disabled),
+            Widget::Icon(image) => ("", Some(image), ButtonStyle::Secondary, false),
+            _ => return None,
+        };
+        let drawn = image.is_none_or(|i| matches!(i, Image::Named(_) | Image::Svg(_))) && !(label.trim().is_empty() && image.is_none());
+        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some((n.tag, label, image, style, disabled))
+    }).collect()
+}
+
+pub(crate) fn above_composer() -> Option<Vec<BarButton>> {
+    let mut out = Vec::new();
+    for_current_plugins(|plugin, state| {
+        for (key, _, resource) in state.registry.entries() {
+            let Resource::View { at: Mount::AboveComposer, root } = resource else { continue };
+            for (node, label, image, style, disabled) in bar(root).unwrap_or_default() {
+                out.push(BarButton { plugin: plugin.id.clone(), label: label.into(), image: image.cloned(), style, disabled, scope: state.scope, key, node });
+            }
+        }
+    })?;
+    Some(out)
 }
 
 /// Snapshot the registrations, not plugin pointers. A picker can outlive its DLL.
@@ -233,6 +288,17 @@ fn drawn(root: &Node) -> usize {
     if matches!(root.widget, Widget::Stack { .. }) { root.children.len() } else { 1 }
 }
 
+/// Whether a call changes what such buttons look like: GPUI shows a view it wasn't told about as it was
+fn redraws_phoenix(now: &super::registry::Registry, call: &Call) -> bool {
+    let had = |key: &NonZeroU64| now.entries().find(|(k, ..)| k == key).map(|(_, _, r)| r);
+    match call {
+        Call::Register { resource: Resource::View { at, .. }, .. } => among_phoenixs(at),
+        Call::Update { id, resource } => matches!(resource, Resource::View { at, .. } if among_phoenixs(at)) && had(id) != Some(resource),
+        Call::Release(id) => matches!(had(id), Some(Resource::View { at, .. }) if among_phoenixs(at)),
+        _ => false,
+    }
+}
+
 /// Whether a call moves what's around such buttons
 fn shifts(now: &super::registry::Registry, call: &Call) -> bool {
     let pieces = |key: &NonZeroU64| {
@@ -294,7 +360,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             Ok(()) => {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
+                let mut redraws = false;
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                    redraws = redraws_phoenix(&state.registry, &call);
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
@@ -315,6 +383,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     hotkeys::apply(ctx, &mut state, call)
                 });
                 if !matches!(ans, Answer::Error(_)) {
+                    if redraws {
+                        crate::redraw::everything();
+                    }
                     if let Some((dialog_id, scope, key, root)) = dialog_update {
                         crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);
                     }

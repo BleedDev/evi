@@ -1,5 +1,5 @@
 //! Whether a plugin may read your saved chats (history, search, drafts). Evi asks the first time a
-//! plugin wants them and keeps the answer; its settings have a row to change it.
+//! plugin wants them and keeps the answer for the account shown; its settings have a row to change it.
 use super::{history, review, Ticket};
 use crate::{host::HostCtx, plugins::UiItem};
 use evi_plugin::extensions::{stores::{EntityKind, StoreKind}, Action, Error, Query};
@@ -13,7 +13,7 @@ use std::{
 pub(crate) const ROW: &str = "evi.chat-access";
 const ASK_FOR: Duration = Duration::from_secs(60);
 
-/// Answers by plugin id, as in chat-access.json
+/// Answers by plugin id and account, as in chat-access.json
 static ANSWERS: Mutex<Option<BTreeMap<String, bool>>> = Mutex::new(None);
 /// One question at a time, whichever plugin asks
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -35,18 +35,32 @@ fn with<R>(f: impl FnOnce(&mut BTreeMap<String, bool>) -> R) -> R {
     }))
 }
 
-fn answer(id: &str) -> Option<bool> {
-    with(|a| a.get(id).copied())
+fn account() -> Option<u64> {
+    crate::discord::confirmed().or(cfg!(test).then_some(0))
 }
 
-/// None forgets the answer, so Evi asks again
-fn set(id: &str, allow: Option<bool>) {
+/// What was said about a plugin on an account. 0.4.0 kept answers without one: a no holds for every
+/// account, a yes for none, as it can't be told which account it was given on.
+fn said(answers: &BTreeMap<String, bool>, id: &str, account: Option<u64>) -> Option<bool> {
+    let here = account.and_then(|a| answers.get(&format!("{id} {a}")));
+    here.or_else(|| answers.get(id).filter(|yes| !**yes)).copied()
+}
+
+fn answer(id: &str) -> Option<bool> {
+    with(|a| said(a, id, account()))
+}
+
+fn set(id: &str, account: u64, allow: bool) {
+    change(|a| {
+        a.insert(format!("{id} {account}"), allow);
+    });
+}
+
+fn change(f: impl FnOnce(&mut BTreeMap<String, bool>)) {
     with(|a| {
-        let before = match allow {
-            Some(v) => a.insert(id.into(), v),
-            None => a.remove(id),
-        };
-        if before == allow {
+        let before = a.clone();
+        f(a);
+        if *a == before {
             return;
         }
         let text = serde_json::to_string(a).expect("chat access");
@@ -58,7 +72,7 @@ fn set(id: &str, allow: Option<bool>) {
 
 /// A removed plugin is asked about again if it comes back
 pub(crate) fn forget(id: &str) {
-    set(id, None);
+    change(|a| a.retain(|k, _| k.strip_prefix(id).is_none_or(|rest| !rest.is_empty() && !rest.starts_with(' '))));
 }
 
 pub(super) fn reads(query: &Query) -> bool {
@@ -107,6 +121,7 @@ fn run(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
 
 fn ask(ctx: &Arc<HostCtx>, then: impl FnOnce(&Arc<HostCtx>, Ticket, bool) + Send + 'static) -> Result<(), Error> {
     let ticket = Ticket::capture(ctx)?;
+    let account = account().ok_or(Error::Refused)?;
     if ASKING.swap(true, Ordering::AcqRel) {
         return Err(Error::Refused);
     }
@@ -118,8 +133,8 @@ fn ask(ctx: &Arc<HostCtx>, then: impl FnOnce(&Arc<HostCtx>, Ticket, bool) + Send
             let valid = || ticket.valid(&ctx) && ctx.alive.read().is_ok_and(|alive| *alive);
             // No answer (closed, timed out, another account) isn't a no: Evi asks again next time
             let said = question(&ctx).ok().and_then(|q| q.answer(ASK_FOR, valid)).filter(|_| valid());
-            if said.is_some() {
-                set(&ctx.id, said);
+            if let Some(yes) = said {
+                set(&ctx.id, account, yes);
             }
             drop(asking);
             then(&ctx, ticket, said == Some(true));
@@ -138,7 +153,7 @@ fn question(ctx: &Arc<HostCtx>) -> Result<review::ConfirmGuard, Error> {
     review::confirm(
         ctx,
         format!("Let {name} read your chats?"),
-        "It can then read and search the messages saved on this PC, DMs included, and your drafts. You can change this in its settings.".into(),
+        "It can then read and search the messages saved on this PC, DMs included, and your drafts. This is for the account you're using now. You can change it in its settings.".into(),
         "Allow",
         false,
     )
@@ -156,8 +171,8 @@ pub(super) fn row(id: &str) -> Option<UiItem> {
 }
 
 pub(crate) fn pressed(id: &str) {
-    let Some(allowed) = answer(id) else { return };
-    set(id, Some(!allowed));
+    let (Some(account), Some(allowed)) = (account(), answer(id)) else { return };
+    set(id, account, !allowed);
     if allowed {
         history::cancel_plugin(id);
     }
@@ -200,7 +215,7 @@ mod tests {
         while ASKING.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!(check(&ctx), Ok(()));
         let saved = std::fs::read_to_string(root.join("Evi").join("chat-access.json")).unwrap();
-        assert_eq!(serde_json::from_str::<BTreeMap<String, bool>>(&saved).unwrap().get(&ctx.id), Some(&true));
+        assert_eq!(saved, format!(r#"{{"{} 0":true}}"#, ctx.id), "kept with the account it's for");
 
         // Turned off in its settings: refused without asking
         pressed(&ctx.id);
@@ -213,5 +228,15 @@ mod tests {
 
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_answer_is_for_one_account() {
+        let kept: BTreeMap<String, bool> = serde_json::from_str(r#"{"a":false,"b":true,"c 1":true,"c 2":false,"a 1":true}"#).unwrap();
+        let on = |id, account| said(&kept, id, account);
+        assert_eq!((on("c", Some(1)), on("c", Some(2)), on("c", Some(3)), on("c", None)), (Some(true), Some(false), None, None));
+        assert_eq!((on("a", Some(2)), on("a", None)), (Some(false), Some(false)), "a no without an account is one on each");
+        assert_eq!(on("a", Some(1)), Some(true), "until you allow it there");
+        assert_eq!((on("b", Some(1)), on("b", None)), (None, None), "a yes without one is asked again");
     }
 }

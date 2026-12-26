@@ -49,6 +49,39 @@ fn panel_images_share_the_earliest_deadline_and_skip_late_frames() {
     assert_eq!(clock.wait(later), None);
 }
 
+/// The question that's up, and since when
+#[derive(Default)]
+pub(super) struct Question(Option<(u64, Instant)>);
+
+impl Question {
+    const READ_FIRST: Duration = Duration::from_millis(600);
+
+    fn up(&mut self, token: u64, now: Instant) {
+        if self.0.is_none_or(|(t, _)| t != token) { self.0 = Some((token, now)); }
+    }
+    /// A click that comes too early starts the wait again: clicking on doesn't answer
+    fn takes_click(&mut self, now: Instant) -> bool {
+        let read = self.0.is_some_and(|(_, since)| now.duration_since(since) >= Self::READ_FIRST);
+        if !read { self.0 = self.0.map(|(token, _)| (token, now)); }
+        read
+    }
+}
+
+#[test]
+fn a_question_takes_a_click_once_it_has_been_up() {
+    let mut question = Question::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    question.up(7, at(0));
+    assert!(!question.takes_click(at(599)));
+    question.up(7, at(700));
+    assert!(!question.takes_click(at(1198)), "the early click started the wait again");
+    question.up(7, at(1800));
+    assert!(question.takes_click(at(1800)));
+    question.up(8, at(1800));
+    assert!(!question.takes_click(at(1900)), "another question");
+}
+
 fn fraction(scale: &Scale, n: f64) -> f32 { ((n - scale.min) / (scale.max - scale.min)).clamp(0., 1.) as f32 }
 
 fn snap(scale: &Scale, t: f32) -> f64 {
@@ -137,15 +170,18 @@ impl Ui {
             UiItem::Review(request) => {
                 let mut y = self.heading(&request.title, &request.body, r);
                 let disabled = self.data.read_only || !self.dialog_open;
+                self.question.up(request.token, Instant::now());
+                let mut said = None;
                 for (index, c) in request.choices.iter().enumerate() {
                     let k = format!("review:{}:{index}", request.token);
                     let clicked = if c.danger && !disabled { self.danger_button(&k, &c.label, r.x, y) }
                         else { self.button(&k, &c.label, None, r.x, y, false, disabled) };
-                    if clicked && !disabled { services::review::answer(id, request.token, Some(index)); }
+                    if clicked { said = Some(Some(index)); }
                     y += 40.;
                 }
-                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) && !disabled {
-                    services::review::answer(id, request.token, None);
+                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) { said = Some(None); }
+                if let Some(choice) = said.filter(|_| !disabled && self.question.takes_click(Instant::now())) {
+                    services::review::answer(id, request.token, choice);
                 }
             }
             _ => (),

@@ -775,7 +775,18 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
             }
         })
         .filter(|i| !matches!(i, UiItem::Switch { key, .. } | UiItem::Number { key, .. } | UiItem::Text { key, .. } | UiItem::Select { key, .. } if key.is_empty()))
+        // These ids are for Evi's own rows, whose buttons `press` answers itself
+        .filter(|i| !matches!(i, UiItem::Row { id, .. } if id.starts_with("evi.")))
         .collect()
+}
+
+/// What of a plugin's items its settings show: a question stands alone
+pub(crate) fn shown(mut items: Vec<UiItem>) -> Vec<UiItem> {
+    let question = |i: &UiItem| matches!(i, UiItem::Review(_));
+    if items.iter().any(question) {
+        items.retain(question);
+    }
+    items
 }
 
 /// Plugins with settings or rows of their own, as last asked (`ui`)
@@ -1311,6 +1322,35 @@ mod tests {
             });
         }
         hand_over_marks(true);
+    }
+
+    #[test]
+    fn a_question_stands_alone_and_evis_rows_are_its_own() {
+        use evi_plugin::{extensions::settings::{Control, Field}, Opt, Row};
+        const EVIS: &str = services::chats::ROW;
+        struct Rows;
+        impl Plugin for Rows {
+            fn new(_: Evi) -> Self { Self }
+            fn options(&self) -> Vec<Opt> { vec![Opt::switch("on", "On", "", true)] }
+            fn fields(&self) -> Vec<Field> {
+                [EVIS, "field"].map(|id| Field::new(id, "A field", Control::Button(None))).into()
+            }
+            fn panel(&self) -> Vec<Row> { [EVIS, "row"].map(|id| Row::action(id, "A row", "", "Press")).into() }
+        }
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "rows-test";
+        let rows = |items: &[UiItem]| items.iter().filter_map(|i| match i { UiItem::Row { id, .. } => Some(id.clone()), _ => None }).collect::<Vec<_>>();
+        unsafe {
+            with_plugin::<Rows>(id, "", |ctx| {
+                let items = shown(ui(id));
+                assert_eq!((items.len(), rows(&items)), (3, vec!["field".to_string(), "row".into()]));
+                let question = services::review::confirm(ctx, "Let it?".into(), "It can then.".into(), "Allow", false).unwrap();
+                assert_eq!(ui(id).len(), 4);
+                assert!(matches!(&shown(ui(id))[..], [UiItem::Review(_)]));
+                drop(question);
+                assert_eq!(shown(ui(id)).len(), 3);
+            });
+        }
     }
 
     #[test]

@@ -207,6 +207,7 @@ pub struct Ui {
     mark_hover: people::Hover,
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
+    question: extensions::Question,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -272,6 +273,7 @@ impl Ui {
             mark_hover: None,
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
+            question: extensions::Question::default(),
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -1313,6 +1315,7 @@ impl Ui {
         }
         self.dialog = Some(d);
         self.dialog_open = true;
+        self.question = Default::default();
         self.focus = None;
         self.menu = None;
     }
@@ -1466,7 +1469,7 @@ impl Ui {
             self.dialog = None;
             return;
         };
-        let items = crate::plugins::ui(id);
+        let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
         let w = 520.0_f32.min(window.w - 32.0);
         let inner = w - 32.0;

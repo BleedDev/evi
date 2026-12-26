@@ -89,6 +89,8 @@ pub(crate) struct Dl {
     pub(crate) popout: Colour,
     pub(crate) popout_border: Colour,
     pub(crate) tooltip: Colour,
+    /// Evi's dialogs on the desktop
+    pub(crate) dialog: Colour,
     pub(crate) thumb: Colour,
     pub(crate) on_accent: Colour,
 }
@@ -126,6 +128,7 @@ impl Dl {
             popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
             tooltip: solid(t.get("background-surface-high")),
+            dialog: solid(t.get("background-base-lower")),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
         }
@@ -1599,8 +1602,8 @@ impl Ui {
             );
         }
         let r = Rect::new(x, y, w, h);
-        self.p.fill(r, 12.0, self.c.popout);
-        self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
+        self.p.fill(r, 16.0, self.c.dialog);
+        self.p.stroke(r, 16.0, 1.0, self.c.popout_border);
         self.p.text(&p.name, x + SETTINGS_PAD, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
         if self.icon_button("dialog-close", "close", x + w - 16.0 - 32.0 + 6.0, y + 12.0) {
             self.close_dialog();

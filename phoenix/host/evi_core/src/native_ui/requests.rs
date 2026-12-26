@@ -3,8 +3,8 @@
 //! `HttpClient` builds a `Request` (address, headers, body) for each try and gives it to one small
 //! function, `dispatch(&HttpClient, &Arc<dyn Transport>, Request) -> BoxFuture`, which only picks
 //! the transport and starts it. Rate limits, retries and captchas are all behind it, encoding and
-//! the network ahead. Evi reads the method and the address there, never the headers: your token is
-//! in them.
+//! the network ahead. Evi reads the method, the address and, for a message, the body there, never
+//! the headers: your token is in them.
 use super::*;
 use crate::{gateway, gpui_abi::PhxString, plugins::services::rest::outgoing};
 use retour::GenericDetour;
@@ -37,11 +37,18 @@ impl PhxBytes {
 /// The parts of Phoenix's request that Evi reads
 #[repr(C)]
 struct Request {
-    _headers_and_body: [u8; 0x98],
+    _headers: [u8; 0x60],
+    /// 1 and 3 are bytes, 3 with someone watching their progress
+    body: usize,
+    bytes: PhxBytes,
+    _progress: [usize; 2],
     url: PhxString,
     _timeouts: [usize; 4],
     method: u8,
 }
+
+const BYTES: usize = 1;
+const WATCHED_BYTES: usize = 3;
 
 /// Phoenix's numbers for them
 pub(super) const METHODS: [&str; 9] = ["OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH"];
@@ -127,14 +134,19 @@ unsafe fn dispatch(client: usize, transport: usize, request: *mut Request) -> Pa
     if let Some(answers) = rest::polling() {
         return rest::listen(answers, send());
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| look(&*request)));
+    let _ = catch_unwind(AssertUnwindSafe(|| look(client, &mut *request)));
     send()
 }
 
-unsafe fn look(r: &Request) {
-    if let (Some(method), Some(url)) = (METHODS.get(r.method as usize), r.url.as_str(1, 8192)) {
-        outgoing(method, url);
-    }
+unsafe fn look(client: usize, r: &mut Request) {
+    let (Some(method), Some(url)) = (METHODS.get(r.method as usize), r.url.as_str(1, 8192)) else { return };
+    let has_bytes = matches!(r.body, BYTES | WATCHED_BYTES) && r.bytes.len > 0 && crate::frame::readable(r.bytes.ptr as usize, r.bytes.len);
+    let body = has_bytes.then(|| std::slice::from_raw_parts(r.bytes.ptr, r.bytes.len));
+    let by_shown = || history_ops::shown_is_behind(client) || crate::discord::only_account().is_some();
+    let Some(new) = outgoing(method, url, body, by_shown).and_then(|v| bytes(&v)) else { return };
+    // This try's own handle on the body: Phoenix keeps the one it makes later tries from
+    r.bytes.release();
+    r.bytes = new;
 }
 
 #[cfg(test)]
@@ -144,6 +156,8 @@ mod tests {
 
     #[test]
     fn requests_are_read_where_phoenix_keeps_them() {
+        assert_eq!(offset_of!(Request, body), 0x60);
+        assert_eq!(offset_of!(Request, bytes), 0x68);
         assert_eq!(offset_of!(Request, url), 0x98);
         assert_eq!(offset_of!(Request, method), 0xd0);
     }

@@ -373,7 +373,7 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
         "drafts" => Some("drafts"),
         "voice_select" => Some("voice_select"),
         "voice" => Some("native_voice_ops"),
-        "discord" | "requests" => Some("native_requests"),
+        "discord" | "requests" | "sending" => Some("native_requests"),
         _ => None,
     };
     if let Some(integration) = looked_for {

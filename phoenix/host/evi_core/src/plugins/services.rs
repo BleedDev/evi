@@ -800,6 +800,7 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
     // What one account was asked says nothing about the next
     l.ctx.asked.store(0, Ordering::Release);
     if typing { chats::may_hear(&l.ctx, crate::composer::TYPED); }
+    rest::started(&l.ctx, &l.events);
     if had_appearance { appearance::changed(); }
     crate::render::wake();
     released_hotkey

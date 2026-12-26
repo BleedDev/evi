@@ -230,7 +230,7 @@ fn scan_value(raw: &[u8], start: usize, depth: usize) -> Option<usize> {
 
 /// Scans direct key/value byte spans of a JSON object starting at `obj_start` (`{`).
 /// Returns `((key_decoded, val_start, val_end), ...)` and the object's closing `}` index.
-fn scan_object_fields(raw: &[u8], obj_start: usize) -> Option<(Vec<(String, usize, usize)>, usize)> {
+pub(crate) fn scan_object_fields(raw: &[u8], obj_start: usize) -> Option<(Vec<(String, usize, usize)>, usize)> {
     let start = skip_ws(raw, obj_start);
     if raw.get(start).copied() != Some(b'{') {
         return None;

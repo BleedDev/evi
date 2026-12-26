@@ -37,7 +37,7 @@ pub(crate) struct Consent {
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
 }
 
-static ALL: [&Consent; 4] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS];
+static ALL: [&Consent; 5] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING];
 
 /// The settings rows of what a plugin was answered on, or may ask
 pub(super) fn rows(ctx: &HostCtx) -> impl Iterator<Item = UiItem> + '_ {

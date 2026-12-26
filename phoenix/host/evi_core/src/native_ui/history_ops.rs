@@ -218,6 +218,12 @@ pub(crate) unsafe fn owner(arc_inner: usize) -> Option<u64> {
     owner_within(Duration::from_micros(100), || try_read_cache(arc_inner, |c| self_user_id(c))).flatten()
 }
 
+/// Whether an `HttpClient` is the one in the shown account's client
+pub(super) fn shown_is_behind(http_client: usize) -> bool {
+    let Some(&(_, http)) = quests::FIELDS.get() else { return false };
+    has_client() && CAPTURED.lock().is_ok_and(|c| c.is_some_and(|c| c.arc_inner + http == http_client))
+}
+
 /// Records an observed `ArcInner<ClientInner>` (`user_id`'s) if it matches the currently confirmed account.
 fn capture(arc_inner: usize, user_id: u64, revision: u64) {
     if revision % 2 != 0 || crate::discord::confirmed() != Some(user_id) || crate::discord::revision() != revision {

@@ -1,5 +1,5 @@
-//! Discord's REST API for plugins: what they hear of Phoenix's own requests (`API_REQUEST`), and
-//! requests of their own (`Evi::discord`).
+//! Discord's REST API for plugins: what they hear of Phoenix's own requests (`API_REQUEST`), a
+//! message before it leaves (`MESSAGE_SEND`), and requests of their own (`Evi::discord`).
 //!
 //! `ROUTES` is all of the API that plugins get. Whatever isn't in it (signing in, tokens, MFA, your
 //! account, payments, purchases, quests, OAuth, webhooks...) is neither made for a plugin nor told
@@ -8,13 +8,15 @@
 //! of its.
 use super::{consent::{self, Consent}, deliver, listens, Ticket};
 use crate::{
-    host::HostCtx,
+    host::{self, HostCtx},
     log,
     plugins::{called, Loaded, LOADED},
 };
 use evi_plugin::{Bytes, FetchDone, RawRequest, RawResponse, Str};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,6 +26,7 @@ use std::{
 };
 
 const REQUEST: &str = "API_REQUEST";
+const SEND: &str = "MESSAGE_SEND";
 
 struct Route {
     methods: &'static str,
@@ -119,6 +122,18 @@ const ROUTES: &[Route] = &[
     route("GET", "/applications/#/public", PUBLIC),
     route("GET", "/voice/regions", PUBLIC),
 ];
+
+pub(super) static SENDING: Consent = Consent {
+    file: "sending-access.json",
+    row: "evi.sending-access",
+    title: "Changing messages you send",
+    asks: "change messages you send?",
+    allowed: |_| "It sees the text of each message as you send it, and can change it before Discord gets it.".into(),
+    refused: "It can't see or change the messages you send.",
+    scope: |_| "",
+    bit: 16,
+    answers: Mutex::new(None),
+};
 
 pub(super) static REQUESTS: Consent = Consent {
     file: "discord-access.json",
@@ -314,10 +329,84 @@ fn event(name: &str, data: Value) -> Vec<u8> {
     format!(r#"{{"t":"{name}","s":null,"op":0,"d":{data}}}"#).into_bytes()
 }
 
-/// Phoenix is about to make a request of its own
-pub(crate) fn outgoing(method: &str, url: &str) {
-    let Some(path) = api_path(url).filter(|path| open(method, path).is_some()) else { return };
+/// Phoenix is about to make a request of its own: the body it sends instead, when a plugin changed
+/// the message in it
+pub(crate) fn outgoing(method: &str, url: &str, body: Option<&[u8]>, by_shown: impl FnOnce() -> bool) -> Option<Vec<u8>> {
+    let path = api_path(url)?;
+    let route = open(method, path)?;
+    let changed = match (route.methods, route.path) {
+        // Your yes is the shown account's; the other one's message leaves as it is
+        ("POST", "/channels/#/messages") if by_shown() => body.and_then(|b| sent(b, |content| change(path.split('/').nth(2)?, content))),
+        _ => None,
+    };
     each(REQUEST, |l, legacy| tell(l, legacy, REQUEST, &mut event(REQUEST, json!({ "method": method, "path": path }))));
+    changed
+}
+
+/// What plugins made of messages already on their way, by nonce. Phoenix sends a message again after
+/// a rate limit or a lost connection, and that must be the same message.
+static ANSWERED: Mutex<VecDeque<(String, Option<String>)>> = Mutex::new(VecDeque::new());
+
+fn sent(body: &[u8], change: impl FnOnce(&str) -> Option<String>) -> Option<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Message {
+        content: Option<String>,
+        nonce: Option<Value>,
+    }
+    let message: Message = serde_json::from_slice(body).ok()?;
+    let content = message.content?;
+    let nonce = message.nonce.filter(|n| !n.is_null()).map(|n| n.to_string());
+    let known = nonce.as_ref().and_then(|n| ANSWERED.lock().ok()?.iter().find(|(k, _)| k == n).map(|(_, text)| text.clone()));
+    let text = known.unwrap_or_else(|| {
+        let text = change(&content);
+        if let (Some(nonce), Ok(mut answered)) = (nonce, ANSWERED.lock()) {
+            answered.truncate(63);
+            answered.push_front((nonce, text.clone()));
+        }
+        text
+    })?;
+    let (fields, _) = crate::native_ui::identify::scan_object_fields(body, 0)?;
+    let (_, start, end) = fields.into_iter().find(|(key, _, _)| key == "content")?;
+    Some([&body[..start], serde_json::to_string(&text).ok()?.as_bytes(), &body[end..]].concat())
+}
+
+/// Discord's own limit is lower without Nitro; it answers that itself
+const LONGEST_MESSAGE: usize = 4000;
+
+/// Every plugin that may, one after the other: what the message says after them, if that's new
+fn change(channel: &str, content: &str) -> Option<String> {
+    let mut text = content.to_owned();
+    each(SEND, |l, legacy| {
+        if SENDING.answer(&l.ctx) != Some(true) {
+            ask_sending(&l.ctx);
+            return;
+        }
+        let mut buf = event(SEND, json!({ "channel_id": channel, "content": text }));
+        let replaced = host::replacing(|| tell(l, legacy, SEND, &mut buf));
+        let said = serde_json::from_slice::<Value>(replaced.as_deref().unwrap_or(&buf)).ok();
+        let Some(new) = said.as_ref().and_then(|v| v.pointer("/d/content")?.as_str()).filter(|new| *new != text) else { return };
+        if new.trim().is_empty() || new.chars().count() > LONGEST_MESSAGE || new.contains('\0') {
+            log(&format!("plugins: {} made a message Discord wouldn't take; it went as it was", l.id));
+            return;
+        }
+        log(&format!("plugins: {} changed a message you sent", l.id));
+        text = new.to_owned();
+    });
+    (text != content).then_some(text)
+}
+
+fn ask_sending(ctx: &Arc<HostCtx>) {
+    if SENDING.answer(ctx).is_none() {
+        SENDING.may_ask(ctx);
+        let _ = SENDING.ask(ctx, |_, _, _| ());
+    }
+}
+
+/// Asks about changing messages as the plugin starts, rather than while you write the first one
+pub(crate) fn started(ctx: &Arc<HostCtx>, events: &[String]) {
+    if host::has("sending") && events.iter().any(|e| e == SEND) {
+        ask_sending(ctx);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -720,35 +809,93 @@ mod tests {
         assert!(wanted(&may(""), "GET", "/channels/5/messages", "", b"").is_err());
     }
 
+    #[test]
+    fn a_message_changes_once_and_only_its_text() {
+        let body = br#"{"mobile_network_type":"unknown","content":"lunch at \"noon\"","nonce":"rest-1","tts":false,"flags":0}"#;
+        let new = sent(body, |text| {
+            assert_eq!(text, "lunch at \"noon\"");
+            Some("lunch at <t:1:t>\n\u{1f600}, and more of it than there was".into())
+        });
+        let new = new.unwrap();
+        assert!(new.starts_with(br#"{"mobile_network_type":"unknown","content":"lunch at <t:1:t>\n"#));
+        assert!(new.ends_with(br#","nonce":"rest-1","tts":false,"flags":0}"#));
+        assert_eq!(json(&new)["content"], "lunch at <t:1:t>\n\u{1f600}, and more of it than there was");
+        let again = sent(body, |_| panic!("asked again for the same message"));
+        assert_eq!(again.as_deref(), Some(&new[..]));
+
+        let left = br#"{"content":"hi","nonce":"rest-2"}"#;
+        assert!(sent(left, |_| None).is_none());
+        assert!(sent(left, |_| panic!("asked again")).is_none());
+        // A nested content isn't the message's
+        let nested = br#"{"message":{"content":"x"},"nonce":"rest-3"}"#;
+        assert!(sent(nested, |_| panic!("no text to change")).is_none());
+        assert!(sent(b"--boundary", |_| panic!("not JSON")).is_none());
+    }
+
     static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    struct Hears(evi_plugin::Evi);
-    impl evi_plugin::Plugin for Hears {
-        const EVENTS: &'static str = "API_REQUEST";
+    struct Shouts(evi_plugin::Evi);
+    impl evi_plugin::Plugin for Shouts {
+        const EVENTS: &'static str = "MESSAGE_SEND,API_REQUEST";
         fn new(evi: evi_plugin::Evi) -> Self {
-            Hears(evi)
+            Shouts(evi)
         }
         fn gateway(&self, event: &str, payload: &mut [u8]) {
-            HEARD.lock().unwrap().push(format!("{event} {}", json(payload)["d"]));
-            assert!(!self.0.replace_event(&String::from_utf8_lossy(payload)), "nothing changes");
+            let d = &json(payload)["d"];
+            HEARD.lock().unwrap().push(format!("{event} {d}"));
+            let loud = event_of(event, d["content"].as_str().unwrap_or("").to_uppercase());
+            assert_eq!(self.0.replace_event(&loud), event == SEND, "nothing but a message changes");
         }
+    }
+    fn event_of(name: &str, content: String) -> String {
+        // Another chat, which Evi doesn't take from it
+        String::from_utf8(event(name, json!({ "channel_id": "666", "content": content }))).unwrap()
     }
 
     #[test]
     fn phoenixs_requests_reach_plugins() {
         let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-rest-events-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        host::able("rewrite", true);
+
         let id = "rest-events-test";
         let ctx = HostCtx::new(id);
-        let table = crate::host::table(&ctx);
-        let vt = unsafe { evi_plugin::__export::<Hears>(&*table) };
-        let events = vec![REQUEST.to_string()];
-        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx });
-        outgoing("DELETE", "https://discord.com/api/v9/users/@me/relationships/7?x=1");
+        let table = host::table(&ctx);
+        let vt = unsafe { evi_plugin::__export::<Shouts>(&*table) };
+        let events = vec![SEND.to_string(), REQUEST.to_string()];
+        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx: ctx.clone() });
+        let heard = || std::mem::take(&mut *HEARD.lock().unwrap());
+        let post_as = |nonce: &str, shown| outgoing("POST", "https://discord.com/api/v9/channels/5/messages", Some(format!(r#"{{"content":"hi","nonce":"{nonce}"}}"#).as_bytes()), || shown);
+        let post = |nonce: &str| post_as(nonce, true);
+
+        // Not allowed: the message goes as it is, unheard
+        SENDING.set(&ctx, false);
+        assert!(post("rest-4").is_none());
+        assert_eq!(heard(), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+
+        SENDING.set(&ctx, true);
+        assert_eq!(json(&post("rest-5").unwrap()), json!({ "content": "HI", "nonce": "rest-5" }));
+        assert_eq!(heard(), [r#"MESSAGE_SEND {"channel_id":"5","content":"hi"}"#, r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+
+        // The other signed-in account's message, still on its way: it never said yes
+        assert!(post_as("rest-6", false).is_none());
+        assert_eq!(heard(), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+
+        assert!(outgoing("DELETE", "https://discord.com/api/v9/users/@me/relationships/7", None, || true).is_none());
+        assert_eq!(heard(), [r#"API_REQUEST {"method":"DELETE","path":"/users/@me/relationships/7"}"#]);
         for url in ["https://discord.com/api/v9/auth/login", "https://discord.com/api/v9/users/@me", "https://api.spotify.com/v1/me/player"] {
-            outgoing("POST", url);
+            assert!(outgoing("POST", url, Some(b"{}"), || true).is_none());
         }
-        assert_eq!(*HEARD.lock().unwrap(), [r#"API_REQUEST {"method":"DELETE","path":"/users/@me/relationships/7"}"#], "refused routes stay unsaid");
+        assert!(heard().is_empty(), "refused routes stay unsaid");
+
         LOADED.write().unwrap().retain(|l| l.id != id);
         unsafe { ((*vt).stop)((*vt).state) };
+        host::able("rewrite", false);
+        consent::forget(id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

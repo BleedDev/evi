@@ -1,11 +1,12 @@
-//! Pictures a plugin's settings and dialogs show by address: Discord's own, and sites in its `HOSTS`.
-//! A frame asks every time it draws; the first ask loads off the render thread.
+//! Pictures a plugin's settings and dialogs show by address: Discord's own, sites in its `HOSTS`, and
+//! files it kept. A frame asks every time it draws; the first ask loads off the render thread.
 use super::{Rect, Ui};
 use crate::host::{self, HostCtx};
 use evi_plugin::extensions::ui::{Image, Node, Widget};
 use resvg::tiny_skia::Pixmap;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -26,11 +27,15 @@ const ON_SCREEN: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, PartialEq)]
 enum Source {
     Web(String),
+    File(PathBuf),
     Inline(String),
 }
 
-/// Where a plugin with these `HOSTS` may read `url` from; None refuses it
-fn source(hosts: &[String], url: &str) -> Option<Source> {
+/// Where this plugin, with these `HOSTS`, may read `url` from; None refuses it
+fn source(plugin: &str, hosts: &[String], url: &str) -> Option<Source> {
+    if let Some(file) = crate::media::kept(plugin, url) {
+        return Some(Source::File(file));
+    }
     if let Some((_, data)) = url.strip_prefix("data:image/").and_then(|r| r.split_once(";base64,")) {
         return Some(Source::Inline(data.into()));
     }
@@ -43,8 +48,8 @@ fn source(hosts: &[String], url: &str) -> Option<Source> {
 pub(crate) fn permitted(ctx: &HostCtx, root: &Node) -> bool {
     let own = match &root.widget {
         Widget::Icon(Image::Url(url)) | Widget::Image { image: Image::Url(url), .. } => match ctx.hosts.get() {
-            Some(hosts) => source(hosts, url).is_some(),
-            None => source(&[], url).is_some() || host::url_host(url).is_ok(),
+            Some(hosts) => source(&ctx.id, hosts, url).is_some(),
+            None => source(&ctx.id, &[], url).is_some() || host::url_host(url).is_ok(),
         },
         _ => true,
     };
@@ -63,7 +68,7 @@ struct Entry {
 }
 
 struct Job {
-    url: String,
+    key: String,
     plugin: String,
     source: Source,
 }
@@ -95,10 +100,14 @@ impl Cache {
 
 /// The picture if it's here. Otherwise None, and the renderer is woken once it is.
 pub(crate) fn get(plugin: &str, url: &str) -> Option<Arc<Pixmap>> {
-    let source = source(&[], url).or_else(|| source(crate::plugins::ctx_of(plugin)?.hosts.get()?, url))?;
+    let source = source(plugin, &[], url).or_else(|| source(plugin, crate::plugins::ctx_of(plugin)?.hosts.get()?, url))?;
+    let key = match &source {
+        Source::File(path) => path.to_string_lossy().into_owned(),
+        _ => url.to_owned(),
+    };
     let now = Instant::now();
     let mut c = cache();
-    if let Some(e) = c.entries.get_mut(url) {
+    if let Some(e) = c.entries.get_mut(&key) {
         e.used = now;
         match &e.state {
             State::Ready(px) => return Some(px.clone()),
@@ -109,12 +118,20 @@ pub(crate) fn get(plugin: &str, url: &str) -> Option<Arc<Pixmap>> {
     if c.queue.len() >= MAX_QUEUE {
         return None;
     }
-    c.entries.insert(url.into(), Entry { state: State::Loading, used: now });
-    c.queue.push_back(Job { url: url.into(), plugin: plugin.into(), source });
+    c.entries.insert(key.clone(), Entry { state: State::Loading, used: now });
+    c.queue.push_back(Job { key, plugin: plugin.into(), source });
     if c.workers < WORKERS && std::thread::Builder::new().name("evi pictures".into()).spawn(work).is_ok() {
         c.workers += 1;
     }
     None
+}
+
+/// A plugin kept this file again or let go of it: what's shown of it is read anew
+pub(crate) fn forget(file: &Path) {
+    let shown = cache().entries.remove(&*file.to_string_lossy()).is_some();
+    if shown {
+        crate::render::wake();
+    }
 }
 
 fn work() {
@@ -132,6 +149,7 @@ fn work() {
             Err(why) => {
                 let from = match &job.source {
                     Source::Web(url) => host::url_host(url).unwrap_or_default(),
+                    Source::File(_) => "its files".into(),
                     Source::Inline(_) => "its data".into(),
                 };
                 crate::log(&format!("{}: a picture from {from} didn't load: {why}", job.plugin));
@@ -139,7 +157,7 @@ fn work() {
             }
         };
         let mut c = cache();
-        if let Some(e) = c.entries.get_mut(&job.url) {
+        if let Some(e) = c.entries.get_mut(&job.key) {
             e.state = state;
         }
         c.trim(Instant::now(), MAX_DECODED, MAX_ENTRIES);
@@ -151,6 +169,7 @@ fn work() {
 fn load(source: &Source) -> Result<Pixmap, String> {
     let bytes = match source {
         Source::Inline(data) => crate::secret::unb64(data).ok_or("not base64")?,
+        Source::File(path) => bounded(std::fs::File::open(path).map_err(|e| e.kind().to_string())?)?,
         Source::Web(url) => {
             let answer = host::agent().get(url).call().map_err(|e| match e {
                 ureq::Error::Status(code, _) => code.to_string(),
@@ -235,13 +254,14 @@ mod tests {
     }
 
     #[test]
-    fn only_discord_and_declared_sites() {
+    fn only_discord_declared_sites_and_own_files() {
         let hosts = vec!["*.example.org".to_string()];
-        let ok = |url: &str| source(&hosts, url).is_some();
+        let ok = |url: &str| source("sample", &hosts, url).is_some();
         assert!(ok("https://cdn.discordapp.com/avatars/1/a.png?size=64"));
         assert!(ok("https://media.discordapp.net/attachments/1/2/a.png"));
         assert!(ok("https://img.example.org/a.png"));
         assert!(ok("data:image/png;base64,iVBO"));
+        assert!(ok("http://127.0.0.1:50123/evi/sample/a.png"));
         for url in [
             "https://example.com/a.png",
             "http://cdn.discordapp.com/a.png",
@@ -249,6 +269,8 @@ mod tests {
             "https://cdn.discordapp.com@example.com/a.png",
             "https://discord.com/api/users/@me",
             "http://127.0.0.1:50123/evi/other/a.png",
+            "http://127.0.0.1:50123/evi/sample/../other/a.png",
+            "http://127.0.0.1:50123/other/sample/a.png",
             "file:///C:/a.png",
         ] {
             assert!(!ok(url), "{url}");
@@ -274,6 +296,36 @@ mod tests {
         assert_eq!((px.width(), px.height()), (2048, 128));
         assert_eq!(inline(&png(8, 8)).unwrap().width(), 8);
         assert!(inline(b"<svg/>").is_err());
+    }
+
+    #[test]
+    fn a_kept_file_is_read_again_once_its_kept_again() {
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-pictures-{}", std::process::id()));
+        std::env::set_var("APPDATA", &root);
+        let url = "http://127.0.0.1:50123/evi/pictures-test/a.png";
+        let width = || {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(px) = get("pictures-test", url) {
+                    return px.width();
+                }
+                assert!(Instant::now() < until, "never loaded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for side in [8, 9] {
+            crate::media::keep("pictures-test", "a.png", Some(&png(side, side))).unwrap();
+            assert_eq!(width(), side);
+        }
+        crate::media::keep("pictures-test", "a.png", None).unwrap();
+        assert!(get("pictures-test", url).is_none(), "gone with its file");
+        let large = root.join("large.png");
+        std::fs::write(&large, vec![0u8; MAX_FILE as usize + 1]).unwrap();
+        assert_eq!(load(&Source::File(large)).unwrap_err(), "over 8 MB");
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Drawn as a dialog over Evi's page is: into the picture that Phoenix's frame takes (in_frame.rs)

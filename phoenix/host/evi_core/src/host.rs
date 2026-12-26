@@ -262,6 +262,7 @@ pub fn has(name: &str) -> bool {
             crate::native_ui::discord_ops::available()
                 || crate::native_ui::quests::available()
                 || crate::native_ui::client_ops::can_status()
+                || crate::native_ui::rest::available()
                 || able_has(name)
         }
         "identify_properties" => crate::native_ui::identify::available() || able_has(name),

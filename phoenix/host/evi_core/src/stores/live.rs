@@ -288,6 +288,10 @@ impl Accounts {
         }
     }
 
+    fn is_anothers(&self, connection: usize, shown: Option<u64>) -> bool {
+        self.connections.get(&connection).is_some_and(|account| Some(*account) != shown)
+    }
+
     /// Everyone's when the logout doesn't say whose it is
     fn forget(&mut self, account: Option<u64>) {
         self.background.retain(|a, _| account.is_some_and(|out| *a != out));
@@ -394,6 +398,12 @@ pub(crate) fn show_account() {
             accounts.show(live, shown);
         }
     });
+}
+
+/// Whether a gateway connection is another account's than the one shown. Not when it's not known.
+pub(crate) fn is_anothers(connection: usize) -> bool {
+    let shown = crate::discord::confirmed();
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).is_anothers(connection, shown)
 }
 
 /// A plugin uses the store from now on (`host::Uses`).
@@ -1505,6 +1515,7 @@ mod tests {
         assert!(live.guild(10).is_none(), "nothing is kept while no plugin uses it");
         accounts.observe(&mut live, 2, "READY", &ready(1, 10), None);
         assert_eq!(accounts.connections, HashMap::from([(2, 1)]));
+        assert_eq!([(1, 3), (2, 1), (2, 3)].map(|(c, shown)| accounts.is_anothers(c, Some(shown))), [false, false, true]);
     }
 
     #[test]

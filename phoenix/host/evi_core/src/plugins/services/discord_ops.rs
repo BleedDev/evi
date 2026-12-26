@@ -5,10 +5,11 @@
 //! (`native_ui::quests`). Quest ops run in the background without foreground-focus gating and use
 //! dedicated rate-limit buckets allowing concurrent in-flight requests.
 //!
-//! `SetStatus` (`native_ui::client_ops`) needs your yes, once for each plugin. It works in the
-//! background too: a schedule may set your status while you're away.
+//! `SetStatus` (`native_ui::client_ops`) and custom statuses (`native_ui::custom_status`) work in the
+//! background too, one at a time each: a schedule may set yours while you're away. They need your yes,
+//! once for each plugin; `RestoreCustomStatus` only gives back what was yours.
 use super::{consent::Consent, *};
-use crate::native_ui::{client_ops, quests::QuestOpError};
+use crate::native_ui::{client_ops, custom_status, quests::QuestOpError};
 use evi_plugin::extensions::discord::{DiscordOp, Status};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -23,15 +24,18 @@ const CHAT_MIN_OP_SPACING: Duration = Duration::from_millis(250);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
 const STATUS_MAX_OPS_PER_WINDOW: usize = 4;
+const CUSTOM_STATUS_MAX_OPS_PER_WINDOW: usize = 8;
+const CUSTOM_STATUS_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
 
 pub(super) static STATUS: Consent = Consent {
     file: "status-access.json",
     row: "evi.status-access",
     title: "Changing your status",
     asks: "change your status?",
-    allowed: |_| "It can set online, idle, do not disturb or invisible, also while you're away. Others see it.".into(),
+    allowed: |_| "It can set online, idle, do not disturb or invisible, and your custom status, also while you're away. Others see it.".into(),
     refused: "It can't change your status.",
-    scope: |_| "",
+    // A yes to "" didn't cover custom statuses
+    scope: |_| "custom",
     bit: 32,
     answers: Mutex::new(None),
 };
@@ -42,6 +46,7 @@ enum Bucket {
     QuestProgress,
     QuestAction,
     Status,
+    CustomStatus,
 }
 
 impl Bucket {
@@ -52,6 +57,7 @@ impl Bucket {
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
             DiscordOp::EnrollQuest { .. } | DiscordOp::ClaimQuestReward { .. } => Self::QuestAction,
             DiscordOp::SetStatus { .. } => Self::Status,
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Self::CustomStatus,
             _ => Self::Chat,
         }
     }
@@ -66,6 +72,7 @@ impl Bucket {
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
             Self::Status => STATUS_MAX_OPS_PER_WINDOW,
+            Self::CustomStatus => CUSTOM_STATUS_MAX_OPS_PER_WINDOW,
         }
     }
 
@@ -73,11 +80,12 @@ impl Bucket {
         match self {
             Self::Chat => CHAT_MIN_OP_SPACING,
             Self::QuestProgress | Self::QuestAction | Self::Status => Duration::ZERO,
+            Self::CustomStatus => CUSTOM_STATUS_MIN_OP_SPACING,
         }
     }
 
     const fn single_inflight(self) -> bool {
-        matches!(self, Self::Chat | Self::Status)
+        matches!(self, Self::Chat | Self::Status | Self::CustomStatus)
     }
 }
 
@@ -123,13 +131,19 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
         | DiscordOp::QuestVideoProgress { .. }
         | DiscordOp::QuestHeartbeat { .. } => crate::native_ui::quests::available() || cfg!(test),
         DiscordOp::SetStatus { .. } => client_ops::can_status() || cfg!(test),
+        DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => crate::native_ui::rest::available() || cfg!(test),
         _ => false,
     }
 }
 
+/// Whether it takes your yes to `STATUS`
+fn changes_status(op: &DiscordOp) -> bool {
+    matches!(op, DiscordOp::SetStatus { .. } | DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus)
+}
+
 /// A plugin checked for this operation, so its settings let you answer before it asks
 pub(super) fn probed(ctx: &HostCtx, op: &DiscordOp) {
-    if Bucket::for_op(op) == Bucket::Status {
+    if changes_status(op) {
         STATUS.may_ask(ctx);
     }
 }
@@ -218,6 +232,9 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. }
             | DiscordOp::SetStatus { .. }
+            | DiscordOp::SetCustomStatus(_)
+            | DiscordOp::ClearCustomStatus
+            | DiscordOp::RestoreCustomStatus
     ) {
         return Err(Error::Unsupported);
     }
@@ -225,8 +242,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
         still_ahead(at, unix_ms())?;
     }
 
-    let bucket = Bucket::for_op(&op);
-    if bucket == Bucket::Status {
+    if changes_status(&op) {
         match STATUS.answer(ctx) {
             Some(true) => {}
             Some(false) => return Err(Error::Refused),
@@ -240,6 +256,8 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             }
         }
     }
+
+    let bucket = Bucket::for_op(&op);
     let owner = if cfg!(test) || !bucket.requires_foreground() {
         None
     } else {
@@ -336,9 +354,24 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     }
                     DiscordOp::SetStatus { status, expires_at_ms } => {
                         let ends_in = expires_at_ms.map(|at| still_ahead(at, unix_ms())).transpose()?;
-                        client_ops::set_status(status_code(status)?, ends_in).map_err(Error::Failed)?;
+                        let code = status_code(status)?;
+                        custom_status::beside(|| client_ops::set_status(code, ends_in)).map_err(Error::Failed)?;
                         Ok(json!({ "status": status, "expires_at_ms": expires_at_ms }))
                     }
+                    DiscordOp::SetCustomStatus(status) => custom_status::set(
+                        &worker_ctx.id,
+                        account,
+                        custom_status::Custom {
+                            text: status.text.unwrap_or_default(),
+                            emoji_id: status.emoji_id.map_or(0, |id| id.get()),
+                            emoji_name: status.emoji_name.unwrap_or_default(),
+                            expires_at_ms: status.expires_at_ms.unwrap_or(0),
+                        },
+                        || crate::discord::confirmed() == Some(account) && worker_ctx.alive.read().is_ok_and(|alive| *alive),
+                    )
+                    .map_err(Error::Failed),
+                    DiscordOp::ClearCustomStatus => custom_status::clear(&worker_ctx.id, account).map_err(Error::Failed),
+                    DiscordOp::RestoreCustomStatus => custom_status::restore(&worker_ctx.id, account).map_err(Error::Failed),
                     _ => Err(Error::Unsupported),
                 }
             })();
@@ -375,9 +408,9 @@ mod tests {
             location: Some(11),
         }));
         assert!(supports(&DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: None }));
-        assert!(!supports(&DiscordOp::ClearCustomStatus));
-        assert!(!supports(&DiscordOp::RestoreCustomStatus));
-        assert!(!supports(&DiscordOp::SetCustomStatus(CustomStatusInput {
+        assert!(supports(&DiscordOp::ClearCustomStatus));
+        assert!(supports(&DiscordOp::RestoreCustomStatus));
+        assert!(supports(&DiscordOp::SetCustomStatus(CustomStatusInput {
             text: Some("hi".into()),
             ..Default::default()
         })));
@@ -471,7 +504,9 @@ mod tests {
     fn perform_refuses_unsupported_and_unconfirmed() {
         let nz = |v| NonZeroU64::new(v).unwrap();
         let ctx = HostCtx::new("discord-op-test");
-        assert_eq!(perform(&ctx, 1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));
+        assert_eq!(perform(&ctx, 1, DiscordOp::RestoreCustomStatus), Err(Error::Refused));
+        assert!(matches!(perform(&ctx, 1, DiscordOp::SetCustomStatus(CustomStatusInput::default())), Err(Error::Invalid(_))));
+        assert_eq!(perform(&ctx, 1, DiscordOp::PinMessage { channel: nz(1), message: nz(2) }), Err(Error::Unsupported));
         assert!(matches!(
             perform(&ctx, 1, DiscordOp::QuestVideoProgress { quest_id: nz(30), timestamp_secs: f64::NAN }),
             Err(Error::Invalid(_))
@@ -507,5 +542,31 @@ mod tests {
             ),
             Err(Error::Refused)
         );
+    }
+
+    #[test]
+    fn a_custom_status_needs_your_yes() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-status-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let ctx = HostCtx::new("status-access-test");
+        let row = || consent::rows(&ctx).next().is_some();
+        let set = DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Out".into()), ..Default::default() });
+
+        probed(&ctx, &DiscordOp::RestoreCustomStatus);
+        assert!(!row(), "giving yours back asks nothing");
+        probed(&ctx, &set);
+        assert!(row(), "you can answer before it asks");
+        STATUS.set(&ctx, false);
+        for op in [set, DiscordOp::ClearCustomStatus] {
+            assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
+        }
+        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+
+        consent::forget(&ctx.id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -477,7 +477,7 @@ fn stage2c_features_probes_and_exchange_limits() {
     let open = Action::Navigate(evi_plugin::links::Destination { guild: None, channel: nz(10), message: None });
     assert_eq!(ask(Call::ProbeAction(open.clone())), Answer::Ok);
     assert_eq!(ask(Call::Perform { tag: 1, action: open }), Answer::Error(Error::Refused), "it takes your click");
-    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Error(Error::Unsupported));
+    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Ok);
 
     // PluginEnabled reads live loaded state and validates IDs.
     assert_eq!(ask(Call::Read(Query::PluginEnabled("not-loaded".into()))), Answer::Data(json!(false)));
@@ -583,7 +583,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
     };
     assert_eq!(ask(Call::Release(key)), Answer::Ok);
 
-    // DiscordOp::MarkRead probes Ok (in test/native mode) while other variants stay Unsupported.
+    // DiscordOp::MarkRead and custom statuses probe Ok (in test/native mode) while other variants stay Unsupported.
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::MarkRead { channel: nz(10), message: None }))),
         Answer::Ok
@@ -594,14 +594,14 @@ fn wave3_composer_actions_and_mark_read_probes() {
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SetCustomStatus(CustomStatusInput {
             text: Some("busy".into()),
             ..Default::default()
         })))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SendMessage {

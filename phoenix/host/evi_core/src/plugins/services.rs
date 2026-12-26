@@ -599,6 +599,7 @@ pub(crate) fn panel_changed() {
     super::changed();
     crate::under::refresh();
     crate::native_ui::history_ops::reset();
+    crate::native_ui::custom_status::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();
     history::cancel_all();

@@ -443,6 +443,7 @@ fn unload_locked(id: &str) {
     }
     forget_table(l.vt);
     CRASHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != id);
+    crate::native_ui::custom_status::plugin_stopped(id);
     changed();
     log(&format!("plugins: stopped {id}"));
     // Its buttons and icons in Phoenix's own views go now
@@ -611,6 +612,10 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     crate::discord::seen(&event, buf);
     if event == "LOGOUT" {
         crate::native_ui::history_ops::reset();
+        crate::native_ui::custom_status::reset();
+    }
+    if event == "USER_SETTINGS_PROTO_UPDATE" && !crate::stores::is_anothers(connection) {
+        crate::native_ui::custom_status::seen(buf);
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
     let store_deltas = crate::stores::observe_gateway(connection, &event, buf);

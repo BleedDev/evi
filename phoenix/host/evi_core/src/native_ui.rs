@@ -26,6 +26,7 @@ pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
+pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -636,8 +637,12 @@ static TOLD_NO: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 /// The integration a plugin's call can't do without. They're looked for after Phoenix's first frame
 /// on a build nobody has read yet, so "it doesn't work here" can be too early.
 pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
-    if matches!(call, Call::ProbeAction(Action::DiscordOp(DiscordOp::SetStatus { .. }))) {
-        return Some("native_status_ops");
+    if let Call::ProbeAction(Action::DiscordOp(op)) = call {
+        return match op {
+            DiscordOp::SetStatus { .. } => Some("native_status_ops"),
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Some("native_requests"),
+            _ => None,
+        };
     }
     let (Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) = call else { return None };
     match r {

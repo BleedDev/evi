@@ -4,15 +4,17 @@
 use std::path::Path;
 
 /// PostScript name, CSS family, weight, style
-pub const FACES: [(&str, &str, u16, &str); 10] = [
+pub const FACES: [(&str, &str, u16, &str); 12] = [
     ("ggsans-Normal", "gg sans", 400, "normal"),
     ("ggsans-NormalItalic", "gg sans", 400, "italic"),
     ("ggsans-Medium", "gg sans", 500, "normal"),
     ("ggsans-MediumItalic", "gg sans", 500, "italic"),
     ("ggsans-SemiBold", "gg sans", 600, "normal"),
+    ("ggsans-SemiBoldItalic", "gg sans", 600, "italic"),
     ("ggsans-Bold", "gg sans", 700, "normal"),
     ("ggsans-BoldItalic", "gg sans", 700, "italic"),
     ("ggsans-ExtraBold", "gg sans", 800, "normal"),
+    ("ggsans-ExtraBoldItalic", "gg sans", 800, "italic"),
     ("ggmono-Normal", "gg mono", 400, "normal"),
     ("ggmono-Bold", "gg mono", 700, "normal"),
 ];
@@ -74,24 +76,34 @@ pub fn scan(b: &[u8]) -> Vec<(&'static str, usize, usize)> {
             continue;
         }
         let names = &b[at + noff..at + noff + nlen];
+        // The longest match, so ggsans-Bold doesn't take ggsans-BoldItalic
+        let longest = |of: &[(&'static str, Vec<u8>)]| of.iter().filter(|(_, n)| names.windows(n.len()).any(|w| w == &n[..])).max_by_key(|(_, n)| n.len()).map(|(ps, _)| *ps);
         // Prefer the exact PostScript name record (the unique id has ";name"), else any record
-        let hit = wanted
-            .iter()
-            .find(|(_, n)| names.windows(n.len()).any(|w| w == &n[..]))
-            .or_else(|| {
-                // Longest match first, so ggsans-Bold doesn't take ggsans-BoldItalic
-                let mut f: Vec<_> = fallback.iter().filter(|(_, n)| names.windows(n.len()).any(|w| w == &n[..])).collect();
-                f.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
-                f.first().copied()
-            });
-        if let Some((ps, _)) = hit {
-            if !out.iter().any(|(n, _, _)| n == ps) {
+        let hit = longest(&wanted).or_else(|| longest(&fallback));
+        if let Some(ps) = hit {
+            if !out.iter().any(|(n, _, _)| *n == ps) {
                 out.push((ps, at, end));
             }
             i = at + end;
         }
     }
     out
+}
+
+#[test]
+fn an_italic_face_isnt_the_upright_one() {
+    let font = |id: &str| {
+        let names = utf16be(id);
+        let mut file = vec![0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0];
+        for tag in [b"name", b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"post", b"glyf"] {
+            file.extend([*tag, [0; 4], 140u32.to_be_bytes(), (names.len() as u32).to_be_bytes()].concat());
+        }
+        file.extend(names);
+        file
+    };
+    let ids = ["1.0;ggsans-NormalItalic", "1.0;ggsans-Normal", "ggsans-SemiBoldItalic", "1.0;ggsans-SemiBold"];
+    let found: Vec<_> = scan(&ids.map(font).concat()).into_iter().map(|f| f.0).collect();
+    assert_eq!(found, ["ggsans-NormalItalic", "ggsans-Normal", "ggsans-SemiBoldItalic", "ggsans-SemiBold"]);
 }
 
 #[allow(dead_code)]

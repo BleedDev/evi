@@ -240,7 +240,7 @@ impl Painter {
         };
         let found = crate::scans::get(
             img.id,
-            "fonts1",
+            "fonts2",
             |v| v.len() % 2 == 0 && v.chunks(2).all(|c| sfnt(c[0]) && img.contains(base + (c[0] + c[1]) as usize - 1)),
             || {
                 let mut out = Vec::new();

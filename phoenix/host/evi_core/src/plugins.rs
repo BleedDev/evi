@@ -1424,7 +1424,7 @@ mod tests {
     /// In processes of their own: they sign accounts in, and the other tests have none
     #[test]
     fn with_accounts_signed_in() {
-        for test in ["plugins::tests::voice_reaches_a_plugin", "plugins::tests::opening_a_chat_takes_a_click"] {
+        for test in ["plugins::tests::voice_reaches_a_plugin", "plugins::tests::opening_something_takes_a_click"] {
             let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", test]).output().unwrap();
             let said = String::from_utf8_lossy(&run.stdout);
             assert!(run.status.success() && said.contains("1 passed"), "{said}");
@@ -1433,16 +1433,20 @@ mod tests {
 
     #[test]
     #[ignore = "run by with_accounts_signed_in"]
-    fn opening_a_chat_takes_a_click() {
+    fn opening_something_takes_a_click() {
+        use crate::handoff::{go, Place};
         use evi_plugin::{extensions::Error, links::Destination};
         crate::discord::fixture_accounts();
         unsafe {
             with_plugin::<Listener>("opens-test", "", |ctx| {
                 drop(LOADED.read().unwrap().iter().find_map(services::account));
-                let open = || crate::handoff::go(ctx, 1, Destination { guild: None, channel: 7.try_into().unwrap(), message: None });
-                assert_eq!(open(), Err(Error::Refused));
-                ctx.pressed();
-                assert_eq!((open(), open()), (Ok(()), Err(Error::Refused)), "one click, one chat");
+                let chat = Place::Chat(Destination { guild: None, channel: 7.try_into().unwrap(), message: None });
+                let person = Place::Person(8.try_into().unwrap());
+                for (first, then) in [(chat, person), (person, chat)] {
+                    assert_eq!(go(ctx, 1, first), Err(Error::Refused));
+                    ctx.pressed();
+                    assert_eq!((go(ctx, 1, first), go(ctx, 1, then)), (Ok(()), Err(Error::Refused)), "one click opens one thing");
+                }
             });
         }
     }

@@ -19,7 +19,7 @@
 //! overlay between draw_roots and the sort), and the quad insert as what the overlay calls twice
 //! that copies 0xa0 bytes and tags them 3 (Quad).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
@@ -58,6 +58,14 @@ static QUADS_AT: AtomicUsize = AtomicUsize::new(0);
 static OFF: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// 3 until a frame says: more than any row needs, so a picture is never too small
+static SCALE: AtomicU32 = AtomicU32::new(3.0f32.to_bits());
+
+/// Device pixels per logical pixel, as the last frame was drawn
+pub(crate) fn scale() -> f32 {
+    f32::from_bits(SCALE.load(Ordering::Relaxed))
+}
 
 /// Message id for each code (0 = free)
 static IDS: [AtomicU64; CODES] = [const { AtomicU64::new(0) }; CODES];
@@ -479,6 +487,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         log("frame: GPUI's first frame went through Evi");
     }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    SCALE.store(scale.to_bits(), Ordering::Relaxed);
     let (dw, dh) = (w * scale, h * scale);
     unsafe {
         if QUADS_AT.load(Ordering::Relaxed) == 0 {

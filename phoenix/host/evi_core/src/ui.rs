@@ -83,7 +83,6 @@ pub(crate) struct Dl {
     pub(crate) border_group: Colour,
     pub(crate) divider: Colour,
     pub(crate) control: Colour,
-    pub(crate) switch_on: Colour,
     pub(crate) brand: Colour,
     pub(crate) focus: Colour,
     pub(crate) danger: Colour,
@@ -121,7 +120,6 @@ impl Dl {
             border_group: t.get("border-muted"),
             divider: t.get("border-subtle"),
             control: t.get("border-normal"),
-            switch_on: t.get("status-positive"),
             brand: hex("brand-500", "#5865f2"),
             focus: t.get("border-focus"),
             danger: hex("status-danger", "#da373c"),
@@ -178,6 +176,8 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
 ];
 
 const PAGE_SIZE: usize = 12;
+/// Discord's switch
+pub(crate) const SWITCH_W: f32 = 48.0;
 /// A plugin's settings dialog, as wide as the desktop's, whose 24px of space starts inside its border
 const SETTINGS_W: f32 = 560.0;
 const SETTINGS_PAD: f32 = 25.0;
@@ -671,13 +671,13 @@ impl Ui {
         resp.clicked
     }
 
-    /// Evi's Switch: 40x24, the knob slides 16px
     pub(crate) fn switch(&mut self, id: &str, on: bool, x: f32, y: f32) -> bool {
-        let r = Rect::new(x, y, 40.0, 24.0);
+        let r = Rect::new(x, y, SWITCH_W, 24.0);
         let resp = self.hit(r);
         let t = self.ease(&format!("{id}:sw"), on as u8 as f32, 0.15);
-        self.p.fill(r, 12.0, self.c.switch_on.mix(self.c.muted, t));
-        self.p.circle(x + 3.0 + 9.0 + 16.0 * t, y + 12.0, 9.0, Colour::hex("#ffffff"));
+        if let Some(boxes) = self.boxes.as_deref() {
+            self.draw_switch(boxes, r, t);
+        }
         resp.clicked
     }
 
@@ -1233,7 +1233,7 @@ impl Ui {
 
         // Name, badges, byline
         let tx = ix + 48.0;
-        let title_w = iw - 48.0 - 12.0 - 40.0;
+        let title_w = iw - 48.0 - 12.0 - SWITCH_W;
         let name_s = ts(16.0, 600, self.c.strong, 20.0);
         // Pulled by Evi (pulls.rs): it doesn't run, and the card says why instead of what it does
         let pull = crate::pulls::pull_for(&pl.id, &pl.version);
@@ -1254,7 +1254,7 @@ impl Ui {
             bx += self.badge(b, bx, y + 2.0, warn) + 8.0;
         }
         self.p.text(&Self::byline(&pl), tx, y + 22.0, title_w, &ts(12.0, 400, self.c.muted, 16.0), false);
-        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - 40.0, y + 7.0) {
+        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - SWITCH_W, y + 7.0) {
             self.data.set_enabled(&pl.id, !on);
             self.data.save();
             self.undo = None;
@@ -1763,7 +1763,7 @@ impl Ui {
 
     /// The height `general_switch_row` takes
     fn switch_row_h(&self, label: &str, desc: &str, w: f32) -> f32 {
-        let tw = w - 16.0 - 40.0;
+        let tw = w - 16.0 - SWITCH_W;
         let lh = self.p.layout(label, &ts(16.0, 500, self.c.strong, 20.0), tw, true).2.max(20.0);
         lh + 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2
     }

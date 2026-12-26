@@ -1,11 +1,17 @@
-//! Discord's REST API for plugins: requests of their own (`Evi::discord`).
+//! Discord's REST API for plugins: what they hear of Phoenix's own requests (`API_REQUEST`), and
+//! requests of their own (`Evi::discord`).
 //!
 //! `ROUTES` is all of the API that plugins get. Whatever isn't in it (signing in, tokens, MFA, your
-//! account, payments, purchases, quests, OAuth, webhooks...) isn't made for a plugin, whatever the
-//! plugin declares. On top of that a request needs the plugin's `API` list, your yes to that list,
-//! and for what can't be undone a run you started by pressing something of its.
-use super::{consent::{self, Consent}, Ticket};
-use crate::{host::HostCtx, log};
+//! account, payments, purchases, quests, OAuth, webhooks...) is neither made for a plugin nor told
+//! to one, whatever the plugin declares. On top of that a request of a plugin's own needs its `API`
+//! list, your yes to that list, and for what can't be undone a run you started by pressing something
+//! of its.
+use super::{consent::{self, Consent}, deliver, listens, Ticket};
+use crate::{
+    host::HostCtx,
+    log,
+    plugins::{called, Loaded, LOADED},
+};
 use evi_plugin::{Bytes, FetchDone, RawRequest, RawResponse, Str};
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +22,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+const REQUEST: &str = "API_REQUEST";
 
 struct Route {
     methods: &'static str,
@@ -271,6 +279,45 @@ fn words(api: &str) -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// The part of an address Phoenix asks that names the route, when it's on Discord's API
+fn api_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !matches!(host, "discord.com" | "ptb.discord.com" | "canary.discord.com") {
+        return None;
+    }
+    let versioned = path.strip_prefix("/api/v")?;
+    let path = &versioned[versioned.find('/')?..];
+    path.split(['?', '#']).next()
+}
+
+fn each(event: &str, mut f: impl FnMut(&Loaded, bool)) {
+    let Ok(g) = LOADED.read() else { return };
+    for l in g.iter() {
+        let legacy = l.events.iter().any(|e| e == event);
+        if legacy || listens(&l.ctx, event) {
+            f(l, legacy);
+        }
+    }
+}
+
+fn tell(l: &Loaded, legacy: bool, event: &str, buf: &mut [u8]) {
+    deliver(&l.ctx, l.vt, event, buf);
+    if legacy {
+        called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
+    }
+}
+
+fn event(name: &str, data: Value) -> Vec<u8> {
+    format!(r#"{{"t":"{name}","s":null,"op":0,"d":{data}}}"#).into_bytes()
+}
+
+/// Phoenix is about to make a request of its own
+pub(crate) fn outgoing(method: &str, url: &str) {
+    let Some(path) = api_path(url).filter(|path| open(method, path).is_some()) else { return };
+    each(REQUEST, |l, legacy| tell(l, legacy, REQUEST, &mut event(REQUEST, json!({ "method": method, "path": path }))));
 }
 
 #[derive(Debug, PartialEq)]
@@ -565,6 +612,23 @@ mod tests {
     }
 
     #[test]
+    fn only_discords_api_is_reported() {
+        assert_eq!(api_path("https://discord.com/api/v9/users/@me/relationships/5?x=1"), Some("/users/@me/relationships/5"));
+        assert_eq!(api_path("https://canary.discord.com/api/v10/channels/5"), Some("/channels/5"));
+        for url in [
+            "http://discord.com/api/v9/channels/5",
+            "https://discord.com.evil.net/api/v9/channels/5",
+            "https://discord.com@evil.net/api/v9/channels/5",
+            "https://cdn.discordapp.com/api/v9/channels/5",
+            "https://discord.com/channels/5",
+            "https://discord.com/api/v9",
+            "https://discord.com",
+        ] {
+            assert_eq!(api_path(url), None, "{url}");
+        }
+    }
+
+    #[test]
     fn a_plugins_routes_in_plain_words() {
         let api = "POST /users/@me/channels,POST /channels/*/messages, delete /users/@me/relationships/*,GET /channels/*/messages,GET /channels/*/messages/search";
         assert_eq!(words(api), [READ_MESSAGES, "send messages as you", FRIENDS, "see and open your DMs"]);
@@ -654,6 +718,37 @@ mod tests {
         ctx.rest.run.lock().unwrap().as_mut().unwrap().started -= LONGEST_RUN;
         assert!(!ctx.rest.running(&ctx));
         assert!(wanted(&may(""), "GET", "/channels/5/messages", "", b"").is_err());
+    }
+
+    static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Hears(evi_plugin::Evi);
+    impl evi_plugin::Plugin for Hears {
+        const EVENTS: &'static str = "API_REQUEST";
+        fn new(evi: evi_plugin::Evi) -> Self {
+            Hears(evi)
+        }
+        fn gateway(&self, event: &str, payload: &mut [u8]) {
+            HEARD.lock().unwrap().push(format!("{event} {}", json(payload)["d"]));
+            assert!(!self.0.replace_event(&String::from_utf8_lossy(payload)), "nothing changes");
+        }
+    }
+
+    #[test]
+    fn phoenixs_requests_reach_plugins() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "rest-events-test";
+        let ctx = HostCtx::new(id);
+        let table = crate::host::table(&ctx);
+        let vt = unsafe { evi_plugin::__export::<Hears>(&*table) };
+        let events = vec![REQUEST.to_string()];
+        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx });
+        outgoing("DELETE", "https://discord.com/api/v9/users/@me/relationships/7?x=1");
+        for url in ["https://discord.com/api/v9/auth/login", "https://discord.com/api/v9/users/@me", "https://api.spotify.com/v1/me/player"] {
+            outgoing("POST", url);
+        }
+        assert_eq!(*HEARD.lock().unwrap(), [r#"API_REQUEST {"method":"DELETE","path":"/users/@me/relationships/7"}"#], "refused routes stay unsaid");
+        LOADED.write().unwrap().retain(|l| l.id != id);
+        unsafe { ((*vt).stop)((*vt).state) };
     }
 
     #[test]

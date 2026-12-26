@@ -3,15 +3,17 @@
 //! `HttpClient` builds a `Request` (address, headers, body) for each try and gives it to one small
 //! function, `dispatch(&HttpClient, &Arc<dyn Transport>, Request) -> BoxFuture`, which only picks
 //! the transport and starts it. Rate limits, retries and captchas are all behind it, encoding and
-//! the network ahead.
+//! the network ahead. Evi reads the method and the address there, never the headers: your token is
+//! in them.
 use super::*;
-use crate::gateway;
+use crate::{gateway, gpui_abi::PhxString, plugins::services::rest::outgoing};
 use retour::GenericDetour;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// A boxed future: its data and its vtable. Phoenix returns the two in rax and rdx, as Rust does
 /// (`extern "C"` would return them through a pointer the caller doesn't pass).
 pub(super) type Pair = (usize, usize);
-type DispatchFn = unsafe fn(usize, usize, usize) -> Pair;
+type DispatchFn = unsafe fn(usize, usize, *mut Request) -> Pair;
 type FromVecFn = unsafe extern "C" fn(*mut PhxBytes, *const [usize; 3]) -> *mut PhxBytes;
 
 /// `bytes::Bytes`
@@ -30,6 +32,15 @@ impl PhxBytes {
         let drop: unsafe extern "C" fn(usize, *const u8, usize) = std::mem::transmute((*self.vtable)[4]);
         drop(self.data, self.ptr, self.len);
     }
+}
+
+/// The parts of Phoenix's request that Evi reads
+#[repr(C)]
+struct Request {
+    _headers_and_body: [u8; 0x98],
+    url: PhxString,
+    _timeouts: [usize; 4],
+    method: u8,
 }
 
 /// Phoenix's numbers for them
@@ -110,17 +121,32 @@ pub(super) unsafe fn bytes(v: &[u8]) -> Option<PhxBytes> {
     Some(out)
 }
 
-unsafe fn dispatch(client: usize, transport: usize, request: usize) -> Pair {
-    let sent = HOOK.get().unwrap().call(client, transport, request);
-    match rest::polling() {
-        Some(answers) => rest::listen(answers, sent),
-        None => sent,
+unsafe fn dispatch(client: usize, transport: usize, request: *mut Request) -> Pair {
+    let send = || HOOK.get().unwrap().call(client, transport, request);
+    // A plugin's own request isn't news, and its answer is read on the way back
+    if let Some(answers) = rest::polling() {
+        return rest::listen(answers, send());
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| look(&*request)));
+    send()
+}
+
+unsafe fn look(r: &Request) {
+    if let (Some(method), Some(url)) = (METHODS.get(r.method as usize), r.url.as_str(1, 8192)) {
+        outgoing(method, url);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::offset_of;
+
+    #[test]
+    fn requests_are_read_where_phoenix_keeps_them() {
+        assert_eq!(offset_of!(Request, url), 0x98);
+        assert_eq!(offset_of!(Request, method), 0xd0);
+    }
 
     #[test]
     fn releasing_passes_the_data_itself() {
@@ -141,6 +167,6 @@ mod tests {
             core::arch::naked_asm!("lea rax, [rcx + rdx]", "lea rdx, [r8 + 1]", "ret")
         }
         let as_rust: DispatchFn = unsafe { std::mem::transmute(phoenix as *const ()) };
-        assert_eq!(unsafe { as_rust(3, 4, 8) }, (7, 9));
+        assert_eq!(unsafe { as_rust(3, 4, 8 as *mut Request) }, (7, 9));
     }
 }

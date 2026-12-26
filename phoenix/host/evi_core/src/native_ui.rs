@@ -709,6 +709,7 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         }
         if name == "native_requests" {
             crate::host::able("discord", rest::available());
+            crate::host::able("requests", ok);
         }
         settled(name);
         if ok && !early {
@@ -737,7 +738,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
         ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
         ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
-        ("native_requests", "discord", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
+        ("native_requests", "discord, requests", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,

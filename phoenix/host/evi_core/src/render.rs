@@ -143,6 +143,33 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
+/// The mouse on Evi's menu for someone
+unsafe fn person_menu_msg(msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    use crate::native_rows::{person_menu, tips};
+    let taken = match msg {
+        WM_MOUSEMOVE => {
+            let on = person_menu::moved(lparam_point(lp));
+            if on {
+                tips::mouse(None);
+            }
+            on
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => person_menu::press(),
+        WM_LBUTTONUP => person_menu::release(),
+        WM_RBUTTONUP => person_menu::on_menu(),
+        WM_MOUSEWHEEL | WM_KILLFOCUS => {
+            person_menu::close();
+            false
+        }
+        WM_SETCURSOR if person_menu::on_menu() => {
+            SetCursor(LoadCursorW(None, if person_menu::on_item() { IDC_HAND } else { IDC_ARROW }).ok()?);
+            return Some(LRESULT(1));
+        }
+        _ => false,
+    };
+    taken.then_some(LRESULT(0))
+}
+
 /// Clicks on plugins' icons in Phoenix's rows, which the rows would take for their own, and the
 /// mouse on an icon's popup
 unsafe fn row_icon_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -212,6 +239,9 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
     if pages::main_hwnd() == Some(hwnd.0 as isize) {
+        if let Some(r) = person_menu_msg(msg, lp) {
+            return Some(r);
+        }
         if pane.is_none() && !MODAL.load(Ordering::Relaxed) {
             if let Some(r) = row_icon_msg(msg, wp, lp) {
                 return Some(r);
@@ -245,6 +275,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                                 input.down = false;
                                 input.released = true;
                             }
+                            WM_RBUTTONUP => input.right = true,
                             _ => {}
                         }
                         drop(input);
@@ -332,6 +363,10 @@ unsafe extern "system" fn before_phoenix(code: i32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe fn take_key(msg: &mut MSG) {
+    if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1b && crate::native_rows::person_menu::close() {
+        msg.message = WM_NULL;
+        return;
+    }
     let typing = TYPING.load(Ordering::Relaxed);
     // A popout leaves the keys to Discord but for these
     let popouts = match (msg.wParam.0, RING.load(Ordering::Relaxed)) {
@@ -557,7 +592,11 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             // The plugin was busy for a moment: what it said last stays
             None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
         });
-        let tip_on = if row_tip.is_some() { *pages::MAIN.lock().unwrap() } else { None };
+        if open.is_some() || closing.is_some() || chat_dialog && !crate::ui::plugin_windows::any() {
+            crate::native_rows::person_menu::close();
+        }
+        let person_menu = crate::native_rows::person_menu::current();
+        let tip_on = if row_tip.is_some() || person_menu.is_some() { *pages::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
         let plugin_dialog_open = crate::ui::dialogs::is_open();
         if open.is_some() {
@@ -850,6 +889,12 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 floated.said.iter().for_each(|said| crate::plugins::people::popup_said(tree.from, icon.user, said));
             }
             // Its window gets one more frame when the popup ends, an empty one
+            shown_on = Some(layer.hwnd);
+        }
+        if let Some((menu, hovered)) = &person_menu {
+            let (area, rows) = ui.person_menu(window, (menu.at.0 as f32 / scale, menu.at.1 as f32 / scale), menu, *hovered);
+            let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
+            crate::native_rows::person_menu::shown(px(area), rows.into_iter().map(px).collect());
             shown_on = Some(layer.hwnd);
         }
         ui.painter().end()?;

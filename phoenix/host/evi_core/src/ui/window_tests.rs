@@ -1,7 +1,7 @@
 //! Plugins' own windows as they're drawn and pressed, into a picture in memory.
 use super::cards::Float;
 use super::corners::show_for_tests;
-use super::plugin_windows::{open_for_tests, pressed, pressed_at, pressed_in_card, state_for_tests};
+use super::plugin_windows::{open_for_tests, pressed, pressed_at, pressed_icon, pressed_in_card, state_for_tests};
 use super::{dialogs, Dialog, Input, Rect, Ui};
 use crate::paint::Painter;
 use crate::preview::{read_back, window::layers, Canvas};
@@ -81,6 +81,9 @@ fn a_click_beside_a_popout_closes_it_and_still_counts() {
     pressed("a", [600, 0, 632, 32]);
     show("bin", 2);
     assert_eq!(frame(Input::new()).2, "482 40 150 100", "one from the toolbar ends where its icon does");
+    pressed_icon("a", [600.0, 0.0, 632.0, 32.0]);
+    show("bin", 2);
+    assert_eq!(frame(Input::new()).2, "600 40 150 100", "one from an icon by a name starts there");
     frame(down(right));
     assert_eq!(frame(up(right)).0, "dialog", "it was beside it");
     frame(down(right));
@@ -104,6 +107,28 @@ fn a_click_beside_a_popout_closes_it_and_still_counts() {
     show("left", 4);
     assert_eq!(frame(up(left)).0, "dialog left", "what opened meanwhile stays");
     dialogs::clear_all();
+}
+
+#[test]
+fn an_icon_in_a_row_shows_its_plugins_design() {
+    use crate::{native_rows::tips::Heard, plugins::people::{Click, Popup, Scope, Tree}};
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let icon = Rect::new(400.0, 300.0, 16.0, 16.0);
+    let from = Click { scope: Scope::default(), key: NonZeroU64::MIN, piece: 0 };
+    let tree = Tree { plugin: "a".into(), root: Arc::new(Node::column(1).size(240.0, 60.0).press()), from };
+    let mut frame = |tree: Option<Tree>, input: Input, age: f32| {
+        unsafe { ui.painter().begin_surface(&canvas.surface, 96.0).unwrap() };
+        ui.clock = age.into();
+        let shown = ui.row_tip(WINDOW, icon, &Popup { tip: "In voice".into(), tree, lit: None }, &Heard { input, age });
+        unsafe { ui.painter().end().unwrap() };
+        (shown.areas.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), shown.said, shown.hand)
+    };
+    let on = |pressed: bool| Input { mouse: Some((408.0, 250.0)), press_at: (408.0, 250.0), pressed, down: pressed, released: !pressed, ..Input::new() };
+    assert_eq!(frame(None, Input::new(), 0.0), (vec![], vec![], false), "a tooltip takes no mouse");
+    assert_eq!(frame(Some(tree.clone()), Input::new(), 0.0).0, [[288.0, 229.0, 240.0, 60.0]]);
+    assert!(frame(Some(tree.clone()), on(true), 1.0).2);
+    assert_eq!(frame(Some(tree.clone()), on(false), 1.1).1, [(1, Said::Press, true)]);
 }
 
 #[test]

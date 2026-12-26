@@ -59,7 +59,7 @@ impl Default for Scope {
 
 /// Which decorator hears of a click on an icon, and in which of its pieces that is
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Click { scope: Scope, key: NonZeroU64, piece: u32 }
+pub(crate) struct Click { pub scope: Scope, pub key: NonZeroU64, pub piece: u32 }
 
 #[derive(Default)]
 pub(crate) struct People {
@@ -239,7 +239,7 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
         }
     };
     let Reply::Render(mut value) = send(vt, &pending.event()) else { return None };
-    let refused = value.validate().err().or_else(|| value.popup.as_ref().filter(|p| !crate::ui::tips::draws(p)).map(|_| "Evi can't draw it".into()));
+    let refused = value.validate().err().or_else(|| value.popup.as_ref().filter(|p| !crate::ui::boxes::supported(p)).map(|_| "Evi can't draw it".into()));
     if let Some(why) = refused {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -311,9 +311,13 @@ pub(crate) fn popup_said(from: Click, user: u64, said: &(u32, Input, bool)) {
     loaded.iter().any(|l| unsafe { deliver_popup(&l.ctx, l.vt, from, user, said) });
 }
 
-pub(crate) fn clicked(click: Click, user: u64, double: bool) {
+/// `at` is where the icon is, in client pixels
+pub(crate) fn clicked(click: Click, user: u64, double: bool, at: [f32; 4]) {
     let Ok(loaded) = LOADED.try_read() else { return };
-    loaded.iter().any(|l| unsafe { deliver(&l.ctx, l.vt, click, user, double) });
+    let Some(l) = loaded.iter().find(|l| heard_by(&l.ctx, click).is_some()) else { return };
+    // Before it hears of the click: it may open a popout there
+    crate::ui::plugin_windows::pressed_icon(&l.id, at);
+    unsafe { deliver(&l.ctx, l.vt, click, user, double) };
 }
 
 thread_local! { static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

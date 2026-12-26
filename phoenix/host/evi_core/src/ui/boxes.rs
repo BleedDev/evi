@@ -641,6 +641,11 @@ impl Ui {
             if let Some((_, Some(name))) = &boxes.named {
                 self.box_tip = Some((moved(pass.laid.cells[i].rect, offset_of(root_path(&pass.laid.cells, i), pass, view)), name.clone()));
             }
+            if self.input.right {
+                let k = self.p.scale();
+                let (x, y) = self.mouse.unwrap_or_default();
+                crate::native_rows::person_menu::open(person, ((x * k) as i32, (y * k) as i32));
+            }
         }
 
         if self.pressed {

@@ -128,13 +128,14 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// The bytes of a field of a protobuf message (none for a number)
-fn field(mut message: &[u8], wanted: u64) -> Option<&[u8]> {
+/// A field of a protobuf message: its number, or its bytes
+fn field(mut message: &[u8], wanted: u64) -> Option<(u64, &[u8])> {
     while !message.is_empty() {
         let key = varint(&mut message)?;
+        let mut value = 0;
         let len = match key & 7 {
             0 => {
-                varint(&mut message)?;
+                value = varint(&mut message)?;
                 0
             }
             1 => 8,
@@ -145,7 +146,7 @@ fn field(mut message: &[u8], wanted: u64) -> Option<&[u8]> {
         let bytes = message.get(..len)?;
         message = &message[len..];
         if key >> 3 == wanted {
-            return Some(bytes);
+            return Some((value, bytes));
         }
     }
     None
@@ -153,9 +154,14 @@ fn field(mut message: &[u8], wanted: u64) -> Option<&[u8]> {
 
 /// `localization.locale` in Discord's PreloadedUserSettings, a wrapped string
 fn locale(settings: &[u8]) -> Option<String> {
-    let text = field(field(field(settings, 12)?, 1)?, 1)?;
+    let text = field(field(field(settings, 12)?.1, 1)?.1, 1)?.1;
     let known = (2..=8).contains(&text.len()) && text.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
     known.then(|| String::from_utf8_lossy(text).into_owned())
+}
+
+/// `appearance.developer_mode`
+fn developer_mode(settings: &[u8]) -> bool {
+    field(settings, 13).and_then(|(_, appearance)| field(appearance, 2)).is_some_and(|(on, _)| on != 0)
 }
 
 #[test]
@@ -164,6 +170,7 @@ fn reads_discords_packed_settings() {
     let locale_of = |text: &str| locale(&[b"\x08\x96\x01".to_vec(), message(11, b"\x0a\x05\x0a\x03dnd"), message(12, &message(1, &message(1, text.as_bytes())))].concat());
     assert_eq!(locale_of("pt-BR").as_deref(), Some("pt-BR"));
     assert_eq!(locale_of("no/good"), None);
+    assert!(developer_mode(&message(13, &[1 << 3, 1, 2 << 3, 1])) && !developer_mode(&message(13, &[1 << 3, 1])));
     for broken in [&b"\x62"[..], b"\x62\xff", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", b"\x63"] {
         assert_eq!(locale(broken), None);
     }
@@ -588,6 +595,10 @@ impl SqliteReader {
                 parse_presence(&v, fallback)
             })
             .collect()
+    }
+
+    pub(super) fn developer_mode(&self) -> bool {
+        self.packed_settings().is_some_and(|s| developer_mode(&s))
     }
 
     pub(super) fn user_settings(&self) -> Option<UserSettings> {

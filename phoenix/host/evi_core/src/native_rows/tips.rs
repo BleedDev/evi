@@ -180,10 +180,11 @@ impl Hover {
             down: self.popup_held && since.is_some(),
             pressed: clicks.pressed,
             released: clicks.released,
+            right: clicks.right,
             press_at: css(clicks.at),
             ..crate::ui::Input::new()
         };
-        Heard { input, right: clicks.right, age: since.map_or(0.0, |t| now.duration_since(t).as_secs_f32()) }
+        Heard { input, age: since.map_or(0.0, |t| now.duration_since(t).as_secs_f32()) }
     }
 
     /// Whether the button went down on the popup
@@ -268,8 +269,6 @@ pub(crate) fn popup_shown(tag: u32, area: Vec<[f32; 4]>, hand: bool) {
 /// What the popup is to hear of in a frame
 pub(crate) struct Heard {
     pub input: crate::ui::Input,
-    /// The right button was let go on it
-    pub right: bool,
     /// Seconds since it opened: 0 in its first frame
     pub age: f32,
 }
@@ -341,7 +340,7 @@ pub(crate) fn tell_clicks() {
     let clicked = std::mem::take(&mut locked(&HOVER).clicked);
     for (spot, double) in clicked {
         if let Some((click, user)) = icon(spot.tag).and_then(|i| Some((i.click?, i.user))) {
-            crate::plugins::people::clicked(click, user, double);
+            crate::plugins::people::clicked(click, user, double, spot.bounds);
         }
     }
 }
@@ -436,6 +435,8 @@ mod tests {
         assert!(!next.input.pressed && next.age == 0.0, "the next icon's popup isn't told");
         let told = h.heard(1, 2.0, at(315));
         assert!(told.input.pressed && told.input.released && told.input.press_at == (65.0, 27.5) && told.age > 0.3);
+        h.clicks.right = true;
+        assert!(h.heard(1, 2.0, at(316)).input.right && !h.heard(1, 2.0, at(317)).input.right, "a right-click once");
         h.popup_is(2, area(), false, at(320));
         h.clicks = Clicks::default();
         h.press_popup(at(400));

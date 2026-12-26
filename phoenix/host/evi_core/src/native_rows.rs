@@ -14,6 +14,7 @@ use std::{
 
 pub(crate) mod actions;
 pub(crate) mod lists;
+pub(crate) mod person_menu;
 mod phoenix;
 pub(crate) mod places;
 pub(crate) mod tips;

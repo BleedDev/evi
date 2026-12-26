@@ -111,6 +111,12 @@ fn person_name_with(account: u64, reader: Option<&SqliteReader>, live: &LiveStor
     nick.or_else(|| Some(resolve_user(account, reader, live, user, guild)?.display_name().to_string())).filter(|n| !n.trim().is_empty())
 }
 
+/// Whether Discord shows ids
+pub(crate) fn developer_mode() -> bool {
+    let store = crate::discord::confirmed().and_then(SqliteStore::for_account);
+    store.as_ref().and_then(SqliteStore::open).is_some_and(|r| r.developer_mode())
+}
+
 /// Where someone is in voice, by what Discord sent the account shown
 pub(crate) fn voice_channel(user: u64) -> Option<u64> {
     let account = crate::discord::confirmed()?;

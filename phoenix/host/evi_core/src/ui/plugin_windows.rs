@@ -29,6 +29,8 @@ const SPRING: [f32; 17] = [0.0, 0.08, 0.252, 0.447, 0.625, 0.769, 0.875, 0.946, 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Anchor {
     Client([i32; 4]),
+    /// An icon by someone's name or in a row, in client pixels
+    Icon([f32; 4]),
     Css(Rect),
     /// In a corner card, which lies over the windows
     Card(Rect),
@@ -100,6 +102,11 @@ pub(crate) fn any() -> bool {
 /// Where a plugin's button among Phoenix's own was pressed, in client pixels
 pub(crate) fn pressed(plugin: &str, at: [i32; 4]) {
     note_press(plugin, Anchor::Client(at));
+}
+
+/// Where a plugin's icon by a name or in a row was clicked, in client pixels
+pub(crate) fn pressed_icon(plugin: &str, at: [f32; 4]) {
+    note_press(plugin, Anchor::Icon(at));
 }
 
 /// A question of Evi's about this plugin goes over the windows that are open
@@ -466,6 +473,11 @@ impl Ui {
         leaving.into_iter().filter(|key| !ended_on(*key)).for_each(|key| self.close_window(key));
     }
 
+    fn css(&self, client: [f32; 4]) -> Rect {
+        let [l, t, r, b] = client.map(|v| v / self.p.scale());
+        Rect::new(l, t, r - l, b - t)
+    }
+
     /// Where a window is, and whether that's over its anchor
     fn place_window(&mut self, window: Rect, w: &Window) -> (Rect, bool) {
         let room = if w.popout { (window.w - 2.0 * POPOUT_MARGIN, window.h - 2.0 * POPOUT_MARGIN) } else { (window.w - DIALOG_MARGIN.0, window.h - DIALOG_MARGIN.1) };
@@ -473,10 +485,8 @@ impl Ui {
         let (x, y, over) = match w.anchor.filter(|_| w.popout) {
             Some(Anchor::Css(r) | Anchor::Card(r)) => beside(window, r, size, false),
             // As Discord's toolbar popouts
-            Some(Anchor::Client(px)) => {
-                let [l, t, r, b] = px.map(|v| v as f32 / self.p.scale());
-                beside(window, Rect::new(l, t, r - l, b - t), size, true)
-            }
+            Some(Anchor::Client(px)) => beside(window, self.css(px.map(|v| v as f32)), size, true),
+            Some(Anchor::Icon(px)) => beside(window, self.css(px), size, false),
             None => (window.x + (window.w - size.0) / 2.0, window.y + (window.h - size.1) / 2.0, false),
         };
         (Rect::new(blinks(x), blinks(y), size.0, size.1), over)

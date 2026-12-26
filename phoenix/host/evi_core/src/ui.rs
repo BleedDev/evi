@@ -21,6 +21,8 @@ pub struct Input {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    /// The right button was let go
+    pub right: bool,
     pub press_at: (f32, f32),
     /// WM_MOUSEWHEEL units (120 a notch), down is negative
     pub wheel: f32,
@@ -48,7 +50,7 @@ mod window_tests;
 
 impl Input {
     pub const fn new() -> Input {
-        Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new(), held: false }
+        Input { mouse: None, down: false, pressed: false, released: false, right: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new(), held: false }
     }
 }
 

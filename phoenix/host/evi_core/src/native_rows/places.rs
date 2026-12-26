@@ -1,5 +1,6 @@
 //! Rows with a group each, so one that Discord rewrote is off alone.
 use super::{
+    lists::{px, Arena, Div},
     marks,
     phoenix::{append_marks, DIV_APPEND, DIV_CENTER, DIV_MIN_WIDTH, DIV_NEW, DIV_ROW},
     ICON,
@@ -17,6 +18,7 @@ use std::{
 static POPOUT: AtomicBool = AtomicBool::new(false);
 static PROFILE: AtomicBool = AtomicBool::new(false);
 static VOICE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn ready(place: Place) -> bool {
     match place {
@@ -24,6 +26,7 @@ pub(super) fn ready(place: Place) -> bool {
         // The popout's site draws the side panel and your own full profile too
         Place::Profile => POPOUT.load(Ordering::Acquire) && PROFILE.load(Ordering::Acquire),
         Place::VoiceList => VOICE.load(Ordering::Acquire),
+        Place::ActiveNow => ACTIVE_NOW.load(Ordering::Acquire),
         _ => false,
     }
 }
@@ -279,6 +282,81 @@ unsafe extern "C" fn voice(row: Element, name: Element, user: u64, handlers: *co
     } else {
         child(add(row, name), icons)
     }
+}
+
+const ACTIVE_NAME_SITE: usize = 0x02ac_5b84;
+const ACTIVE_CHILD: usize = 0x0dcb_cd50;
+/// What the card's title is: 2 when it's one person's name
+const ACTIVE_KIND: usize = 0x02ac_53eb;
+/// In the frame of the function that builds a card: the party's first person, and the column the name goes into
+const PARTY_FIRST: usize = 0x02ac_4296;
+const ACTIVE_COLUMN: usize = 0x02ac_5b7d;
+
+pub(crate) fn active_now_group() -> Group {
+    Group {
+        name: "native_active_now",
+        active: &ACTIVE_NOW,
+        layout: Layout { apart: &[(0x02ac_2b8f, 0x02ac_39bc), (0x02ac_39ad, 0x02ac_428f), (PARTY_FIRST, 0x02ac_53c1)], ..Default::default() },
+        uses: &[],
+        sites: vec![Site::with(ACTIVE_NAME_SITE, ACTIVE_CHILD, active_now as *const (), &[Extra::Register(Arg::R9, ACTIVE_KIND)])],
+        hook: None,
+        data: &[],
+        evidence: &[
+            // +0x2440 in the frame is the party's first person, from the list at the party's +0x30
+            (0x02ac_2b88, &[0x49, 0x8b, 0x47, 0x30, 0x48, 0x8b, 8, 0x48, 0x89, 0x8d, 0xa0, 0x23, 0, 0]),
+            (0x02ac_39ad, &[0x48, 0x8d, 0x85, 0x78, 0x17, 0, 0]),
+            (0x02ac_39bc, &[0x48, 0x8b, 0x8d, 0xa0, 0x23, 0, 0, 0x48, 0x89, 0x48, 0x70]),
+            (0x02ac_428f, &[0x48, 0x8b, 0x85, 0xe8, 0x17, 0, 0, 0x48, 0x89, 0x85, 0x40, 0x24, 0, 0]),
+            // The title: 2 in its +0x18 when the party is one person, whose name it then is
+            (0x02ac_53ba, &[0x48, 0x8b, 0x95, 0xa8, 0x23, 0, 0, 0x4c, 0x8b, 0x85, 0x40, 0x24, 0, 0]),
+            (0x02a6_fbab, &[0x48, 0x83, 0x7a, 0x50, 1, 0x0f, 0x85]),
+            (0x02a6_fbd3, &[0x31, 0xd2, 0x49, 0x89, 0xf1]),
+            (0x02a6_fdb7, &[0x48, 0xc7, 0x43, 0x18, 2, 0, 0, 0]),
+            (0x02ac_53ce, &[0x48, 0x8d, 0xb5, 0x30, 0x18, 0, 0]),
+            (ACTIVE_KIND, &[0x4c, 0x8b, 0x76, 0xf8]),
+            (0x02ac_53fe, &[0x49, 0x83, 0xfe, 2, 0x0f, 0x85]),
+            // The name goes into a column, with the subtitle after it
+            (0x02ac_5b43, &[0x0f, 0x10, 0x85, 0x38, 0x23, 0, 0]),
+            (0x02ac_5b51, &[0x4c, 0x8d, 0x85, 0x70, 0x20, 0, 0]),
+            (0x02ac_5b76, &[0x48, 0x8d, 0x8d, 0x90, 0x0f, 0, 0, 0x48, 0x8d, 0x95, 0x10, 0x18, 0, 0]),
+            (ACTIVE_NAME_SITE + 5, &[0x90, 0x0f, 0x28, 0x85, 0x40, 0x22, 0, 0]),
+            (ACTIVE_CHILD, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78]),
+            // Style: display flex, items centred
+            (0x0cff_d74f, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
+            (0x0b52_4a83, &[0xc6, 0x80, 0x79, 2, 0, 0, 4]),
+        ],
+    }
+}
+
+unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64; 4], kind: u64) -> *mut Div {
+    let child: unsafe extern "C" fn(*mut Div, *mut Div, *mut [u64; 4]) -> *mut Div = transmute(at(ACTIVE_CHILD));
+    let urls: Vec<_> = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
+        if kind != 2 {
+            return vec![];
+        }
+        let user = column.byte_offset((offset(PARTY_FIRST, 0x2440) - offset(ACTIVE_COLUMN, 0x1810)) as isize).cast::<u64>().read_unaligned();
+        marks(user, Place::ActiveNow).into_iter().filter_map(|(_, art)| art.url()).collect()
+    }))
+    .unwrap_or_default();
+    if urls.is_empty() {
+        return child(out, column, name);
+    }
+    let mut named = crate::cost::ui(crate::cost::Group::Rows, || {
+        let arena = Arena::get();
+        let (mut row, mut holder) = (arena.flex(), arena.div());
+        // A long name may shrink, the icons after it may not
+        for div in [&mut row, &mut holder] {
+            px(arena.style_mut(div), 0x1f8, 0.0);
+        }
+        arena.push_any(&mut holder, name);
+        let row_ptr = (&mut row as *mut Div).cast();
+        arena.child(row_ptr, &mut holder);
+        for url in &urls {
+            arena.image_box(row_ptr, url, ICON, GAP);
+        }
+        arena.any(&mut row)
+    });
+    child(out, column, &mut named)
 }
 
 #[cfg(test)]

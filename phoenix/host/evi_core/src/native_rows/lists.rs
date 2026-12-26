@@ -80,6 +80,32 @@ impl Arena {
         (self.push)(parent, child);
     }
 
+    pub(crate) unsafe fn any(&self, div: &mut Div) -> [u64; 4] {
+        let mut element = [0; 4];
+        (self.any_div)(element.as_mut_ptr().cast(), div);
+        element
+    }
+
+    /// Any element into `parent`, which owns it from then on
+    pub(crate) unsafe fn push_any(&self, parent: &mut Div, element: *mut [u64; 4]) {
+        (self.push)((parent as *mut Div).cast(), element.cast());
+    }
+
+    pub(crate) unsafe fn div(&self) -> Div {
+        let mut div = Div([MaybeUninit::uninit(); 0x88]);
+        (self.new)(&mut div);
+        div
+    }
+
+    /// A div whose children stand in a row, centred
+    pub(crate) unsafe fn flex(&self) -> Div {
+        let mut div = self.div();
+        let s = (self.style)(&mut div);
+        *s.add(0x277) = 1;
+        *s.add(0x279) = 4;
+        div
+    }
+
     pub(crate) unsafe fn cell(&self, w: f32, h: f32) -> Div {
         let mut div = Div([MaybeUninit::uninit(); 0x88]);
         (self.new)(&mut div);

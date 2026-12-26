@@ -123,7 +123,7 @@ const ICON: f32 = 16.0;
 
 fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
     let count = match place {
-        Place::DmList | Place::MemberList => 4,
+        Place::DmList | Place::MemberList | Place::VoiceList => 4,
         _ => 8,
     };
     let mut budget = (count * 19) as f32;

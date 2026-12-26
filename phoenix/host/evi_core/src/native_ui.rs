@@ -347,6 +347,7 @@ fn groups() -> Vec<Group> {
         crate::native_rows::group(),
         crate::native_rows::places::popout_group(),
         crate::native_rows::places::profile_group(),
+        crate::native_rows::places::voice_group(),
         sidebar::group(),
         channels::group(),
         header::group(),
@@ -580,6 +581,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_page"
                 | "native_profile_popout"
                 | "native_profile_full"
+                | "native_voice_rows"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -735,6 +737,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
             "native_profile_popout" => "decorate_profile_popouts",
             "native_profile_full" => "icons after the name on a full profile",
+            "native_voice_rows" => "decorate_voice",
             "native_dm_list" => "native_dm_list",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",

@@ -16,12 +16,14 @@ use std::{
 
 static POPOUT: AtomicBool = AtomicBool::new(false);
 static PROFILE: AtomicBool = AtomicBool::new(false);
+static VOICE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn ready(place: Place) -> bool {
     match place {
         Place::ProfilePopout => POPOUT.load(Ordering::Acquire),
         // The popout's site draws the side panel and your own full profile too
         Place::Profile => POPOUT.load(Ordering::Acquire) && PROFILE.load(Ordering::Acquire),
+        Place::VoiceList => VOICE.load(Ordering::Acquire),
         _ => false,
     }
 }
@@ -221,6 +223,62 @@ unsafe extern "C" fn full_name(name: Element, text: Element, user: u64) -> Eleme
     let min_width: unsafe extern "C" fn(Element, f32) -> Element = transmute(at(DIV_MIN_WIDTH));
     let child: Child = transmute(at(DIV_APPEND));
     child(child(min_width(center(row(new())), 0.0), name), icons)
+}
+
+const VOICE_NAME_SITE: usize = 0x122f_4842;
+const VOICE_CHILD: usize = 0x06c8_3d3c;
+const VOICE_USER: usize = 0x122f_279d;
+const VOICE_HANDLERS: usize = 0x122f_31e0;
+
+pub(crate) fn voice_group() -> Group {
+    Group {
+        name: "native_voice_rows",
+        active: &VOICE,
+        layout: Layout {
+            moves: &[&[0x122e_1db5, 0x122f_2796]],
+            // The user's id and the name go through these places in the frame
+            apart: &[(0x122e_18d6, 0x122e_1d54), (0x122f_384a, 0x122f_3ea5), (0x122f_384a, 0x122f_4810)],
+            ..Default::default()
+        },
+        uses: &[],
+        sites: vec![Site::with(VOICE_NAME_SITE, VOICE_CHILD, voice as *const (), &[Extra::Value(Arg::R8, VOICE_USER), Extra::Value(Arg::R9, VOICE_HANDLERS)])],
+        hook: None,
+        data: &[],
+        evidence: &[
+            // The row's model keeps the voice state's user at +0xe0
+            (0x122e_18c5, &[0x4d, 0x8b, 0x4e, 0x48]),
+            (0x122e_18d6, &[0x4c, 0x89, 0x8d, 0x68, 4, 0, 0]),
+            (0x122e_1d54, &[0x48, 0x8b, 0x9d, 0x68, 4, 0, 0]),
+            (0x122e_1db5, &[0x48, 0x89, 0x9e, 0xe0, 0, 0, 0]),
+            // rcx is the model; the fifth argument is the handlers, whose +0x20 draws the name itself
+            (0x122f_275c, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x88, 5, 0, 0]),
+            (0x122f_2793, &[0x48, 0x89, 0xcb, 0x48, 0x8b, 0x89, 0xe0, 0, 0, 0, 0x48, 0x89, 0x8d, 0x80, 4, 0, 0]),
+            (VOICE_HANDLERS, &[0x48, 0x8b, 0x95, 0x70, 5, 0, 0]),
+            (0x122f_3224, &[0x48, 0x8b, 0x4a, 0x20, 0x48, 0x85, 0xc9, 0x0f, 0x84, 0xcc, 0, 0, 0]),
+            // Either name ends up at +0x3e0 and is added to the row in rax
+            (0x122f_384a, &[0x48, 0x89, 0x85, 0xe0, 3, 0, 0]),
+            (0x122f_3ea5, &[0x48, 0x89, 0x85, 0xe0, 3, 0, 0]),
+            (0x122f_4810, &[0x48, 0x8b, 0x95, 0xe0, 3, 0, 0]),
+            (0x122f_483f, &[0x48, 0x89, 0xc1]),
+            (VOICE_NAME_SITE + 5, &[0x90, 0x48, 0x8b, 0x95, 0x58, 4, 0, 0]),
+            (VOICE_CHILD, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
+        ],
+    }
+}
+
+unsafe extern "C" fn voice(row: Element, name: Element, user: u64, handlers: *const usize) -> Element {
+    let add: Child = transmute(at(VOICE_CHILD));
+    let icons = strip(user, Place::VoiceList, Slot::AfterName);
+    if icons.is_null() {
+        return add(row, name);
+    }
+    let child: Child = transmute(at(DIV_APPEND));
+    // A name a handler drew isn't a flex row, so the icons go beside it
+    if !handlers.is_null() && *handlers.add(4) == 0 {
+        add(row, child(name, icons))
+    } else {
+        child(add(row, name), icons)
+    }
 }
 
 #[cfg(test)]

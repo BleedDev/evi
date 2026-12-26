@@ -4,9 +4,12 @@
 //! `RefreshQuests`, `EnrollQuest`, `ClaimQuestReward`, `QuestVideoProgress`, and `QuestHeartbeat`
 //! (`native_ui::quests`). Quest ops run in the background without foreground-focus gating and use
 //! dedicated rate-limit buckets allowing concurrent in-flight requests.
-use super::*;
-use crate::native_ui::quests::QuestOpError;
-use evi_plugin::extensions::discord::DiscordOp;
+//!
+//! `SetStatus` (`native_ui::client_ops`) needs your yes, once for each plugin. It works in the
+//! background too: a schedule may set your status while you're away.
+use super::{consent::Consent, *};
+use crate::native_ui::{client_ops, quests::QuestOpError};
+use evi_plugin::extensions::discord::{DiscordOp, Status};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
@@ -19,12 +22,26 @@ const CHAT_MAX_OPS_PER_WINDOW: usize = 5;
 const CHAT_MIN_OP_SPACING: Duration = Duration::from_millis(250);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
+const STATUS_MAX_OPS_PER_WINDOW: usize = 4;
+
+pub(super) static STATUS: Consent = Consent {
+    file: "status-access.json",
+    row: "evi.status-access",
+    title: "Changing your status",
+    asks: "change your status?",
+    allowed: |_| "It can set online, idle, do not disturb or invisible, also while you're away. Others see it.".into(),
+    refused: "It can't change your status.",
+    scope: |_| "",
+    bit: 32,
+    answers: Mutex::new(None),
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
     Chat,
     QuestProgress,
     QuestAction,
+    Status,
 }
 
 impl Bucket {
@@ -34,12 +51,13 @@ impl Bucket {
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
             DiscordOp::EnrollQuest { .. } | DiscordOp::ClaimQuestReward { .. } => Self::QuestAction,
+            DiscordOp::SetStatus { .. } => Self::Status,
             _ => Self::Chat,
         }
     }
 
-    const fn is_quest(self) -> bool {
-        matches!(self, Self::QuestProgress | Self::QuestAction)
+    const fn requires_foreground(self) -> bool {
+        matches!(self, Self::Chat)
     }
 
     const fn max_ops(self) -> usize {
@@ -47,18 +65,19 @@ impl Bucket {
             Self::Chat => CHAT_MAX_OPS_PER_WINDOW,
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
+            Self::Status => STATUS_MAX_OPS_PER_WINDOW,
         }
     }
 
     const fn min_spacing(self) -> Duration {
         match self {
             Self::Chat => CHAT_MIN_OP_SPACING,
-            Self::QuestProgress | Self::QuestAction => Duration::ZERO,
+            Self::QuestProgress | Self::QuestAction | Self::Status => Duration::ZERO,
         }
     }
 
     const fn single_inflight(self) -> bool {
-        matches!(self, Self::Chat)
+        matches!(self, Self::Chat | Self::Status)
     }
 }
 
@@ -103,8 +122,35 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
         | DiscordOp::ClaimQuestReward { .. }
         | DiscordOp::QuestVideoProgress { .. }
         | DiscordOp::QuestHeartbeat { .. } => crate::native_ui::quests::available() || cfg!(test),
+        DiscordOp::SetStatus { .. } => client_ops::can_status() || cfg!(test),
         _ => false,
     }
+}
+
+/// A plugin checked for this operation, so its settings let you answer before it asks
+pub(super) fn probed(ctx: &HostCtx, op: &DiscordOp) {
+    if Bucket::for_op(op) == Bucket::Status {
+        STATUS.may_ask(ctx);
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn still_ahead(at_ms: u64, now_ms: u64) -> Result<u64, Error> {
+    at_ms.checked_sub(now_ms).filter(|&left| left > 0).ok_or_else(|| Error::Invalid("the end time has passed".into()))
+}
+
+/// Phoenix's number for a status, in its own menu's order
+fn status_code(status: Status) -> Result<u8, Error> {
+    Ok(match status {
+        Status::Online => 0,
+        Status::Idle => 1,
+        Status::Dnd => 2,
+        Status::Invisible => 3,
+        _ => return Err(Error::Unsupported),
+    })
 }
 
 fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<InflightGuard, Error> {
@@ -171,12 +217,30 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             | DiscordOp::ClaimQuestReward { .. }
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. }
+            | DiscordOp::SetStatus { .. }
     ) {
         return Err(Error::Unsupported);
     }
+    if let DiscordOp::SetStatus { expires_at_ms: Some(at), .. } = op {
+        still_ahead(at, unix_ms())?;
+    }
 
     let bucket = Bucket::for_op(&op);
-    let owner = if cfg!(test) || bucket.is_quest() {
+    if bucket == Bucket::Status {
+        match STATUS.answer(ctx) {
+            Some(true) => {}
+            Some(false) => return Err(Error::Refused),
+            None => {
+                return STATUS.ask(ctx, move |ctx, ticket, yes| {
+                    let started = if yes { perform(ctx, tag, op) } else { Err(Error::Refused) };
+                    if let Err(e) = started {
+                        complete(ctx, ticket, tag, Err(e));
+                    }
+                })
+            }
+        }
+    }
+    let owner = if cfg!(test) || !bucket.requires_foreground() {
         None
     } else {
         Some(phoenix_foreground_hwnd()?)
@@ -270,6 +334,11 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             "terminal": terminal,
                         }))
                     }
+                    DiscordOp::SetStatus { status, expires_at_ms } => {
+                        let ends_in = expires_at_ms.map(|at| still_ahead(at, unix_ms())).transpose()?;
+                        client_ops::set_status(status_code(status)?, ends_in).map_err(Error::Failed)?;
+                        Ok(json!({ "status": status, "expires_at_ms": expires_at_ms }))
+                    }
                     _ => Err(Error::Unsupported),
                 }
             })();
@@ -305,6 +374,7 @@ mod tests {
             platform: Some(0),
             location: Some(11),
         }));
+        assert!(supports(&DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: None }));
         assert!(!supports(&DiscordOp::ClearCustomStatus));
         assert!(!supports(&DiscordOp::RestoreCustomStatus));
         assert!(!supports(&DiscordOp::SetCustomStatus(CustomStatusInput {
@@ -362,6 +432,39 @@ mod tests {
         let g_reset = acquire_slot(id, Bucket::Chat, t0).expect("allowed after reset");
         drop(g_reset);
         reset();
+    }
+
+    #[test]
+    fn a_status_needs_your_yes_and_an_end_ahead_of_now() {
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-status-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let ctx = HostCtx::new("status-access-test");
+        let idle = |expires_at_ms| DiscordOp::SetStatus { status: Status::Idle, expires_at_ms };
+
+        assert!(matches!(perform(&ctx, 1, idle(Some(1))), Err(Error::Invalid(_))));
+        assert_eq!(still_ahead(5_000, 2_000), Ok(3_000));
+        assert!(still_ahead(5_000, 5_000).is_err() && still_ahead(5_000, 6_000).is_err());
+
+        let shows_row = || consent::rows(&ctx).any(|i| matches!(i, crate::plugins::UiItem::Row { id, .. } if id == STATUS.row));
+        probed(&ctx, &DiscordOp::RefreshQuests);
+        assert!(!shows_row());
+        probed(&ctx, &idle(None));
+        assert!(shows_row(), "you can answer before it asks");
+        STATUS.set(&ctx, false);
+        assert_eq!(perform(&ctx, 2, idle(None)), Err(Error::Refused));
+        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+
+        consent::forget(&ctx.id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn statuses_are_numbered_as_in_phoenix() {
+        assert_eq!([Status::Online, Status::Idle, Status::Dnd, Status::Invisible].map(|s| status_code(s).unwrap()), [0, 1, 2, 3]);
     }
 
     #[test]

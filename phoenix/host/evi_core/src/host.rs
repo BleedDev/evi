@@ -243,6 +243,7 @@ pub fn has(name: &str) -> bool {
         "discord_ops" | "ext.discord_ops" => {
             crate::native_ui::discord_ops::available()
                 || crate::native_ui::quests::available()
+                || crate::native_ui::client_ops::can_status()
                 || able_has(name)
         }
         "identify_properties" => crate::native_ui::identify::available() || able_has(name),
@@ -373,6 +374,8 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
         "drafts" => Some("drafts"),
         "voice_select" => Some("voice_select"),
         "voice" => Some("native_voice_ops"),
+        // Its other operations are in by then
+        "discord_ops" | "ext.discord_ops" if !has(name) => Some("native_status_ops"),
         "discord" | "requests" | "sending" => Some("native_requests"),
         _ => None,
     };

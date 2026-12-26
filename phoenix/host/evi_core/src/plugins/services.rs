@@ -338,6 +338,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
             } else {
+                if let Action::DiscordOp(op) = &action {
+                    discord_ops::probed(ctx, op);
+                }
                 Answer::Ok
             }
         }

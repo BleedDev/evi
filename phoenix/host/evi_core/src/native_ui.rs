@@ -5,7 +5,7 @@
 //! `PAGE_EXECUTE_READ` page: one that Discord rewrote is off, the others work.
 use crate::{scan::Image, tint};
 use crate::places::{code::{self, Memory}, known};
-use evi_plugin::extensions::{Call, Look, Resource};
+use evi_plugin::extensions::{discord::DiscordOp, Action, Call, Look, Resource};
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, Register};
 use std::{
     collections::HashMap,
@@ -628,6 +628,9 @@ static TOLD_NO: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 /// The integration a plugin's call can't do without. They're looked for after Phoenix's first frame
 /// on a build nobody has read yet, so "it doesn't work here" can be too early.
 pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
+    if matches!(call, Call::ProbeAction(Action::DiscordOp(DiscordOp::SetStatus { .. }))) {
+        return Some("native_status_ops");
+    }
     let (Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) = call else { return None };
     match r {
         Resource::HideTyping => Some("native_typing"),
@@ -680,7 +683,7 @@ fn start_again(now_in: &[&str]) {
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 11] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 12] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
@@ -691,6 +694,7 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
         ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
         ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
+        ("native_status_ops", |i| drop(client_ops::find_status(i)), client_ops::install_status),
         ("native_requests", |i| drop(requests::find(i)), requests::install),
     ];
     let mut late = Vec::new();
@@ -739,6 +743,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
         ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
         ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
+        ("native_status_ops", "the status in discord_ops", client_ops::find_status(img).map(|f| crate::log(&format!("status: set {:#x}", f - img.base)))),
         ("native_requests", "discord, requests, sending", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {

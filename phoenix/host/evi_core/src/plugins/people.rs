@@ -235,12 +235,17 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
 }
 
 unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, user: u64, place: Place) {
+    let native_badges = place == Place::ProfilePopout && !ctx.preview_rows && crate::host::has("decorate_profiles");
     if place == Place::DmList {
         for line in dm_lines(ctx, vt, user).iter() { row.push(line, Mark::named); }
     } else {
-        for line in lines(vt, &user.to_string(), place) { row.push(&line, Mark::named); }
+        // The popout's badge strip already has what the plugin gave for the profile
+        let mut in_strip = if native_badges { lines(vt, &user.to_string(), Place::Profile) } else { Vec::new() };
+        in_strip.retain(|line| line.starts_with(&evi_plugin::ui_line(&["at", "profile_badges", ""])));
+        for line in lines(vt, &user.to_string(), place) {
+            if !in_strip.contains(&line) { row.push(&line, Mark::named); }
+        }
     }
-    let native_badges = place == Place::ProfilePopout && !ctx.preview_rows && crate::host::has("decorate_profiles");
     let jobs = {
         let Ok(state) = ctx.people.try_lock() else { return };
         state.decorators(place, native_badges)
@@ -387,6 +392,40 @@ mod tests {
         if let Call::Register { tag, .. } = &mut other { *tag = 2; }
         state.apply(other);
         assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 2);
+    }
+
+    struct EverywhereAndPopout;
+    impl Plugin for EverywhereAndPopout {
+        fn new(_: Evi) -> Self { Self }
+        fn person(&self, _: &str, place: Place) -> Vec<Decoration> {
+            let mark = |tip| evi_plugin::Mark::new(evi_plugin::Icon::CLOCK, tip);
+            let mut marks = vec![Decoration::At(Slot::ProfileBadges, mark("both")), Decoration::Mark(mark("name"))];
+            if place == Place::ProfilePopout { marks.push(Decoration::At(Slot::ProfileBadges, mark("popout"))); }
+            marks
+        }
+    }
+
+    #[test]
+    fn the_popouts_strip_shows_a_shared_badge_once() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let had = crate::host::has("decorate_profiles");
+        let ctx = HostCtx::new("popout");
+        let host = crate::host::table(&ctx);
+        let tips = |strip_is_native| {
+            crate::host::able("decorate_profiles", strip_is_native);
+            let mut row = InlineRow::new(Place::ProfilePopout);
+            unsafe {
+                let vt = evi_plugin::__export::<EverywhereAndPopout>(&*host);
+                append(&mut row, &ctx, vt, 42, Place::ProfilePopout);
+                ((*vt).stop)((*vt).state);
+            }
+            let (mut room, mut tips) = (100.0, Vec::new());
+            row.insert(Slot::ProfileBadges, &mut room, 1.0, 0.0, |m| tips.push(m.tip.clone()));
+            tips
+        };
+        assert_eq!(tips(true), ["popout"]);
+        assert_eq!(tips(false), ["both", "popout"]);
+        crate::host::able("decorate_profiles", had);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::{
 
 pub(crate) mod lists;
 mod phoenix;
+pub(crate) mod places;
 
 pub(crate) use lists::pin;
 pub(crate) use phoenix::{group, retained_pin};
@@ -40,12 +41,13 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn owns(place: Place) -> bool {
     READY.load(Ordering::Acquire)
-        && matches!(place, Place::ChatHeader | Place::MemberList | Place::DmList | Place::FriendsList)
+        && (matches!(place, Place::ChatHeader | Place::MemberList | Place::DmList | Place::FriendsList) || places::ready(place))
 }
 
 pub(crate) fn finalize() {
     for place in Place::ALL {
-        if owns(place) {
+        // `decorate_profiles` says whether badges.rs can add badges
+        if owns(place) && place != Place::Profile {
             crate::host::able(place.feature().name(), true);
         }
     }
@@ -116,15 +118,22 @@ fn artwork(mark: &Mark, size: f32) -> Arc<Art> {
     })
 }
 
+/// Logical pixels
+const ICON: f32 = 16.0;
+
 fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
     let count = match place {
         Place::DmList | Place::MemberList => 4,
         _ => 8,
     };
     let mut budget = (count * 19) as f32;
-    let size = if place == Place::ChatHeader { phoenix::HEADER_ICON } else { 16.0 };
+    let size = if place == Place::ChatHeader { phoenix::HEADER_ICON } else { ICON };
     let mut out = Vec::new();
-    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp] {
+    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges] {
+        // badges.rs puts a profile's badges in its JSON
+        if (place, slot) == (Place::Profile, Slot::ProfileBadges) {
+            continue;
+        }
         row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size))));
     }
     out

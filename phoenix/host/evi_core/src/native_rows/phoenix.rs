@@ -1,5 +1,5 @@
 //! Phoenix 2.0.101989. Only the host knows the two representations of a row.
-use super::{lists, marks, READY};
+use super::{lists, marks, ICON, READY};
 use crate::{
     gpui_abi::PhxString,
     native_ui::{at, offset, Arg, Check, Extra, Group, Layout, Site},
@@ -9,15 +9,15 @@ use std::{ffi::c_void, sync::atomic::Ordering};
 
 const MEMBER_SITE: usize = 0x0ddd_7c52;
 const MEMBER_NAME: usize = 0x0dde_0c5d;
-const DIV_NEW: usize = 0x06c3_f7f0;
+pub(super) const DIV_NEW: usize = 0x06c3_f7f0;
 /// Phoenix has it several times over: the one the chat header calls
 const DIV_NEW_CALL: usize = 0x05f0_e56d;
 const DIV_SIZE: usize = 0x1253_13ea;
-const DIV_ROW: usize = 0x1254_dda2;
-const DIV_CENTER: usize = 0x1254_e0cb;
+pub(super) const DIV_ROW: usize = 0x1254_dda2;
+pub(super) const DIV_CENTER: usize = 0x1254_e0cb;
 const DIV_GAP: usize = 0x0824_36d5;
-const DIV_APPEND: usize = 0x1250_c5e7;
-const DIV_MIN_WIDTH: usize = 0x1253_46fd;
+pub(super) const DIV_APPEND: usize = 0x1250_c5e7;
+pub(super) const DIV_MIN_WIDTH: usize = 0x1253_46fd;
 
 const RVA_DIV_INNER: usize = 0x0b01_ece0;
 const RVA_DIV_PUSH_CHILD: usize = 0x0ae2_e1a0;
@@ -121,8 +121,9 @@ type IconIntoAnyFn = unsafe extern "C" fn(*mut [u8; 32], *mut [u8; 0xa8]) -> *mu
 /// Logical pixels
 pub(super) const HEADER_ICON: f32 = 17.0;
 
-unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], member: bool) {
-    if urls.is_empty() || (member && (*div_out).is_null()) || !crate::native_ui::menu::available() {
+/// `spaced`: how far apart they are in a row of their own, after what's in `div_out`. None: into `div_out` itself
+pub(super) unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], size_px: f32, spaced: Option<f32>) {
+    if urls.is_empty() || (spaced.is_none() && (*div_out).is_null()) || !crate::native_ui::menu::available() {
         return;
     }
     let div_inner: DivInnerFn = std::mem::transmute(at(RVA_DIV_INNER));
@@ -134,17 +135,16 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
     let append: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(DIV_APPEND));
     let min_width: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_MIN_WIDTH));
     let badges = *div_out;
-    if !member {
+    if let Some(space) = spaced {
         type Transform = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
         let row: Transform = std::mem::transmute(at(DIV_ROW));
         let center: Transform = std::mem::transmute(at(DIV_CENTER));
         let gap: unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void = std::mem::transmute(at(DIV_GAP));
-        *div_out = gap(center(row(new_div())), 3.0);
+        *div_out = gap(center(row(new_div())), space);
         if !badges.is_null() {
             *div_out = append(*div_out, badges);
         }
     }
-    let size_px = if member { 16.0 } else { HEADER_ICON };
     for uri in urls {
         // Allocate a genuine Phoenix-owned Rust `String` so Phoenix frees its own buffer.
         let Some(src) = PhxString::clone_to_phoenix(uri) else { continue };
@@ -167,7 +167,7 @@ pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
     std::panic::catch_unwind(|| {
         let mut row = div.cast();
         if let Some(uri) = super::pin_url(priority) {
-            append_marks(&mut row, std::slice::from_ref(&uri), true);
+            append_marks(&mut row, std::slice::from_ref(&uri), ICON, None);
         }
         row.cast()
     })
@@ -180,7 +180,7 @@ unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64)
     if READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let urls: Vec<_> = marks(user, Place::MemberList).into_iter().filter_map(|(_, m)| m.url()).collect();
-            append_marks(&mut name, &urls, true);
+            append_marks(&mut name, &urls, ICON, None);
         })));
     }
     name
@@ -198,10 +198,10 @@ unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix
                     if slot == Slot::AfterTimestamp { after.push(url); } else { before.push(url); }
                 }
             }
-            append_marks(&mut *children, &before, false);
+            append_marks(&mut *children, &before, HEADER_ICON, Some(3.0));
             let timestamp = children.add(1);
             if !(*timestamp).is_null() {
-                append_marks(&mut *timestamp, &after, false);
+                append_marks(&mut *timestamp, &after, HEADER_ICON, Some(3.0));
             }
         }));
     }

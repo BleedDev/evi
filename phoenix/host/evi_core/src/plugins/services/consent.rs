@@ -66,7 +66,7 @@ pub(crate) fn forget(id: &str) {
 }
 
 /// A plugin's name, as a question may say it
-pub(super) fn name(id: &str) -> String {
+pub(crate) fn name(id: &str) -> String {
     crate::plugins::installed()
         .into_iter()
         .find(|p| p.id == id)

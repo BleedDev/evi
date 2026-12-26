@@ -217,6 +217,8 @@ struct Accounts {
     /// Your own voice states, read whether or not a plugin uses the store: Discord doesn't repeat
     /// them for one that starts after you joined
     own_voice: Own,
+    /// Accounts whose own status is Do Not Disturb, read whether or not a plugin uses the store
+    do_not_disturb: HashSet<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -228,6 +230,18 @@ struct ReadyFrame {
 struct ReadyBody {
     user: ReadyUser,
     session_id: Option<String>,
+    sessions: Option<Vec<OwnSession>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionsFrame {
+    d: Vec<OwnSession>,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnSession {
+    session_id: Option<String>,
+    status: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -235,10 +249,9 @@ struct ReadyUser {
     id: String,
 }
 
-/// The account, and its session
-fn ready_account(bytes: &[u8]) -> Option<(u64, Option<String>)> {
+fn ready_account(bytes: &[u8]) -> Option<(u64, ReadyBody)> {
     let ready = serde_json::from_slice::<ReadyFrame>(bytes).ok()?.d;
-    Some((ready.user.id.parse().ok().filter(|&id| id != 0)?, ready.session_id))
+    Some((ready.user.id.parse().ok().filter(|&id| id != 0)?, ready))
 }
 
 fn logged_out(bytes: &[u8]) -> Option<u64> {
@@ -280,6 +293,15 @@ impl Accounts {
         self.background.retain(|a, _| account.is_some_and(|out| *a != out));
         self.connections.retain(|_, a| account.is_some_and(|out| *a != out));
         self.own_voice.retain(|a| account.is_some_and(|out| a != out));
+        self.do_not_disturb.retain(|a| account.is_some_and(|out| *a != out));
+    }
+
+    fn sessions(&mut self, account: u64, sessions: &[OwnSession]) {
+        if sessions.iter().any(|s| s.status.as_deref() == Some("dnd")) {
+            self.do_not_disturb.insert(account);
+        } else {
+            self.do_not_disturb.remove(&account);
+        }
     }
 
     /// Puts `shown`'s store in `live` and keeps the one that was there
@@ -297,13 +319,23 @@ impl Accounts {
 
     fn observe(&mut self, live: &mut LiveStore, connection: usize, event: &str, bytes: &[u8], shown: Option<u64>) -> Vec<(StoreDomain, Vec<u64>, bool)> {
         if event == "READY" {
-            if let Some((account, session)) = ready_account(bytes) {
-                self.signed_in(connection, account, session);
+            if let Some((account, ready)) = ready_account(bytes) {
+                self.signed_in(connection, account, ready.session_id);
+                self.sessions(account, &ready.sessions.unwrap_or_default());
                 crate::log(&format!("stores: accounts with a connection of their own: {}", self.connections.len()));
             }
         }
         if event == "LOGOUT" {
             self.forget(logged_out(bytes));
+        }
+        if event == "SESSIONS_REPLACE" {
+            if let Ok(SessionsFrame { d }) = serde_json::from_slice(bytes) {
+                // A resumed connection isn't known, but its session is the one it had
+                let its = |s: &OwnSession| self.own_voice.with_session(s.session_id.as_deref()?);
+                if let Some(account) = self.connections.get(&connection).copied().or_else(|| d.iter().find_map(its)) {
+                    self.sessions(account, &d);
+                }
+            }
         }
         if live.used_by == 0 {
             return Vec::new();
@@ -347,6 +379,11 @@ pub(crate) fn own_channel(account: u64) -> Option<u64> {
 /// lost connection, and you've picked nothing since
 pub(crate) fn just_in(account: u64, channel: u64) -> bool {
     ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.just_in(account, channel, Instant::now())
+}
+
+/// Whether this account's own status is Do Not Disturb
+pub(crate) fn do_not_disturb(account: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb.contains(&account)
 }
 
 /// While no account is confirmed the last one's store stays; readers check whose it is.
@@ -1440,6 +1477,25 @@ mod tests {
             assert!(accounts.background.is_empty() && !accounts.connections.values().any(|a| *a == other));
             assert_eq!(has(&live, shown), (true, true), "the other account logging out leaves this one alone");
         }
+    }
+
+    #[test]
+    fn do_not_disturb_is_each_accounts_own() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        let status = |s: &str| format!(r#"{{"t":"SESSIONS_REPLACE","d":[{{"session_id":"all","status":"{s}"}},{{"session_id":"x"}}]}}"#).into_bytes();
+        let ready_on_dnd = br#"{"t":"READY","d":{"user":{"id":"1"},"sessions":[{"status":"dnd"}]}}"#;
+        accounts.observe(&mut live, 1, "READY", ready_on_dnd, None);
+        accounts.observe(&mut live, 2, "READY", &ready(2, 20), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1]));
+        accounts.observe(&mut live, 2, "SESSIONS_REPLACE", &status("dnd"), None);
+        accounts.observe(&mut live, 1, "SESSIONS_REPLACE", &status("online"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([2]));
+        accounts.observe(&mut live, 1, "READY", br#"{"t":"READY","d":{"user":{"id":"1"},"session_id":"x"}}"#, None);
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("dnd"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1, 2]), "after a resume");
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("idle"), None);
+        accounts.observe(&mut live, 2, "LOGOUT", br#"{"d":{"user_id":"2"}}"#, None);
+        assert!(accounts.do_not_disturb.is_empty());
     }
 
     #[test]

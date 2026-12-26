@@ -119,6 +119,10 @@ impl Own {
         self.accounts.retain(|a, _| keep(*a));
     }
 
+    pub(super) fn with_session(&self, session: &str) -> Option<u64> {
+        self.accounts.iter().find(|(_, a)| a.session.as_deref() == Some(session)).map(|(id, _)| *id)
+    }
+
     pub(super) fn channel(&self, account: u64) -> Option<u64> {
         self.accounts.get(&account)?.channel()
     }

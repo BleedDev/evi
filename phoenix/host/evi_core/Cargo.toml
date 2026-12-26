@@ -23,7 +23,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 [dependencies.windows]
 version = "0.58"
 features = [
+    "Data_Xml_Dom",
     "Foundation_Numerics",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Media_Audio",

@@ -14,6 +14,8 @@
 //! Corner pop-ups wait while the mouse is on them or Discord isn't the window in front. Only the cards
 //! take the mouse (render.rs), so the chat around them works as ever.
 
+pub(crate) mod system;
+
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;

@@ -226,6 +226,7 @@ pub fn has(name: &str) -> bool {
             | "fields_v1"
             | "toasts"
             | "sounds"
+            | "system_notices"
             | "dialogs"
             | "stores"
             | "ext.stores"
@@ -317,6 +318,10 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
         Some("sound") => {
             let Some(name) = parts.next() else { return false };
             !name.is_empty() && crate::plugins::services::sounds::play(&ctx(c).id)
+        }
+        Some("system") => {
+            let (Some(title), Some(text)) = (parts.next(), parts.next()) else { return false };
+            crate::notices::system::show(&ctx(c).id, title, text)
         }
         _ => false,
     }

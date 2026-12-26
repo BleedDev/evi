@@ -12,6 +12,7 @@ use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicBool, AtomicU64, Ord
 pub(crate) mod appearance;
 pub(crate) mod chats;
 pub(super) mod choices;
+pub(crate) use choices::alerts_on;
 pub(crate) mod consent;
 pub(crate) mod discord_ops;
 mod dms;

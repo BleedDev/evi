@@ -143,7 +143,7 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
     ("general", &[("updates", "Updates", "download"), ("account", "Account", "people"), ("backup", "Backup", "folder")]),
     (
         "advanced",
-        &[("patches", "Patches", "wrench"), ("performance", "Performance", "clock"), ("patchhelper", "Patch Helper", "beaker"), ("devtools", "DevTools", "terminal")],
+        &[("patches", "Patches", "wrench"), ("performance", "Performance", "clock"), ("devtools", "DevTools", "terminal")],
     ),
     // Evi's Developers page (src/renderer/ui/developers): evi.rest's admins only. Plugins is about
     // their Phoenix parts (tabs/developer.rs dev_plugins)
@@ -636,12 +636,6 @@ impl Ui {
     }
 
     /// A search field (dl-search-fallback): 40 tall, the magnifier inside on the left
-    /// Placeholder for a tab not drawn yet
-    pub(crate) fn coming_soon(&mut self, what: &str, x: f32, y: f32, w: f32) -> f32 {
-        let (h, _) = self.empty_state("info", &format!("{what} is coming to Evi for Phoenix"), "Until it arrives, it's in Evi on Discord's desktop app.", None, x, y, w);
-        y + h
-    }
-
     pub(crate) fn search(&mut self, id: &str, placeholder: &str, r: Rect) {
         self.field(id, placeholder, r, Some("search"));
     }
@@ -948,14 +942,13 @@ impl Ui {
             ("developers", "people") => self.dev_people(x, top, w),
             ("advanced", "patches") => self.tab_patches(x, top, w),
             ("advanced", "performance") => self.tab_performance(x, top, w),
-            ("advanced", "patchhelper") => self.tab_patch_helper(x, top, w),
             ("advanced", "devtools") => self.tab_devtools(x, top, w),
             (_, tab) => {
                 let (_, label, icon) = tabs.iter().find(|t| t.0 == tab).copied().unwrap_or(("", "This tab", "info"));
                 let (h, _) = self.empty_state(
                     icon,
                     &format!("{label} is coming to Evi for Phoenix"),
-                    "Evi is moving its pages into Phoenix one at a time. Until this one arrives, it's in Evi on Discord's desktop app.",
+                    "It isn't in this version of Evi yet.",
                     None,
                     x,
                     top,
@@ -1382,7 +1375,7 @@ impl Ui {
                     }
                 }
                 if p.has_settings && crate::plugins::ui(&p.id).is_empty() {
-                    body.push(("Its settings open in Evi on Discord's desktop app for now.".into(), ts(14.0, 400, self.c.subtle, 18.0), 0.0));
+                    body.push(("Its settings aren't on Phoenix yet.".into(), ts(14.0, 400, self.c.subtle, 18.0), 0.0));
                 }
                 (p.name.clone(), body, None)
             }
@@ -1392,7 +1385,7 @@ impl Ui {
                 (
                     format!("Remove {name}?"),
                     vec![(
-                        "Its folder is deleted from your plugins folder, for Evi on Discord's desktop app too. You can install it again from the store.".into(),
+                        "Its folder is deleted from your plugins folder. You can install it again from the store.".into(),
                         ts(16.0, 400, self.c.default, 20.0),
                         0.0,
                     )],

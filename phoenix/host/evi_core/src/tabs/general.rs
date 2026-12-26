@@ -2430,7 +2430,7 @@ impl Ui {
         let changes = opened.previews[replace as usize].changes;
         let title = if replace { "Replace with this backup?" } else { "Merge this backup?" };
         let body = format!(
-            "{} written to Evi\u{2019}s data folder, which Evi on Discord\u{2019}s desktop app uses too. If Discord\u{2019}s desktop app is open, restart it afterwards so it picks them up.",
+            "{} written to Evi\u{2019}s data folder.",
             if changes == 1 { "1 change is".to_string() } else { format!("{changes} changes are") }
         );
         let mut over = Vec::new();

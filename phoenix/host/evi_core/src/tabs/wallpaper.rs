@@ -379,7 +379,7 @@ impl Ui {
         // What Phoenix shows (backdrop.rs): an image under its panels; a video only on the desktop app
         let wp_now = Wp::from(self.data.settings.get("wallpaper"));
         let note = if wp_now.kind == Some("video") {
-            Some("Phoenix shows images. A video wallpaper shows on Discord\u{2019}s desktop app; choose an image for Phoenix.")
+            Some("Phoenix can\u{2019}t show a video wallpaper. Choose an image instead.")
         } else if wp_now.kind == Some("image") && wp_now.file.as_deref().is_some_and(|f| f.to_ascii_lowercase().ends_with(".gif")) {
             Some("GIFs show still on Phoenix.")
         } else if wp_now.kind == Some("image") && wp_now.enabled && crate::backdrop::needs_restart() {
@@ -629,7 +629,7 @@ impl Ui {
             self.themes_status(Tone::Danger, &e, tx, cy, cw);
             cy += 16.0;
         } else if video {
-            self.themes_status(Tone::Info, "Its preview shows in Discord\u{2019}s desktop app", tx, cy, cw);
+            self.themes_status(Tone::Info, "Videos don\u{2019}t show on Phoenix", tx, cy, cw);
             cy += 16.0;
         }
         cy += 2.0;

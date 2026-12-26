@@ -22,6 +22,9 @@ mod mana;
 
 use crate::scan::Image;
 
+mod glyphs;
+pub mod rich;
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
@@ -203,6 +206,10 @@ pub struct Painter {
     families: Option<[String; 2]>,
     formats: RefCell<HashMap<(u32, u16, Font), IDWriteTextFormat>>,
     naturals: RefCell<HashMap<(u32, u16, Font), (f32, f32)>>,
+    /// Of plugins' own designs: which fonts take what Discord's doesn't have
+    fallback: Option<IDWriteFontFallback>,
+    ascents: RefCell<HashMap<(u16, Font), (f32, f32)>>,
+    glyphs: RefCell<glyphs::Glyphs>,
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: std::cell::Cell<windows::Foundation::Numerics::Matrix3x2>,
@@ -223,7 +230,8 @@ impl Painter {
         let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
         let collection = Self::fonts(img, &dwrite).map_err(|e| crate::log(&format!("pages: fonts: {e}"))).ok();
-        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
+        let fallback = rich::fallback(&dwrite).map_err(|e| crate::log(&format!("pages: font fallback: {e}"))).ok();
+        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), fallback, ascents: Default::default(), glyphs: Default::default(), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
     }
 
     /// gg sans and gg mono, straight from Phoenix's image (no copy: the image stays mapped).
@@ -280,6 +288,7 @@ impl Painter {
             self.families = families;
             self.formats.get_mut().clear();
             self.naturals.get_mut().clear();
+            self.ascents.get_mut().clear();
         }
     }
 

@@ -27,6 +27,7 @@ features = [
     "Foundation_Numerics",
     "UI_Notifications",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Media_Audio",
     "Win32_UI_HiDpi",

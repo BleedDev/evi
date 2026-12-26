@@ -19,6 +19,7 @@ mod comp;
 mod data;
 mod discord;
 mod frame;
+mod glass;
 mod gateway;
 mod gpui_abi;
 mod inject;
@@ -37,6 +38,7 @@ mod tabs;
 mod icons;
 pub mod paint;
 pub mod preview;
+mod redraw;
 mod render;
 mod svgpath;
 mod tint;
@@ -60,6 +62,9 @@ pub(crate) mod stores;
 mod timers;
 pub mod ui;
 mod pages;
+mod page_body;
+mod page_element;
+mod in_frame;
 pub mod update;
 
 use std::ffi::c_void;
@@ -241,6 +246,7 @@ type HeaderFn = extern "system" fn(out: *mut u8, page: u8) -> *mut u8;
 static HEADER: OnceLock<GenericDetour<HeaderFn>> = OnceLock::new();
 
 extern "system" fn header_hook(out: *mut u8, page: u8) -> *mut u8 {
+    page_body::shows(page);
     let r = HEADER.get().unwrap().call(out, page);
     static HEADER_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if frame::probe() && evi_row(page).is_none() && HEADER_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
@@ -730,7 +736,14 @@ unsafe fn install() -> Result<(), String> {
         hook::install(&HEADER, std::mem::transmute::<usize, HeaderFn>(h), header_hook as HeaderFn)?;
         Ok(h)
     }) {
-        Ok(h) => log(&format!("settings: Phoenix says which page it shows (header at {:#x})", h - img.base)),
+        Ok(h) => {
+            log(&format!("settings: Phoenix says which page it shows (header at {:#x})", h - img.base));
+            if let Err(e) = page_body::install(&img) {
+                log(&format!("settings: Discord's own page stays under Evi's: {e}"));
+            } else if let Err(e) = pulls::hook(&img, "page-in-frame", || in_frame::install(&img)) {
+                log(&format!("pages: Evi's go over Phoenix's frame, not in it: {e}"));
+            }
+        }
         Err(e) => log(&format!("settings: Phoenix won't say which page it shows: {e}")),
     }
     match find_subnav(&img).and_then(|h| {
@@ -780,8 +793,11 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
     let mut checks = vec![
         ("Evi's settings section", "", locate(img).and_then(|f| evi_sections(img, &f)).map(|_| ())),
         ("Phoenix saying which settings page it shows", "", locate(img).and_then(|f| find_header(img, f.label_fn)).map(|h| log(&format!("settings header: {:#x}", h - img.base)))),
+        ("Evi's rows' own pages", "", page_body::find(img).map(|b| b.iter().for_each(|b| log(&format!("page body: {:#x}, box {:#x}, id {:#x}, styles {:x?}", b.at - img.base, b.new - img.base, b.id - img.base, b.styles.iter().map(|s| s - img.base).collect::<Vec<_>>()))))),
+        ("Evi's pages in GPUI's own frame", "", in_frame::find(img).map(|a| log(&format!("in frame: {}", in_frame::said(img, &a))))),
         ("no sub-rows under Evi's rows", "", find_subnav(img).map(|h| log(&format!("sidebar sub-rows: {:#x}", h - img.base)))),
         ("Developers' icon, not Party Mode's badge", "", find_party_badge(img).map(|at| log(&format!("party badge checks: {}", at.iter().map(|a| format!("{:#x}", a - img.base)).collect::<Vec<_>>().join(", "))))),
+        ("Evi's element in Phoenix's pages", "", page_element::find(img).map(|t| log(&format!("page children: {:x?}", t.iter().map(|t| t - img.base).collect::<Vec<_>>())))),
         ("Evi's pages in Phoenix's windows", "", comp::check(img)),
         ("gateway events", "gateway, me", gateway::check(img).map(|_| ())),
         ("replacing gateway events", "rewrite", gateway::string_clone(img).map(|_| ())),
@@ -792,6 +808,8 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         ("row tints", "tint", tint::check(img)),
         ("themes (Phoenix's colours)", "", colours::check(img)),
         ("message labels and notes", "labels, notes", label::check(img)),
+        ("drawing all of Phoenix's window again", "", redraw::find(img).map(|f| log(&format!("redraw: everything {:#x}", f - img.base)))),
+        ("wallpaper under Phoenix's frames", "", glass::find(img).map(|f| log(&format!("wallpaper: frames drawn at {:#x}", f - img.base)))),
         ("drawing in GPUI's frame", "", frame::find(img).map(|f| log(&format!("frame: {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
         ("sending Phoenix events", "dispatch", inject::find(img).map(|f| log(&format!("inject: send {:#x}", f - img.base)))),
         ("Enter running plugins' commands", "", native_commands::find(img).and_then(|f| match (f.trigger, f.empties) {
@@ -854,6 +872,12 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
         // Before Phoenix runs any of its own code (the launcher loads Evi first): watch it set up
         // its windows' composition, so Evi's pages can draw inside them
         let base = unsafe { Image::current() }.map(|img| {
+            // Before the panels are glass: under them Phoenix's frames have to be see-through too
+            if backdrop::on_at_start() && img.known() {
+                if let Err(e) = pulls::hook(&img, "wallpaper", || unsafe { glass::install(&img) }) {
+                    log(&format!("wallpaper: can't show: {e}"));
+                }
+            }
             // Themes first: Phoenix reads its colours early
             unsafe { colours::early(&img) };
             // These small, versioned UI call sites include hot text layout paths.
@@ -940,6 +964,15 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 match pulls::hook(&img, "settings", || unsafe { install() }) {
                     Ok(()) => log("settings section ready"),
                     Err(e) => log(&format!("settings section skipped: {e}")),
+                }
+                if let Err(e) = pulls::hook(&img, "redraw", || redraw::install(&img)) {
+                    log(&format!("themes: new colours show as Phoenix draws things again: {e}"));
+                }
+                if !glass::ready() && !glass::failed() {
+                    match pulls::hook(&img, "wallpaper", || unsafe { glass::install(&img) }) {
+                        Ok(()) => backdrop::can_show(),
+                        Err(e) => log(&format!("wallpaper: can't show: {e}")),
+                    }
                 }
                 // Before the tint: with it, tinted rows carry which message they are (frame.rs)
                 let in_frame = pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();

@@ -283,6 +283,21 @@ unsafe extern "C" fn detour_refresh_quests(client: *const *const u8) {
     orig(client);
 }
 
+/// Long enough for Phoenix to finish a write to its cache, short enough for any thread
+const BUSY_WAIT: Duration = Duration::from_millis(5);
+
+/// `read`'s answer, asked again for at most `wait` while the cache is being written (`None`)
+fn owner_within(wait: Duration, mut read: impl FnMut() -> Option<Option<u64>>) -> Option<Option<u64>> {
+    let start = Instant::now();
+    loop {
+        let owner = read();
+        if owner.is_some() || start.elapsed() >= wait {
+            return owner;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// Runs `f(&client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
 /// (`strong >= 2` transient bump) and verified against `discord::confirmed()` + `revision()`.
 /// Returns `None` cleanly if hooks are unavailable, no validated `Client` has been captured, or an
@@ -341,12 +356,20 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Op
         }
         let _pin = PinGuard(strong);
 
-        if crate::discord::revision() != revision
-            || crate::discord::confirmed() != Some(confirmed)
-            || try_read_cache(arc_inner, |c| self_user_id(c)).flatten() != Some(confirmed)
-        {
+        let owner = owner_within(BUSY_WAIT, || try_read_cache(arc_inner, |c| self_user_id(c)));
+        if crate::discord::revision() != revision || crate::discord::confirmed() != Some(confirmed) {
             reset();
             return None;
+        }
+        match owner {
+            Some(Some(user)) if user == confirmed => {}
+            // Another account's, or nobody's
+            Some(_) => {
+                reset();
+                return None;
+            }
+            // Still being written: that says nothing about whose it is, so it's kept for next time
+            None => return None,
         }
 
         let client_slot = arc_inner as *const u8;
@@ -419,6 +442,19 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(user_of(0, soon), None);
         }
+    }
+
+    #[test]
+    fn a_busy_cache_is_asked_again() {
+        let mut busy = 3;
+        let read = || {
+            busy -= 1;
+            (busy == 0).then_some(Some(42))
+        };
+        assert_eq!(owner_within(Duration::from_secs(10), read), Some(Some(42)));
+        // Never free: no answer, which isn't the answer "nobody"
+        assert_eq!(owner_within(Duration::from_millis(1), || None), None);
+        assert_eq!(owner_within(Duration::from_secs(10), || Some(None)), Some(None));
     }
 
     #[test]

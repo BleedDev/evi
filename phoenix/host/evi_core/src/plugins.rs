@@ -495,6 +495,12 @@ pub fn resync() {
     }
 }
 
+/// `sync` on a thread of its own. (What's switched after this is newer, and stays)
+pub fn follow(settings: &Value) {
+    *LAST_SETTINGS.lock().unwrap() = Some(settings.clone());
+    let _ = std::thread::Builder::new().name("evi plugins".into()).spawn(resync);
+}
+
 /// Follows Evi's settings: starts plugins switched on, stops ones switched off, passes on options.
 /// A plugin evi.rest pulled doesn't run, whatever its switch says (pulls.rs)
 pub fn sync(settings: &Value) {

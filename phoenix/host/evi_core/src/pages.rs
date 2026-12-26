@@ -105,11 +105,43 @@ fn open_page(hwnd: isize, page: &'static str) -> Option<Open> {
     (p.hwnd == hwnd && p.size == client_size(hwnd)).then_some(Open { hwnd, page, pane: p.pane, frame: p.frame })
 }
 
+/// The page a row of Evi's is for
+pub fn of_row(row: Option<&str>) -> Option<&'static str> {
+    row.and_then(|r| PAGES.iter().find(|p| p.0 == r).map(|p| p.1))
+}
+
+/// The pane as Phoenix laid it out for Evi's element, at a window size: exact, where the window's
+/// background only says about where it is
+static ELEMENT: Mutex<Option<((i32, i32), RECT)>> = Mutex::new(None);
+
+/// Phoenix painted Evi's element here (client px; its UI thread, with every frame it's in). The same
+/// while settings scales in or out: only its painting is scaled
+pub fn element_at(pane: RECT) {
+    let Some(h) = main_hwnd() else { return };
+    let now = (client_size(h), pane);
+    if std::mem::replace(&mut *ELEMENT.lock().unwrap(), Some(now)) == Some(now) {
+        return;
+    }
+    let mut moved = false;
+    if let Some(p) = PLACE.lock().unwrap().as_mut().filter(|p| p.size == now.0) {
+        p.pane = pane;
+    }
+    if let Some(o) = OPEN.lock().unwrap().as_mut() {
+        moved = o.pane != pane;
+        o.pane = pane;
+    }
+    if moved {
+        crate::log(&format!("pages: Evi's element is at {:?}", (pane.left, pane.top, pane.right, pane.bottom)));
+        crate::render::wake();
+    }
+}
+
 /// Phoenix built settings' header for a page (lib.rs's hook, on its UI thread, before the frame
 /// showing it): `row` is the Evi row's name for one of Evi's pages, None for one of Phoenix's. The
 /// Evi page shows (or goes) at once, in the same frame as Phoenix's switch
 pub fn phoenix_shows(row: Option<&'static str>) {
-    let page = row.and_then(|r| PAGES.iter().find(|p| p.0 == r).map(|p| p.1));
+    let page = of_row(row);
+    crate::in_frame::opens(page.unwrap_or(""));
     *SETTINGS_SAID.lock().unwrap() = Some(Instant::now());
     *PHOENIX_PAGE.lock().unwrap() = Some(page);
     crate::frame::settings_opening();
@@ -133,7 +165,14 @@ pub fn phoenix_shows(row: Option<&'static str>) {
 /// Settings at rest in the frame Phoenix is drawing (frame.rs, on its UI thread): its window's
 /// quad in client px, at this display scale
 pub fn settings_at(hwnd: isize, quad: [f32; 4], scale: f32) {
-    let (frame, pane) = place(quad, scale * crate::paint::appearance().1);
+    let (frame, mut pane) = place(quad, scale * crate::paint::appearance().1);
+    if let Some((size, exact)) = *ELEMENT.lock().unwrap() {
+        // (the settings window can be of another size in the same window: then it's about to be said)
+        let near = |a: i32, b: i32| (a - b).abs() <= 3;
+        if size == client_size(hwnd) && near(exact.left, pane.left) && near(exact.top, pane.top) && near(exact.right, pane.right) && near(exact.bottom, pane.bottom) {
+            pane = exact;
+        }
+    }
     if pane.right - pane.left < 100 || pane.bottom - pane.top < 100 {
         return;
     }
@@ -305,8 +344,6 @@ pub fn start() {
                 crate::discord::refresh_panel();
             }
             let settings = settings_open();
-            // Phoenix's panels solid while settings is open
-            crate::colours::settings_open(settings);
             let front = window.filter(|w| !settings && *w == unsafe { GetForegroundWindow() }.0 as isize);
             crate::plugins::services::gestures::dispatch(front);
             // What plugins mark in the chat: Phoenix draws it (tint.rs, label.rs). A plugin's

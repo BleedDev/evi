@@ -80,6 +80,9 @@ pub(crate) struct Dl {
 impl Dl {
     pub(crate) fn new(t: &Tokens) -> Dl {
         let hex = |name: &str, fallback: &str| t.maybe(name).unwrap_or_else(|| Colour::hex(fallback));
+        // Phoenix's own page is under Evi's, and Evi's page under its menus: a theme or a wallpaper that
+        // makes these see-through mustn't show it
+        let solid = |c: Colour| Colour([c.0[0], c.0[1], c.0[2], 1.0]);
         Dl {
             strong: t.get("text-strong"),
             default: t.get("text-default"),
@@ -91,7 +94,7 @@ impl Dl {
             interactive: t.get("interactive-text-default"),
             interactive_hover: t.get("interactive-text-hover"),
             interactive_active: t.get("interactive-text-active"),
-            pane: t.get("background-base-low"),
+            pane: solid(t.get("background-base-low")),
             sidebar: t.get("background-base-lowest"),
             group: t.get("background-mod-subtle"),
             emphasis: t.get("background-mod-normal"),
@@ -105,7 +108,7 @@ impl Dl {
             brand: hex("brand-500", "#5865f2"),
             focus: t.get("border-focus"),
             danger: hex("status-danger", "#da373c"),
-            popout: t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high")),
+            popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
@@ -182,9 +185,17 @@ pub(crate) struct Menu {
 
 pub struct Ui {
     pub(crate) p: Painter,
+    /// The page goes here, its corner in this corner; what's over it (dialogs, pop-ups) stays on the layer
+    pub(crate) canvas: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     pub(crate) c: Dl,
     pub(crate) data: Data,
     pub(crate) tab: HashMap<&'static str, usize>,
+    /// ... and what's over the page here, the whole window's size, when `over_apart` says it has a
+    /// picture of its own. (One that's only just opened waits a frame for this)
+    pub(crate) over: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    pub(crate) over_apart: bool,
+    /// Evi's files being read again, for a page just opened
+    reading: Option<data::Reading>,
     /// (current, target) scroll offset per page tab
     pub(crate) scroll: HashMap<String, (f32, f32)>,
     pub(crate) content_h: f32,
@@ -244,6 +255,10 @@ impl Ui {
     pub(crate) fn with_data(p: Painter, tokens: Tokens, data: Data) -> Ui {
         Ui {
             p,
+            canvas: None,
+            over: None,
+            over_apart: false,
+            reading: None,
             c: Dl::new(&tokens),
             data,
             tab: HashMap::new(),
@@ -344,10 +359,15 @@ impl Ui {
         self.animating = false;
         self.hand = false;
         self.clicked_any = false;
+        if self.reading.as_mut().is_some_and(|r| r.done(&mut self.data)) {
+            self.reading = None;
+        }
         if let Some(page) = page.filter(|page| *page != self.page) {
             if !self.page.is_empty() {
-                // A page opened fresh shows what's on disk now (Evi on Discord may have changed it)
-                self.data = Data::load();
+                // A page opens with what Evi has, and shows what's on disk a moment later (Evi on
+                // Discord may have changed it)
+                self.data.error = None;
+                self.reading.get_or_insert_with(|| data::Reading::start(&self.data));
             }
             self.page = page;
             self.focus = None;
@@ -384,7 +404,11 @@ impl Ui {
         }
         self.typing_input(input);
         if let Some(page) = page {
+            let turned = self.canvas.as_ref().map(|c| self.p.turn_to(c, pane.x, pane.y));
             self.draw_page(page, pane, input);
+            if let Some(t) = turned {
+                self.p.turn_back(t);
+            }
         }
         self.finish_frame(window, dialog_mouse);
     }
@@ -429,13 +453,19 @@ impl Ui {
     }
 
     fn finish_frame(&mut self, window: Rect, dialog_mouse: Option<(f32, f32)>) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() && self.over_apart && self.over.is_none() {
+            self.animating = true;
+        } else if self.dialog.is_some() {
+            let turned = self.over.as_ref().filter(|_| self.over_apart).map(|c| self.p.turn_to(c, 0.0, 0.0));
             self.mouse = dialog_mouse;
             self.draw_dialog(window);
             if let Some((rect, tip)) = self.mark_hover.take().filter(|_| self.menu.is_none()) {
                 self.mark_tooltip(window, rect, &tip);
             }
             self.draw_menu();
+            if let Some(t) = turned {
+                self.p.turn_back(t);
+            }
         }
 
         // A press anywhere but the focused field leaves it (a button's click included)

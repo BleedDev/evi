@@ -214,8 +214,8 @@ impl Ui {
         if let Some(img) = unsafe { discord_image() } {
             for theme in ["dark", "light", "midnight", "darker"] {
                 let t = crate::paint::tokens(&img, theme);
-                if t.maybe("background-base-low") == Some(self.c.pane) {
-                    look.code = t.maybe("background-base-lowest").unwrap_or(look.code);
+                if t.maybe("background-base-low").is_some_and(|c| c.0[..3] == self.c.pane.0[..3]) {
+                    look.code = t.maybe("background-base-lowest").map_or(look.code, |c| Colour([c.0[0], c.0[1], c.0[2], 1.0]));
                     look.group_head = t.maybe("background-mod-muted").unwrap_or(look.group_head);
                     look.critical_bg = t.maybe("background-feedback-critical").map(|c| if c.0[3] > 0.5 { c.alpha(0.12) } else { c }).unwrap_or(look.critical_bg);
                     break;

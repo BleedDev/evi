@@ -20,7 +20,12 @@ fn read(p: &Path) -> Option<String> {
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Up by one whenever Evi writes one of its files or reads them all: what was being read then may
+/// be from before
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_atomic_locked(p: &Path, text: &str) -> Result<(), String> {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = p.with_extension(format!("tmp-phoenix-{}-{seq}", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, text) {
@@ -39,7 +44,7 @@ pub(crate) fn write_atomic(p: &Path, text: &str) -> Result<(), String> {
     write_atomic_locked(p, text)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Plugin {
     pub id: String,
     pub name: String,
@@ -55,7 +60,7 @@ pub struct Plugin {
     pub changelog: Vec<(String, Vec<String>)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub file: String,
     pub name: String,
@@ -114,6 +119,18 @@ fn theme_meta(file: &str, css: &str) -> Theme {
 
 impl Data {
     pub fn load() -> Data {
+        CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let data = Self::read_all();
+        data.sync_plugins();
+        data
+    }
+
+    fn same(&self, other: &Data) -> bool {
+        self.settings == other.settings && self.plugins == other.plugins && self.themes == other.themes
+    }
+
+    /// What's on disk now, without starting or stopping anything (any thread)
+    fn read_all() -> Data {
         let dir = dir();
         let settings: Value = read(&dir.join("settings.json")).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
         let mut plugins = Vec::new();
@@ -182,9 +199,7 @@ impl Data {
             }
         }
         themes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let data = Data { settings, plugins, themes, error: None, read_only: false };
-        data.sync_plugins();
-        data
+        Data { settings, plugins, themes, error: None, read_only: false }
     }
 
     pub fn enabled(&self, p: &Plugin) -> bool {
@@ -290,6 +305,56 @@ impl Data {
     }
 }
 
+/// Evi's files read again on a thread of their own (13 ms with a few dozen plugins: a page would
+/// open that much later). Evi on Discord's desktop app may have changed them
+pub struct Reading {
+    found: std::sync::mpsc::Receiver<Data>,
+    /// `CHANGES` when it began
+    since: u64,
+}
+
+impl Reading {
+    /// Has the page drawn again when there's something new
+    pub fn start(now: &Data) -> Reading {
+        let since = CHANGES.load(std::sync::atomic::Ordering::Acquire);
+        let was = Data { settings: now.settings.clone(), plugins: now.plugins.clone(), themes: now.themes.clone(), error: None, read_only: now.read_only };
+        let (tx, found) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("evi data".into()).spawn(move || {
+            let data = Data::read_all();
+            if data.same(&was) {
+                // (a plugin's file can be another one all the same)
+                if !was.read_only {
+                    crate::plugins::resync();
+                }
+            } else if tx.send(data).is_ok() {
+                drop(tx);
+                crate::render::wake();
+            }
+        });
+        Reading { found, since }
+    }
+
+    /// Puts what was found into `data`. Whether that's all: false while it's still being read
+    pub fn done(&mut self, data: &mut Data) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let new = match self.found.try_recv() {
+            Ok(new) => new,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => return true,
+        };
+        if CHANGES.load(std::sync::atomic::Ordering::Acquire) != self.since {
+            // Something was switched meanwhile: that stays, and the files are read again
+            *self = Reading::start(data);
+            return false;
+        }
+        *data = Data { read_only: data.read_only, error: data.error.take(), ..new };
+        if !data.read_only {
+            crate::plugins::follow(&data.settings);
+        }
+        true
+    }
+}
+
 pub fn open_url(url: &str) {
     if url.starts_with("https://") {
         open_path(Path::new(url));
@@ -326,4 +391,46 @@ pub(crate) fn save_plugin_changes(path: &Path, changes: &[(String, String, Value
     }
     write_atomic_locked(path, &serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)?;
     Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(mut r: Reading, data: &mut Data) {
+        let t = std::time::Instant::now();
+        while !r.done(data) {
+            assert!(t.elapsed().as_secs() < 20, "never read");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_page_gets_whats_on_disk_and_keeps_what_was_switched_meanwhile() {
+        let _env = TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-reading-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let file = dir().join("settings.json");
+        let mut data = Data { settings: json!({ "a": 1 }), plugins: vec![], themes: vec![], error: None, read_only: true };
+        // Another Evi wrote it: it's here a moment later
+        std::fs::write(&file, r#"{ "a": 2 }"#).unwrap();
+        let r = Reading::start(&data);
+        all(r, &mut data);
+        assert_eq!(data.settings, json!({ "a": 2 }));
+        // Switched here while the files are being read: what was read is from before that
+        std::fs::write(&file, r#"{ "a": 3 }"#).unwrap();
+        let r = Reading::start(&data);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        data.settings["a"] = json!(4);
+        write_atomic(&file, &data.settings.to_string()).unwrap();
+        all(r, &mut data);
+        assert_eq!(data.settings, json!({ "a": 4 }));
+        match before {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -40,10 +40,10 @@ static ORIG_REMOVE_ALL: AtomicUsize = AtomicUsize::new(0);
 /// Swap chain vtables hooked: (vtable, original Present, original Present1)
 static PRESENT_ORIGS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 static ORIG_SC_COMP: AtomicUsize = AtomicUsize::new(0);
-static ORIG_SURFACE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VSURFACE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_SURFACE_V1: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VSURFACE_V1: AtomicUsize = AtomicUsize::new(0);
+/// What makes Phoenix's surfaces: (vtable, slot, original). A device's interfaces don't share a vtable
+static SURFACE_ORIGS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+/// Phoenix draws its windows into composition surfaces (any swap chain it makes is for something else)
+static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SURFACES_LOGGED: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SC_HWND: AtomicUsize = AtomicUsize::new(0);
 
@@ -97,7 +97,7 @@ unsafe extern "system" fn create_sc_comp(this: *mut c_void, dev: *mut c_void, de
     // panels show the picture under it; GPUI draws premultiplied colours either way
     let mut copy;
     let mut desc = desc;
-    if !MAKING_OURS.with(|m| m.get()) && !desc.is_null() {
+    if !MAKING_OURS.with(|m| m.get()) && !desc.is_null() && !HOSTED.load(Ordering::SeqCst) {
         copy = *(desc as *const DXGI_SWAP_CHAIN_DESC1);
         let had = copy.AlphaMode;
         let premultiplied = had == DXGI_ALPHA_MODE_PREMULTIPLIED;
@@ -106,7 +106,7 @@ unsafe extern "system" fn create_sc_comp(this: *mut c_void, dev: *mut c_void, de
             copy.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
             desc = &copy as *const DXGI_SWAP_CHAIN_DESC1 as *const c_void;
         }
-        crate::backdrop::SEE_THROUGH.store(wall, Ordering::SeqCst);
+        crate::backdrop::see(premultiplied || wall);
         log(&format!(
             "composition: Phoenix makes a {}x{} swap chain, alpha mode {} ({})",
             copy.Width,
@@ -160,6 +160,7 @@ unsafe fn phoenix_presented(this: *mut c_void) {
     // Evi's layers come and go with this frame (Phoenix presents a composition swap chain: its
     // Present is the frame, not a Commit)
     commit_changes(this);
+    crate::backdrop::frame();
     FRAMES.fetch_add(1, Ordering::SeqCst);
     if !PRESENT_THREAD_LOGGED.swap(true, Ordering::Relaxed) {
         log(&format!("composition: Phoenix presents on thread {}", windows::Win32::System::Threading::GetCurrentThreadId()));
@@ -197,6 +198,14 @@ fn log_call(msg: String) {
 /// holds while it draws
 static ROOTS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
+thread_local! {
+    /// The visual that last got a plain surface to show (Phoenix's frames are virtual ones)
+    static PLAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// (root, visual): the last such visual put on a root. Phoenix builds a window's tree in one go: its
+    /// backdrop, one colour over the whole window, then a place for its frame, then SetRoot
+    static BACKDROP: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The Evi visual on `root`, if `root` is one of Phoenix's roots holding an Evi layer
 fn evi_on(root: *mut c_void) -> Option<(usize, usize)> {
     ROOTS.lock().ok()?.iter().find(|r| r.0 == root as usize).map(|r| (r.0, r.1))
@@ -206,6 +215,9 @@ fn evi_on(root: *mut c_void) -> Option<(usize, usize)> {
 unsafe extern "system" fn add_visual(this: *mut c_void, visual: *mut c_void, above: BOOL, reference: *mut c_void) -> HRESULT {
     let orig: AddVisualFn = std::mem::transmute(ORIG_ADD_VISUAL.load(Ordering::SeqCst));
     let hr = orig(this, visual, above, reference);
+    if !visual.is_null() && PLAIN.replace(0) == visual as usize && reference.is_null() && hr.is_ok() {
+        BACKDROP.set((this as usize, visual as usize));
+    }
     if let Some((_, evi)) = evi_on(this) {
         if evi != visual as usize {
             log_call(format!("composition: Phoenix adds visual {:#x} to root {:#x} (above {}, ref {:#x}) -> {hr:?}", visual as usize, this as usize, above.as_bool(), reference as usize));
@@ -220,13 +232,23 @@ unsafe extern "system" fn add_visual(this: *mut c_void, visual: *mut c_void, abo
     hr
 }
 
-/// The wallpaper's layer back under all of Phoenix's visuals on this root
+/// Puts the wallpaper's layer on a root: right above Phoenix's backdrop, else under everything
+unsafe fn put_down(root: *mut c_void, add: AddVisualFn, visual: &IDCompositionVisual, over: Option<&IDCompositionVisual>) -> HRESULT {
+    match over {
+        Some(o) if add(root, visual.as_raw(), true.into(), o.as_raw()).is_ok() => HRESULT(0),
+        // (TRUE with no reference: under every sibling)
+        _ => add(root, visual.as_raw(), true.into(), std::ptr::null_mut()),
+    }
+}
+
+/// The wallpaper's layer back under all of Phoenix's visuals on this root but its backdrop
 unsafe fn keep_back_down(root: *mut c_void, add: AddVisualFn) {
+    // (held for a moment only: the wallpaper is read and drawn without it)
     let backs = crate::backdrop::BACKS.lock().unwrap();
     for b in backs.iter().filter(|b| b.root == root as usize) {
         let r = IDCompositionVisual::from_raw_borrowed(&root).unwrap();
         let _ = r.RemoveVisual(&b.visual);
-        let _ = add(root, b.visual.as_raw(), true.into(), std::ptr::null_mut());
+        let _ = put_down(root, add, &b.visual, b.over.as_ref());
     }
 }
 
@@ -234,6 +256,9 @@ unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -
     let orig: OneArgFn = std::mem::transmute(ORIG_SET_CONTENT.load(Ordering::SeqCst));
     if evi_on(this).is_some() {
         log_call(format!("composition: Phoenix sets root {:#x} content {:#x}", this as usize, content as usize));
+    }
+    if PLAIN.get() == this as usize {
+        PLAIN.set(0);
     }
     // What Phoenix draws into: a swap chain's Presents are its frames
     if !content.is_null() && !EVI_CHAINS.lock().unwrap().contains(&(content as usize)) {
@@ -245,8 +270,9 @@ unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -
                 if let Ok(s) = unk.cast::<IDCompositionSurface>() {
                     hook_end_draw(s.as_raw());
                 }
-                if let Ok(s) = unk.cast::<IDCompositionVirtualSurface>() {
-                    hook_end_draw(s.as_raw());
+                match unk.cast::<IDCompositionVirtualSurface>() {
+                    Ok(s) => hook_end_draw(s.as_raw()),
+                    Err(_) => PLAIN.set(this as usize),
                 }
             }
         }
@@ -433,7 +459,7 @@ static PAGE_LAYERS: Mutex<Vec<(isize, usize)>> = Mutex::new(Vec::new());
 /// page stayed on the chat after settings closed: taken off, never committed)
 static DEVICES: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
 
-unsafe fn commit_device(device: usize, v1: bool) {
+pub(crate) unsafe fn commit_device(device: usize, v1: bool) {
     let dp = device as *mut c_void;
     let _ = if v1 {
         IDCompositionDevice::from_raw_borrowed(&dp).map(|d| d.Commit())
@@ -496,6 +522,8 @@ unsafe impl Send for Layer {}
 
 pub static LAYERS: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 pub static D3D: Mutex<Option<(ID3D11Device, IDXGIFactory2)>> = Mutex::new(None);
+/// The wallpaper's device: its own, since it draws on a thread of its own (backdrop.rs)
+pub static BACK_D3D: Mutex<Option<(ID3D11Device, IDXGIFactory2)>> = Mutex::new(None);
 
 /// Swaps a function pointer in place (an import slot or a vtable entry), returning the old one.
 unsafe fn swap_ptr(slot: *mut usize, new: usize) -> Result<usize, String> {
@@ -591,41 +619,68 @@ unsafe fn imports(img: &Image, apply: bool) -> Result<(), String> {
 }
 
 const V1_CREATE_TARGET: usize = std::mem::offset_of!(IDCompositionDevice_Vtbl, CreateTargetForHwnd) / 8;
-const V1_CREATE_SURFACE: usize = std::mem::offset_of!(IDCompositionDevice_Vtbl, CreateSurface) / 8;
 const V1_CREATE_VSURFACE: usize = std::mem::offset_of!(IDCompositionDevice_Vtbl, CreateVirtualSurface) / 8;
-// The desktop device is a Device2: its surfaces are made at Device2's slots
-const CREATE_SURFACE: usize = std::mem::offset_of!(IDCompositionDevice2_Vtbl, CreateSurface) / 8;
+// (Device3 and the desktop device begin as Device2 does)
+const CREATE_FACTORY: usize = std::mem::offset_of!(IDCompositionDevice2_Vtbl, CreateSurfaceFactory) / 8;
 const CREATE_VSURFACE: usize = std::mem::offset_of!(IDCompositionDevice2_Vtbl, CreateVirtualSurface) / 8;
 
+const FACTORY_VSURFACE: usize = std::mem::offset_of!(IDCompositionSurfaceFactory_Vtbl, CreateVirtualSurface) / 8;
+
+type CreateFactoryFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 type CreateSurfaceFn = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, *mut *mut c_void) -> HRESULT;
 
-/// Phoenix's frames are composition surfaces (GPUI draws into them, not into swap chains): made to keep
-/// their alpha when a wallpaper is on (backdrop.rs), so its see-through panels show the picture under them
-unsafe fn surface_alpha(w: u32, h: u32, alpha: u32) -> u32 {
-    let premultiplied = alpha == DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32;
-    let wall = crate::backdrop::on_at_start();
-    crate::backdrop::SEE_THROUGH.store(wall, Ordering::SeqCst);
-    if SURFACES_LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
-        log(&format!("composition: Phoenix makes a {w}x{h} surface, alpha mode {alpha} ({})", if premultiplied || !wall { "kept" } else { "premultiplied, for the wallpaper" }));
+/// Hooks one entry of an interface that makes surfaces, once for each vtable
+unsafe fn hook_surfaces(object: *mut c_void, slot: usize, hook: usize) {
+    let vtable = *(object as *const *mut usize);
+    let mut g = SURFACE_ORIGS.lock().unwrap();
+    if g.iter().any(|e| (e.0, e.1) == (vtable as usize, slot)) {
+        return;
     }
-    if wall { DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32 } else { alpha }
+    match swap_ptr(vtable.add(slot), hook) {
+        Ok(o) => g.push((vtable as usize, slot, o)),
+        Err(e) => log(&format!("composition: can't watch Phoenix make its surfaces: {e}")),
+    }
 }
 
-unsafe extern "system" fn create_surface(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
-    let orig: CreateSurfaceFn = std::mem::transmute(ORIG_SURFACE.load(Ordering::SeqCst));
-    orig(this, w, h, f, surface_alpha(w, h, a), out)
+unsafe fn surface_orig(this: *mut c_void, slot: usize) -> usize {
+    let vt = *(this as *const usize);
+    SURFACE_ORIGS.lock().unwrap().iter().find(|e| (e.0, e.1) == (vt, slot)).map_or(0, |e| e.2)
+}
+
+/// A window's frame is a virtual surface (its pictures and videos are other kinds, and stay as they are).
+/// Phoenix makes it with its alpha, so its see-through panels show the wallpaper under them (backdrop.rs);
+/// one without gets it when a wallpaper is on as Discord starts
+unsafe fn frame_alpha(w: u32, h: u32, alpha: u32) -> u32 {
+    let premultiplied = DXGI_ALPHA_MODE_PREMULTIPLIED.0 as u32;
+    let gets = alpha != premultiplied && crate::backdrop::on_at_start();
+    HOSTED.store(true, Ordering::SeqCst);
+    if SURFACES_LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+        log(&format!("composition: Phoenix makes a {w}x{h} surface, alpha mode {alpha}{}", if gets { ", premultiplied for the wallpaper" } else { "" }));
+    }
+    let alpha = if gets { premultiplied } else { alpha };
+    crate::backdrop::see(alpha == premultiplied);
+    alpha
+}
+
+unsafe extern "system" fn create_factory(this: *mut c_void, rendering: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let orig: CreateFactoryFn = std::mem::transmute(surface_orig(this, CREATE_FACTORY));
+    let hr = orig(this, rendering, out);
+    if hr.is_ok() && !out.is_null() && !(*out).is_null() {
+        hook_surfaces(*out, FACTORY_VSURFACE, factory_vsurface as usize);
+    }
+    hr
+}
+unsafe extern "system" fn factory_vsurface(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
+    let orig: CreateSurfaceFn = std::mem::transmute(surface_orig(this, FACTORY_VSURFACE));
+    orig(this, w, h, f, frame_alpha(w, h, a), out)
 }
 unsafe extern "system" fn create_vsurface(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
-    let orig: CreateSurfaceFn = std::mem::transmute(ORIG_VSURFACE.load(Ordering::SeqCst));
-    orig(this, w, h, f, surface_alpha(w, h, a), out)
-}
-unsafe extern "system" fn create_surface_v1(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
-    let orig: CreateSurfaceFn = std::mem::transmute(ORIG_SURFACE_V1.load(Ordering::SeqCst));
-    orig(this, w, h, f, surface_alpha(w, h, a), out)
+    let orig: CreateSurfaceFn = std::mem::transmute(surface_orig(this, CREATE_VSURFACE));
+    orig(this, w, h, f, frame_alpha(w, h, a), out)
 }
 unsafe extern "system" fn create_vsurface_v1(this: *mut c_void, w: u32, h: u32, f: u32, a: u32, out: *mut *mut c_void) -> HRESULT {
-    let orig: CreateSurfaceFn = std::mem::transmute(ORIG_VSURFACE_V1.load(Ordering::SeqCst));
-    orig(this, w, h, f, surface_alpha(w, h, a), out)
+    let orig: CreateSurfaceFn = std::mem::transmute(surface_orig(this, V1_CREATE_VSURFACE));
+    orig(this, w, h, f, frame_alpha(w, h, a), out)
 }
 const DESKTOP_CREATE_TARGET: usize = std::mem::offset_of!(IDCompositionDesktopDevice_Vtbl, CreateTargetForHwnd) / 8;
 const TARGET_SET_ROOT: usize = std::mem::offset_of!(IDCompositionTarget_Vtbl, SetRoot) / 8;
@@ -695,29 +750,27 @@ unsafe fn watch_device(device: *mut c_void, iid: *const GUID) {
     }
     hook_commit(device);
     if let Some(unk) = IUnknown::from_raw_borrowed(&device) {
-        if let Ok(d) = unk.cast::<IDCompositionDevice2>() {
+        let newer = [
+            unk.cast::<IDCompositionDevice2>().ok().map(IUnknown::from),
+            unk.cast::<IDCompositionDevice3>().ok().map(IUnknown::from),
+            unk.cast::<IDCompositionDesktopDevice>().ok().map(IUnknown::from),
+        ];
+        for d in newer.iter().flatten() {
             hook_commit(d.as_raw());
-        }
-        if let Ok(d) = unk.cast::<IDCompositionDevice3>() {
-            hook_commit(d.as_raw());
-        }
-        if let Ok(d) = unk.cast::<IDCompositionDesktopDevice>() {
-            hook_commit(d.as_raw());
+            hook_surfaces(d.as_raw(), CREATE_FACTORY, create_factory as usize);
+            hook_surfaces(d.as_raw(), CREATE_VSURFACE, create_vsurface as usize);
         }
     }
     let iid = *iid;
     if iid == IDCompositionDevice::IID {
         hook_vtable(device, V1_CREATE_TARGET, create_target_v1 as usize, &ORIG_TARGET_V1);
-        hook_vtable(device, V1_CREATE_SURFACE, create_surface_v1 as usize, &ORIG_SURFACE_V1);
-        hook_vtable(device, V1_CREATE_VSURFACE, create_vsurface_v1 as usize, &ORIG_VSURFACE_V1);
+        hook_surfaces(device, V1_CREATE_VSURFACE, create_vsurface_v1 as usize);
         return;
     }
     // Device2/Device3 objects: their desktop-device interface is the one that makes targets
     let Some(unk) = IUnknown::from_raw_borrowed(&device) else { return };
     if let Ok(desktop) = unk.cast::<IDCompositionDesktopDevice>() {
         hook_vtable(desktop.as_raw(), DESKTOP_CREATE_TARGET, create_target_desktop as usize, &ORIG_TARGET_DESKTOP);
-        hook_vtable(desktop.as_raw(), CREATE_SURFACE, create_surface as usize, &ORIG_SURFACE);
-        hook_vtable(desktop.as_raw(), CREATE_VSURFACE, create_vsurface as usize, &ORIG_VSURFACE);
     }
 }
 
@@ -749,6 +802,21 @@ fn is_gpui_window(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "Zed::Window"
 }
 
+/// Phoenix's calls on its visuals from its first tree on (they share a vtable; the hooks act on the
+/// roots holding Evi, and look for the backdrop)
+unsafe fn watch_visuals(device: *mut c_void, v1: bool) {
+    let visual: Option<IDCompositionVisual> = if v1 {
+        IDCompositionDevice::from_raw_borrowed(&device).and_then(|d| d.CreateVisual().ok())
+    } else {
+        IUnknown::from_raw_borrowed(&device).and_then(|u| u.cast::<IDCompositionDevice2>().ok()).and_then(|d| d.CreateVisual().ok()).and_then(|v| v.cast().ok())
+    };
+    if let Some(v) = visual {
+        hook_vtable(v.as_raw(), VISUAL_ADD, add_visual as usize, &ORIG_ADD_VISUAL);
+        hook_vtable(v.as_raw(), VISUAL_SET_CONTENT, set_content as usize, &ORIG_SET_CONTENT);
+        hook_vtable(v.as_raw(), VISUAL_REMOVE_ALL, remove_all as usize, &ORIG_REMOVE_ALL);
+    }
+}
+
 unsafe fn created_target(this: *mut c_void, hwnd: HWND, out: *mut *mut c_void, v1: bool, topmost: bool) {
     if out.is_null() || (*out).is_null() || !is_gpui_window(hwnd) {
         return;
@@ -756,6 +824,7 @@ unsafe fn created_target(this: *mut c_void, hwnd: HWND, out: *mut *mut c_void, v
     let target = *out;
     hook_vtable(target, TARGET_SET_ROOT, set_root as usize, &ORIG_SET_ROOT);
     TARGETS.lock().unwrap().push(Target { hwnd: hwnd.0 as isize, target: target as usize, device: this as usize, v1, topmost });
+    watch_visuals(this, v1);
     log(&format!("composition: Phoenix window {:#x} has a target {:#x} (topmost {topmost}, v1 {v1})", hwnd.0 as usize, target as usize));
 }
 
@@ -799,34 +868,75 @@ unsafe extern "system" fn set_root(this: *mut c_void, visual: *mut c_void) -> HR
     hr
 }
 
-/// Evi's own D3D11 device, for its layers' swap chains.
+/// Evi's own D3D11 device, for its pages' swap chains.
 fn d3d() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
-    let mut g = D3D.lock().unwrap();
+    kept(&D3D)
+}
+
+fn kept(place: &Mutex<Option<(ID3D11Device, IDXGIFactory2)>>) -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
+    let mut g = place.lock().unwrap();
     if let Some(d) = g.as_ref() {
         return Ok(d.clone());
     }
-    unsafe {
-        let mut dev = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            None,
-        )?;
-        let dev: ID3D11Device = dev.unwrap();
-        // Phoenix's UI thread makes swap chains on it, Evi's render thread draws with it
-        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        let dxgi: IDXGIDevice = dev.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        *g = Some((dev.clone(), factory.clone()));
-        Ok((dev, factory))
+    let made = unsafe { new_device()? };
+    *g = Some(made.clone());
+    Ok(made)
+}
+
+/// A D3D11 device one thread draws on. Another thread may make swap chains on it, but not draw:
+/// Direct2D keeps its state on the device, and two threads' drawing mixes it up for good
+pub(crate) unsafe fn new_device() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
+    let mut dev = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut dev),
+        None,
+        None,
+    )?;
+    let dev: ID3D11Device = dev.unwrap();
+    // Phoenix's UI thread makes swap chains on it, one of Evi's threads draws with it
+    if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+    let dxgi: IDXGIDevice = dev.cast()?;
+    let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+    Ok((dev, factory))
+}
+
+pub fn back_device() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
+    kept(&BACK_D3D)
+}
+
+/// A swap chain for the wallpaper under one window, on the wallpaper's own device
+pub unsafe fn back_chain(size: (u32, u32)) -> windows::core::Result<IDXGISwapChain1> {
+    let (d3d, factory) = back_device()?;
+    let chain = our_chain(&factory, &d3d, &layer_desc(size))?;
+    EVI_CHAINS.lock().unwrap().push(chain.as_raw() as usize);
+    hook_presents(chain.as_raw(), "Evi");
+    Ok(chain)
+}
+
+/// One of them isn't used any more (its address may be one of Phoenix's next)
+pub fn back_chain_gone(chain: &IDXGISwapChain1) {
+    EVI_CHAINS.lock().unwrap().retain(|&c| c != chain.as_raw() as usize);
+}
+
+fn layer_desc(size: (u32, u32)) -> DXGI_SWAP_CHAIN_DESC1 {
+    DXGI_SWAP_CHAIN_DESC1 {
+        Width: size.0,
+        Height: size.1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
     }
 }
 
@@ -861,18 +971,7 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
     };
     let (d3d, factory) = d3d().map_err(|e| e.to_string())?;
     let size = client_size(hwnd.0 as isize);
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: size.0,
-        Height: size.1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-        ..Default::default()
-    };
-    let swapchain = our_chain(&factory, &d3d, &desc).map_err(|e| e.to_string())?;
+    let swapchain = our_chain(&factory, &d3d, &layer_desc(size)).map_err(|e| e.to_string())?;
     // Swap chains share a vtable: Phoenix's Presents come through here too (IDXGISwapChain::Present
     // is slot 8, IDXGISwapChain1::Present1 slot 22)
     EVI_CHAINS.lock().unwrap().push(swapchain.as_raw() as usize);
@@ -886,8 +985,9 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
     // insertAbove FALSE with no reference = above every sibling (TRUE would put Evi under Phoenix)
     let add: AddVisualFn = std::mem::transmute(ORIG_ADD_VISUAL.load(Ordering::SeqCst));
     add(root.as_raw(), visual.as_raw(), false.into(), std::ptr::null_mut()).ok().map_err(|e| e.to_string())?;
-    // The window's main target: the wallpaper's layer under everything (TRUE with no reference)
-    if !topmost && crate::backdrop::on_at_start() {
+    // The window's main target: the wallpaper's layer under everything (TRUE with no reference). It has no
+    // content while no wallpaper is on, so Windows has nothing more to compose (backdrop.rs)
+    if !topmost {
         let back: Result<(), String> = (|| {
             let bv: IDCompositionVisual = if v1 {
                 IDCompositionDevice::from_raw_borrowed(&device).ok_or("no device")?.CreateVisual().map_err(|e| e.to_string())?
@@ -896,12 +996,12 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
                 let dev: IDCompositionDevice2 = unk.cast().map_err(|e| e.to_string())?;
                 dev.CreateVisual().map_err(|e| e.to_string())?.cast().map_err(|e| e.to_string())?
             };
-            let chain = our_chain(&factory, &d3d, &desc).map_err(|e| e.to_string())?;
-            EVI_CHAINS.lock().unwrap().push(chain.as_raw() as usize);
-            hook_presents(chain.as_raw(), "Evi");
-            bv.SetContent(&chain).map_err(|e| e.to_string())?;
-            add(root.as_raw(), bv.as_raw(), true.into(), std::ptr::null_mut()).ok().map_err(|e| e.to_string())?;
-            crate::backdrop::add(crate::backdrop::Back::new(hwnd.0 as isize, target, root_raw, bv, chain));
+            let (on, own) = BACKDROP.replace((0, 0));
+            let own = own as *mut c_void;
+            let over = if on == root_raw { IDCompositionVisual::from_raw_borrowed(&own).cloned() } else { None };
+            put_down(root.as_raw(), add, &bv, over.as_ref()).ok().map_err(|e| e.to_string())?;
+            log(&format!("wallpaper: its layer is {} on window {:#x}", if over.is_some() { "above Phoenix's backdrop" } else { "under everything" }, hwnd.0 as usize));
+            crate::backdrop::add(crate::backdrop::Back::new(hwnd.0 as isize, target, root_raw, bv, over, IUnknown::from_raw_borrowed(&device).ok_or("no device")?.clone(), v1));
             Ok(())
         })();
         if let Err(e) = back {
@@ -926,4 +1026,16 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
     layers.push(Layer { hwnd: hwnd.0 as isize, swapchain, size, target, topmost, root: root_raw, _visual: visual, device: device as usize, v1 });
     crate::render::wake();
     Ok(())
+}
+
+/// A desktop device made through Evi's hook, as Phoenix's import leads to it
+#[cfg(test)]
+pub(crate) unsafe fn device_as_phoenix(dxgi: &IDXGIDevice) -> IDCompositionDesktopDevice {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let f = GetProcAddress(LoadLibraryW(w!("dcomp.dll")).unwrap(), s!("DCompositionCreateDevice3")).unwrap();
+    ORIG_CREATE3.store(f as usize, Ordering::SeqCst);
+    let mut out = std::ptr::null_mut();
+    create_device3(dxgi.as_raw(), &IDCompositionDesktopDevice::IID, &mut out).ok().unwrap();
+    IDCompositionDesktopDevice::from_raw(out)
 }

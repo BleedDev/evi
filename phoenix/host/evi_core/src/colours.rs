@@ -598,29 +598,32 @@ unsafe fn write_file(m: &Mana, colours: &[Vec<u32>]) -> Result<(), String> {
     Ok(())
 }
 
-/// Phoenix's settings are open (pages.rs): its panels stay solid then. Settings is drawn over the chat
-/// in the same frame, so see-through panels showed the chat and the DM list through it, and
-/// Phoenix's own page through Evi's (2026-12-17)
-static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Settings opened or closed: with a wallpaper on, the panels go solid or see-through again
-pub fn settings_open(open: bool) {
-    if SETTINGS_OPEN.swap(open, std::sync::atomic::Ordering::SeqCst) != open && crate::backdrop::wall().is_some() {
-        log(&format!("themes: settings {}: panels {}", if open { "open" } else { "closed" }, if open { "solid" } else { "see-through again" }));
-        refresh();
-    }
-}
-
 /// Phoenix's colours with the themes on, and the panels see-through over a wallpaper
+/// (kept without the wallpaper too: settings and Evi's pages stay solid, glass.rs and `solid`)
 fn compute(m: &Mana, sheets: &[String], early: bool) -> (Vec<Vec<u32>>, [usize; 4], [usize; 4], usize) {
     let (mut now, set, follow) = apply_css(&m.names, &m.original, sheets);
-    // From DllMain the swap chain isn't made yet: it's made to keep its alpha when a wallpaper is on
-    let clear = (early || crate::backdrop::SEE_THROUGH.load(std::sync::atomic::Ordering::SeqCst)) && !SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst);
+    // From DllMain Phoenix's frame isn't made yet: it has its alpha, or gets it when a wallpaper is on
+    let clear = (if early { crate::glass::ready() } else { crate::backdrop::under_panels() });
+    let solid = now.clone();
     let panels = match crate::backdrop::wall().filter(|_| clear) {
         Some(w) => crate::backdrop::see_through(&m.names, &mut now, &w),
         None => 0,
     };
+    crate::glass::colours(&m.names, &now, &solid, panels > 0);
+    *PANELS_SOLID.lock().unwrap() = if panels > 0 { solid } else { Vec::new() };
     (now, set, follow, panels)
+}
+
+/// Phoenix's colours without the wallpaper, while its panels are see-through
+static PANELS_SOLID: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
+
+/// The panels' colours in a theme as they are without a wallpaper: Evi's pages are drawn with those, as
+/// settings around them is solid too. (token, 0xRRGGBBAA)
+pub fn solid(theme: &str) -> Vec<(String, u32)> {
+    let g = PANELS_SOLID.lock().unwrap();
+    let (Some(m), Some(t)) = (FILE.get(), THEMES.iter().position(|x| *x == theme).and_then(|t| g.get(t))) else { return Vec::new() };
+    let names = crate::backdrop::PANELS.iter().flat_map(|p| p.1);
+    names.filter_map(|n| Some((n.to_string(), t[m.names.iter().position(|x| x == n)?]))).collect()
 }
 
 /// The theme's frame colour as Phoenix shows it now (the wallpaper's dim takes it), 0-1
@@ -682,6 +685,7 @@ pub unsafe fn early(img: &crate::scan::Image) {
     };
     let sheets = sheets(&crate::data::dir());
     let (now, set, follow, panels) = compute(m, &sheets, true);
+    crate::glass::clear(panels > 0);
     if now != m.original {
         if let Err(e) = write_file(m, &now) {
             log(&format!("themes: couldn't write Phoenix's colours: {e}"));
@@ -720,18 +724,28 @@ fn writable() -> Vec<(usize, usize)> {
     out
 }
 
-/// Every table holding `from` (all of it), each rewritten to `to`; how many
-fn rewrite_tables(from: &[Vec<u32>], to: &[Vec<u32>]) -> usize {
+/// The table at `at`, rewritten to `to` if all of it is `from` (`table`: room to read it into)
+fn rewrite_table(at: usize, from: &[u32], to: &[u32], table: &mut [u32]) -> bool {
     use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let (process, bytes, mut got) = (unsafe { GetCurrentProcess() }, from.len() * 4, 0usize);
+    let read = unsafe { ReadProcessMemory(process, at as *const _, table.as_mut_ptr() as *mut _, bytes, Some(&mut got)) }.is_ok();
+    read && got == bytes && *table == *from && unsafe { WriteProcessMemory(process, at as *mut _, to.as_ptr() as *const _, bytes, None) }.is_ok()
+}
+
+/// Every table holding `from` (all of it) but Evi's own at `ours`, each rewritten to `to`: (theme, where)
+fn rewrite_tables(from: &[Vec<u32>], to: &[Vec<u32>], ours: &[usize]) -> Vec<(usize, usize)> {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Threading::GetCurrentProcess;
     let n = from[0].len();
     let bytes = n * 4;
     let heads: Vec<[u32; 4]> = from.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
-    let mut done = 0;
+    let mut done = Vec::new();
     let process = unsafe { GetCurrentProcess() };
     const CHUNK: usize = 4 << 20;
     let mut buf = vec![0u32; (CHUNK + bytes) / 4 + 1];
     let mut table = vec![0u32; n];
+    let reading = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len() * 4;
     for (base, size) in writable() {
         let mut off = 0;
         while off < size {
@@ -745,18 +759,14 @@ fn rewrite_tables(from: &[Vec<u32>], to: &[Vec<u32>]) -> usize {
             let words = &buf[..got / 4];
             let last = words.len().saturating_sub(3).min(CHUNK / 4);
             for w in 0..last {
-                let Some(t) = heads.iter().position(|h| words[w] == h[0] && words[w + 1] == h[1] && words[w + 2] == h[2] && words[w + 3] == h[3]) else { continue };
-                let at = base + off + w * 4;
-                // All of it, read again from where it is: only a whole table is written
-                let mut got2 = 0usize;
-                if unsafe { ReadProcessMemory(process, at as *const _, table.as_mut_ptr() as *mut _, bytes, Some(&mut got2)) }.is_err() || got2 != bytes {
-                    continue;
-                }
-                if table != from[t] || to[t] == from[t] {
-                    continue;
-                }
-                if unsafe { WriteProcessMemory(process, at as *mut _, to[t].as_ptr() as *const _, bytes, None) }.is_ok() {
-                    done += 1;
+                // (themes can begin alike: darker and midnight do)
+                let begins = |t: &usize| heads[*t].iter().zip(&words[w..]).all(|(a, b)| a == b);
+                for t in (0..heads.len()).filter(begins) {
+                    let at = base + off + w * 4;
+                    if !ours.contains(&at) && !reading.contains(&at) && to[t] != from[t] && rewrite_table(at, &from[t], &to[t], &mut table) {
+                        done.push((t, at));
+                        break;
+                    }
                 }
             }
             off += CHUNK;
@@ -765,36 +775,68 @@ fn rewrite_tables(from: &[Vec<u32>], to: &[Vec<u32>]) -> usize {
     done
 }
 
-static BUSY: Mutex<()> = Mutex::new(());
+/// One at a time; and where Phoenix's tables were the last time: (theme, where)
+static TABLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Themes or Quick CSS changed: Phoenix's colours follow, now (on a worker thread)
 pub fn refresh() {
     std::thread::spawn(|| {
-        let _one = BUSY.lock().unwrap();
+        let mut tables = TABLES.lock().unwrap();
         let Some(m) = FILE.get() else { return };
         let Some(was) = NOW.lock().unwrap().clone() else { return };
         let t = std::time::Instant::now();
         let sheets = sheets(&crate::data::dir());
         let (now, set, _, panels) = compute(m, &sheets, false);
-        // The wallpaper draws again either way (its picture, crop or dim may be what changed)
-        crate::backdrop::refresh();
+        if panels > 0 {
+            crate::glass::clear(true);
+        }
+        // The wallpaper draws again either way (its picture, crop or dim may be what changed): under the
+        // panels before they're see-through, and gone only after they're solid
+        if crate::backdrop::wall().is_some() {
+            crate::backdrop::refresh();
+        }
         if now == was {
-            return;
+            return crate::backdrop::refresh();
         }
         if let Err(e) = unsafe { write_file(m, &now) } {
             log(&format!("themes: couldn't write Phoenix's colours: {e}"));
         }
-        let tables = rewrite_tables(&was, &now);
-        *NOW.lock().unwrap() = Some(now);
-        crate::paint::recolour();
-        log(&format!("themes: {} stylesheets on; {:?} colours set, {panels} panels see-through; {tables} of Phoenix's colour tables rewritten in {} ms", sheets.len(), set, t.elapsed().as_millis()));
-        crate::render::wake();
-        crate::colours::repaint();
+        // Where they were first, so settings opens solid at once; then all of Phoenix's memory, for new
+        // ones. Never Evi's own: `original` is what the panels go solid with
+        let mut table = vec![0u32; m.names.len()];
+        tables.retain(|&(t, at)| rewrite_table(at, &was[t], &now[t], &mut table));
+        let known = tables.len();
+        let old = NOW.lock().unwrap().replace(now.clone());
+        let show = || {
+            crate::paint::recolour();
+            crate::render::wake();
+            crate::colours::repaint();
+        };
+        if known > 0 {
+            show();
+        }
+        let first = t.elapsed().as_millis();
+        // (NOW's stay where they are: only this, one at a time, puts others there)
+        let ours: Vec<usize> = [&m.original, &was, &now].into_iter().chain(&old).chain(NOW.lock().unwrap().as_ref()).flatten().map(|t| t.as_ptr() as usize).collect();
+        let new = rewrite_tables(&was, &now, &ours);
+        if known == 0 || !new.is_empty() {
+            show();
+        }
+        log(&format!(
+            "themes: {} stylesheets on; {set:?} colours set, {panels} panels see-through; {known} of Phoenix's colour tables rewritten in {first} ms, {} more in {} ms",
+            sheets.len(),
+            new.len(),
+            t.elapsed().as_millis()
+        ));
+        tables.extend(new);
+        crate::backdrop::refresh();
     });
 }
 
-/// Phoenix's windows draw again (they redraw on input; this is the same as the mouse moving in)
+/// Phoenix's windows draw again: all of the main one (redraw.rs), also what GPUI keeps between frames in
+/// the colours it had; others when something in them changes (input, mostly)
 pub fn repaint() {
+    crate::redraw::everything();
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::Graphics::Gdi::{InvalidateRect, RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
     use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -819,6 +861,37 @@ mod tests {
 
     fn names() -> Vec<String> {
         ["background-base-low", "background-base-lower", "chat-background", "text-default", "text-strong", "white"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_phoenixs_tables_change() {
+        // Colours no other test has, the third theme beginning as the second
+        let theme = |a: u32, b: u32| (0..700).map(|i| if i < 4 { a + i } else { b + i * 7 }).collect::<Vec<u32>>();
+        let solid = vec![theme(0x5eed_1000, 0x5eed_2000), theme(0x5eed_3000, 0x5eed_4000), theme(0x5eed_3000, 0x5eed_8000)];
+        let glass = vec![solid[0].clone(), theme(0x5eed_a000, 0x5eed_b000), theme(0x5eed_a000, 0x5eed_f000)];
+        let (first, second, third, kept) = (solid[0].clone(), solid[1].clone(), solid[2].clone(), solid[2].clone());
+        let ours: Vec<usize> = solid.iter().chain(&glass).chain([&kept]).map(|t| t.as_ptr() as usize).collect();
+        let now = |t: &Vec<u32>| unsafe { t.as_ptr().add(600).read_volatile() };
+        // (more than once: memory another test gives back just then can take what is beside it out of a look)
+        let mut found = Vec::new();
+        assert!((0..20).any(|_| {
+            found.extend(rewrite_tables(&solid, &glass, &ours));
+            [now(&second), now(&third)] == [0x5eed_b000 + 4200, 0x5eed_f000 + 4200]
+        }));
+        assert_eq!(now(&first), 0x5eed_2000 + 4200);
+        for (t, table) in [(1, &second), (2, &third)] {
+            assert!(found.contains(&(t, table.as_ptr() as usize)));
+        }
+        // Evi's own copies stay
+        assert_eq!([now(&solid[1]), now(&solid[2]), now(&kept)], [0x5eed_4000 + 4200, 0x5eed_8000 + 4200, 0x5eed_8000 + 4200]);
+        // Solid again, from where they were; a table that has become something else is left alone
+        let mut room = vec![0; 700];
+        for (t, table) in [(1, &second), (2, &third)] {
+            let at = table.as_ptr() as usize;
+            assert!(rewrite_table(at, &glass[t], &solid[t], &mut room));
+            assert_eq!(now(table), now(&solid[t]));
+            assert!(!rewrite_table(at, &glass[t], &solid[t], &mut room));
+        }
     }
 
     #[test]

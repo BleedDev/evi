@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     gpui_abi,
-    native_rows::lists::{px, Arena, Div},
+    native_rows::lists::{px, Arena, Div, CORNER_RADII},
     plugins::{
         people::{self, Mark},
         services::{self, HeaderIcon},
@@ -37,6 +37,14 @@ const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
 const VEC_GROW_DYN_FN: usize = 0x0025_f640;
 const HITBOX_HOVERED: usize = 0x0b92_d7d0;
 const MOUSE_UP_VEC_OFF: usize = 0x1b0;
+/// GPUI's `MouseButton::Left`: `Navigate(Back | Forward)` takes 0 and 1. WM_LBUTTONUP passes 2 in
+/// 2.0.101989 (0x0f09_20fe), 2.0.102170 and 2.0.102203.
+const LEFT: u8 = 2;
+
+/// The bubble phase (0) of the left button coming up
+fn is_click(phase: u8, button: u8) -> bool {
+    phase == 0 && button == LEFT
+}
 
 pub(super) fn interactivity_ready() -> bool {
     READY.load(Ordering::Acquire)
@@ -122,11 +130,11 @@ unsafe extern "C" fn on_mouse_up(
     _app: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // DispatchPhase::Bubble == 0; MouseButton::Left == 0 at MouseUpEvent + 0x10.
-        if phase != 0 || data.is_null() || event.is_null() || hitbox.is_null() || window.is_null() {
+        if data.is_null() || event.is_null() || hitbox.is_null() || window.is_null() {
             return;
         }
-        if *event.add(0x10) != 0 {
+        // The button is at MouseUpEvent + 0x10
+        if !is_click(phase, *event.add(0x10)) {
             return;
         }
         let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
@@ -147,10 +155,10 @@ unsafe extern "C" fn on_mouse_up(
         };
         let anchor = HeaderAnchor {
             window: hwnd as u64,
-            left: (x - 14).max(0),
-            top: (y - 14).max(0),
-            right: (x + 14).max(0),
-            bottom: (y + 14).max(0),
+            left: (x - 16).max(0),
+            top: (y - 16).max(0),
+            right: (x + 16).max(0),
+            bottom: (y + 16).max(0),
         };
         if matches!(services::mount_icon_pressed(click.mount.as_mount(), &click.icon, anchor), Some(Reply::Pass)) {
             crate::render::open_plugin_dialog(click.icon.id.clone());
@@ -201,7 +209,27 @@ fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
     })
 }
 
-/// Appends up to 8 clickable 28x28 GPUI icon buttons (20x20 centered PNG `Img` + `MOUSE_UP_VT`)
+/// GPUI's `flex_none()`: no growing, no shrinking, basis auto
+unsafe fn flex_none(style: *mut u8) {
+    style.add(0xf0).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
+    style.add(0xf8).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
+    style.add(0x238).cast::<u64>().write(0xffff_ffff);
+}
+
+/// As Phoenix's own toolbar and composer buttons: their icon centred, corners of 8 px
+unsafe fn button_style(style: *mut u8) {
+    flex_none(style);
+    for corner in 0..4 {
+        px(style, CORNER_RADII + 8 * corner, 8.0);
+    }
+    *style.add(0x275) = 0; // Position::Relative
+    *style.add(0x277) = 1; // Display::Flex
+    *style.add(0x279) = 4; // AlignItems::Center
+    *style.add(0x27c) = 4; // JustifyContent::Center
+    *style.add(0x27d) = 5; // CursorStyle::PointingHand
+}
+
+/// Appends up to 8 clickable 32x32 GPUI icon buttons (20x20 centered PNG `Img` + `MOUSE_UP_VT`)
 /// into `parent` (`*mut Div`). Caller must ensure `interactivity_ready()` and `native_rows`
 /// arena readiness (`Arena::get()`) hold.
 pub(super) unsafe fn append_icon_buttons(
@@ -216,21 +244,11 @@ pub(super) unsafe fn append_icon_buttons(
     let arena = Arena::get();
     for icon in icons.into_iter().take(8) {
         let Some(uri) = icon_uri(&icon, argb) else { continue };
-        let mut btn = arena.cell(28.0, 28.0);
-        let s = arena.style_mut(&mut btn);
-        px(s, 0x1f8, 28.0);
-        px(s, 0x230, 4.0);
-        for edge in 0..4 {
-            px(s, 0x110 + 8 * edge, 4.0);
-        }
-        // CursorStyle::PointingHand == 5
-        *s.add(0x27d) = 5;
+        let mut btn = arena.cell(32.0, 32.0);
+        button_style(arena.style_mut(&mut btn));
 
         let mut inner = arena.cell(20.0, 20.0);
-        let is = arena.style_mut(&mut inner);
-        *is.add(0x275) = 1; // Position::Absolute
-        px(is, 0x1c8, 4.0); // top
-        px(is, 0x1e0, 4.0); // left
+        flex_none(arena.style_mut(&mut inner));
         arena.push_image((&mut inner as *mut Div).cast(), &uri);
         arena.child((&mut btn as *mut Div).cast(), &mut inner);
 
@@ -256,6 +274,25 @@ unsafe extern "C" fn detour(out: *mut Div, input: *mut Div, ctx: *const c_void) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_left_click_presses_a_button() {
+        assert!(is_click(0, LEFT));
+        assert!(!is_click(1, LEFT));
+        // Back, forward, right, middle
+        assert!([0, 1, 3, 4].iter().all(|b| !is_click(0, *b)));
+    }
+
+    #[test]
+    fn a_button_has_round_corners_and_no_border() {
+        let mut s = [0u8; 0x280];
+        unsafe { button_style(s.as_mut_ptr()) };
+        assert!(s[0x110..CORNER_RADII].iter().all(|b| *b == 0), "border widths");
+        for corner in s[CORNER_RADII..CORNER_RADII + 32].chunks(8) {
+            assert_eq!(corner, [[0; 4], 8.0_f32.to_le_bytes()].concat());
+        }
+        assert_eq!([s[0x275], s[0x277], s[0x279], s[0x27c], s[0x27d]], [0, 1, 4, 4, 5]);
+    }
 
     #[test]
     fn header_vtable_has_zero_size_for_safe_cross_allocator_drop() {

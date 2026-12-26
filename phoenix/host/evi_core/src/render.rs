@@ -15,6 +15,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::comp;
+use crate::in_frame::Which;
 use crate::log;
 use crate::paint::{Painter, Rect};
 use crate::scan::Image;
@@ -153,6 +154,10 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let orig: WNDPROC = std::mem::transmute(ORIG_PROC.load(Ordering::SeqCst));
+    // Evi's own, sent to itself: Phoenix draws Evi's page again
+    if crate::in_frame::answer(hwnd, msg) {
+        return LRESULT(0);
+    }
     // The main window's thread draws; frame.rs can't say so when its hook is off
     crate::cost::ui_thread_is_this();
     if let Some(r) = crate::cost::ui(crate::cost::Group::Window, || ours(hwnd, msg, wp, lp)) {
@@ -327,6 +332,17 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut gone_said = false;
     // Following Phoenix's settings animation this frame: presented at once
     let mut followed;
+    // The page that's part of Phoenix's frame (in_frame.rs), and what it's drawn into
+    let mut canvas: Option<PageCanvas> = None;
+    // ... since when it's open with Phoenix never having painted it, and the count of paints then
+    let mut unseen: Option<(Instant, usize)> = None;
+    let mut framed_page: Option<&'static str> = None;
+    // ... and since when none is
+    let mut idle: Option<Instant> = None;
+    // The dialog over it, the same way
+    let mut over: Option<PageCanvas> = None;
+    let mut over_idle: Option<Instant> = None;
+    let mut over_unseen: Option<Instant> = None;
     loop {
         followed = false;
         {
@@ -343,6 +359,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             if let Some(d) = ui.image_wait() {
                 wait = wait.min(d);
+            }
+            // (whether Phoenix painted the page, and when nobody needs its texture any more)
+            if let Some(t) = unseen.map(|u| u.0 + SEEN_WITHIN).or(idle.map(|t| t + KEEP_CANVAS)) {
+                wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+            }
+            for t in [over_idle.map(|t| t + KEEP_CANVAS), over_unseen.map(|t| t + OVER_WITHIN)].into_iter().flatten() {
+                wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             }
             // A pop-up's clock running out (notices.rs)
             if let Some(d) = ui.notices_wait() {
@@ -381,6 +404,45 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         } else {
             gone_said = false;
         }
+        // A page that's part of Phoenix's frame: Phoenix moves, fades and closes it
+        let framed = open.filter(|o| crate::in_frame::shows(o.page));
+        if framed.map(|o| o.page) != framed_page {
+            framed_page = framed.map(|o| o.page);
+            unseen = framed.map(|_| (Instant::now(), crate::in_frame::paints()));
+        }
+        if let Some((since, paints)) = unseen {
+            if crate::in_frame::paints() != paints {
+                unseen = None;
+            } else if since.elapsed() >= SEEN_WITHIN {
+                unseen = None;
+                crate::in_frame::off("Phoenix laid out settings without painting Evi's element");
+                wake();
+                continue;
+            }
+        }
+        if framed.is_some() {
+            closing = None;
+            idle = None;
+        } else if canvas.is_some() {
+            let since = *idle.get_or_insert_with(Instant::now);
+            if since.elapsed() >= KEEP_CANVAS {
+                (canvas, idle) = (None, None);
+                crate::in_frame::let_go(Which::Page);
+            }
+        }
+        if over_idle.is_some_and(|t| t.elapsed() >= KEEP_CANVAS) {
+            (over, over_idle) = (None, None);
+            crate::in_frame::let_go(Which::Over);
+        }
+        if let Some(t) = over_unseen {
+            if crate::in_frame::over_paints() > 0 {
+                over_unseen = None;
+            } else if t.elapsed() >= OVER_WITHIN {
+                over_unseen = None;
+                crate::in_frame::over_off("Phoenix's frames didn't take one");
+            }
+        }
+        ui.over_apart = framed.is_some() && crate::in_frame::over_on();
         // Pop-ups over Discord: on its main window, settings open or not
         crate::plugins::services::appearance::flush(&mut ui.p);
         crate::plugins::services::flush(&mut ui.data);
@@ -467,7 +529,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         }
         // Settings scaling or fading in Phoenix's latest frame, and an Evi page to show with it
         let moving_with = match look {
-            crate::frame::Settings::Drawn { s, opacity, centre, rest } if !look.at_rest() => {
+            crate::frame::Settings::Drawn { s, opacity, centre, rest } if framed.is_none() && !look.at_rest() => {
                 let shown = *SHOWN.lock().unwrap();
                 let page = open.map(|o| o.page).or(shown.map(|x| x.0));
                 let lay = shown.map(|x| x.1).or(steady.filter(|(_, ws)| *ws == size).map(|(r, _)| r));
@@ -475,7 +537,45 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             _ => None,
         };
+        // The number of the page drawn for Phoenix's frame
+        let mut handed = None;
+        let mut handed_over = false;
         match open {
+            Some(o) if framed.is_some() => {
+                let size = ((o.pane.right - o.pane.left).max(1) as u32, (o.pane.bottom - o.pane.top).max(1) as u32);
+                if canvas.as_ref().is_none_or(|c| c.canvas.size != size || c.dpi != dpi * zoom) {
+                    canvas = PageCanvas::new(&d3d, &ui.p, size, dpi * zoom, Which::Page).map_err(|e| crate::in_frame::off(&format!("no texture for the page: {e}"))).ok();
+                }
+                let Some(to) = canvas.as_mut() else {
+                    ui.painter().end()?;
+                    wake();
+                    continue;
+                };
+                // (while settings scales, the mouse isn't where the page is laid out)
+                let still = follow && look.at_rest() || !follow;
+                *PANE.lock().unwrap() = still.then_some((o.hwnd, o.pane, scale));
+                let pane = Rect::new(o.pane.left as f32 / scale, o.pane.top as f32 / scale, size.0 as f32 / scale, size.1 as f32 / scale);
+                let input = if still { take_input(&INPUT) } else { Input::new() };
+                ui.canvas = Some(to.bitmap.clone());
+                if ui.over_apart && ui.modal() {
+                    let size = layer.size;
+                    if over.as_ref().is_none_or(|c| c.canvas.size != size || c.dpi != dpi * zoom) {
+                        over = PageCanvas::new(&d3d, &ui.p, size, dpi * zoom, Which::Over).map_err(|e| crate::in_frame::over_off(&format!("no texture for one: {e}"))).ok();
+                        ui.over_apart = over.is_some();
+                    }
+                    ui.over = over.as_ref().map(|c| c.bitmap.clone());
+                }
+                ui.frame(o.page, pane, window, &input, dt);
+                (ui.canvas, handed_over) = (None, ui.over.take().is_some() && ui.modal());
+                HAND.store(ui.hand(), Ordering::Relaxed);
+                TYPING.store(ui.typing(), Ordering::Relaxed);
+                MODAL.store(ui.modal(), Ordering::Relaxed);
+                handed = Some(o.page);
+                // Only what's over the page is Evi's own layer's: a dialog
+                shown_on = (ui.modal() && !ui.over_apart).then_some(o.hwnd);
+                (last_s, lines_page, lines_until) = (1.0, None, None);
+                *SHOWN.lock().unwrap() = None;
+            }
             _ if moving_with.is_some() => {
                 let (page, lay, s, opacity, c, r) = moving_with.unwrap();
                 use windows::Foundation::Numerics::Matrix3x2;
@@ -630,6 +730,25 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         let px = |v: f32| (v * scale).round() as i32;
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
         ui.painter().end()?;
+        // (the dialog first: the frame the page asks for then has both)
+        match over.as_mut().filter(|_| handed_over) {
+            Some(c) => {
+                over_idle = None;
+                c.canvas.publish_over();
+                if crate::in_frame::over_paints() == 0 {
+                    over_unseen.get_or_insert_with(Instant::now);
+                }
+            }
+            None => {
+                if over.is_some() && over_idle.is_none() {
+                    over_idle = Some(Instant::now());
+                }
+                over_unseen = None;
+                crate::in_frame::over_gone();
+            }
+        }
+        // (nothing waits for the other: a page Phoenix is about to draw anyway goes with that frame)
+        let handed = handed.zip(canvas.as_mut()).map(|(page, c)| c.canvas.publish(page));
         // Present right away (not on the next vblank), to make the same composition as Phoenix's frame.
         // Nothing to show: the layer goes with Phoenix's next frame instead (comp.rs), keeping what
         // it shows until then
@@ -643,6 +762,34 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             log(&format!("pages: drew {:?} on {:#x} (topmost {}) at {}x{}, present {:?}", logged, layer.hwnd, layer.topmost, layer.size.0, layer.size.1, hr));
         }
         hr.ok()?;
+        // As many pages as Phoenix draws frames, no more. (Its thread may want the layers for one)
+        drop(layers);
+        if let Some(n) = handed {
+            crate::in_frame::wait_shown(n, framed_page.unwrap_or(""), Duration::from_millis(40));
+        }
+    }
+}
+
+/// Phoenix lays out and paints a page's element right after it says the page is open; after this
+/// long without, Evi's page goes over the frame instead
+const SEEN_WITHIN: Duration = Duration::from_secs(2);
+/// ... and the same for the first dialog of a run, which has the mouse and keys meanwhile
+const OVER_WITHIN: Duration = Duration::from_millis(400);
+/// How long a closed page's texture stays, for settings opened again
+const KEEP_CANVAS: Duration = Duration::from_secs(10);
+
+/// What a page in Phoenix's frame is drawn into
+struct PageCanvas {
+    canvas: crate::in_frame::Canvas,
+    bitmap: windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    dpi: f32,
+}
+
+impl PageCanvas {
+    unsafe fn new(d3d: &windows::Win32::Graphics::Direct3D11::ID3D11Device, p: &Painter, size: (u32, u32), dpi: f32, which: Which) -> windows::core::Result<PageCanvas> {
+        let canvas = crate::in_frame::Canvas::new(d3d, size, which)?;
+        let bitmap = p.bitmap_of(&canvas.texture, dpi)?;
+        Ok(PageCanvas { canvas, bitmap, dpi })
     }
 }
 

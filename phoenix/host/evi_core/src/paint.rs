@@ -158,6 +158,10 @@ pub fn tokens(img: &Image, theme: &str) -> Tokens {
             }
         }
     }
+    // Evi's pages stay solid over a wallpaper, like settings around them
+    for (k, v) in crate::colours::solid(theme) {
+        out.insert(k, Colour::hex(&format!("{v:08x}")));
+    }
     Tokens(out)
 }
 
@@ -202,6 +206,12 @@ pub struct Painter {
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: std::cell::Cell<windows::Foundation::Numerics::Matrix3x2>,
+}
+
+/// Where a painter drew before `turn_to`
+pub struct Turned {
+    target: Option<ID2D1Image>,
+    base: windows::Foundation::Numerics::Matrix3x2,
 }
 
 impl Painter {
@@ -465,9 +475,159 @@ impl Painter {
         unsafe { self.ctx.SetTransform(&(*m * self.base.get())) }
     }
 
+    /// A bitmap of `texture` to draw onto
+    pub unsafe fn bitmap_of(&self, texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, dpi: f32) -> windows::core::Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        self.ctx.CreateBitmapFromDxgiSurface(&windows::core::Interface::cast::<IDXGISurface>(texture)?, Some(&props))
+    }
+
+    /// Between `begin` and `end`: drawing goes onto `bitmap`, with (x, y) at its corner, until `turn_back`
+    pub fn turn_to(&self, bitmap: &ID2D1Bitmap1, x: f32, y: f32) -> Turned {
+        use windows::Foundation::Numerics::Matrix3x2;
+        let base = self.base.replace(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -x, M32: -y });
+        let target = unsafe {
+            let target = self.ctx.GetTarget().ok();
+            self.ctx.SetTarget(bitmap);
+            self.ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target
+        };
+        self.set_transform(&Matrix3x2::identity());
+        Turned { target, base }
+    }
+
+    pub fn turn_back(&self, was: Turned) {
+        unsafe { self.ctx.SetTarget(was.target.as_ref()) };
+        self.base.set(was.base);
+        self.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
+    }
+
     pub unsafe fn end(&self) -> windows::core::Result<()> {
         let r = self.ctx.EndDraw(None, None);
         self.ctx.SetTarget(None);
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::*;
+
+    unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 400,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+        tex.unwrap()
+    }
+
+    /// Cards, icons and a switch, as the Plugins page has them
+    unsafe fn page(p: &Painter, tex: &ID3D11Texture2D) {
+        p.begin_surface(&tex.cast().unwrap(), 120.0).unwrap();
+        for i in 0..6 {
+            let r = Rect::new(8.0 + (i % 2) as f32 * 250.0, 8.0 + (i / 2) as f32 * 100.0, 240.0, 90.0);
+            p.fill(r, 12.0, Colour([1.0, 1.0, 1.0, 0.1]));
+            p.stroke(r, 12.0, 1.0, Colour([1.0, 1.0, 1.0, 0.2]));
+            p.icon("close", r.x + 180.0, r.y + 60.0, 20.0, Colour([1.0, 1.0, 1.0, 0.7]));
+            p.circle(r.x + 200.0, r.y + 20.0, 9.0, Colour([1.0, 1.0, 1.0, 1.0]));
+        }
+        p.end().unwrap();
+    }
+
+    unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut copy = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+        let (copy, ctx) = (copy.unwrap(), dev.GetImmediateContext().unwrap());
+        ctx.CopyResource(&copy, tex);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let mut out = Vec::new();
+        for y in 0..desc.Height {
+            out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), desc.Width as usize * 4));
+        }
+        ctx.Unmap(&copy, 0);
+        out
+    }
+
+    /// How many of `frames` frames of the page come out wrong while a wallpaper is drawn on `back`
+    unsafe fn wrong_frames(dev: &ID3D11Device, back: ID3D11Device, frames: usize) -> usize {
+        let img = Image::current().unwrap();
+        let p = Painter::new(&img, &dev.cast().unwrap()).unwrap();
+        let tex = target(dev);
+        page(&p, &tex);
+        let right = pixels(dev, &tex);
+        let stop = AtomicBool::new(false);
+        let back = std::sync::Mutex::new(Some(SendDevice(back)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let SendDevice(back) = back.lock().unwrap().take().unwrap();
+                let p = Painter::new(&Image::current().unwrap(), &back.cast().unwrap()).unwrap();
+                let tex = target(&back);
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = p.begin_surface(&tex.cast().unwrap(), 96.0);
+                    p.fill(Rect::new(0.0, 0.0, 640.0, 400.0), 0.0, Colour([0.1, 0.1, 0.1, 1.0]));
+                    let _ = p.end();
+                }
+            });
+            // Also when a check below fails, or the scope would wait for the other thread forever
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            let mut wrong = 0;
+            for _ in 0..frames {
+                page(&p, &tex);
+                // Rarely (1 frame in 18,000) one edge pixel is a shade off for a single frame, also with
+                // two devices. The damage this looks for is whole shapes: hundreds of pixels and more
+                let off = pixels(dev, &tex).chunks(4).zip(right.chunks(4)).filter(|(a, b)| a != b).count();
+                wrong += (off > 16) as usize;
+            }
+            wrong
+        })
+    }
+    struct SendDevice(ID3D11Device);
+    unsafe impl Send for SendDevice {}
+
+    /// On one shared device this lost the device itself (DXGI_ERROR_DEVICE_REMOVED)
+    #[test]
+    fn evis_page_and_menus_are_never_see_through() {
+        let glass = Colour([0.1, 0.2, 0.3, 0.4]);
+        let of = |names: &[&str]| crate::ui::Dl::new(&Tokens(names.iter().map(|n| (n.to_string(), glass)).collect()));
+        let c = of(&["background-base-low", "background-surface-higher"]);
+        assert_eq!([c.pane, c.popout].map(|c| c.0), [[0.1, 0.2, 0.3, 1.0]; 2]);
+        assert_eq!(of(&["background-surface-high"]).popout.0, [0.1, 0.2, 0.3, 1.0]);
+    }
+
+    #[test]
+    fn the_wallpaper_never_spoils_a_page() {
+        unsafe {
+            let (page, _) = crate::comp::new_device().unwrap();
+            let (back, _) = crate::comp::new_device().unwrap();
+            assert_eq!(wrong_frames(&page, back, 300), 0);
+        }
     }
 }

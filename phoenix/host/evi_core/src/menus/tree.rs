@@ -42,6 +42,10 @@ pub(super) unsafe fn release(more: &[Vec<u64>]) {
 
 #[derive(Clone)]
 struct Binding {
+    /// Phoenix's id for the row. An open menu is rebuilt over and over and Phoenix finds the
+    /// selected row, its submenu and its action by id, so it has to be the same in every build:
+    /// with a new one the selection jumps to the menu's first item and the row can't be used.
+    row: String,
     plugin: String,
     target: String,
     entry: Entry,
@@ -130,8 +134,9 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
         }
         (*out).cap = rows.len();
         (*out).ptr = ptr;
-        for row in rows {
+        for (k, row) in rows.iter().enumerate() {
             let child = Binding {
+                row: child_id(&binding.row, k),
                 plugin: binding.plugin.clone(),
                 target: binding.target.clone(),
                 entry: row.clone(),
@@ -178,16 +183,14 @@ fn branch_layout(item: &mut [u64]) {
 }
 
 unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
     let branch = !binding.entry.children.is_empty();
     let owner = OwnedRc::new(binding)?;
-    let entry = &owner.data().entry;
-    let id = format!("evi:{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let Binding { entry, row, .. } = owner.data();
     let mut item = make(
         m,
         native::ITEM,
         &entry.label,
-        &id,
+        row,
         entry.subtext.as_deref(),
         entry.danger,
         entry.checked.filter(|_| crate::host::has("checks")),
@@ -203,9 +206,20 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
     Some(item)
 }
 
-pub(super) unsafe fn build(m: &Make, plugin: String, entry: Entry, target: String) -> Option<Vec<u64>> {
+/// A row's id: its plugin and its place among that plugin's rows, not the item's own id, which
+/// names one build of the menu.
+fn row_id(plugin: &str, n: usize) -> String {
+    format!("evi:{plugin}:{n}")
+}
+
+fn child_id(parent: &str, k: usize) -> String {
+    format!("{parent}.{k}")
+}
+
+/// `n`: the row's place among its plugin's rows
+pub(super) unsafe fn build(m: &Make, plugin: String, n: usize, entry: Entry, target: String) -> Option<Vec<u64>> {
     let (account, revision) = current_binding()?;
-    owned(m, Binding { plugin, target, entry, account, revision })
+    owned(m, Binding { row: row_id(&plugin, n), plugin, target, entry, account, revision })
 }
 
 #[cfg(test)]
@@ -213,6 +227,18 @@ mod tests {
     use super::*;
     use crate::gpui_abi::RcOwner;
     use std::mem::size_of;
+
+    #[test]
+    fn row_ids_are_the_same_in_every_build() {
+        let menu = || {
+            let a = row_id("redactor-plus", 0);
+            [child_id(&a, 0), child_id(&a, 1), a, row_id("redactor-plus", 1), row_id("message-logger-plus", 0)]
+        };
+        assert_eq!(menu(), menu());
+        let ids = menu();
+        assert!(ids.iter().all(|i| i.starts_with("evi:")));
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len());
+    }
 
     #[test]
     fn submenu_owns_the_same_row_and_a_single_builder() {

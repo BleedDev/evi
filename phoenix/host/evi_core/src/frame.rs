@@ -67,6 +67,11 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed) && !OFF.load(Ordering::Relaxed)
 }
 
+/// Evi hears of each frame once it's complete, before it's sorted
+pub fn hooked() -> bool {
+    OVERLAY.get().is_some()
+}
+
 /// Probe mode (a file named `probe` next to evi_core.dll): a test square, a dot on each tinted
 /// row, and a log of each step, to check all this live
 pub fn probe() -> bool {
@@ -321,7 +326,7 @@ unsafe fn learn(scene: *const u8, w: f32, h: f32) -> Option<usize> {
     }
 }
 
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     if s == 0.0 {
         return [l; 3];
     }
@@ -347,7 +352,7 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
 }
 
-fn rgb_to_hsl(r: f32, g: f32, b: f32) -> [f32; 3] {
+pub(crate) fn rgb_to_hsl(r: f32, g: f32, b: f32) -> [f32; 3] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = (max + min) / 2.0;
@@ -450,6 +455,13 @@ unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
 unsafe extern "C" fn overlay_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32, scale: f32) {
     OVERLAY.get().unwrap().call(this, scene, w, h, scale);
     crate::cost::frame_done();
+    if !scene.is_null() {
+        crate::cost::ui(crate::cost::Group::Frame, || {
+            if std::panic::catch_unwind(|| crate::in_frame::paint_over(scene, scale)).is_err() {
+                crate::in_frame::over_off("painting one panicked");
+            }
+        });
+    }
     if OFF.load(Ordering::Relaxed) || scene.is_null() {
         return;
     }
@@ -484,6 +496,16 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             }
         }
         let Some((ptr, len)) = quads(scene) else { return };
+        crate::redraw::seen(scene, [dw, dh]);
+        if crate::glass::any() {
+            let quads: Vec<crate::glass::Quad> = (0..len)
+                .map(|i| ptr.add(i * QUAD) as *const u8)
+                .map(|q| if rd::<u32>(q, BG_TAG) == 0 { crate::glass::Quad { order: rd(q, ORDER), bounds: rd(q, BOUNDS), mask: rd(q, MASK), colour: rd(q, SOLID) } } else { crate::glass::Quad::NONE })
+                .collect();
+            for (i, alpha) in crate::glass::frame(&quads, [dw, dh], scale) {
+                wr(ptr.add(i * QUAD), SOLID + 12, alpha);
+            }
+        }
         look_for_settings(ptr, len, dw, dh, scale, n);
         let danger = crate::tint::danger();
         let bar = (2.0 * scale).round().max(1.0);
@@ -705,7 +727,7 @@ fn settings_log(msg: String) {
 /// The settings window's (bounds, alpha) among a frame's plain-coloured quads: the biggest one centred
 /// on the viewport and smaller than it both ways; the most opaque of those the same size (its shadows
 /// are). With `rest`, only one that size and shape, or scaled with the animation
-fn window_quad(quads: impl Iterator<Item = ([f32; 4], f32)>, viewport: [f32; 2], scale: f32, rest: Option<[f32; 4]>) -> Option<([f32; 4], f32)> {
+pub(crate) fn window_quad(quads: impl Iterator<Item = ([f32; 4], f32)>, viewport: [f32; 2], scale: f32, rest: Option<[f32; 4]>) -> Option<([f32; 4], f32)> {
     let mut best: Option<([f32; 4], f32)> = None;
     for (b, alpha) in quads {
         let [x, y, w, h] = b;

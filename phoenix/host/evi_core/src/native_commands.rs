@@ -304,6 +304,8 @@ fn normalize_value(param: &Parameter, value: &str) -> String {
             }
             value.into()
         }
+        // Phoenix's own list fills in "True" and "False"
+        Kind::Boolean => value.to_ascii_lowercase(),
         _ => value.into(),
     }
 }
@@ -865,6 +867,16 @@ mod tests {
         for line in ["when:Twos", "when:Three", "when:", "text:a text:b"] {
             assert!(arguments(&cmd, line).is_none(), "{line}");
         }
+    }
+
+    #[test]
+    fn yes_or_no_in_any_case() {
+        let mut cmd = sample();
+        cmd.shape = Shape::Options(vec![Parameter { name: "all".into(), description: "all".into(), required: false, kind: Kind::Boolean, choices: Vec::new() }]);
+        for (line, args) in [("all:False", "all=false"), ("True", "all=true"), ("all:true", "all=true"), ("all=FALSE", "all=false")] {
+            assert_eq!(arguments(&cmd, line).as_deref(), Some(args), "{line}");
+        }
+        assert!(arguments(&cmd, "all:maybe").is_none());
     }
 
     #[test]

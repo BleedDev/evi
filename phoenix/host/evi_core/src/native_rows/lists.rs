@@ -89,6 +89,18 @@ impl Arena {
         div
     }
 
+    /// An empty div as wide and high as what it's in, as any element
+    pub(crate) unsafe fn filling(&self, out: *mut u8) {
+        let mut div = Div([MaybeUninit::uninit(); 0x88]);
+        (self.new)(&mut div);
+        let s = (self.style)(&mut div);
+        for side in [0x1e8, 0x1f0] {
+            // (a part of the parent's: all of it)
+            s.add(side).cast::<[u32; 2]>().write([2, 1f32.to_bits()]);
+        }
+        (self.any_div)(out, &mut div);
+    }
+
     /// Build a native GPUI `Img` (`w_full().h_full().object_fit(Contain)`) from a data/file URI
     /// and push it into `parent` as an arena-owned `AnyElement`.
     pub(crate) unsafe fn push_image(&self, parent: *mut u8, uri: &str) {
@@ -120,8 +132,8 @@ impl Arena {
         *style.add(0x275) = 1;
         px(style, 0x1c8, y);
         px(style, 0x1e0, x);
-        for edge in 0..4 {
-            px(style, 0x110 + 8 * edge, radius);
+        for corner in 0..4 {
+            px(style, CORNER_RADII + 8 * corner, radius);
         }
         style.add(0x250).cast::<u32>().write(1);
         style.add(0x254).cast::<[f32; 4]>().write(color);
@@ -133,6 +145,9 @@ fn rgb_color(rgb: u32) -> [f32; 4] {
     let [_, r, g, b] = rgb.to_be_bytes();
     gpui_abi::rgb_to_hsla([r, g, b, 255])
 }
+
+/// Where a style keeps its four corner radii. (The border widths are the four before them.)
+pub(crate) const CORNER_RADII: usize = 0x130;
 
 pub(crate) unsafe fn px(style: *mut u8, at: usize, value: f32) {
     style.add(at).cast::<[u32; 2]>().write([0, value.to_bits()]);

@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+use crate::in_frame::Which;
 use crate::paint::{Painter, Rect};
 use crate::scan::Image;
 use crate::ui::{Input, Ui};
@@ -73,6 +74,25 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
     } else {
         ui.show_tab(page, tab);
     }
+    // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs)
+    let mut canvas = match std::env::var_os("EVI_IN_FRAME") {
+        Some(_) => {
+            let c = crate::in_frame::Canvas::new(&dev, ((pane.w * scale).round() as u32, (pane.h * scale).round() as u32), Which::Page).map_err(e)?;
+            ui.canvas = Some(ui.painter().bitmap_of(&c.texture, 96.0 * scale).map_err(e)?);
+            Some(c)
+        }
+        None => None,
+    };
+    // ... and a dialog into another, over all of it
+    let over = match canvas {
+        Some(_) => {
+            let c = crate::in_frame::Canvas::new(&dev, (pw, ph), Which::Over).map_err(e)?;
+            ui.over = Some(ui.painter().bitmap_of(&c.texture, 96.0 * scale).map_err(e)?);
+            ui.over_apart = true;
+            Some(c)
+        }
+        None => None,
+    };
     let win = Rect::new(0.0, 0.0, window.0, window.1);
     let settle = Step { mouse: None, click: false, chars: Vec::new(), wheel: 0.0 };
     let mut all: Vec<&Step> = vec![&settle];
@@ -137,26 +157,61 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("frames {n}: median {:.2} ms, p90 {:.2} ms, max {:.2} ms", times[n / 2], times[n * 9 / 10], times[n - 1]);
     }
-    // Read back
-    let mut sd = desc;
-    sd.Usage = D3D11_USAGE_STAGING;
-    sd.BindFlags = 0;
-    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    let mut staging = None;
-    dev.CreateTexture2D(&sd, None, Some(&mut staging)).map_err(e)?;
-    let staging = staging.unwrap();
-    ctx.CopyResource(&staging, &tex);
-    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(e)?;
-    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
-    for y in 0..ph {
-        let row = std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), (pw * 4) as usize);
-        for px in row.chunks(4) {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    // EVI_BENCH_SWITCH=n: every page opened n times in turn, timed as the live renderer opens one
+    if let Some(n) = std::env::var("EVI_BENCH_SWITCH").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let mut times = vec![Vec::new(); crate::pages::PAGES.len()];
+        for _ in 0..n {
+            for (i, (_, page)) in crate::pages::PAGES.iter().enumerate() {
+                // (as long after the last one as a quick click)
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let t = std::time::Instant::now();
+                ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
+                ui.frame(page, pane, win, &Input::new(), 1.0 / 60.0);
+                ui.painter().end().map_err(e)?;
+                match canvas.as_mut() {
+                    Some(c) => drop(c.publish(page)),
+                    None => ctx.Flush(),
+                }
+                times[i].push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        for (t, (_, page)) in times.iter_mut().zip(crate::pages::PAGES) {
+            let first = t[0];
+            t.sort_by(f64::total_cmp);
+            println!("{page}: first {first:.1} ms, median {:.1} ms, worst {:.1} ms", t[n / 2], t[n - 1]);
         }
     }
-    ctx.Unmap(&staging, 0);
+    if let Some(c) = canvas {
+        ctx.CopySubresourceRegion(&tex, 0, (pane.x * scale).round() as u32, (pane.y * scale).round() as u32, 0, &c.texture, 0, None);
+    }
+    let mut px = read_back(&dev, &ctx, &tex, desc).map_err(e)?;
+    if let Some(c) = over.filter(|_| ui.modal()) {
+        // As GPUI's shader and blending do it: premultiplied, over what's there
+        for (under, over) in px.chunks_mut(4).zip(read_back(&dev, &ctx, &c.texture, desc).map_err(e)?.chunks(4)) {
+            for i in 0..3 {
+                under[i] = (over[i] as f32 + under[i] as f32 * (1.0 - over[3] as f32 / 255.0)).round().min(255.0) as u8;
+            }
+        }
+    }
+    let rgba: Vec<u8> = px.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
     std::fs::write(out, png(pw, ph, &rgba)).map_err(|e| e.to_string())
+}
+
+/// A texture's pixels, BGRA
+unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
+    (sd.Usage, sd.BindFlags, sd.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+    let mut staging = None;
+    dev.CreateTexture2D(&sd, None, Some(&mut staging))?;
+    let staging = staging.unwrap();
+    ctx.CopyResource(&staging, tex);
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+    let mut out = Vec::with_capacity((sd.Width * sd.Height * 4) as usize);
+    for y in 0..sd.Height {
+        out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), (sd.Width * 4) as usize));
+    }
+    ctx.Unmap(&staging, 0);
+    Ok(out)
 }
 
 fn crc32(data: &[u8]) -> u32 {

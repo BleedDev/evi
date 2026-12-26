@@ -355,6 +355,7 @@ fn groups() -> Vec<Group> {
         discord_ops::group(),
         quests::group(),
         blur::group(),
+        crate::page_element::group(),
     ]
 }
 
@@ -572,6 +573,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_composer_actions"
                 | "native_discord_ops"
                 | "native_quests"
+                | "native_page"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -729,6 +731,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
             "native_blur" => "fast image previews",
+            "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",
         };
         let mut bad = g.differences(&see);

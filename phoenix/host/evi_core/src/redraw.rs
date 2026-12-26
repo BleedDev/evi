@@ -1,0 +1,94 @@
+//! All of Phoenix's window drawn again.
+//!
+//! GPUI replays a view that didn't change from the frame before, so after Phoenix's colours were
+//! rewritten the chat and the lists kept the old ones until something in them changed (2026-12-26: black
+//! panels over a wallpaper). `Window::refresh` is what Phoenix calls itself when its theme changes:
+//! the next frame is made without any of that.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+
+use crate::scan::Image;
+
+/// All of `Window::refresh(window)`: nothing while the window is being drawn (its invalidator's phase),
+/// else `window.refreshing = true` and the invalidator made dirty
+const REFRESH: &str = "48 83 ec 28 48 89 c8 48 8b 89 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 51 10 73 ?? 0f b6 51 70 80 c2 fd 80 fa fd 77 ?? c6 80 ?? ?? 00 00 01 b2 01 48 83 c4 28 e9";
+
+static CALL: AtomicUsize = AtomicUsize::new(0);
+/// The main window's `Window`, and the HWND it was seen for
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+static HWND_OF: AtomicUsize = AtomicUsize::new(0);
+static WANTED: AtomicBool = AtomicBool::new(false);
+const TIMER: usize = 0x4576_6951;
+
+pub fn find(img: &Image) -> Result<usize, String> {
+    match img.find_text_hex(REFRESH)[..] {
+        [f] if img.function_start(f) == Some(f) => Ok(f),
+        ref v => Err(format!("GPUI's Window::refresh: {} places", v.len())),
+    }
+}
+
+pub fn install(img: &Image) -> Result<(), String> {
+    CALL.store(find(img)?, Ordering::Release);
+    Ok(())
+}
+
+/// A frame `size` big (device px) is being made for this scene (Phoenix's UI thread)
+pub fn seen(scene: *const u8, size: [f32; 2]) {
+    let (Some(window), Some(hwnd)) = (crate::in_frame::window_of(scene as usize), crate::pages::main_hwnd()) else { return };
+    if WINDOW.load(Ordering::Relaxed) == window && HWND_OF.load(Ordering::Relaxed) == hwnd as usize {
+        return;
+    }
+    let (w, h) = crate::comp::client_size(hwnd);
+    if (w as f32 - size[0]).abs() <= 1.0 && (h as f32 - size[1]).abs() <= 1.0 {
+        WINDOW.store(window, Ordering::Relaxed);
+        HWND_OF.store(hwnd as usize, Ordering::Relaxed);
+    }
+}
+
+/// The whole window with its next frame (any thread, never waits)
+pub fn everything() {
+    if CALL.load(Ordering::Acquire) != 0 {
+        WANTED.store(true, Ordering::Release);
+        crate::in_frame::send();
+    }
+}
+
+/// Evi's message arrived in Phoenix's main window (its UI thread)
+pub unsafe fn answer(hwnd: HWND) {
+    let (call, window) = (CALL.load(Ordering::Acquire), WINDOW.load(Ordering::Relaxed));
+    if call == 0 || window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize || !WANTED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    // As the function itself does: `window.invalidator` (an Rc<RefCell>), whether it's free and the phase
+    let invalidator = *((window + std::ptr::read_unaligned((call + 10) as *const u32) as usize) as *const usize);
+    let free = *((invalidator + 0x10) as *const usize) < 0x7fff_ffff_ffff_ffff;
+    if !free || drawing(*((invalidator + 0x70) as *const u8)) {
+        WANTED.store(true, Ordering::Release);
+        SetTimer(hwnd, TIMER, 15, Some(later));
+        return;
+    }
+    std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call)(window);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+/// Prepaint or paint (0: nothing, 3: focus). The function's own test: `phase - 3 > 0xfd`, in a byte
+fn drawing(phase: u8) -> bool {
+    phase.wrapping_sub(3) > 0xfd
+}
+
+unsafe extern "system" fn later(hwnd: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(hwnd, id);
+    answer(hwnd);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_window_being_drawn_waits() {
+        assert_eq!([0, 1, 2, 3].map(super::drawing), [false, true, true, false]);
+    }
+}

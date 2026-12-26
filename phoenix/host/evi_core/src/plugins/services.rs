@@ -23,6 +23,7 @@ pub(crate) mod gestures;
 pub(crate) mod history;
 pub(crate) mod hotkeys;
 mod panel;
+pub(crate) mod rest;
 pub(crate) mod review;
 pub(crate) mod sounds;
 pub(crate) mod viewer;

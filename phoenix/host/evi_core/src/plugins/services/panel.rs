@@ -201,6 +201,7 @@ pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, se
     let event = state.registry.invoke(&cmd.name, call, here).map_err(|_| "Command changed. Try again.")?;
     drop(state);
     l.ctx.asked.store(0, Ordering::Release);
+    rest::pressed(&l.ctx);
     match unsafe { send(l.vt, &event) } {
         Reply::Command(outcome) => Ok(outcome),
         _ => Err("No reply".into()),

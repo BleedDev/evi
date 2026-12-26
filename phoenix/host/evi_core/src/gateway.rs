@@ -39,7 +39,7 @@ static HOOK: OnceLock<GenericDetour<InflateFn>> = OnceLock::new();
 /// plugin replaced goes to Phoenix as a clone of Evi's bytes, so its buffer comes from Phoenix's own
 /// allocator and Phoenix frees it as it frees any message. (The message it replaces, also Phoenix's,
 /// is left alone: a few KB for each message a plugin changed.)
-type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
+pub(crate) type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
 static CLONE: OnceLock<CloneFn> = OnceLock::new();
 
 /// `push rbp; push r14; push rsi; push rdi; push rbx; sub rsp,0x20; lea rbp,[rsp+0x20]; mov rdi,rcx;
@@ -63,13 +63,18 @@ unsafe fn put(o: &mut Inflated, v: &[u8]) {
         o.len = v.len();
         return;
     }
-    let Some(clone) = CLONE.get() else { return };
+    let Some(&clone) = CLONE.get() else { return };
+    if let Some(out) = vec(clone, v) {
+        (o.cap, o.ptr, o.len) = (out[0], out[1] as *mut u8, out[2]);
+    }
+}
+
+/// Phoenix's own `Vec<u8>` (cap, ptr, len) of these bytes
+pub(crate) unsafe fn vec(clone: CloneFn, v: &[u8]) -> Option<[usize; 3]> {
     let from = [v.len(), v.as_ptr() as usize, v.len()];
     let mut out = [0usize; 3];
     clone(&mut out, &from);
-    if out[1] != 0 && out[2] == v.len() {
-        (o.cap, o.ptr, o.len) = (out[0], out[1] as *mut u8, out[2]);
-    }
+    (out[1] != 0 && out[2] == v.len()).then_some(out)
 }
 
 /// Closed until Evi's plugins have started. Discord can sign in before they have, and READY isn't

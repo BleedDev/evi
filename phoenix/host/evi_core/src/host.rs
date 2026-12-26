@@ -36,6 +36,7 @@ pub struct HostCtx {
     pub(crate) asked: AtomicU8,
     /// What it may ask you for (`Consent::bit`)
     pub(crate) may_ask: AtomicU8,
+    pub(crate) rest: crate::plugins::services::rest::State,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
     said_slow: AtomicBool,
@@ -78,7 +79,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -110,6 +111,7 @@ impl HostCtx {
     pub(crate) fn pressed_about(&self, about: Option<Subject>) {
         *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
         self.asked.store(0, Ordering::Release);
+        crate::plugins::services::rest::pressed(self);
     }
 
     pub(crate) fn moved(&self) {
@@ -335,9 +337,13 @@ unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void
     let answer = crate::plugins::services::exchange(&Arc::from_raw(ptr), request.get());
     push(sink, Str::new(&answer));
 }
-/// Direct Discord REST requests still have no backend.
-unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
-    false
+unsafe extern "C" fn h_discord(c: *mut c_void, req: *const RawRequest, user: *mut c_void, done: FetchDone) -> bool {
+    if req.is_null() || !has("discord") {
+        return false;
+    }
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    crate::plugins::services::rest::request(&Arc::from_raw(ptr), &*req, user, done)
 }
 // Evi doesn't mute you or write in the message box yet: both went through Phoenix's accessibility
 // tree, which costs every frame once it's asked for (pages.rs)
@@ -367,6 +373,7 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
         "drafts" => Some("drafts"),
         "voice_select" => Some("voice_select"),
         "voice" => Some("native_voice_ops"),
+        "discord" => Some("native_requests"),
         _ => None,
     };
     if let Some(integration) = looked_for {

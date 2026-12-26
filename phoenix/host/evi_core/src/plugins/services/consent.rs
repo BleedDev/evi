@@ -1,6 +1,6 @@
 //! What a plugin may do once you've said yes. Evi asks one time, keeps the answer for the account
 //! shown, and the plugin's settings have a row to change it.
-use super::{chats, history, review, voice, Ticket};
+use super::{chats, history, rest, review, voice, Ticket};
 use crate::{host::HostCtx, plugins::UiItem};
 use evi_plugin::extensions::Error;
 use std::{
@@ -37,7 +37,7 @@ pub(crate) struct Consent {
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
 }
 
-static ALL: [&Consent; 3] = [&chats::SAVED, &chats::TYPING, &voice::VOICE];
+static ALL: [&Consent; 4] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS];
 
 /// The settings rows of what a plugin was answered on, or may ask
 pub(super) fn rows(ctx: &HostCtx) -> impl Iterator<Item = UiItem> + '_ {

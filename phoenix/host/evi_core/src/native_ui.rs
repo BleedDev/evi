@@ -38,6 +38,8 @@ mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
+pub(crate) mod requests;
+pub(crate) mod rest;
 pub(crate) mod sidebar;
 pub(crate) mod targets;
 pub(crate) mod typing;
@@ -364,15 +366,16 @@ fn groups() -> Vec<Group> {
         history_ops::group(),
         discord_ops::group(),
         quests::group(),
+        rest::group(),
         blur::group(),
         crate::page_element::group(),
     ]
 }
 
 /// Why a group stays off on a Phoenix nobody read by hand yet: quests read and write Phoenix's own
-/// structures at offsets the group's evidence doesn't all show
+/// structures at offsets the group's evidence doesn't all show, and requests start from one of them
 fn unchecked(img: &Image, name: &str) -> Option<String> {
-    (name == "native_quests" && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
+    (matches!(name, "native_quests" | "native_rest") && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
 }
 
 struct Pending {
@@ -583,6 +586,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_composer_actions"
                 | "native_discord_ops"
                 | "native_quests"
+                | "native_rest"
                 | "native_page"
                 | "native_profile_popout"
                 | "native_profile_full"
@@ -676,7 +680,7 @@ fn start_again(now_in: &[&str]) {
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 10] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 11] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
@@ -687,6 +691,7 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
         ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
         ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
+        ("native_requests", |i| drop(requests::find(i)), requests::install),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -701,6 +706,9 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         crate::host::able(name, ok);
         if name == "native_identify" {
             crate::host::able("identify_properties", ok);
+        }
+        if name == "native_requests" {
+            crate::host::able("discord", rest::available());
         }
         settled(name);
         if ok && !early {
@@ -729,6 +737,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
         ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
         ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
+        ("native_requests", "discord", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,
@@ -761,6 +770,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_history_ops" => "native_history_ops",
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
+            "native_rest" => "discord",
             "native_blur" => "fast image previews",
             "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",

@@ -353,6 +353,9 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
             log(&format!("plugins: {id} may reach {}", hosts.join(", ")));
         }
         let _ = ctx.hosts.set(hosts);
+        if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, api), std::mem::size_of::<Str>()) {
+            ctx.rest.declare(id, (*vt).api.get());
+        }
         Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: Mutex::default(), _host: host, ctx }
     };
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((loaded.vt as usize, id.to_string()));

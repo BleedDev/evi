@@ -40,9 +40,9 @@ pub(super) fn fields(build: u64) -> Option<(usize, usize)> {
 }
 
 /// `fields` of the Phoenix that's running, set before the group is on
-static FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
+pub(super) static FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
 
-unsafe fn ready(img: &Image) -> Result<(), String> {
+pub(super) unsafe fn ready(img: &Image) -> Result<(), String> {
     let found = fields(img.id).ok_or("it hasn't been checked on this Phoenix yet")?;
     FIELDS.get_or_init(|| found);
     Ok(())
@@ -54,8 +54,8 @@ const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
 const VIDEO_PROGRESS_FN: usize = 0x112f_26b9;
 const QUESTS_GET_FN: usize = 0x10fd_09e0;
 
-const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
-const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
+pub(super) const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
+pub(super) const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const ENROLL_ROUTE_FN: usize = 0x0d66_6f1a;
 const CLAIM_REWARD_ROUTE_FN: usize = 0x0d66_7f1a;
 const HEARTBEAT_ROUTE_FN: usize = 0x0d66_7bb9;
@@ -176,7 +176,7 @@ impl AdDecisionData {
 
 // Verified `core::panic::Location` layout passed as `arg6` to `Client::spawn` (`0x0c29_25e0`).
 #[repr(C)]
-struct PhxLocation {
+pub(super) struct PhxLocation {
     file_ptr: *const u8,
     file_len: usize,
     line: u32,
@@ -185,7 +185,7 @@ struct PhxLocation {
 unsafe impl Sync for PhxLocation {}
 
 const EVI_LOC_FILE: &[u8] = b"evi/quests.rs";
-static EVI_LOCATION: PhxLocation = PhxLocation {
+pub(super) static EVI_LOCATION: PhxLocation = PhxLocation {
     file_ptr: EVI_LOC_FILE.as_ptr(),
     file_len: EVI_LOC_FILE.len(),
     line: 1,
@@ -293,12 +293,12 @@ impl QuestOpError {
 /// Phoenix's client, kept as Phoenix's own requests keep it: the future uses the client's
 /// `HttpClient` until it's done. If Phoenix has let go of it by then, it's left where it is, as only
 /// Phoenix can free it.
-struct KeptClient(*const AtomicUsize);
+pub(super) struct KeptClient(*const AtomicUsize);
 unsafe impl Send for KeptClient {}
 
 impl KeptClient {
     /// `arc_inner`: a client that's pinned right now
-    unsafe fn new(arc_inner: usize) -> Self {
+    pub(super) unsafe fn new(arc_inner: usize) -> Self {
         let strong = arc_inner as *const AtomicUsize;
         (*strong).fetch_add(1, Ordering::Relaxed);
         Self(strong)

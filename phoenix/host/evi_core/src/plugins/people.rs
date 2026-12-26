@@ -28,12 +28,17 @@ pub(crate) fn set_theme(tokens: &Tokens) {
 }
 
 pub(crate) fn interactive_argb() -> u32 {
+    token_argb(&["interactive-icon-default", "icon-muted"])
+}
+
+/// The first of these tokens the theme has
+pub(crate) fn token_argb(names: &[&str]) -> u32 {
     THEME
         .try_read()
         .ok()
         .and_then(|g| {
             let t = g.as_ref()?;
-            t.maybe("interactive-icon-default").or_else(|| t.maybe("icon-muted"))
+            names.iter().find_map(|name| t.maybe(name))
         })
         .map_or(0xffb5_bac1, |c| {
             let [r, g, b, a] = c.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);

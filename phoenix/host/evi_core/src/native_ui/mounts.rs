@@ -1,15 +1,33 @@
-//! Plugins' text inside Phoenix's own panels, in one of Phoenix's text styles (2.0.101989).
+//! Plugins' text inside Phoenix's own panels, in one of Phoenix's text styles, and lines of it with
+//! icons and buttons (`Mount::MemberList`) (2.0.101989).
 use super::*;
 use crate::{
     gpui_abi::rgb_to_hsla,
-    native_rows::lists::{px, Arena, Div, SHARED_STR_NEW},
+    native_rows::{
+        glyph_url,
+        lists::{px, Arena, Div, SHARED_STR_NEW},
+    },
+    plugins::{people::token_argb, services::{self, lines::Line}},
 };
-use std::mem::{transmute, MaybeUninit};
+use evi_plugin::extensions::ui::{Glyph, Image, Mount, TextStyle, Widget};
+use std::{
+    mem::{transmute, MaybeUninit},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
 
 static TEXT: AtomicBool = AtomicBool::new(false);
+static MEMBERS: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn can_draw() -> bool {
     TEXT.load(Ordering::Acquire)
+}
+
+pub(crate) fn available(at: &Mount) -> bool {
+    let line = match at {
+        Mount::MemberList => &MEMBERS,
+        _ => return false,
+    };
+    line.load(Ordering::Acquire) && can_draw() && header::available()
 }
 
 const TEXT_VARIANT: usize = 0x0b52_5730;
@@ -18,14 +36,20 @@ const STRING_INTO_ANY: usize = 0x0ce9_dfe0;
 /// 0x28 bytes for each of Phoenix's text styles
 const TEXT_STYLES: usize = 0x1759_9d88;
 pub(super) const BODY_XS_MEDIUM: u16 = 13;
+const BODY_XS_SEMIBOLD: u16 = 14;
+const BODY_SM_SEMIBOLD: u16 = 17;
 
 pub(super) fn text_group() -> Group {
     Group {
         name: "native_line_text",
         active: &TEXT,
         layout: Layout {
-            // Size 12, line height 16 and weight 500 of the style above
-            cells: &[(TEXT_STYLES, 0x218, 0x4180_0000_4140_0000), (TEXT_STYLES, 0x220, 0x1f4_0000_0000)],
+            // Size and line height, then weight, of the styles above: 12, 16 and 500; 12, 16 and 600; 14, 18 and 600
+            cells: &[
+                (TEXT_STYLES, 0x218, 0x4180_0000_4140_0000), (TEXT_STYLES, 0x220, 0x1f4_0000_0000),
+                (TEXT_STYLES, 0x240, 0x4180_0000_4140_0000), (TEXT_STYLES, 0x248, 0x258_0000_0000),
+                (TEXT_STYLES, 0x2b8, 0x4190_0000_4160_0000), (TEXT_STYLES, 0x2c0, 0x258_0000_0000),
+            ],
             ..Default::default()
         },
         uses: &[TEXT_VARIANT, TRUNCATE, STRING_INTO_ANY],
@@ -46,8 +70,11 @@ pub(super) fn text_group() -> Group {
             // Moves a 24-byte SharedString into the arena
             (STRING_INTO_ANY, &[0x55, 0x56, 0x53, 0x48, 0x81, 0xec, 0x90, 0, 0, 0]),
             (STRING_INTO_ANY + 0x3d, &[0x48, 0x8b, 0x42, 0x10, 0x48, 0x89, 0x45, 0xc0, 0x0f, 0x10, 2]),
-            // Style: the text's colour
+            // Style: the text's colour, padding (top, bottom, left, right), gap, a height that's all of the parent's
             (0x0b52_55f9, &[0xc7, 0x80, 0x88, 0, 0, 0, 1, 0, 0, 0, 0x0f, 0x10, 0x45, 0x34, 0x0f, 0x11, 0x80, 0x8c, 0, 0, 0]),
+            (0x0b1e_98b3, &[0x48, 0x89, 0x88, 0x98, 1, 0, 0, 0x48, 0x89, 0x88, 0xa8, 1, 0, 0, 0x48, 0x89, 0x88, 0xb0, 1, 0, 0, 0x48, 0x89, 0x88, 0xa0, 1, 0, 0]),
+            (0x0b1e_9e73, &[0x48, 0x89, 0x88, 0xb8, 1, 0, 0, 0x48, 0x89, 0x88, 0xc0, 1, 0, 0]),
+            (0x06da_4f46, &[0x48, 0xb9, 2, 0, 0, 0, 0, 0, 0x80, 0x3f, 0x48, 0x89, 0x88, 0xf0, 1, 0, 0]),
         ],
     }
 }
@@ -79,4 +106,121 @@ pub(super) unsafe fn text(arena: &Arena, value: &str, variant: u16, argb: u32) -
     into_any(&mut any, &mut shared);
     arena.push_any(&mut cut, &mut any);
     cut
+}
+
+unsafe fn flex(arena: &Arena, gap: f32, [top, right, bottom, left]: [f32; 4]) -> Div {
+    let mut row = arena.flex();
+    let s = arena.style_mut(&mut row);
+    for (at, value) in [(0x1b8, gap), (0x1c0, gap), (0x198, top), (0x1a0, right), (0x1a8, bottom), (0x1b0, left)] {
+        px(s, at, value);
+    }
+    row
+}
+
+/// (a part of the parent's: all of it)
+unsafe fn whole_width(style: *mut u8) {
+    style.add(0x1e8).cast::<[u32; 2]>().write([2, 1f32.to_bits()]);
+}
+
+fn opaque(rgb: u32) -> u32 {
+    0xff00_0000 | rgb
+}
+
+fn picture(image: &Image, argb: u32) -> Option<std::sync::Arc<str>> {
+    glyph_url(&Glyph { image: image.clone(), argb: Some(argb), fallback: None })
+}
+
+unsafe fn line(arena: &Arena, Line { plugin, scope, key, pieces }: Line, padding: [f32; 4]) -> Div {
+    let mut row = flex(arena, 6.0, padding);
+    whole_width(arena.style_mut(&mut row));
+    let parent = (&mut row as *mut Div).cast();
+    for piece in pieces {
+        match piece.widget {
+            Widget::Text { value, style, rgb } => {
+                let (variant, token) = match style {
+                    TextStyle::Heading => (BODY_SM_SEMIBOLD, "text-strong"),
+                    TextStyle::Label => (BODY_XS_SEMIBOLD, "text-default"),
+                    TextStyle::Muted => (BODY_XS_MEDIUM, "text-muted"),
+                    _ => (BODY_XS_MEDIUM, "text-default"),
+                };
+                let argb = rgb.map_or_else(|| token_argb(&[token, "text-muted"]), opaque);
+                arena.child(parent, &mut text(arena, &value, variant, argb));
+            }
+            Widget::Icon(image) => {
+                if let Some(url) = picture(&image, token_argb(&["icon-muted"])) {
+                    arena.image_box(parent, &url, 16.0, 0.0);
+                }
+            }
+            Widget::Button { label, icon, active, disabled, active_rgb, .. } => {
+                let argb = match (active, active_rgb) {
+                    (true, Some(rgb)) => opaque(rgb),
+                    (true, None) => token_argb(&["interactive-icon-active", "text-strong"]),
+                    _ if disabled => token_argb(&["icon-muted"]),
+                    _ => token_argb(&["interactive-icon-default", "icon-muted"]),
+                };
+                let url = icon.and_then(|image| picture(&image, argb));
+                if url.is_none() && label.trim().is_empty() {
+                    continue;
+                }
+                let mut button = flex(arena, 4.0, [4.0; 4]);
+                let inside = (&mut button as *mut Div).cast();
+                if let Some(url) = url {
+                    arena.image_box(inside, &url, 16.0, 0.0);
+                }
+                if !label.is_empty() {
+                    arena.child(inside, &mut text(arena, &label, BODY_XS_SEMIBOLD, argb));
+                }
+                if !disabled {
+                    *arena.style_mut(&mut button).add(0x27d) = 5; // CursorStyle::PointingHand
+                    let (plugin, node) = (plugin.clone(), piece.tag);
+                    header::attach_mouse_up(&mut button, Box::new(move |_| services::press(plugin.clone(), scope, key, node)));
+                }
+                arena.child(parent, &mut button);
+            }
+            _ => {}
+        }
+    }
+    row
+}
+
+const MEMBERS_SITE: usize = 0x0ddf_2a66;
+const ASIDE_CHILD: usize = 0x0b1e_4570;
+
+pub(super) fn members_group() -> Group {
+    Group {
+        name: "native_member_line",
+        active: &MEMBERS,
+        layout: Default::default(),
+        uses: &[],
+        sites: vec![Site::new(MEMBERS_SITE, ASIDE_CHILD, members as *const ())],
+        hook: None,
+        data: &[(0x1818_01b8, b"member-list-aside")],
+        evidence: &[
+            // The list's outer element, a column, just before the scrolling part is added to it
+            (0x0ddf_2802, &[0x4c, 0x8d, 5, 0xaf, 0xd9, 0x38, 0xa]),
+            (0x0ddf_2843, &[0xe8, 0x88, 0x4a, 0xa1, 0xfd]),
+            (0x0b80_72f3, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
+            (0x0ddf_286b, &[0xe8, 0x20, 3, 0x73, 0xfd]),
+            (0x0b52_2bb3, &[0xc6, 0x80, 0x78, 2, 0, 0, 1]),
+            (0x0ddf_2a55, &[0x48, 0x8d, 0x8d, 0xf0, 0x12, 0, 0, 0x48, 0x8d, 0x95, 0xe0, 9, 0, 0, 0x49, 0x89, 0xf0]),
+            (MEMBERS_SITE + 5, &[0x90, 0x31, 0xc0]),
+            (ASIDE_CHILD, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78]),
+            // Its children are pushed as any Div's are
+            (ASIDE_CHILD + 0x3f, &[0xe8, 0x9c, 0x65, 0x60, 0]),
+            (0x0b7e_ab50, &[0xe9, 0xbb, 0xaf, 0x74, 1]),
+        ],
+    }
+}
+
+unsafe extern "C" fn members(out: *mut Div, aside: *mut Div, list: *mut Div) -> *mut Div {
+    if available(&Mount::MemberList) && !aside.is_null() {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
+            let arena = Arena::get();
+            for at in services::lines::at(&Mount::MemberList) {
+                arena.child(aside.cast(), &mut line(&arena, at, [12.0, 16.0, 0.0, 16.0]));
+            }
+        })));
+    }
+    let child: unsafe extern "C" fn(*mut Div, *mut Div, *mut Div) -> *mut Div = transmute(at(ASIDE_CHILD));
+    child(out, aside, list)
 }

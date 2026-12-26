@@ -42,7 +42,7 @@ fn header_accepts_only_local_icons() {
 fn only_a_button_that_changed_draws_phoenix_again() {
     let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
     let mut now = crate::plugins::registry::Registry::default();
-    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer] {
+    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList] {
         assert!(redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(at.clone(), "Eye") }));
         let Answer::Registered(id) = now.apply(Call::Register { tag: 1, resource: view(at.clone(), "Eye") }, |_| true) else { panic!("{at:?}") };
         assert!(redraws_phoenix(&now, &Call::Update { id, resource: view(at.clone(), "Star") }), "{at:?}");
@@ -65,6 +65,36 @@ fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
     assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
     assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
     for label in ["", "two\nlines", "bidi\u{202e}", &"x".repeat(41)] { assert!(!accepts(button(1, label)), "{label:?}"); }
+}
+
+#[test]
+fn a_line_holds_short_text_local_pictures_and_buttons() {
+    let text = |tag, value: &str| Node::text(tag, value);
+    let button = |label: &str, icon| {
+        Node::new(9, Widget::Button { label: label.into(), icon, style: ButtonStyle::Icon, active: false, disabled: false, active_rgb: None })
+    };
+    let row = |children| Node { children, ..Node::new(0, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false }) };
+    let accepts = |root: Node| supported(&Resource::View { at: Mount::MemberList, root });
+    let clock = || Image::Named("Clock".into());
+
+    for good in [
+        text(1, "1,234 members"),
+        row(vec![]),
+        row(vec![Node::new(1, Widget::Icon(clock())), text(2, "56 online"), button("", Some(clock())), button("Mute", None)]),
+    ] {
+        assert!(accepts(good.clone()), "{good:?}");
+    }
+    for bad in [
+        text(1, "two\nlines"),
+        text(1, &"x".repeat(121)),
+        button(" ", None),
+        row(vec![Node::new(1, Widget::Icon(Image::Url("https://example.org/x.png".into())))]),
+        row(vec![row(vec![text(1, "nested")])]),
+        row((0..9).map(|i| text(i, "x")).collect()),
+        Node { children: vec![text(1, "down")], ..Node::new(0, Widget::Stack { horizontal: false, gap: 0, align: Align::Start, wrap: false }) },
+    ] {
+        assert!(!accepts(bad.clone()), "{bad:?}");
+    }
 }
 
 #[test]
@@ -724,12 +754,17 @@ fn silent_typing_through_its_dll() {
 fn a_button_that_just_appeared_takes_no_press() {
     let ctx = HostCtx::new("steady");
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
-    let view = |icon: &str| Resource::View { at: Mount::ComposerActions, root: Node::new(9, Widget::Icon(Image::Named(icon.into()))) };
+    let button = |label: &str| Node::new(9, Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Secondary, active: false, disabled: false, active_rgb: None });
+    let hidden = Node::new(0, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false });
+    let view = |root| Resource::View { at: Mount::MemberList, root };
     assert!(ctx.steady());
-    let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: view("Clock") }) else { panic!("not registered") };
+    let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: view(hidden) }) else { panic!("not registered") };
     assert!(!ctx.steady());
     ctx.settle_for_tests();
-    ask(Call::Update { id, resource: view("Star") });
+    ask(Call::Update { id, resource: view(button("Go")) });
+    assert!(!ctx.steady(), "an empty line became a button");
+    ctx.settle_for_tests();
+    ask(Call::Update { id, resource: view(button("Stop")) });
     assert!(ctx.steady(), "nothing moved");
     ask(Call::Release(id));
     assert!(!ctx.steady());

@@ -23,6 +23,7 @@ pub(crate) mod gestures;
 pub(crate) mod history;
 pub(crate) mod hotkeys;
 mod intl;
+pub(crate) mod lines;
 mod panel;
 pub(crate) mod rest;
 pub(crate) mod review;
@@ -67,6 +68,9 @@ pub(super) fn supported(resource: &Resource) -> bool {
         }
         Resource::View { at: Mount::AboveComposer, root } => {
             (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
+        }
+        Resource::View { at: at @ Mount::MemberList, root } => {
+            (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
@@ -141,10 +145,13 @@ pub(crate) struct BarButton {
 
 impl BarButton {
     pub(crate) fn press(&self) {
-        let b = self.clone();
-        // Off Phoenix's UI thread: the plugin may take its time
-        let _ = std::thread::Builder::new().name("evi bar".into()).spawn(move || input(&b.plugin, b.scope.0, b.key, b.node, evi_plugin::extensions::Input::Press));
+        press(self.plugin.clone(), self.scope.0, self.key, self.node);
     }
+}
+
+/// Off Phoenix's UI thread: the plugin may take its time
+pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
+    let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press));
 }
 
 /// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
@@ -282,7 +289,7 @@ fn uses_stores(call: &Call) -> bool {
 
 /// Where a plugin's buttons sit between Phoenix's own
 fn among_phoenixs(at: &Mount) -> bool {
-    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer)
+    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList)
 }
 
 /// How many pieces a view there shows: an empty stack none, a widget by itself one

@@ -212,6 +212,9 @@ const MAX_BACKGROUND: usize = 4;
 struct Accounts {
     connections: HashMap<usize, u64>,
     background: HashMap<u64, LiveStore>,
+    /// Your own voice states, read whether or not a plugin uses the store: Discord doesn't repeat
+    /// them for one that starts after you joined
+    own_voice: HashMap<u64, VoiceState>,
 }
 
 #[derive(serde::Deserialize)]
@@ -243,12 +246,39 @@ impl Accounts {
     fn signed_in(&mut self, connection: usize, account: u64) {
         self.connections.retain(|_, a| *a != account);
         self.connections.insert(connection, account);
+        self.own_voice.remove(&account);
+    }
+
+    fn note_own_voice(&mut self, connection: usize, bytes: &[u8]) {
+        let named = |id: String| bytes.windows(id.len()).any(|w| w == id.as_bytes());
+        if !self.connections.values().any(|a| named(a.to_string())) {
+            return;
+        }
+        let Some(state) = serde_json::from_slice::<Value>(bytes).ok().and_then(|f| parse_voice_state(f.get("d")?, None)) else { return };
+        let user = state.user_id;
+        // Another account in the same server hears of it too, but not where you went from there
+        let anothers = self.connections.get(&connection).is_some_and(|a| *a != user);
+        if anothers || !self.connections.values().any(|a| *a == user) {
+            return;
+        }
+        if state.channel_id.is_some() {
+            self.own_voice.insert(user, state);
+        } else {
+            self.own_voice.remove(&user);
+        }
+    }
+
+    fn give_own_voice(&self, store: &mut LiveStore) {
+        if let Some(own) = store.account.and_then(|a| self.own_voice.get(&a)) {
+            store.voice_states.insert(own.user_id, own.clone());
+        }
     }
 
     /// Everyone's when the logout doesn't say whose it is
     fn forget(&mut self, account: Option<u64>) {
         self.background.retain(|a, _| account.is_some_and(|out| *a != out));
         self.connections.retain(|_, a| account.is_some_and(|out| *a != out));
+        self.own_voice.retain(|a, _| account.is_some_and(|out| *a != out));
     }
 
     /// Puts `shown`'s store in `live` and keeps the one that was there
@@ -257,6 +287,7 @@ impl Accounts {
         let mut next = self.background.remove(&shown).unwrap_or_default();
         next.used_by = live.used_by;
         next.account = Some(shown);
+        self.give_own_voice(&mut next);
         let before = std::mem::replace(live, next);
         if let Some(account) = before.account.filter(|_| self.background.len() < MAX_BACKGROUND) {
             self.background.insert(account, before);
@@ -272,6 +303,9 @@ impl Accounts {
         }
         if event == "LOGOUT" {
             self.forget(logged_out(bytes));
+        }
+        if event == "VOICE_STATE_UPDATE" {
+            self.note_own_voice(connection, bytes);
         }
         if live.used_by == 0 {
             return Vec::new();
@@ -310,8 +344,11 @@ pub(crate) fn show_account() {
 
 /// A plugin uses the store from now on (`host::Uses`).
 pub(crate) fn start_use() {
-    let account = crate::discord::confirmed();
-    LIVE.write().unwrap_or_else(|e| e.into_inner()).start_use(account);
+    let shown = crate::discord::confirmed();
+    with_accounts(|accounts, live| {
+        live.start_use(shown);
+        accounts.give_own_voice(live);
+    });
 }
 
 /// That plugin stopped.
@@ -1395,6 +1432,34 @@ mod tests {
         assert!(live.guild(10).is_none(), "nothing is kept while no plugin uses it");
         accounts.observe(&mut live, 2, "READY", &ready(1, 10), None);
         assert_eq!(accounts.connections, HashMap::from([(2, 1)]));
+    }
+
+    #[test]
+    fn a_store_that_starts_late_has_your_own_voice_state() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        let update = |user: u64, guild: u64, channel: &str| format!(r#"{{"t":"VOICE_STATE_UPDATE","d":{{"guild_id":"{guild}","user_id":"{user}","channel_id":{channel}}}}}"#).into_bytes();
+        for (connection, event, bytes) in [
+            (1, "READY", ready(101, 10)),
+            (2, "READY", ready(102, 10)),
+            (1, "VOICE_STATE_UPDATE", update(101, 10, r#""5""#)),
+            (1, "VOICE_STATE_UPDATE", update(303, 10, r#""5""#)),
+            // From server 10 to 11, which the other account isn't in
+            (1, "VOICE_STATE_UPDATE", update(101, 11, r#""6""#)),
+            (2, "VOICE_STATE_UPDATE", update(101, 10, "null")),
+        ] {
+            accounts.observe(&mut live, connection, event, &bytes, Some(102));
+        }
+        assert!(live.voice_states(None).is_empty(), "nothing is kept in it while no plugin uses it");
+
+        live.start_use(Some(102));
+        accounts.give_own_voice(&mut live);
+        assert!(live.voice_states(None).is_empty(), "the other account's isn't yours");
+        accounts.show(&mut live, Some(101));
+        assert_eq!(live.voice_state(101).and_then(|v| v.channel_id), Some(6));
+
+        // A resumed connection isn't known until its next READY
+        accounts.observe(&mut live, 3, "VOICE_STATE_UPDATE", &update(101, 11, "null"), Some(101));
+        assert!(accounts.own_voice.is_empty());
     }
 
     #[test]

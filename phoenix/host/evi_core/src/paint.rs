@@ -375,7 +375,7 @@ impl Painter {
         let (layout, w, h) = self.layout_box(text, s, max_w, max_h, wrap);
         unsafe {
             self.brush.SetColor(&s.colour.d2d());
-            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         (w, h)
     }
@@ -383,7 +383,7 @@ impl Painter {
     pub fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, c: Colour) {
         unsafe {
             self.brush.SetColor(&c.d2d());
-            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
 
@@ -620,6 +620,23 @@ mod tests {
         let c = of(&["background-base-low", "background-surface-higher"]);
         assert_eq!([c.pane, c.popout].map(|c| c.0), [[0.1, 0.2, 0.3, 1.0]; 2]);
         assert_eq!(of(&["background-surface-high"]).popout.0, [0.1, 0.2, 0.3, 1.0]);
+    }
+
+    #[test]
+    fn emoji_have_their_colours() {
+        unsafe {
+            let (dev, _) = crate::comp::new_device().unwrap();
+            let p = Painter::new(&Image::current().unwrap(), &dev.cast().unwrap()).unwrap();
+            let coloured = |text: &str| {
+                let tex = target(&dev);
+                p.begin_surface(&tex.cast().unwrap(), 96.0).unwrap();
+                p.text(text, 8.0, 8.0, 200.0, &crate::ui::ts(48.0, 400, Colour([1.0; 4]), 56.0), false);
+                p.end().unwrap();
+                pixels(&dev, &tex).chunks(4).filter(|px| px[0].abs_diff(px[2]) > 60).count()
+            };
+            assert_eq!(coloured("A"), 0);
+            assert!(coloured("\u{1f600}") > 200);
+        }
     }
 
     #[test]

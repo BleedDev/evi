@@ -153,6 +153,9 @@ unsafe extern "C" fn on_mouse_up(
         } else {
             (0, 0)
         };
+        if !services::gestures::went_down_by(x, y) {
+            return;
+        }
         let anchor = HeaderAnchor {
             window: hwnd as u64,
             left: (x - 16).max(0),

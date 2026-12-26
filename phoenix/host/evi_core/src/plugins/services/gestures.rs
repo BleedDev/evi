@@ -1,7 +1,7 @@
 //! Match on the window thread, resolve a message on the UIA thread. Neither calls into DLLs under the queue lock.
 use super::*;
-use std::{sync::{Mutex, Weak}, time::{Duration, Instant}};
-use windows::Win32::{Foundation::HWND, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
+use std::{sync::{atomic::{AtomicU64, Ordering}, Mutex, Weak}, time::{Duration, Instant}};
+use windows::Win32::{Foundation::{HWND, POINT}, Graphics::Gdi::ScreenToClient, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gesture { Global(u64), Chord(u16, bool, bool, bool) }
@@ -68,7 +68,25 @@ pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
     true
 }
 
+/// Where the left button went down last, in the window
+static WENT_DOWN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether a click that ends here began here, so it isn't the end of a drag. Yes when no press was seen yet
+pub(crate) fn went_down_by(x: i32, y: i32) -> bool {
+    const NEAR: i32 = 14;
+    let at = WENT_DOWN.load(Ordering::Acquire);
+    at == u64::MAX || (x - (at >> 32) as i32).abs() <= NEAR && (y - at as i32).abs() <= NEAR
+}
+
 pub(crate) unsafe fn observe(hwnd: HWND, msg: u32, key: usize, param: isize) {
+    // Where Phoenix's bars can drag its window, presses come as the title bar's, in screen pixels
+    let on_a_bar = matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK);
+    if on_a_bar || matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+        let mut at = POINT { x: param as i16 as i32, y: (param >> 16) as i16 as i32 };
+        if !on_a_bar || ScreenToClient(hwnd, &mut at).as_bool() {
+            WENT_DOWN.store((at.x as u32 as u64) << 32 | at.y as u32 as u64, Ordering::Release);
+        }
+    }
     if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || GetForegroundWindow() != hwnd {
         return;
     }
@@ -114,6 +132,22 @@ pub(crate) fn dispatch(window: Option<isize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_on_a_bar_that_drags_the_window_is_one() {
+        use windows::{core::w, Win32::Graphics::Gdi::ClientToScreen};
+        unsafe {
+            let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 200, 100, 400, 300, None, None, None, None).unwrap();
+            let point = |p: POINT| (p.y as i16 as isize) << 16 | p.x as u16 as isize;
+            observe(window, WM_LBUTTONDOWN, 0, point(POINT { x: 10, y: 20 }));
+            assert!(went_down_by(12, 18) && !went_down_by(300, 40));
+            let mut at = POINT { x: 300, y: 40 };
+            assert!(ClientToScreen(window, &mut at).as_bool());
+            observe(window, WM_NCLBUTTONDOWN, HTCAPTION as usize, point(at));
+            assert!(went_down_by(300, 40) && !went_down_by(at.x, at.y));
+            DestroyWindow(window).unwrap();
+        }
+    }
 
     #[test]
     fn exact_modifiers_only() {

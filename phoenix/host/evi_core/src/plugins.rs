@@ -671,6 +671,36 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     replaced
 }
 
+/// Whether a running plugin asked for an event. True while that can't be told without waiting, as
+/// this is asked on Phoenix's threads.
+pub(crate) fn wanted(event: &str) -> bool {
+    LOADED.try_read().map_or(true, |g| {
+        g.iter().any(|l| l.events.iter().any(|e| e == event) || l.ctx.people.try_lock().map_or(true, |s| services::listening(&s, event)))
+    })
+}
+
+/// Something you did in Phoenix, to the plugins that asked for it. Each gets its own copy, and
+/// nothing reads what it changes there.
+pub(crate) fn local(event: &str, data: &Value) {
+    let Ok(g) = LOADED.read() else { return };
+    let mut told = false;
+    for l in g.iter() {
+        let legacy = l.events.iter().any(|e| e == event);
+        if !legacy && !services::listens(&l.ctx, event) || !services::chats::may_hear(&l.ctx, event) {
+            continue;
+        }
+        let mut buf = format!(r#"{{"t":"{event}","s":null,"op":0,"d":{data}}}"#).into_bytes();
+        services::deliver(&l.ctx, l.vt, event, &buf);
+        if legacy {
+            called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
+        }
+        told = true;
+    }
+    if told {
+        changed();
+    }
+}
+
 fn event_name(buf: &[u8]) -> Option<String> {
     // Discord usually puts t first. A member batch can put it several KB after d.
     if let Some(rest) = buf.strip_prefix(b"{\"t\":\"") {
@@ -1313,6 +1343,57 @@ mod tests {
             g.remove(i)
         };
         ((*l.vt).stop)((*l.vt).state);
+    }
+
+    static HEARD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    struct Listener(Evi);
+    impl Plugin for Listener {
+        fn new(evi: Evi) -> Self { Self(evi) }
+        fn gateway(&self, event: &str, payload: &mut [u8]) {
+            assert!(!self.0.replace_event(r#"{"t":"DRAFT_CHANGE","d":{}}"#), "nothing reads a change");
+            HEARD.lock().unwrap().push((event.into(), String::from_utf8(payload.to_vec()).unwrap()));
+        }
+    }
+
+    #[test]
+    fn what_you_type_waits_for_your_yes() {
+        use serde_json::json;
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-typing-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let id = "typing-test";
+        let heard = || std::mem::take(&mut *HEARD.lock().unwrap());
+        let typed = json!({ "channel_id": "80", "content": "a \"b\"" });
+        let hears_typing = || {
+            local("DRAFT_CHANGE", &typed);
+            heard()
+        };
+        assert!(!wanted("DRAFT_CHANGE"));
+        unsafe {
+            with_plugin::<Listener>(id, "CHANNEL_SELECT,DRAFT_CHANGE", |ctx| {
+                assert!(wanted("DRAFT_CHANGE") && !wanted("NOT_AN_EVENT"));
+                local("CHANNEL_SELECT", &json!({ "guild_id": null, "channel_id": "80" }));
+                assert_eq!(heard(), [("CHANNEL_SELECT".to_string(), r#"{"t":"CHANNEL_SELECT","s":null,"op":0,"d":{"channel_id":"80","guild_id":null}}"#.to_string())]);
+
+                assert!(hears_typing().is_empty(), "not before you said yes");
+                let token = loop {
+                    if let Some(r) = &ctx.people.lock().unwrap().review { break r.token; }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                services::review::reply(token, true);
+                while !services::items(ctx).iter().any(|i| matches!(i, UiItem::Row { button: Some(b), .. } if b == "Turn off")) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(hears_typing(), [("DRAFT_CHANGE".to_string(), r#"{"t":"DRAFT_CHANGE","s":null,"op":0,"d":{"channel_id":"80","content":"a \"b\""}}"#.to_string())]);
+                assert!(services::consent::pressed(id, "evi.typing-access"));
+                assert!(hears_typing().is_empty(), "turned off in its settings");
+            });
+        }
+        services::consent::forget(id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// pages.rs, woken by the plugin's `refresh`, reads the marks before the plugin has set its own:

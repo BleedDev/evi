@@ -209,6 +209,15 @@ unsafe fn user_of(arc_inner: usize, wait: Duration) -> Option<u64> {
     None
 }
 
+/// Whose client a function was given that a scan found: nothing checked how it takes it, so its
+/// memory is checked first
+pub(crate) unsafe fn owner(arc_inner: usize) -> Option<u64> {
+    if !available() {
+        return None;
+    }
+    owner_within(Duration::from_micros(100), || try_read_cache(arc_inner, |c| self_user_id(c))).flatten()
+}
+
 /// Records an observed `ArcInner<ClientInner>` (`user_id`'s) if it matches the currently confirmed account.
 fn capture(arc_inner: usize, user_id: u64, revision: u64) {
     if revision % 2 != 0 || crate::discord::confirmed() != Some(user_id) || crate::discord::revision() != revision {

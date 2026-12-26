@@ -719,19 +719,27 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
             break;
         }
     }
+    // Asked as it starts, not over what you're typing
+    let typing = state.current_user.is_some() && crate::host::has("drafts")
+        && (l.events.iter().any(|e| chats::private(e)) || listening(&state, crate::composer::TYPED));
     drop(state);
+    // What one account was asked says nothing about the next
+    l.ctx.asked.store(0, Ordering::Release);
+    if typing { chats::may_hear(&l.ctx, crate::composer::TYPED); }
     if had_appearance { appearance::changed(); }
     crate::render::wake();
     released_hotkey
 }
 
 pub(super) fn listens(ctx: &HostCtx, name: &str) -> bool {
-    ctx.people.lock().is_ok_and(|s| {
-        s.registry.entries().any(|(_, _, r)| match r {
-            Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
-            Resource::Subscribe { event, .. } => event == name,
-            _ => false,
-        })
+    ctx.people.lock().is_ok_and(|s| listening(&s, name))
+}
+
+pub(super) fn listening(s: &super::people::People, name: &str) -> bool {
+    s.registry.entries().any(|(_, _, r)| match r {
+        Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
+        Resource::Subscribe { event, .. } => event == name,
+        _ => false,
     })
 }
 

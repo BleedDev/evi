@@ -16,6 +16,7 @@ pub mod scan;
 pub mod scans;
 mod chain;
 mod comp;
+mod composer;
 mod data;
 mod discord;
 mod frame;

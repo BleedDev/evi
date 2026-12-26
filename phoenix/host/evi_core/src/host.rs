@@ -242,6 +242,8 @@ pub fn has(name: &str) -> bool {
                 || able_has(name)
         }
         "identify_properties" => crate::native_ui::identify::available() || able_has(name),
+        // Told for the account shown, which the gateway names
+        "channel_select" | "drafts" => able_has(name) && able_has("gateway"),
         "messages" => crate::messages::works() || able_has(name),
         "files" => crate::media::port().is_some() || able_has(name),
         _ => able_has(name),
@@ -348,8 +350,14 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
     if matches!(name, "stores" | "ext.stores" | "lookup") {
         ctx(c).uses.stores();
     }
-    if name == "identify_properties" {
-        crate::native_ui::asked(&ctx(c).id, "native_identify");
+    let looked_for = match name {
+        "identify_properties" => Some("native_identify"),
+        "channel_select" => Some("channel_select"),
+        "drafts" => Some("drafts"),
+        _ => None,
+    };
+    if let Some(integration) = looked_for {
+        crate::native_ui::asked(&ctx(c).id, integration);
     }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }

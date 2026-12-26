@@ -1,5 +1,6 @@
 //! Whether a plugin may read your saved chats (history, search, drafts). Evi asks the first time a
 //! plugin wants them and keeps the answer for the account shown; its settings have a row to change it.
+//! What you type, as you type it, is a question of its own (`TYPING`).
 use super::{consent::Consent, history};
 use crate::host::HostCtx;
 use evi_plugin::extensions::{stores::{EntityKind, StoreKind}, Action, Error, Query};
@@ -24,6 +25,36 @@ pub(super) fn reads(query: &Query) -> bool {
         Query::Entities(batch) => batch.items.iter().any(|e| e.kind == EntityKind::Draft),
         _ => false,
     }
+}
+
+/// Events that carry what you write
+pub(super) fn private(event: &str) -> bool {
+    event == crate::composer::TYPED
+}
+
+pub(super) static TYPING: Consent = Consent {
+    file: "typing-access.json",
+    row: "evi.typing-access",
+    title: "Reading what you type",
+    asks: "read what you type?",
+    allowed: |_| "It sees what's in the message box as you type it, also what you never send.".into(),
+    refused: "It can't see what you type.",
+    scope: |_| "",
+    bit: 2,
+    answers: Mutex::new(None),
+};
+
+/// Whether a plugin gets an event. Events come by themselves, so an unanswered question isn't asked
+/// again with every key.
+pub(in crate::plugins) fn may_hear(ctx: &Arc<HostCtx>, event: &str) -> bool {
+    if !private(event) {
+        return true;
+    }
+    TYPING.answer(ctx).unwrap_or_else(|| {
+        TYPING.may_ask(ctx);
+        let _ = TYPING.ask(ctx, |_, _, _| ());
+        false
+    })
 }
 
 /// For a query, which can't wait: refused while Evi asks, answered once you allowed it

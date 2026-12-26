@@ -655,17 +655,19 @@ fn start_again(now_in: &[&str]) {
     }
 }
 
-/// Installs the 6 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// Installs the signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 6] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 8] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
         ("native_navigation", |i| drop(navigation::find(i)), navigation::install),
         ("native_identify", |i| drop(identify::find(i)), identify::install),
         ("native_typing", |i| drop(typing::find(i)), typing::install),
+        ("channel_select", |i| drop(crate::composer::find_open(i)), crate::composer::install_open),
+        ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -704,6 +706,8 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
         ("native_typing", "hide_typing", typing::find(img).map(|f| crate::log(&format!("typing: note {:#x}", f - img.base)))),
+        ("channel_select", "channel_select", crate::composer::find_open(img).map(|f| crate::log(&format!("composer: open {:#x}", f - img.base)))),
+        ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,

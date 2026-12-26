@@ -126,6 +126,15 @@ pub fn me() -> Option<String> {
     }
 }
 
+/// The signed-in account when there's just one (never waits)
+pub(crate) fn only_account() -> Option<u64> {
+    let g = STATE.try_read().ok()?;
+    match g.as_ref()?.users.as_slice() {
+        [one] => id(&one.id),
+        _ => None,
+    }
+}
+
 /// The account Phoenix started on, from its crash reporter's note (crashes/sentry-user: "<pid>
 /// <user id> <n>", written for this run): before Evi has read the user panel, Phoenix already asks
 /// for your badge list (2026-12-20)

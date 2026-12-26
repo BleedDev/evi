@@ -319,7 +319,7 @@ pub(crate) fn close_from_ui() {
     };
     if let Some(state) = removed {
         if matches!(state.kind, DialogKind::Legacy { .. }) && !state.dialog_id.is_empty() {
-            crate::plugins::dialog_input(&state.plugin_id, &state.dialog_id, "", "");
+            crate::plugins::dialog_input(&state.plugin_id, &state.dialog_id, "", "", false);
         }
         crate::render::wake();
     }
@@ -553,9 +553,9 @@ fn resolve_pending(pending: &DialogState, expected_gen: u64) -> Option<DialogSta
     }
 }
 
-fn dispatch_legacy_and_refresh(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str) {
+fn dispatch_legacy_and_refresh(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str, pressed: bool) {
     let before = generation();
-    crate::plugins::dialog_input(plugin_id, dialog_id, item_id, value);
+    crate::plugins::dialog_input(plugin_id, dialog_id, item_id, value, pressed);
     // If the plugin called Evi::hide or Evi::show synchronously inside input(), respect that.
     if generation() != before {
         return;
@@ -617,7 +617,8 @@ fn lines(own: &[Option<f32>], w: f32, gap: f32) -> Vec<Vec<f32>> {
 
 enum PendingAction {
     Close,
-    LegacyInput { item_id: String, value: String },
+    /// `pressed`: one of the dialog's buttons was clicked
+    LegacyInput { item_id: String, value: String, pressed: bool },
     NodeInput { scope: u64, key: NonZeroU64, node: u32, input: ExtInput },
 }
 
@@ -714,7 +715,7 @@ impl Ui {
             DialogKind::Legacy { items, .. } => {
                 let ev = self.draw_legacy_items(&state.plugin_id, &state.dialog_id, items, body_x, body_y, inner, body);
                 if action.is_none() {
-                    action = ev.map(|(item_id, value)| PendingAction::LegacyInput { item_id, value });
+                    action = ev.map(|(item_id, value, pressed)| PendingAction::LegacyInput { item_id, value, pressed });
                 }
             }
             DialogKind::Node { root, mount } => {
@@ -752,6 +753,7 @@ impl Ui {
                         action = Some(PendingAction::LegacyInput {
                             item_id: btn.id.clone(),
                             value: String::new(),
+                            pressed: true,
                         });
                     }
                     bx -= 8.0;
@@ -762,6 +764,7 @@ impl Ui {
                         action = Some(PendingAction::LegacyInput {
                             item_id: id.to_string(),
                             value: String::new(),
+                            pressed: false,
                         });
                     }
                 }
@@ -796,8 +799,8 @@ impl Ui {
                 self.close_dialog();
                 false
             }
-            Some(PendingAction::LegacyInput { item_id, value }) => {
-                dispatch_legacy_and_refresh(&state.plugin_id, &state.dialog_id, &item_id, &value);
+            Some(PendingAction::LegacyInput { item_id, value, pressed }) => {
+                dispatch_legacy_and_refresh(&state.plugin_id, &state.dialog_id, &item_id, &value, pressed);
                 if !is_open() {
                     self.cleanup_plugin_dialog_state();
                     self.close_dialog();
@@ -860,12 +863,12 @@ impl Ui {
         mut y: f32,
         w: f32,
         body: Rect,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, bool)> {
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let tw = (w - 16.0 - 132.0).max(80.0);
         let inside = body.contains(self.press_at.0, self.press_at.1);
-        let mut fired: Option<(String, String)> = None;
+        let mut fired: Option<(String, String, bool)> = None;
 
         for item in items {
             let ih = self.legacy_item_h(item, w);
@@ -876,7 +879,7 @@ impl Ui {
                 LegacyItem::Switch { key, label, description, on } => {
                     let (_, clicked) = self.general_switch_row(&format!("pd:{plugin_id}:{dialog_id}:sw:{key}"), label, description, *on, x, y, w);
                     if clicked && inside && fired.is_none() {
-                        fired = Some((key.clone(), if *on { "0" } else { "1" }.into()));
+                        fired = Some((key.clone(), if *on { "0" } else { "1" }.into(), false));
                     }
                 }
                 LegacyItem::Number { key, label, description, value, min, max, step } => {
@@ -893,7 +896,7 @@ impl Ui {
                         && inside
                         && fired.is_none()
                     {
-                        fired = Some((key.clone(), (*value - *step).max(*min).to_string()));
+                        fired = Some((key.clone(), (*value - *step).max(*min).to_string(), false));
                     }
                     let vs = ts(16.0, 600, self.c.strong, 20.0);
                     let txt = value.to_string();
@@ -903,7 +906,7 @@ impl Ui {
                         && inside
                         && fired.is_none()
                     {
-                        fired = Some((key.clone(), (*value + *step).min(*max).to_string()));
+                        fired = Some((key.clone(), (*value + *step).min(*max).to_string(), false));
                     }
                 }
                 LegacyItem::TextField { key, label, description, value, placeholder, max, secret } => {
@@ -924,7 +927,7 @@ impl Ui {
                     self.field_masked(&fid, placeholder, Rect::new(x, fy, w, 40.0), None, *secret);
                     let now = self.text.get(&fid).cloned().unwrap_or_default();
                     if self.focus.as_deref() == Some(fid.as_str()) && now != *value && fired.is_none() {
-                        fired = Some((key.clone(), now));
+                        fired = Some((key.clone(), now, false));
                     }
                 }
                 LegacyItem::Select { key, label, description, value, choices } => {
@@ -933,7 +936,7 @@ impl Ui {
                     let labels: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
                     if let Some(i) = self.dropdown(&format!("pd:{plugin_id}:{dialog_id}:sel:{key}"), labels, sel, Rect::new(x, fy, w, 40.0)) {
                         if let Some(choice) = choices.get(i).filter(|c| c.0 != *value && fired.is_none()) {
-                            fired = Some((key.clone(), choice.0.clone()));
+                            fired = Some((key.clone(), choice.0.clone(), false));
                         }
                     }
                 }
@@ -956,7 +959,7 @@ impl Ui {
                         self.p.text(text, row.x + 34.0, row.y + 5.0 + lh + 4.0, cw, &desc_s, true);
                     }
                     if hit.clicked && inside && fired.is_none() {
-                        fired = Some((id.clone(), if *on { "0" } else { "1" }.into()));
+                        fired = Some((id.clone(), if *on { "0" } else { "1" }.into(), false));
                     }
                 }
                 LegacyItem::Row { id, title, text, button, danger, enabled } => {
@@ -976,7 +979,7 @@ impl Ui {
                             self.button(&bid, label, None, bx, by, false, !*enabled)
                         };
                         if clicked && *enabled && inside && fired.is_none() {
-                            fired = Some((id.clone(), String::new()));
+                            fired = Some((id.clone(), String::new(), true));
                         }
                     }
                 }

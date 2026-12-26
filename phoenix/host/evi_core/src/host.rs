@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evi_plugin::{Bytes, FetchDone, Host, RawRequest, RawResponse, Sink, Str, ABI};
 
@@ -28,6 +28,10 @@ pub struct HostCtx {
     pub(crate) preview_rows: bool,
     pub(crate) people: Mutex<crate::plugins::people::People>,
     pub(crate) uses: Uses,
+    /// When you last pressed one of its own buttons or menu items, until it's used up
+    press: Mutex<Option<Press>>,
+    /// When its buttons among Phoenix's own last came, went or changed in number
+    moved: Mutex<Option<Instant>>,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
     said_slow: AtomicBool,
@@ -70,7 +74,67 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+    }
+}
+
+/// What the thing you pressed was about, as Evi knows it: never by the plugin's word
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Person(u64),
+    Channel(u64),
+}
+
+/// What a plugin starts right after your press goes without a question of its own, within what you
+/// allow it anyway, as long as the press says it all: a small change you see at once, or something
+/// about the press's `Subject`. Otherwise Evi asks, naming what's meant.
+struct Press {
+    at: Instant,
+    about: Option<Subject>,
+}
+
+/// How soon after your press a plugin has to act for it to be what you asked for
+const PRESS_FOR: Duration = Duration::from_secs(1);
+
+impl HostCtx {
+    /// You pressed one of the plugin's own controls. Only Evi's input handling says so: nothing a
+    /// plugin can call leads here.
+    pub(crate) fn pressed(&self) {
+        self.pressed_about(None);
+    }
+
+    pub(crate) fn pressed_about(&self, about: Option<Subject>) {
+        *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
+    }
+
+    pub(crate) fn moved(&self) {
+        *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Whether its buttons among Phoenix's own were there long enough for a click to be meant for them
+    pub(crate) fn steady(&self) -> bool {
+        self.moved.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+    }
+
+    /// Whether you just did, once for each press
+    pub(crate) fn take_press(&self) -> bool {
+        self.take_press_about().is_some()
+    }
+
+    /// As `take_press`, with what it was about if Evi knows
+    pub(crate) fn take_press_about(&self) -> Option<Option<Subject>> {
+        self.press.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|p| p.at.elapsed() < PRESS_FOR).map(|p| p.about)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_for_tests(&self) {
+        *self.moved.lock().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_press(&self, by: Duration) {
+        let mut press = self.press.lock().unwrap();
+        *press = press.take().and_then(|p| Some(Press { at: p.at.checked_sub(by)?, ..p }));
     }
 }
 

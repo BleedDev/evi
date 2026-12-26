@@ -82,6 +82,9 @@ pub(crate) fn mount_icon_pressed(
         })?;
         found
     };
+    if plugin.ctx.steady() {
+        plugin.ctx.pressed();
+    }
     Some(unsafe { send(plugin.vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
 }
 
@@ -97,11 +100,17 @@ pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Inp
         let Ok(s) = l.ctx.people.lock() else { return };
         if !s.current() || s.scope.0 != scope { return; }
         let found = s.registry.entries().find_map(|(k, tag, r)| {
-            (k == key && matches!(r, Resource::View { root, .. } if find_node(root, node))).then_some(tag)
+            match r {
+                Resource::View { at, root } if k == key && find_node(root, node) => Some((tag, super::among_phoenixs(at))),
+                _ => None,
+            }
         });
         found
     };
-    if let Some(tag) = tag {
+    if let Some((tag, native)) = tag {
+        if input == Input::Press && (!native || l.ctx.steady()) {
+            l.ctx.pressed();
+        }
         unsafe { send(l.vt, &Event::Input { tag, node, input, here: here() }) };
     }
 }

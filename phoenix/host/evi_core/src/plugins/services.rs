@@ -223,6 +223,32 @@ fn uses_stores(call: &Call) -> bool {
     }
 }
 
+/// Where a plugin's buttons sit between Phoenix's own
+fn among_phoenixs(at: &Mount) -> bool {
+    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer)
+}
+
+/// How many pieces a view there shows: an empty stack none, a widget by itself one
+fn drawn(root: &Node) -> usize {
+    if matches!(root.widget, Widget::Stack { .. }) { root.children.len() } else { 1 }
+}
+
+/// Whether a call moves what's around such buttons
+fn shifts(now: &super::registry::Registry, call: &Call) -> bool {
+    let pieces = |key: &NonZeroU64| {
+        now.entries().find_map(|(k, _, r)| match r {
+            Resource::View { ref at, ref root } if k == *key && among_phoenixs(at) => Some(drawn(root)),
+            _ => None,
+        })
+    };
+    match call {
+        Call::Register { resource: Resource::View { at, .. }, .. } => among_phoenixs(at),
+        Call::Update { id, resource: Resource::View { at, root } } => among_phoenixs(at) && pieces(id) != Some(drawn(root)),
+        Call::Release(id) => pieces(id).is_some(),
+        _ => false,
+    }
+}
+
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     let call = parse_call(request);
     if let Some(ref call) = call {
@@ -269,6 +295,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                    if shifts(&state.registry, &call) {
+                        ctx.moved();
+                    }
                     match &call {
                         Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
@@ -340,7 +369,8 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }
         Action::ImportSound(_) | Action::RecordShortcut => choices::queue(ctx, tag, action),
-        Action::Choose { .. } | Action::Copy(_) | Action::OpenUrl(_) | Action::OpenImage(_) | Action::OpenThemesFolder => {
+        Action::Copy(_) => review::copy(ctx, tag, action),
+        Action::Choose { .. } | Action::OpenUrl(_) | Action::OpenImage(_) | Action::OpenThemesFolder => {
             review::queue(ctx, tag, action)
         }
         Action::Fetch { request, hosts } => crate::host::fetch_extension(ctx, tag, request, hosts),

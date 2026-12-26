@@ -910,9 +910,12 @@ pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<Strin
 }
 
 /// Sends a legacy dialog input event (`Vtable::input`) to a running plugin.
-pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str) {
+pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str, pressed: bool) {
     let Ok(g) = LOADED.try_read() else { return };
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return };
+    if pressed {
+        l.ctx.pressed();
+    }
     called(l.vt, "dialog", || unsafe {
         let _ = crate::ui::dialogs::send_vtable_input(l.vt, dialog_id, item_id, value);
     });
@@ -927,6 +930,7 @@ pub fn press(id: &str, row: &str) {
     }
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
+            l.ctx.pressed();
             unsafe {
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, pressed), std::mem::size_of::<usize>()) {
                     called(l.vt, "button", || ((*l.vt).pressed)((*l.vt).state, Str::new(row)));
@@ -968,10 +972,22 @@ pub fn under_name(user: u64) -> Option<String> {
         .find_map(|l| unsafe { people::subtitle(&l.ctx, l.vt, user) })
 }
 
+/// What a menu is about: the person or the channel it was opened on
+fn about(target: &evi_plugin::MenuTarget) -> Option<crate::host::Subject> {
+    use crate::host::Subject;
+    let id = |s: &Option<String>| s.as_deref()?.parse().ok();
+    match target.kind {
+        evi_plugin::MenuKind::User => id(&target.user).map(Subject::Person),
+        evi_plugin::MenuKind::Channel => id(&target.channel).map(Subject::Channel),
+        _ => None,
+    }
+}
+
 /// A plugin's menu item was clicked
 pub fn menu_pressed(id: &str, item: &str, target: &str) {
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
+            l.ctx.pressed_about(about(&evi_plugin::MenuTarget::parse(target)));
             unsafe {
                 if services::clicked(l, services::choices::taken(&g), item, target) { return; }
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
@@ -1366,5 +1382,21 @@ mod tests {
         assert!(!running());
         assert!(CHANGES.load(Ordering::SeqCst) > before);
         assert_eq!(Who::Id("web-test".into()).name(), "web-test");
+    }
+}
+
+#[cfg(test)]
+mod subjects {
+    use super::about;
+    use crate::host::Subject;
+    use evi_plugin::{MenuKind, MenuTarget};
+
+    #[test]
+    fn a_menu_is_about_what_it_was_opened_on() {
+        let on = |kind| about(&MenuTarget { kind, channel: Some("5".into()), user: Some("42".into()), message: Some("7".into()), guild: Some("9".into()) });
+        assert_eq!((on(MenuKind::User), on(MenuKind::Channel)), (Some(Subject::Person(42)), Some(Subject::Channel(5))));
+        for kind in [MenuKind::Message, MenuKind::Guild, MenuKind::Attach, MenuKind::Other] {
+            assert_eq!(on(kind), None, "{kind:?}: it could be about several things");
+        }
     }
 }

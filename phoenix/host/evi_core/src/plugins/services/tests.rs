@@ -657,3 +657,18 @@ fn silent_typing_through_its_dll() {
     plugins::unload(id);
     assert!(!hides_typing(), "a plugin that's off hides nothing");
 }
+
+#[test]
+fn a_button_that_just_appeared_takes_no_press() {
+    let ctx = HostCtx::new("steady");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let view = |icon: &str| Resource::View { at: Mount::ComposerActions, root: Node::new(9, Widget::Icon(Image::Named(icon.into()))) };
+    assert!(ctx.steady());
+    let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: view("Clock") }) else { panic!("not registered") };
+    assert!(!ctx.steady());
+    ctx.settle_for_tests();
+    ask(Call::Update { id, resource: view("Star") });
+    assert!(ctx.steady(), "nothing moved");
+    ask(Call::Release(id));
+    assert!(!ctx.steady());
+}

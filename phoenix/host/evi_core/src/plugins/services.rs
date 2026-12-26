@@ -354,6 +354,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             }
         }
         Some(Call::Read(query)) => read(ctx, query).map_or_else(Answer::Error, Answer::Data),
+        Some(Call::Probe(Resource::View { ref root, .. }) | Call::Register { resource: Resource::View { ref root, .. }, .. }
+            | Call::Update { resource: Resource::View { ref root, .. }, .. })
+            if !crate::ui::pictures::permitted(ctx, root) => Answer::Error(Error::Refused),
         Some(Call::Perform { tag, action }) => perform(ctx, tag, action).map_or_else(Answer::Error, |_| Answer::Ok),
         Some(mut call) => match appearance::prepare(&mut call) {
             Err(e) => Answer::Error(e),

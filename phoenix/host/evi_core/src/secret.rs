@@ -98,7 +98,7 @@ fn b64(b: &[u8]) -> String {
     s
 }
 
-fn unb64(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unb64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut n, mut bits) = (0u32, 0);
     for ch in s.bytes().filter(|&c| c != b'=') {

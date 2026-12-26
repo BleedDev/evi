@@ -68,6 +68,22 @@ fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
 }
 
 #[test]
+fn panels_and_dialogs_show_pictures_from_permitted_sites() {
+    let ctx = HostCtx::new("pictures");
+    ctx.hosts.set(vec!["img.example.org".into()]).unwrap();
+    let ask = |at: Mount, url: &str| -> Answer {
+        let root = Node::new(1, Widget::Image { image: Image::Url(url.into()), width: 40, height: 40 });
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&Call::Probe(Resource::View { at, root })).unwrap())).unwrap()
+    };
+    for at in [Mount::SettingsPage, Mount::Dialog { id: "who".into() }] {
+        assert_eq!(ask(at.clone(), "https://cdn.discordapp.com/avatars/1/a.png?size=64"), Answer::Ok);
+        assert_eq!(ask(at.clone(), "https://img.example.org/a.png"), Answer::Ok);
+        assert_eq!(ask(at, "https://example.com/a.png"), Answer::Error(Error::Refused));
+    }
+    assert_eq!(ask(Mount::HeaderActions, "https://cdn.discordapp.com/icons/1/a.png"), Answer::Error(Error::Unsupported));
+}
+
+#[test]
 #[ignore = "set EVI_PLUGIN to a DLL with a channel toolbar icon and a panel"]
 fn toolbar_through_plugin_dll() {
     let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());

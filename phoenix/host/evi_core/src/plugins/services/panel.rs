@@ -12,7 +12,7 @@ pub(super) fn supported(node: &Node) -> bool {
         Widget::Icon(image) | Widget::Image { image, .. } => match image {
             Image::Frames { svgs, .. } => image.valid() && svgs.iter().all(|svg| svg.len() <= 8192),
             Image::Svg(svg) => svg.len() <= 8192,
-            Image::Named(_) => true,
+            Image::Named(_) | Image::Url(_) => true,
             _ => false,
         },
         Widget::Person(_) | Widget::Text { .. } | Widget::Badge { .. } | Widget::Toggle { .. }

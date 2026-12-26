@@ -591,7 +591,7 @@ struct Answer {
     body: Vec<u8>,
 }
 
-fn agent() -> &'static ureq::Agent {
+pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     // No redirects: a plugin sees the 3xx and its Location, and follows it with another request
     // (which is checked against its sites like the first)

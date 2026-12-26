@@ -1074,7 +1074,7 @@ impl Ui {
             }
             _ => {
                 let fid = format!("pd:{plugin_id}:{dialog_id}:n:{}", node.tag);
-                if let Some(input) = self.draw_dialog_widget(&fid, &node.widget, r) {
+                if let Some(input) = self.draw_dialog_widget(plugin_id, &fid, &node.widget, r) {
                     out = Some((node.tag, input));
                 }
             }
@@ -1082,7 +1082,7 @@ impl Ui {
         out
     }
 
-    fn draw_dialog_widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
+    fn draw_dialog_widget(&mut self, plugin_id: &str, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
         let colour = |rgb: Option<u32>, fallback| rgb.map_or(fallback, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match widget {
             Widget::Person(person) => {
@@ -1094,6 +1094,10 @@ impl Ui {
             }
             Widget::Icon(image) | Widget::Image { image, .. } => {
                 if r.bottom() <= self.view.y || r.y >= self.view.bottom() {
+                    return None;
+                }
+                if let Image::Url(url) = image {
+                    self.picture(plugin_id, url, widget, r);
                     return None;
                 }
                 let size = match widget {

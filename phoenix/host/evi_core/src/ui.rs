@@ -31,6 +31,7 @@ pub struct Input {
 pub(crate) mod dialogs;
 mod extensions;
 pub(crate) mod people;
+pub(crate) mod pictures;
 
 impl Input {
     pub const fn new() -> Input {

@@ -515,13 +515,13 @@ impl Painter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D11::*;
 
-    unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
+    pub(crate) unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
             Height: 400,
@@ -550,7 +550,7 @@ mod tests {
         p.end().unwrap();
     }
 
-    unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
+    pub(crate) unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
         desc.Usage = D3D11_USAGE_STAGING;

@@ -76,7 +76,7 @@ impl Colour {
 }
 
 /// Phoenix's colour tokens (Discord's CSS variable names) for the theme in use.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Tokens(HashMap<String, Colour>);
 
 impl Tokens {

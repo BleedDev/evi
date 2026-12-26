@@ -1316,6 +1316,8 @@ impl Ui {
         self.dialog = Some(d);
         self.dialog_open = true;
         self.question = Default::default();
+        // It can be drawn in this same frame, where the click that opened it isn't one on it
+        (self.pressed, self.released) = (false, false);
         self.focus = None;
         self.menu = None;
     }

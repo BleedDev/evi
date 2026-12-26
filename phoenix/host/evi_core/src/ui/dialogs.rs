@@ -1200,6 +1200,26 @@ mod tests {
     use crate::host::HostCtx;
     use evi_plugin::{Button, Dialog, Evi, Item, Opt, Plugin, Row};
 
+    fn bare() -> Ui {
+        let painter = unsafe {
+            let (device, _) = crate::comp::new_device().unwrap();
+            crate::paint::Painter::new(&crate::scan::Image::current().unwrap(), &windows::core::Interface::cast(&device).unwrap()).unwrap()
+        };
+        let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
+        Ui::with_data(painter, Default::default(), data)
+    }
+
+    #[test]
+    fn the_click_that_opens_a_dialog_isnt_one_on_it() {
+        let mut ui = bare();
+        let gear = Rect::new(0.0, 0.0, 32.0, 32.0);
+        (ui.mouse, ui.press_at, ui.released) = (Some((8.0, 8.0)), (8.0, 8.0), true);
+        assert!(ui.hit(gear).clicked);
+        ui.open_dialog(crate::ui::Dialog::Settings("a".into()));
+        assert!(!ui.hit(gear).clicked);
+        assert_eq!(ui.next_frame(), Some(std::time::Duration::ZERO), "drawn again at once");
+    }
+
     #[test]
     fn parse_legacy_roundtrips_all_dialog_items() {
         let dlg = Dialog::new("Filter Messages")

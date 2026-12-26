@@ -1272,7 +1272,6 @@ pub struct State {
     pop_rect: Option<Rect>,
     bar_rect: Option<Rect>,
     dialog_rect: Option<Rect>,
-    radius_drag: bool,
     carets: HashMap<String, usize>,
     ask: Option<Ask>,
     ask_open: bool,
@@ -1311,7 +1310,6 @@ impl Default for State {
             pop_rect: None,
             bar_rect: None,
             dialog_rect: None,
-            radius_drag: false,
             carets: HashMap::new(),
             ask: None,
             ask_open: false,
@@ -1396,7 +1394,7 @@ impl Ui {
 
     fn editor_begin(&mut self, s: Session) {
         let d = &s.draft;
-        for (id, v) in [("te:name", &d.name), ("te:author", &d.author), ("te:description", &d.description), ("te:version", &d.version), ("te:font", &d.font)] {
+        for (id, v) in [("te:name", &d.name), ("te:author", &d.author), ("te:description", &d.description), ("te:version", &d.version)] {
             self.text.insert(id.into(), v.clone());
         }
         for k in 0..KEYS.len() {
@@ -1756,7 +1754,6 @@ impl Ui {
         let author = get("te:author", 80);
         let description = get("te:description", 300);
         let version = get("te:version", 32).trim().to_string();
-        let font = get("te:font", 200);
         let hexes: Vec<String> = (0..KEYS.len()).map(|k| get(&format!("te:hex:{k}"), 9)).collect();
         let focus = self.focus.clone();
         let Some(s) = self.tabs.editor.session.as_mut() else { return };
@@ -1771,7 +1768,6 @@ impl Ui {
         d.author = author;
         d.description = description;
         d.version = version;
-        d.font = font;
         for (k, text) in hexes.iter().enumerate() {
             let id = format!("te:hex:{k}");
             let focused = focus.as_deref() == Some(id.as_str());
@@ -1831,7 +1827,7 @@ impl Ui {
 
         cy = self.editor_details(x, cy, w) + 24.0;
         cy = self.editor_colours(x, cy, w) + 24.0;
-        cy = self.editor_shape(x, cy, w) + 24.0;
+        // Corners and font have no controls: Phoenix draws its own. A theme that has them keeps them
         cy = self.editor_extra(x, cy, w) + 24.0;
         cy = self.editor_see_css(x, cy, w, &css);
 
@@ -2168,77 +2164,6 @@ impl Ui {
         y + h
     }
 
-    fn editor_shape(&mut self, x: f32, y: f32, w: f32) -> f32 {
-        let mut y = self.editor_section_head("Shape and type", None, x, y, w);
-        let font_hint = "A font installed on this computer. Leave it empty for Discord\u{2019}s.";
-        let hint_h = self.p.layout(font_hint, &ts(14.0, 400, self.c.subtle, 18.0), w - 32.0, true).2;
-        let row1 = 64.0;
-        let row2 = 24.0 + 20.0 + 8.0 + hint_h + 8.0 + 40.0;
-        let list_h = row1 + 1.0 + row2 + 2.0;
-        self.editor_list(x, y, w, list_h);
-        let ry = y + 1.0;
-        // Corners: a range of 0-200% in steps of 25
-        let radius = self.tabs.editor.session.as_ref().unwrap().draft.radius;
-        let tw = w - 32.0 - 180.0 - 12.0 - 64.0 - 16.0;
-        self.p.text("Corners", x + 17.0, ry + 12.0, tw, &ts(16.0, 600, self.c.strong, 20.0), false);
-        self.p.text("How round Discord\u{2019}s corners are", x + 17.0, ry + 34.0, tw, &ts(14.0, 400, self.c.subtle, 18.0), false);
-        let vx = x + w - 17.0 - 64.0;
-        let track = Rect::new(vx - 12.0 - 180.0, ry + 24.0, 180.0, 16.0);
-        if let Some(v) = self.editor_range("te-radius", radius, track) {
-            if let Some(s) = self.tabs.editor.session.as_mut() {
-                s.draft.radius = v;
-            }
-        }
-        let label = match radius {
-            100 => "Discord\u{2019}s".to_string(),
-            0 => "Square".to_string(),
-            r => format!("{r}%"),
-        };
-        let vs = ts(14.0, 500, self.c.default, 18.0);
-        let lw = self.p.measure(&label, &vs);
-        self.p.text(&label, vx + 64.0 - lw, ry + 23.0, 64.0 + 20.0, &vs, false);
-        self.p.fill(Rect::new(x + 1.0, ry + row1, w - 2.0, 1.0), 0.0, self.c.divider);
-        // Font
-        self.editor_labelled("te:font", "Font", Some(font_hint), "gg sans", None, x + 17.0, ry + row1 + 1.0 + 12.0, w - 34.0);
-        y += list_h;
-        y
-    }
-
-    /// A range input with Discord's accent (dl-editor-range): click or drag along the track
-    fn editor_range(&mut self, id: &str, value: i32, r: Rect) -> Option<i32> {
-        let resp = self.hit(r);
-        let steps = ((RADIUS_MAX - RADIUS_MIN) / RADIUS_STEP) as f32;
-        let at = |mx: f32| {
-            let t = ((mx - r.x - 8.0) / (r.w - 16.0)).clamp(0.0, 1.0);
-            RADIUS_MIN + (t * steps).round() as i32 * RADIUS_STEP
-        };
-        if self.pressed && r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some() {
-            self.tabs.editor.radius_drag = true;
-        }
-        let mut out = None;
-        if self.tabs.editor.radius_drag {
-            if let Some((mx, _)) = self.mouse {
-                let v = at(mx);
-                if v != value {
-                    out = Some(v);
-                }
-            }
-            if self.released || !self.down {
-                self.tabs.editor.radius_drag = false;
-            }
-            self.clicked_any = true;
-        }
-        let shown = out.unwrap_or(value);
-        let t = self.ease(&format!("{id}:t"), (shown - RADIUS_MIN) as f32 / (RADIUS_MAX - RADIUS_MIN) as f32, 0.1);
-        let hover = self.ease(&format!("{id}:h"), (resp.hover || self.tabs.editor.radius_drag) as u8 as f32, 0.15);
-        let ty = r.y + r.h / 2.0 - 2.0;
-        let kx = r.x + 8.0 + (r.w - 16.0) * t;
-        self.p.fill(Rect::new(r.x, ty, r.w, 4.0), 2.0, self.c.control);
-        self.p.fill(Rect::new(r.x, ty, kx - r.x, 4.0), 2.0, self.c.brand);
-        self.p.circle(kx, r.y + r.h / 2.0, 8.0 + hover, self.c.brand);
-        out
-    }
-
     fn editor_extra(&mut self, x: f32, y: f32, w: f32) -> f32 {
         let open = self.tabs.editor.folds[0];
         if self.editor_disclosure("te-fold-extra", "Extra CSS", open, x, y) {
@@ -2249,7 +2174,7 @@ impl Ui {
         if t <= 0.001 {
             return y;
         }
-        let hint = "Added after the colours, as you write it.";
+        let hint = "Added after the colours, as you write it. On Phoenix, only the colour variables in it do anything.";
         let hs = ts(14.0, 400, self.c.subtle, 18.0);
         let hint_h = self.p.layout(hint, &hs, w, true).2;
         let text = self.tabs.editor.session.as_ref().unwrap().draft.extra_css.clone();
@@ -3132,6 +3057,36 @@ mod tests {
         let mut l = blank_draft(true);
         l.name = "Day".into();
         assert_eq!(parse_theme_css(&build_css(&l), "day.css").0, l);
+    }
+
+    /// Every colour picked here reaches Phoenix, in the names it draws with
+    #[test]
+    fn phoenix_gets_every_colour() {
+        const NAMES: [&str; 13] = [
+            "background-base-lowest", "background-base-lower", "background-base-low", "background-surface-high", "chat-background-default",
+            "text-default", "text-strong", "text-muted", "icon-default", "control-primary-background-default", "text-link",
+            "mention-background", "info-warning-foreground",
+        ];
+        let names: Vec<String> = NAMES.map(String::from).to_vec();
+        let original: Vec<Vec<u32>> = (0..4).map(|t| (0..13).map(|i| 0x0100_00ff + ((t * 13 + i) << 8)).collect()).collect();
+        for light in [false, true] {
+            let mut d = blank_draft(light);
+            d.name = "All".into();
+            for i in 0..13 {
+                d.colors[i] = format!("#{:02x}20{:02x}", 0x40 + i, 0x80 + i);
+            }
+            let css = build_css(&d);
+            if let Ok(out) = std::env::var("EVI_TEST_THEME_OUT") {
+                std::fs::write(format!("{out}/{}.css", if light { "light" } else { "dark" }), &css).unwrap();
+            }
+            let (now, _, _) = crate::colours::apply_css(&names, &original, &[css]);
+            for (t, id) in crate::colours::THEMES.iter().enumerate() {
+                for i in 0..11 {
+                    let picked = crate::colours::colour(&d.colors[i]).unwrap();
+                    assert_eq!(now[t][i], if (*id == "light") == light { picked } else { original[t][i] }, "{id} {}", NAMES[i]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -337,7 +337,7 @@ impl Ui {
         let (h, clicked) = self.themes_switch_row(
             "qc-apply",
             "Apply Quick CSS",
-            "Colour variables (--background-base-low and the like) apply to Phoenix as you type. Other styles are for Discord\u{2019}s desktop app.",
+            "Colour variables (--background-base-low and the like) apply to Phoenix as you type. Other styles are for Discord\u{2019}s web pages, and do nothing here.",
             on,
             x,
             y,

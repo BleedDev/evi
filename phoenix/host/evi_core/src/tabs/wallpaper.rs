@@ -366,7 +366,7 @@ impl Ui {
         let label = if has { "Choose another" } else { "Choose image or video" };
         let (h, choose) = self.themes_section_head(
             "Wallpaper",
-            "An image or video behind Discord\u{2019}s panels, dimmed so text stays readable.",
+            "An image behind Discord\u{2019}s panels, dimmed so text stays readable.",
             Some(("wp-choose", label, "image", !has)),
             x,
             y,

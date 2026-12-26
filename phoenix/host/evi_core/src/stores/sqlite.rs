@@ -5,6 +5,7 @@
 //! `busy_timeout(200ms)` so Phoenix's live WAL writer is never blocked or mutated, and no handle
 //! stays open across queries. Missing tables, unknown fields, and non-JSON blobs are tolerated.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,8 +19,8 @@ use serde_json::Value;
 
 use super::{
     merge_guild, merge_user, parse_channel, parse_draft, parse_guild, parse_key_u64, parse_member,
-    parse_presence, parse_read_state, parse_relationship, parse_user, parse_user_guild_setting,
-    parse_user_settings,
+    parse_presence, parse_read_state, parse_relationship, parse_snowflake, parse_u64_lenient,
+    parse_user, parse_user_guild_setting, parse_user_settings,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(200);
@@ -29,6 +30,14 @@ pub(super) const MAX_SQLITE_MEMBERS: usize = 2_048;
 pub(super) const MAX_SQLITE_READ_STATES: usize = 16_384;
 pub(super) const MAX_SQLITE_RELATIONSHIPS: usize = 4_096;
 pub(super) const MAX_SQLITE_GUILD_SETTINGS: usize = 512;
+
+const ADMINISTRATOR: u64 = 1 << 3;
+
+/// What a member may do in a server before any channel's own rules
+struct Access {
+    base: u64,
+    roles: Vec<u64>,
+}
 
 fn pad_id(id: u64) -> String {
     format!("{id:020}")
@@ -96,12 +105,14 @@ impl SqliteStore {
         .ok()?;
         conn.busy_timeout(BUSY_TIMEOUT).ok()?;
         conn.execute_batch("PRAGMA query_only = ON;").ok()?;
-        Some(SqliteReader { conn })
+        Some(SqliteReader { conn, access: Default::default() })
     }
 }
 
 pub(super) struct SqliteReader {
     conn: Connection,
+    /// Kept while this reader is open: a server's entry is large, and channels are asked for in bulk
+    access: RefCell<HashMap<u64, Option<Access>>>,
 }
 
 fn varint(b: &mut &[u8]) -> Option<u64> {
@@ -258,6 +269,34 @@ impl SqliteReader {
         }
     }
 
+    /// What a server's badge goes by, its rules, and how many of each thing it has
+    pub(super) fn guild_standing(&self, guild_id: u64) -> Option<serde_json::Map<String, Value>> {
+        const SHOWN: [&str; 10] = [
+            "banner", "description", "vanity_url_code", "features", "premium_tier", "premium_subscription_count",
+            "verification_level", "mfa_level", "explicit_content_filter", "nsfw_level",
+        ];
+        let (padded, raw) = (pad_id(guild_id), guild_id.to_string());
+        let guild = self.kv_get("guilds", &padded, &raw)?;
+        let known = guild.get("properties")?.as_object()?;
+        let mut standing: serde_json::Map<_, _> = SHOWN.into_iter().filter_map(|k| Some((k.to_string(), known.get(k)?.clone()))).collect();
+        let counts = [
+            ("role_count", guild.get("roles").cloned()),
+            ("emoji_count", self.kv_get("guild_emojis", &padded, &raw)),
+            ("sticker_count", self.kv_get("guild_stickers", &padded, &raw)),
+        ];
+        standing.extend(counts.into_iter().filter_map(|(k, list)| Some((k.to_string(), list?.as_array()?.len().into()))));
+        Some(standing)
+    }
+
+    pub(super) fn guild_roles(&self, guild_id: u64) -> Option<Vec<Value>> {
+        let guild = self.kv_get("guilds", &pad_id(guild_id), &guild_id.to_string())?;
+        let shown = |role: &Value| {
+            let kept = ["id", "name", "color", "position", "permissions"].into_iter();
+            Value::Object(kept.filter_map(|k| Some((k.to_string(), role.get(k)?.clone()))).collect())
+        };
+        Some(guild.get("roles")?.as_array()?.iter().map(shown).collect())
+    }
+
     pub(super) fn guilds(&self) -> Vec<GuildSummary> {
         let mut by_id: BTreeMap<u64, GuildSummary> = BTreeMap::new();
         for (k, v) in self.kv_all("guilds", MAX_SQLITE_GUILDS) {
@@ -322,6 +361,46 @@ impl SqliteReader {
         let v = parse_json_blob(blob)?;
         let (key_guild, key_ch) = Self::channel_key_parts(&k);
         parse_channel(&v, key_ch.or(Some(channel_id)), key_guild)
+    }
+
+    /// What `me` may do in a server's channel, by Discord's rules: the roles' permissions, then the
+    /// channel's own for everyone, for the roles together and for the member. None when any part of
+    /// that isn't saved.
+    pub(super) fn channel_permissions(&self, guild: u64, channel: u64, me: u64) -> Option<u64> {
+        let channel = self.kv_get("channels", &format!("{}:{}", pad_id(guild), pad_id(channel)), &format!("{guild}:{channel}"))?;
+        let mut known = self.access.borrow_mut();
+        let access = known.entry(guild).or_insert_with(|| self.server_access(guild, me)).as_ref()?;
+        if access.base & ADMINISTRATOR != 0 {
+            return Some(u64::MAX);
+        }
+        let own: HashMap<u64, (u64, u64)> = channel
+            .get("permission_overwrites")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| Some((parse_snowflake(o.get("id")?)?, (parse_u64_lenient(o.get("allow")?)?, parse_u64_lenient(o.get("deny")?)?))))
+            .collect();
+        let of = |id: u64| own.get(&id).copied().unwrap_or_default();
+        let roles = access.roles.iter().map(|&r| of(r)).fold((0, 0), |(a, d), (allow, deny)| (a | allow, d | deny));
+        Some([of(guild), roles, of(me)].into_iter().fold(access.base, |p, (allow, deny)| p & !deny | allow))
+    }
+
+    fn server_access(&self, guild: u64, me: u64) -> Option<Access> {
+        let (g, u) = (pad_id(guild), pad_id(me));
+        let server = self.kv_get("guilds", &g, &guild.to_string())?;
+        if server.pointer("/properties/owner_id").and_then(parse_snowflake) == Some(me) {
+            return Some(Access { base: ADMINISTRATOR, roles: Vec::new() });
+        }
+        let member = self.kv_get("members", &format!("{g}:{u}"), &format!("{guild}:{me}"))?;
+        let roles: Vec<u64> = member.get("roles")?.as_array()?.iter().filter_map(parse_snowflake).collect();
+        let base = server
+            .get("roles")?
+            .as_array()?
+            .iter()
+            .filter(|r| r.get("id").and_then(parse_snowflake).is_some_and(|id| id == guild || roles.contains(&id)))
+            .filter_map(|r| parse_u64_lenient(r.get("permissions")?))
+            .fold(0, |all, p| all | p);
+        Some(Access { base, roles })
     }
 
     pub(super) fn channels(&self, guild: Option<u64>, include_threads: bool) -> Vec<ChannelSummary> {

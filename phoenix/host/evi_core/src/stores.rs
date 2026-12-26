@@ -36,7 +36,7 @@ pub(crate) fn entity(lookup: &EntityLookup) -> Result<Value, Error> {
     let store = SqliteStore::for_account(account);
     let reader = store.as_ref().and_then(SqliteStore::open);
     let live = live::read_guard().ok_or(Error::Refused)?;
-    let out = entity_with(account, reader.as_ref(), &live, lookup)?;
+    let out = with_roles(entity_with(account, reader.as_ref(), &live, lookup)?, reader.as_ref(), lookup);
     verify_revision(rev)?;
     Ok(out)
 }
@@ -316,6 +316,16 @@ fn resolve_draft(
     reader.and_then(|r| r.draft(channel_id))
 }
 
+/// A server can have hundreds, too many for a batch
+fn with_roles(mut entity: Value, reader: Option<&SqliteReader>, lookup: &EntityLookup) -> Value {
+    if lookup.kind == EntityKind::Guild {
+        if let (Some(fields), Some(roles)) = (entity.as_object_mut(), reader.and_then(|r| r.guild_roles(lookup.id.get()))) {
+            fields.insert("roles".into(), roles.into());
+        }
+    }
+    entity
+}
+
 fn entity_with(
     account: u64,
     reader: Option<&SqliteReader>,
@@ -327,8 +337,26 @@ fn entity_with(
     let active = live.matches_account(account);
     match lookup.kind {
         EntityKind::User => to_json(&resolve_user(account, reader, live, id, lookup.guild.map(NonZeroU64::get))),
-        EntityKind::Guild => to_json(&resolve_guild(account, reader, live, id)),
-        EntityKind::Channel => to_json(&resolve_channel(account, reader, live, id)),
+        EntityKind::Guild => {
+            let mut guild = to_json(&resolve_guild(account, reader, live, id))?;
+            if let (Some(fields), Some(standing)) = (guild.as_object_mut(), reader.and_then(|r| r.guild_standing(id))) {
+                fields.extend(standing);
+            }
+            Ok(guild)
+        }
+        EntityKind::Channel => {
+            let channel = resolve_channel(account, reader, live, id);
+            let permissions = channel.as_ref().and_then(|c| {
+                // A thread goes by its channel's rules
+                let ruled_by = if c.is_thread() { c.parent_id? } else { id };
+                reader?.channel_permissions(c.guild_id?, ruled_by, account)
+            });
+            let mut channel = to_json(&channel)?;
+            if let (Some(fields), Some(p)) = (channel.as_object_mut(), permissions) {
+                fields.insert("permissions".into(), p.to_string().into());
+            }
+            Ok(channel)
+        }
         EntityKind::Member => {
             let gid = lookup
                 .guild
@@ -2270,6 +2298,57 @@ mod tests {
             entity_with(101, Some(&reader), &live, &lookup).unwrap()["username"].clone()
         };
         assert_eq!([carol(None), carol(Some(10)), carol(Some(11))], ["carol"; 3].map(|n| json!(n)));
+    }
+
+    #[test]
+    fn channel_permissions_follow_discords_rules() {
+        const VIEW: u64 = 1 << 10;
+        const CONNECT: u64 = 1 << 20;
+        let tmp = TempStore::new("permissions");
+        let store = tmp.create_db(101, |c| {
+            c.execute_batch("CREATE TABLE guilds (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL); CREATE TABLE guild_emojis (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL);").unwrap();
+            put(c, "guild_emojis", &pad(7), json!([{"id": "1"}, {"id": "2"}]));
+            let role = |id: &str, p: u64| json!({"id": id, "permissions": p.to_string(), "hoist": true});
+            for (g, owner) in [(7, "9"), (8, "101")] {
+                let properties = json!({"id": g.to_string(), "owner_id": owner, "features": ["COMMUNITY"], "premium_tier": 3, "verification_level": 2, "banner": "a_1", "description": null});
+                put(c, "guilds", &pad(g), json!({"properties": properties, "roles": [role(&g.to_string(), VIEW | CONNECT), role("50", 0), role("51", 0)]}));
+            }
+            put(c, "members", &format!("{}:{}", pad(7), pad(101)), json!({"roles": ["50"]}));
+            let rule = |id: &str, allow: u64, deny: u64| json!({"id": id, "type": 0, "allow": allow.to_string(), "deny": deny.to_string()});
+            let hidden = rule("7", 0, VIEW);
+            for (id, guild, rules) in [
+                (70, 7, json!([])),
+                (71, 7, json!([hidden])),
+                (72, 7, json!([hidden, rule("50", VIEW, CONNECT)])),
+                (73, 7, json!([hidden, rule("51", VIEW, 0)])),
+                (74, 7, json!([rule("50", 0, VIEW), rule("101", VIEW, 0)])),
+                (80, 8, json!([rule("8", 0, VIEW)])),
+                (90, 9, json!([])),
+            ] {
+                put(c, "channels", &format!("{}:{}", pad(guild), pad(id)), json!({"id": id.to_string(), "type": 2, "name": "v", "permission_overwrites": rules}));
+            }
+            put(c, "channels", &format!("{}:{}", pad(7), pad(75)), json!({"id": "75", "type": 11, "name": "t", "parent_id": "71"}));
+        });
+        let reader = store.open().unwrap();
+        let live = LiveStore::default();
+        let seen = |kind, id| entity_with(101, Some(&reader), &live, &EntityLookup::new(kind, nz(id))).unwrap();
+        let can = |id, what: u64| seen(EntityKind::Channel, id)["permissions"].as_str().map(|p| p.parse::<u64>().unwrap() & what == what);
+        assert_eq!(seen(EntityKind::Channel, 70)["permissions"], (VIEW | CONNECT).to_string(), "the server's default");
+        assert_eq!(can(71, VIEW), Some(false), "hidden from everyone");
+        assert_eq!((can(72, VIEW), can(72, CONNECT)), (Some(true), Some(false)), "opened for a role you have, but locked");
+        assert_eq!(can(73, VIEW), Some(false), "opened for a role you don't have");
+        assert_eq!(can(74, VIEW), Some(true), "your own rule beats your role's");
+        assert_eq!((can(75, VIEW), can(75, CONNECT)), (Some(false), Some(true)), "a thread in a hidden channel");
+        assert_eq!(can(80, VIEW), Some(true), "you own the server");
+        assert_eq!((can(90, VIEW), can(99, VIEW)), (None, None), "a server or a channel that isn't saved");
+
+        let server = seen(EntityKind::Guild, 7);
+        assert!(server.get("roles").is_none(), "as in a batch");
+        let roles = &with_roles(server.clone(), Some(&reader), &EntityLookup::new(EntityKind::Guild, nz(7)))["roles"];
+        assert_eq!((roles.as_array().unwrap().len(), &roles[1]), (3, &json!({"id": "50", "permissions": "0"})));
+        assert_eq!((&server["features"], &server["premium_tier"], &server["verification_level"]), (&json!(["COMMUNITY"]), &json!(3), &json!(2)));
+        assert_eq!((&server["banner"], &server["description"]), (&json!("a_1"), &Value::Null));
+        assert_eq!((&server["role_count"], &server["emoji_count"], server.get("sticker_count")), (&json!(3), &json!(2), None), "a count nobody knows isn't 0");
     }
 
     #[test]

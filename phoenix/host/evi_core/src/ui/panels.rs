@@ -158,6 +158,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_dialog_leaves_the_desktops_space_around_it() {
+        let room = |w, h| crate::ui::settings_room(Rect::new(0.0, 0.0, w, h));
+        assert_eq!([room(1280.0, 900.0), room(560.0, 480.0), room(608.0, 768.0)], [(560.0, 720.0), (512.0, 432.0), (560.0, 720.0)]);
+    }
+
+    #[test]
     fn a_tree_stays_the_same_until_it_changes() {
         let key = |n| NonZeroU64::new(n).unwrap();
         let tree = |tag| Node::column(1).child(Node::row(tag).press());

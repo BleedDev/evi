@@ -181,9 +181,15 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
 const PAGE_SIZE: usize = 12;
 /// Discord's switch
 pub(crate) const SWITCH_W: f32 = 48.0;
-/// A plugin's settings dialog, as wide as the desktop's, whose 24px of space starts inside its border
-const SETTINGS_W: f32 = 560.0;
+/// The space in a plugin's settings dialog: the desktop's 24px start inside its border
 const SETTINGS_PAD: f32 = 25.0;
+
+/// How large a plugin's settings dialog gets, as the desktop's: its scrim keeps 24px on each side
+fn settings_room(window: Rect) -> (f32, f32) {
+    const MOST: (f32, f32) = (560.0, 720.0);
+    const SCRIM: f32 = 2.0 * 24.0;
+    (MOST.0.min(window.w - SCRIM), MOST.1.min(window.h - SCRIM))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -1547,7 +1553,7 @@ impl Ui {
         let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
         let mouse = self.begin_panels(&items);
-        let w = SETTINGS_W.min(window.w - 32.0);
+        let (w, most_h) = settings_room(window);
         let inner = w - 2.0 * SETTINGS_PAD;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
@@ -1582,7 +1588,7 @@ impl Ui {
         let content_h: f32 = heights.iter().sum::<f32>() + 20.0 * heights.len().saturating_sub(1) as f32 + off;
         let head = 16.0 + 24.0 + 16.0;
         let foot = 16.0 + 34.0 + 16.0;
-        let h = (head + content_h + 24.0 + foot).min(window.h - 48.0);
+        let h = (head + content_h + 24.0 + foot).min(most_h);
         let body_h = h - head - foot;
         let x = window.x + (window.w - w) / 2.0;
         let y = window.y + (window.h - h) / 2.0;

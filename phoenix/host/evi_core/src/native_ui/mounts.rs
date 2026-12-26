@@ -1,5 +1,5 @@
 //! Plugins' text inside Phoenix's own panels, in one of Phoenix's text styles, and lines of it with
-//! icons and buttons (`Mount::MemberList`) (2.0.101989).
+//! icons and buttons (`Mount::MemberList`, `Mount::UserPanel`) (2.0.101989).
 use super::*;
 use crate::{
     gpui_abi::rgb_to_hsla,
@@ -11,12 +11,14 @@ use crate::{
 };
 use evi_plugin::extensions::ui::{Glyph, Image, Mount, TextStyle, Widget};
 use std::{
+    ffi::c_void,
     mem::{transmute, MaybeUninit},
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
 static TEXT: AtomicBool = AtomicBool::new(false);
 static MEMBERS: AtomicBool = AtomicBool::new(false);
+static PANEL: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn can_draw() -> bool {
     TEXT.load(Ordering::Acquire)
@@ -25,6 +27,7 @@ pub(super) fn can_draw() -> bool {
 pub(crate) fn available(at: &Mount) -> bool {
     let line = match at {
         Mount::MemberList => &MEMBERS,
+        Mount::UserPanel => &PANEL,
         _ => return false,
     };
     line.load(Ordering::Acquire) && can_draw() && header::available()
@@ -223,4 +226,81 @@ unsafe extern "C" fn members(out: *mut Div, aside: *mut Div, list: *mut Div) -> 
     }
     let child: unsafe extern "C" fn(*mut Div, *mut Div, *mut Div) -> *mut Div = transmute(at(ASIDE_CHILD));
     child(out, aside, list)
+}
+
+const PANELS_SITE: usize = 0x08d5_a4a8;
+const PANELS_COLLECT: usize = 0x08d8_5fb2;
+const HOSTED: usize = 0x08bf_49c8;
+const VEC_GROW: usize = 0x13f3_d778;
+const HOSTED_SIZE: usize = 0x168;
+
+pub(super) fn panel_group() -> Group {
+    Group {
+        name: "native_panel_line",
+        active: &PANEL,
+        layout: Default::default(),
+        uses: &[HOSTED, VEC_GROW],
+        sites: vec![Site::new(PANELS_SITE, PANELS_COLLECT, panels as *const ())],
+        hook: None,
+        data: &[(0x1724_e89d, b"voice-panel")],
+        evidence: &[
+            // The voice panel is the last of the elements collected here, above your name
+            (0x08d5_a287, &[0x48, 0x8d, 0x15, 0xf, 0x46, 0x4f, 0xe, 0x48, 0x8d, 0x8d, 0x10, 0x18, 0, 0, 0x41, 0xb8, 0xb, 0, 0, 0]),
+            (0x08d5_a49a, &[0x48, 0x8d, 0x8d, 0xf0, 0x2a, 0, 0, 0x48, 0x8d, 0x95, 0x10, 0x18, 0, 0]),
+            (PANELS_SITE + 5, &[0x90, 0x48, 0x8b, 0x85, 0, 0x2b, 0, 0]),
+            // Vec { cap, ptr, len } of 0x168-byte elements, and how Phoenix grows one
+            (0x08d8_6030, &[0x48, 0xc7, 0x46, 8, 8, 0, 0, 0, 0x48, 0x89, 0x46, 0x10]),
+            (0x08d8_60cd, &[0x49, 0x89, 0x3e, 0x49, 0x89, 0x5e, 8, 0x49, 0xc7, 0x46, 0x10, 1, 0, 0, 0]),
+            (0x08b9_8965, &[0x48, 0xc7, 0x44, 0x24, 0x20, 0x68, 1, 0, 0, 0x41, 0xb8, 1, 0, 0, 0, 0x41, 0xb9, 8, 0, 0, 0, 0x48, 0x89, 0xf1, 0x4c, 0x89, 0xf2]),
+            (VEC_GROW, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x44, 0x24, 0x50, 0x48, 0x89, 0x44, 0x24, 0x20]),
+            // (out, name, name length, AnyElement) -> one such element
+            (HOSTED, &[0x55, 0x56, 0x57, 0x48, 0x81, 0xec, 0xf0, 4, 0, 0]),
+            (HOSTED + 0x124, &[0x41, 0xb8, 0x68, 1, 0, 0, 0x48, 0x89, 0xf1]),
+            // Style: display flex, a column
+            (0x0cff_d74f, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
+            (0x0cff_daef, &[0xc6, 0x80, 0x78, 2, 0, 0, 1]),
+        ],
+    }
+}
+
+#[repr(C)]
+struct PhxVec {
+    cap: usize,
+    ptr: *mut [u64; HOSTED_SIZE / 8],
+    len: usize,
+}
+
+unsafe extern "C" fn panels(out: *mut PhxVec, elements: *mut c_void) -> *mut PhxVec {
+    let collect: unsafe extern "C" fn(*mut PhxVec, *mut c_void) -> *mut PhxVec = transmute(at(PANELS_COLLECT));
+    let out = collect(out, elements);
+    if available(&Mount::UserPanel) && !out.is_null() {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| add_lines(&mut *out))));
+    }
+    out
+}
+
+unsafe fn add_lines(panels: &mut PhxVec) {
+    let lines = services::lines::at(&Mount::UserPanel);
+    if lines.is_empty() {
+        return;
+    }
+    let arena = Arena::get();
+    let mut column = arena.div();
+    let s = arena.style_mut(&mut column);
+    *s.add(0x277) = 1; // Display::Flex
+    *s.add(0x278) = 1; // FlexDirection::Column
+    whole_width(s);
+    for at in lines {
+        arena.child((&mut column as *mut Div).cast(), &mut line(&arena, at, [6.0, 8.0, 6.0, 12.0]));
+    }
+    let host: unsafe extern "C" fn(*mut [u64; HOSTED_SIZE / 8], *const u8, usize, *mut [u64; 4]) = transmute(at(HOSTED));
+    let grow: unsafe extern "C" fn(*mut PhxVec, usize, usize, usize, usize) = transmute(at(VEC_GROW));
+    const NAME: &str = "evi-lines";
+    let mut hosted = MaybeUninit::uninit();
+    host(hosted.as_mut_ptr(), NAME.as_ptr(), NAME.len(), &mut arena.any(&mut column));
+    if panels.len == panels.cap {
+        grow(panels, panels.len, 1, 8, HOSTED_SIZE);
+    }
+    panels.ptr.add(panels.len).write(hosted.assume_init());
+    panels.len += 1;
 }

@@ -69,7 +69,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: Mount::AboveComposer, root } => {
             (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
         }
-        Resource::View { at: at @ Mount::MemberList, root } => {
+        Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
@@ -289,7 +289,7 @@ fn uses_stores(call: &Call) -> bool {
 
 /// Where a plugin's buttons sit between Phoenix's own
 fn among_phoenixs(at: &Mount) -> bool {
-    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList)
+    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList | Mount::UserPanel)
 }
 
 /// How many pieces a view there shows: an empty stack none, a widget by itself one

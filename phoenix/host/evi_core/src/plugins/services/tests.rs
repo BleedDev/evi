@@ -42,7 +42,7 @@ fn header_accepts_only_local_icons() {
 fn only_a_button_that_changed_draws_phoenix_again() {
     let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
     let mut now = crate::plugins::registry::Registry::default();
-    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList] {
+    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList, Mount::UserPanel] {
         assert!(redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(at.clone(), "Eye") }));
         let Answer::Registered(id) = now.apply(Call::Register { tag: 1, resource: view(at.clone(), "Eye") }, |_| true) else { panic!("{at:?}") };
         assert!(redraws_phoenix(&now, &Call::Update { id, resource: view(at.clone(), "Star") }), "{at:?}");
@@ -74,7 +74,7 @@ fn a_line_holds_short_text_local_pictures_and_buttons() {
         Node::new(9, Widget::Button { label: label.into(), icon, style: ButtonStyle::Icon, active: false, disabled: false, active_rgb: None })
     };
     let row = |children| Node { children, ..Node::new(0, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false }) };
-    let accepts = |root: Node| supported(&Resource::View { at: Mount::MemberList, root });
+    let accepts = |root: Node| [Mount::MemberList, Mount::UserPanel].map(|at| supported(&Resource::View { at, root: root.clone() }));
     let clock = || Image::Named("Clock".into());
 
     for good in [
@@ -82,7 +82,7 @@ fn a_line_holds_short_text_local_pictures_and_buttons() {
         row(vec![]),
         row(vec![Node::new(1, Widget::Icon(clock())), text(2, "56 online"), button("", Some(clock())), button("Mute", None)]),
     ] {
-        assert!(accepts(good.clone()), "{good:?}");
+        assert_eq!(accepts(good.clone()), [true; 2], "{good:?}");
     }
     for bad in [
         text(1, "two\nlines"),
@@ -93,7 +93,7 @@ fn a_line_holds_short_text_local_pictures_and_buttons() {
         row((0..9).map(|i| text(i, "x")).collect()),
         Node { children: vec![text(1, "down")], ..Node::new(0, Widget::Stack { horizontal: false, gap: 0, align: Align::Start, wrap: false }) },
     ] {
-        assert!(!accepts(bad.clone()), "{bad:?}");
+        assert_eq!(accepts(bad.clone()), [false; 2], "{bad:?}");
     }
 }
 

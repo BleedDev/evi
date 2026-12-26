@@ -359,6 +359,7 @@ fn groups() -> Vec<Group> {
         composer_actions::group(),
         mounts::text_group(),
         mounts::members_group(),
+        mounts::panel_group(),
         above_composer::group(),
         gifs::group(),
         viewer::group(),
@@ -595,6 +596,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_active_now"
                 | "native_line_text"
                 | "native_member_line"
+                | "native_panel_line"
                 | "native_above_composer"
         ) {
             crate::host::able(entry.name, ok);
@@ -613,6 +615,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
     crate::host::able("native_above_composer", above_composer::available());
     crate::host::able("native_member_line", mounts::available(&evi_plugin::extensions::ui::Mount::MemberList));
+    crate::host::able("native_panel_line", mounts::available(&evi_plugin::extensions::ui::Mount::UserPanel));
     crate::host::able("native_discord_ops", discord_ops_live);
     crate::host::able("native_quests", quests_live);
     crate::host::able("discord_ops", any_discord_ops);
@@ -771,8 +774,9 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
             "native_composer_actions" => "native_composer_actions",
-            "native_line_text" => "the text in native_above_composer and native_member_line",
+            "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
             "native_member_line" => "native_member_line",
+            "native_panel_line" => "native_panel_line",
             "native_above_composer" => "native_above_composer",
             "native_gif_picker" => "native_gif_picker",
             "native_viewer_zoom" => "native_viewer_zoom",

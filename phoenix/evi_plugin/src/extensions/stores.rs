@@ -22,7 +22,14 @@ pub const MAX_PRESENCE_IDS: usize = 512;
 #[non_exhaustive]
 pub enum EntityKind {
     User,
+    /// [`GuildSummary`], and where Phoenix knows them Discord's `features`, `premium_tier`,
+    /// `premium_subscription_count`, `verification_level`, `mfa_level`, `explicit_content_filter` and
+    /// `nsfw_level`, `banner`, `description` and `vanity_url_code`, with `role_count` (@everyone is
+    /// one), `emoji_count` and `sticker_count`. Asked for alone, not in a batch, also `roles`: each
+    /// one's `id`, `name`, `color`, `position` and `permissions` (a number as text).
     Guild,
+    /// [`ChannelSummary`], and in a server `permissions` where Phoenix knows them: what you may do there
+    /// (a number as text), in a thread what its channel says.
     Channel,
     Member,
     ReadState,
@@ -38,7 +45,7 @@ pub enum EntityKind {
 pub struct EntityLookup {
     pub kind: EntityKind,
     pub id: NonZeroU64,
-    /// Required for [`EntityKind::Member`]; ignored for other entity kinds.
+    /// Required for [`EntityKind::Member`]. For [`EntityKind::User`], a server they're in makes it faster.
     pub guild: Option<NonZeroU64>,
 }
 

@@ -26,3 +26,13 @@ crate-type = ["cdylib"]
 name = "row"
 path = "examples/row.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "window"
+path = "examples/window.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "tree"
+path = "examples/tree.rs"
+crate-type = ["cdylib"]

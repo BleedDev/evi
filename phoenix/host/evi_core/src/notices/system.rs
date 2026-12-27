@@ -1,0 +1,135 @@
+//! A plugin's `Notice::System`: a Windows notification raised under the app id Phoenix gave its
+//! process. Windows' settings for Discord and its do not disturb apply to it as to Discord's own,
+//! and a click goes to Phoenix, which comes forward. It's silent like Discord's, and says which
+//! plugin it's from.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use windows::core::HSTRING;
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
+use windows::Win32::UI::Shell::{GetCurrentProcessExplicitAppUserModelID, SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
+
+const LAYOUT: &str = r#"<toast><visual><binding template="ToastGeneric"><text/><text/><text placement="attribution"/></binding></visual><audio silent="true"/></toast>"#;
+/// Windows refuses a notification over 5 KB
+const MAX_TITLE: usize = 100;
+const MAX_TEXT: usize = 400;
+const BURST: usize = 3;
+const BURST_WITHIN: Duration = Duration::from_secs(30);
+
+fn within_limit(shown: &mut Vec<(String, Instant)>, id: &str, now: Instant) -> bool {
+    shown.retain(|(_, at)| now.duration_since(*at) < BURST_WITHIN);
+    let ok = shown.iter().filter(|(by, _)| by == id).count() < BURST;
+    if ok {
+        shown.push((id.into(), now));
+    }
+    ok
+}
+
+fn plain(text: &str, max: usize) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+}
+
+/// Filled in as text nodes, so nothing a plugin says is read as markup
+fn document(title: &str, text: &str, from: &str) -> windows::core::Result<XmlDocument> {
+    // Kept for good: while another thread takes the last apartment down, nothing can be made in it
+    static APARTMENT: std::sync::Once = std::sync::Once::new();
+    APARTMENT.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(LAYOUT))?;
+    let lines = doc.GetElementsByTagName(&HSTRING::from("text"))?;
+    for (i, line) in [title, text, from].into_iter().enumerate() {
+        lines.Item(i as u32)?.AppendChild(&doc.CreateTextNode(&HSTRING::from(line))?)?;
+    }
+    Ok(doc)
+}
+
+fn phoenix_in_front() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+/// Phoenix posts none of Discord's own in the other states (full screen, presenting, locked)
+fn windows_takes_them() -> bool {
+    unsafe { SHQueryUserNotificationState() }.map_or(true, |s| matches!(s, QUNS_ACCEPTS_NOTIFICATIONS | QUNS_APP))
+}
+
+fn app_id() -> windows::core::Result<HSTRING> {
+    unsafe {
+        let raw = GetCurrentProcessExplicitAppUserModelID()?;
+        let id = HSTRING::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.0.cast()));
+        id
+    }
+}
+
+fn post(title: &str, text: &str, from: &str) -> Result<(), String> {
+    let e = |e: windows::core::Error| e.to_string();
+    let windows = ToastNotificationManager::CreateToastNotifierWithId(&app_id().map_err(e)?).map_err(e)?;
+    if windows.Setting().map_err(e)? != NotificationSetting::Enabled {
+        return Err("Discord's notifications are off in Windows".into());
+    }
+    let toast = ToastNotification::CreateToastNotification(&document(title, text, from).map_err(e)?).map_err(e)?;
+    windows.Show(&toast).map_err(e)
+}
+
+/// False when it isn't shown: Phoenix is in front, you're on Do Not Disturb or turned plugin
+/// alerts off, or it's a burst
+pub(crate) fn show(id: &str, title: &str, text: &str) -> bool {
+    let (title, text) = (plain(title, MAX_TITLE), plain(text, MAX_TEXT));
+    let quiet = || crate::discord::me().and_then(|me| crate::discord::id(&me)).is_some_and(crate::stores::do_not_disturb);
+    if title.is_empty() || phoenix_in_front() || !crate::plugins::services::alerts_on() || quiet() {
+        return false;
+    }
+    static SHOWN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    if !within_limit(&mut SHOWN.lock().unwrap_or_else(|e| e.into_inner()), id, Instant::now()) {
+        return false;
+    }
+    let id = id.to_string();
+    // The shell can take long to answer, and plugins ask from Phoenix's own threads
+    std::thread::Builder::new()
+        .name(format!("evi notice {id}"))
+        .spawn(move || {
+            if !windows_takes_them() {
+                return;
+            }
+            let from = format!("{} \u{b7} Evi plugin", crate::plugins::services::consent::name(&id));
+            if let Err(e) = post(&title, &text, &from) {
+                crate::log(&format!("{id}: no Windows notification: {e}"));
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_text_stays_text() {
+        let hostile = r#"</text><image src="https://example.com/x.png"/> & "co""#;
+        let doc = document(hostile, "two\u{1f600}", "A Plugin").unwrap();
+        assert_eq!(doc.GetElementsByTagName(&"image".into()).unwrap().Length().unwrap(), 0);
+        let lines = doc.GetElementsByTagName(&"text".into()).unwrap();
+        let said: Vec<String> = (0..3).map(|i| lines.Item(i).unwrap().InnerText().unwrap().to_string()).collect();
+        assert_eq!(said, [hostile, "two\u{1f600}", "A Plugin"]);
+        assert_eq!(plain(" a\n\u{0}b ", 9), "a  b");
+        let most = "&".repeat(MAX_TITLE + MAX_TEXT + MAX_TITLE);
+        assert!(document(&most, "", "").unwrap().GetXml().unwrap().to_string().len() < 5000);
+    }
+
+    #[test]
+    fn a_burst_is_each_plugins_own() {
+        let (mut shown, start) = (Vec::new(), Instant::now());
+        assert!((0..BURST).all(|_| within_limit(&mut shown, "a", start)));
+        assert!(!within_limit(&mut shown, "a", start));
+        assert!(within_limit(&mut shown, "b", start));
+        assert!(within_limit(&mut shown, "a", start + BURST_WITHIN));
+    }
+}

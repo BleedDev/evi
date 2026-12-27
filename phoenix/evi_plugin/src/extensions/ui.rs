@@ -1,4 +1,5 @@
 //! Declarative UI. Edit the tree locally and publish one complete revision with `Handle::update`.
+pub use super::style::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -8,6 +9,10 @@ use std::collections::HashSet;
 pub enum Image {
     Named(String),
     Svg(String),
+    /// A PNG, JPEG, WebP or GIF (first frame) for `Widget::Image` and `Widget::Icon` in settings pages and
+    /// dialogs. Discord's own pictures (`cdn.discordapp.com`, `media.discordapp.net`) are open to every
+    /// plugin, other sites when they are in `HOSTS`, and `Evi::file_url` for a file the plugin kept.
+    /// Up to 8 MB; redirects aren't followed.
     Url(String),
     Frames { svgs: Vec<String>, frame_ms: u32 },
 }
@@ -44,10 +49,25 @@ pub struct Piece {
     pub icons: Vec<Glyph>,
 }
 
+/// The most boxes a popup can have, the cards in it included: it's made for every row
+pub const MAX_POPUP_NODES: usize = 256;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rendered {
+    /// Rows draw icons only. Their piece's text is their tooltip.
     pub pieces: Vec<Piece>,
     pub tint: Option<u32>,
+    /// Clicks on its icons in rows come as `Event::IconClick` instead of reaching the row. Only
+    /// icons with a text, which is their tooltip, can be clicked
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clickable: bool,
+    /// Opens over its icons in place of their tooltip (`Feature::RowPopups`) and stays while the mouse is on
+    /// either. It's up to 200px wide, or as wide as its root's `width` or `max_width`, up to 300. The card
+    /// and its arrow are Evi's; what's in it is a tree as for a window of your own, with at most
+    /// `MAX_POPUP_NODES`. What the user does there comes as `Event::PopupInput`. Nothing says whose popup
+    /// it is, so one with a text or date field is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<Node>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +149,56 @@ pub enum Widget {
     Range { scale: Scale, low: f64, high: f64 },
     Checkbox { label: String, checked: bool },
     Badge { text: String, rgb: Option<u32> },
+    /// Any widget but another `Styled`, in a box of your own design (`style`). For dialogs and popouts.
+    /// Controls lose their row: a `Checkbox` is its box, a `Toggle` its switch, each with the label beside it.
+    /// Of the colours for a text the style's comes first, then `Text`'s `rgb`, then its `TextStyle`'s; without
+    /// any it has the one of the box around it.
+    Styled { style: Box<Style>, widget: Box<Widget> },
+    /// One paragraph of parts in different weights and colours. Only in a `Styled`, as are the next two.
+    Runs(Vec<Run>),
+    /// Filled to a value from 0 to 1, or running without an end. `Progress` always has a value, and plugins
+    /// that match on it wouldn't compile if that became optional.
+    Bar(Option<f32>),
+    /// `text`, over a calendar that opens beside it with the days from `first` to `last`
+    Date { text: String, day: Option<Day>, first: Option<Day>, last: Option<Day> },
+}
+
+const MAX_NODES: usize = 4096;
+const MAX_DEPTH: usize = 32;
+/// Bytes in one text of a styled widget
+const MAX_TEXT: usize = 16 * 1024;
+
+impl Widget {
+    fn longest_text(&self) -> usize {
+        match self {
+            Self::Text { value, .. } => value.len(),
+            Self::Runs(runs) => runs.iter().map(|r| r.text.len()).sum(),
+            Self::Input { value, placeholder, .. } => value.len().max(placeholder.len()),
+            Self::Button { label, .. } | Self::Checkbox { label, .. } | Self::Toggle { label, .. } | Self::Badge { text: label, .. } | Self::Date { text: label, .. } => label.len(),
+            _ => 0,
+        }
+    }
+
+    /// Without its style
+    pub fn plain(&self) -> &Widget {
+        match self {
+            Self::Styled { widget, .. } => widget,
+            other => other,
+        }
+    }
+    pub fn style(&self) -> Option<&Style> {
+        match self {
+            Self::Styled { style, .. } => Some(style),
+            _ => None,
+        }
+    }
+    fn hears(&self) -> bool {
+        // In a design of its own a box or switch with tag 0 is a picture of its state
+        let shown = self.style().is_some() && matches!(self.plain(), Self::Checkbox { .. } | Self::Toggle { .. });
+        self.style().is_some_and(|s| s.press || s.scroll != Scroll::No || s.tell_size)
+            || !matches!(self.plain(), Self::Person(_) | Self::Stack { .. } | Self::Text { .. } | Self::Runs(_) | Self::Image { .. }
+                | Self::Icon(_) | Self::Divider | Self::Progress { .. } | Self::Bar(_) | Self::Badge { .. }) && !shown
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,17 +215,41 @@ impl Node {
     pub fn text(tag: u32, value: impl Into<String>) -> Self {
         Self::new(tag, Widget::Text { value: value.into(), style: TextStyle::Body, rgb: None })
     }
+    /// Every node has a tag of its own, but for those with tag 0, of which one at most may be a control.
     pub fn validate(&self) -> Result<(), String> {
         let mut pending = vec![(self, 0usize)];
         let mut tags = HashSet::new();
+        let mut keys = HashSet::new();
+        let mut focused = false;
+        let mut nodes = 0;
         while let Some((node, depth)) = pending.pop() {
-            if depth >= 32 || !tags.insert(node.tag) || tags.len() > 4096 {
+            nodes += 1;
+            let known = if node.tag == 0 && !node.widget.hears() { false } else { !tags.insert(node.tag) };
+            if depth >= MAX_DEPTH || known || nodes > MAX_NODES {
                 return Err(format!("duplicate tag or oversized tree at {}", node.tag));
             }
-            if !node.children.is_empty() && !matches!(node.widget, Widget::Stack { .. }) {
+            if !node.children.is_empty() && !matches!(node.widget.plain(), Widget::Stack { .. }) {
                 return Err(format!("{} cannot contain children", node.tag));
             }
-            let valid = match &node.widget {
+            if let Some((key, press)) = node.widget.style().and_then(|s| Some((s.key?, s.press))) {
+                if !press || !keys.insert(key) {
+                    return Err(format!("{}: a key presses one pressable node", node.tag));
+                }
+            }
+            if node.widget.style().is_some_and(|s| s.focused) {
+                if focused || !matches!(node.widget.plain(), Widget::Input { .. }) {
+                    return Err(format!("{}: one text field starts with the focus", node.tag));
+                }
+                focused = true;
+            }
+            let stack = matches!(node.widget.plain(), Widget::Stack { .. });
+            if !stack && node.widget.style().is_some_and(Style::arranges) {
+                return Err(format!("{}: gap, align, justify, wrap, columns and scroll are for rows and columns", node.tag));
+            }
+            if node.widget.style().is_some() && node.widget.plain().longest_text() > MAX_TEXT {
+                return Err(format!("{}: a text over {MAX_TEXT} bytes", node.tag));
+            }
+            let valid = node.widget.style().is_none_or(Style::valid) && match node.widget.plain() {
                 Widget::Person(p) => {
                     let ok = |s: &str, max| !s.trim().is_empty() && s.len() <= max && !s.contains(char::is_control);
                     p.user != 0
@@ -169,12 +263,21 @@ impl Node {
                 Widget::Picker { choices, selected, .. } => choices_valid(choices, selected.iter()),
                 Widget::Image { image, width, height } => image.valid() && *width > 0 && *height > 0,
                 Widget::Icon(image) | Widget::Button { icon: Some(image), .. } => image.valid(),
+                Widget::Styled { .. } => false,
+                own @ (Widget::Runs(_) | Widget::Bar(_) | Widget::Date { .. }) => node.widget.style().is_some() && match own {
+                    Widget::Runs(runs) => Run::all_valid(runs),
+                    Widget::Bar(value) => value.is_none_or(|v| (0.0..=1.0).contains(&v)),
+                    Widget::Date { day, first, last, .. } => {
+                        [day, first, last].into_iter().flatten().all(Day::valid) && first.is_none_or(|f| last.is_none_or(|l| f <= l))
+                    }
+                    _ => false,
+                },
                 _ => true,
             };
             if !valid {
                 return Err(format!("invalid widget {}", node.tag));
             }
-            pending.extend(node.children.iter().map(|c| (c, depth + 1)));
+            pending.extend(node.parts().map(|c| (c, depth + 1)));
         }
         Ok(())
     }
@@ -192,25 +295,78 @@ pub(super) fn choices_valid<'a>(choices: &[(String, String)], selected: impl Ite
 pub enum Mount {
     /// A single `Widget::Icon` (named or SVG) in the channel or DM toolbar.
     HeaderActions,
+    /// In the plugin's settings dialog, under its settings. A `Widget::Styled` root is a design of your own, as
+    /// wide as the dialog's inside and as high as it is; it's cut off where its place ends, scrolls with the
+    /// dialog, and its popouts open over the dialog. `Evi::probe` says whether this Evi has it. Any other
+    /// root is a list of Evi's own controls.
     SettingsPage,
     /// Interactive banner bar at the top of the open chat (e.g. unread/catch-up bar).
     ChatBanner,
     /// Icon action(s) beside the message composer controls.
     ComposerActions,
-    /// Slot bar rendered above the message composer.
+    /// A row of buttons above the message box, laid out by Phoenix: one `Widget::Button` or
+    /// `Widget::Icon`, or a horizontal `Widget::Stack` of up to four. Labels are one line of up to
+    /// 40 characters, icons named or SVG. An empty `Stack` hides it. A press is `Input::Press`.
     AboveComposer,
     /// Button in the message hover action toolbar.
     MessageActions,
-    /// Modal dialog view opened via `Evi::show(id)`.
+    /// Modal dialog view opened via `Evi::show(id)`. With a `Widget::Styled` root the whole window is
+    /// yours: no title bar, no footer, the root's size (at most Phoenix's less 32px across and 64px
+    /// down), and dialogs opened from it lie over it. `Input::Closed` on the root says the user closed it.
+    /// Evi writes your plugin's name under it, outside it and over anything you draw.
     Dialog { id: String },
-    /// Anchored popout view identified by `id`.
+    /// A `Widget::Styled` box under what was last pressed of the plugin's (its toolbar icon, something in
+    /// one of its windows), opened via `Evi::show(id)`. A click outside, Escape or a dialog closes it.
+    /// Evi writes your plugin's name under it when it has a text field or didn't open from a press.
     Popout { id: String },
+    /// A small `Widget::Styled` box in a corner of Phoenix, for something that just happened, opened via
+    /// `Evi::show(id)` (again, to start it over). Evi closes it after `ms`, 1,000 to 60,000, and says
+    /// `Input::Closed`; the time stands still while the mouse is on it and while Phoenix isn't in front.
+    /// It never takes the focus or a key, so text fields and dates are refused. Four show at once for all
+    /// plugins together: yours make way for each other, never for another plugin's, and wait their turn.
+    /// Evi writes your plugin's name outside it. `Evi::probe` says whether this Evi has them.
+    Card { id: String, corner: Corner, ms: u32 },
+    /// A line at the top of the member list: one `Widget::Text`, `Icon` or `Button`, or a horizontal
+    /// `Stack` of up to eight. A button sends `Input::Press`. An empty stack hides the line.
+    MemberList,
+    /// The same kind of line above your name in the bottom left, under Voice Connected when that's there.
+    UserPanel,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Corner { TopLeft, TopRight, BottomLeft, #[default] BottomRight }
+
 impl Mount {
+    /// What this mount doesn't take of a tree that's fine by itself
+    pub(super) fn takes(&self, root: &Node) -> Result<(), String> {
+        let any = |has: fn(&Node) -> bool| {
+            let mut pending = vec![root];
+            while let Some(node) = pending.pop() {
+                if has(node) {
+                    return true;
+                }
+                pending.extend(node.parts());
+            }
+            false
+        };
+        if !matches!(self, Self::Dialog { .. }) && any(|n| n.widget.style().is_some_and(|s| s.key.is_some())) {
+            return Err("only a dialog's nodes can have a key".into());
+        }
+        if !matches!(self, Self::Dialog { .. }) && any(|n| n.widget.style().is_some_and(|s| s.focused)) {
+            return Err("only a dialog's field can start with the focus".into());
+        }
+        if matches!(self, Self::Card { .. }) && any(|n| matches!(n.widget.plain(), Widget::Input { .. } | Widget::Date { .. })) {
+            return Err("a card takes no text fields or dates".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Dialog { id } | Self::Popout { id }
+            Self::Card { ms, .. } if !(1000..=60_000).contains(ms) => Err("a card shows for 1,000 to 60,000 ms".into()),
+            Self::Dialog { id } | Self::Popout { id } | Self::Card { id, .. }
                 if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) =>
             {
                 Err("mount id must be 1 to 64 bytes without control characters".into())
@@ -332,13 +488,32 @@ fn valid_image_url(url: &str) -> bool {
         let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
         return !host.is_empty() && !host.starts_with('.') && !host.ends_with('.');
     }
+    if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+        let mut parts = rest.split('/');
+        let port = parts.next().is_some_and(|p| p.parse::<u16>().is_ok());
+        return port && parts.next() == Some("evi") && parts.clone().count() == 2 && parts.all(|p| !p.is_empty());
+    }
     const RASTER: [&str; 4] = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,", "data:image/gif;base64,"];
     RASTER.iter().any(|p| url.strip_prefix(p).is_some_and(|b| !b.is_empty()))
 }
 
 impl Rendered {
+    pub fn validate(&self) -> Result<(), String> {
+        let Some(popup) = &self.popup else { return Ok(()) };
+        popup.validate()?;
+        let (mut nodes, mut left) = (0, vec![popup]);
+        while let Some(node) = left.pop() {
+            nodes += 1;
+            if matches!(node.widget.plain(), Widget::Input { .. } | Widget::Date { .. }) {
+                return Err(format!("a popup can't have the field {}", node.tag));
+            }
+            left.extend(node.parts());
+        }
+        if nodes > MAX_POPUP_NODES { Err(format!("a popup of {nodes} boxes, over {MAX_POPUP_NODES}")) } else { Ok(()) }
+    }
+
     pub fn svg_piece(text: impl Into<String>, svg: impl Into<String>, argb: Option<u32>) -> Self {
-        Self { pieces: vec![Piece { text: text.into(), argb: None, icons: vec![Glyph::svg(svg, argb)] }], tint: None }
+        Self { pieces: vec![Piece { text: text.into(), argb: None, icons: vec![Glyph::svg(svg, argb)], ..Piece::default() }], ..Self::default() }
     }
 
     /// Resolve before budgeting width. Pass the text to the resolver as a tooltip or fallback.

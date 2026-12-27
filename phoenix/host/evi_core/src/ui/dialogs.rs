@@ -14,7 +14,7 @@ use std::sync::{
 };
 
 use evi_plugin::extensions::{
-    ui::{ButtonStyle, Glyph, Image, Node, Scale, TextStyle as UiTextStyle, Widget},
+    ui::{ButtonStyle, Glyph, Image, Mount, Node, Scale, TextStyle as UiTextStyle, Widget},
     Input as ExtInput,
 };
 use evi_plugin::{covers, Str, Vtable, LABEL_SEP};
@@ -142,7 +142,47 @@ fn sanitize_title(raw: &str, fallback: &str) -> String {
 
 /// Whether any plugin modal dialog is currently active.
 pub(crate) fn is_open() -> bool {
-    ACTIVE.lock().is_ok_and(|g| g.is_some())
+    super::plugin_windows::any() || ACTIVE.lock().is_ok_and(|g| g.is_some())
+}
+
+/// Before each frame: a view with a design of its own goes to `plugin_windows.rs`, any other dialog takes the
+/// place of what's open there. False when its plugin was too busy to say which: ask again.
+pub(super) fn hand_over() -> bool {
+    let (asked, before) = {
+        let Ok(guard) = ACTIVE.lock() else { return true };
+        let Some(state) = guard.as_ref() else { return true };
+        (matches!(state.kind, DialogKind::Pending).then(|| (state.plugin_id.clone(), state.dialog_id.clone())), generation())
+    };
+    let view = match asked {
+        Some((plugin, id)) => match crate::plugins::services::window_mount(&plugin, &id) {
+            Some(mount) => mount.map(|m| (m, plugin, id)),
+            None => return false,
+        },
+        None => None,
+    };
+    let Some(((at, scope, key, root), plugin, id)) = view else {
+        super::plugin_windows::close_all();
+        return true;
+    };
+    let Ok(mut guard) = ACTIVE.lock() else { return true };
+    if generation() == before {
+        *guard = None;
+        bump_generation();
+        drop(guard);
+        // A card gets here when its plugin was too busy to be asked in `show`
+        match at {
+            Mount::Card { corner, ms, .. } => super::corners::show(&plugin, &id, scope, key, root, corner, ms),
+            _ => super::plugin_windows::adopt(&plugin, &id, matches!(at, Mount::Popout { .. }), scope, key, root),
+        }
+    }
+    true
+}
+
+/// A card isn't a dialog and leaves the open one alone
+fn show_card(plugin: &str, id: &str) -> bool {
+    let Some((Mount::Card { corner, ms, .. }, scope, key, root)) = crate::plugins::services::window_mount(plugin, id).flatten() else { return false };
+    super::corners::show(plugin, id, scope, key, root, corner, ms);
+    true
 }
 
 /// Monotonic generation counter bumped whenever the active plugin dialog changes.
@@ -164,6 +204,13 @@ pub(crate) fn active() -> Option<DialogState> {
 pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     if plugin_id.is_empty() || !valid_dialog_id(dialog_id) {
         return false;
+    }
+    if !open && super::plugin_windows::hide(plugin_id, dialog_id) {
+        crate::render::wake();
+        return true;
+    }
+    if open && show_card(plugin_id, dialog_id) {
+        return true;
     }
     let Ok(mut guard) = ACTIVE.lock() else { return false };
     if !open {
@@ -274,6 +321,10 @@ pub(crate) fn update_mount(plugin_id: &str, dialog_id: &str, scope: u64, key: No
     if root.validate().is_err() {
         return;
     }
+    if super::plugin_windows::update(plugin_id, scope, key, &root) {
+        crate::render::wake();
+        return;
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if let Some(state) = guard.as_mut() {
         let same_mount = state.plugin_id == plugin_id
@@ -293,6 +344,9 @@ pub(crate) fn update_mount(plugin_id: &str, dialog_id: &str, scope: u64, key: No
 
 /// Auto-closes an open `Mount::Dialog` when its `Handle` is released.
 pub(crate) fn release_mount(plugin_id: &str, key: NonZeroU64) {
+    if super::plugin_windows::release(plugin_id, key) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     let matched = guard.as_ref().is_some_and(|state| {
         state.plugin_id == plugin_id
@@ -309,6 +363,7 @@ pub(crate) fn release_mount(plugin_id: &str, key: NonZeroU64) {
 /// Closes the active plugin modal from user interaction (Escape, X button, backdrop, or Close).
 /// Idempotent: notifies legacy plugins with `item_id == ""` at most once.
 pub(crate) fn close_from_ui() {
+    super::plugin_windows::close_all();
     let removed = {
         let Ok(mut guard) = ACTIVE.lock() else { return };
         let prev = guard.take();
@@ -319,7 +374,7 @@ pub(crate) fn close_from_ui() {
     };
     if let Some(state) = removed {
         if matches!(state.kind, DialogKind::Legacy { .. }) && !state.dialog_id.is_empty() {
-            crate::plugins::dialog_input(&state.plugin_id, &state.dialog_id, "", "");
+            crate::plugins::dialog_input(&state.plugin_id, &state.dialog_id, "", "", false);
         }
         crate::render::wake();
     }
@@ -327,6 +382,10 @@ pub(crate) fn close_from_ui() {
 
 /// Auto-closes any modal owned by `plugin_id` on plugin unload (no callback into unloading DLL).
 pub(crate) fn clear_plugin(plugin_id: &str) {
+    super::panels::keep(plugin_id, &[]);
+    if super::plugin_windows::clear(Some(plugin_id)) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.as_ref().is_some_and(|d| d.plugin_id == plugin_id) {
         *guard = None;
@@ -338,6 +397,9 @@ pub(crate) fn clear_plugin(plugin_id: &str) {
 
 /// Auto-closes any active plugin modal on account switch (`services::panel_changed`).
 pub(crate) fn clear_all() {
+    if super::plugin_windows::clear(None) {
+        crate::render::wake();
+    }
     let Ok(mut guard) = ACTIVE.lock() else { return };
     if guard.take().is_some() {
         bump_generation();
@@ -553,9 +615,9 @@ fn resolve_pending(pending: &DialogState, expected_gen: u64) -> Option<DialogSta
     }
 }
 
-fn dispatch_legacy_and_refresh(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str) {
+fn dispatch_legacy_and_refresh(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str, pressed: bool) {
     let before = generation();
-    crate::plugins::dialog_input(plugin_id, dialog_id, item_id, value);
+    crate::plugins::dialog_input(plugin_id, dialog_id, item_id, value, pressed);
     // If the plugin called Evi::hide or Evi::show synchronously inside input(), respect that.
     if generation() != before {
         return;
@@ -617,7 +679,8 @@ fn lines(own: &[Option<f32>], w: f32, gap: f32) -> Vec<Vec<f32>> {
 
 enum PendingAction {
     Close,
-    LegacyInput { item_id: String, value: String },
+    /// `pressed`: one of the dialog's buttons was clicked
+    LegacyInput { item_id: String, value: String, pressed: bool },
     NodeInput { scope: u64, key: NonZeroU64, node: u32, input: ExtInput },
 }
 
@@ -714,7 +777,7 @@ impl Ui {
             DialogKind::Legacy { items, .. } => {
                 let ev = self.draw_legacy_items(&state.plugin_id, &state.dialog_id, items, body_x, body_y, inner, body);
                 if action.is_none() {
-                    action = ev.map(|(item_id, value)| PendingAction::LegacyInput { item_id, value });
+                    action = ev.map(|(item_id, value, pressed)| PendingAction::LegacyInput { item_id, value, pressed });
                 }
             }
             DialogKind::Node { root, mount } => {
@@ -752,6 +815,7 @@ impl Ui {
                         action = Some(PendingAction::LegacyInput {
                             item_id: btn.id.clone(),
                             value: String::new(),
+                            pressed: true,
                         });
                     }
                     bx -= 8.0;
@@ -762,6 +826,7 @@ impl Ui {
                         action = Some(PendingAction::LegacyInput {
                             item_id: id.to_string(),
                             value: String::new(),
+                            pressed: false,
                         });
                     }
                 }
@@ -796,8 +861,8 @@ impl Ui {
                 self.close_dialog();
                 false
             }
-            Some(PendingAction::LegacyInput { item_id, value }) => {
-                dispatch_legacy_and_refresh(&state.plugin_id, &state.dialog_id, &item_id, &value);
+            Some(PendingAction::LegacyInput { item_id, value, pressed }) => {
+                dispatch_legacy_and_refresh(&state.plugin_id, &state.dialog_id, &item_id, &value, pressed);
                 if !is_open() {
                     self.cleanup_plugin_dialog_state();
                     self.close_dialog();
@@ -860,12 +925,12 @@ impl Ui {
         mut y: f32,
         w: f32,
         body: Rect,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, bool)> {
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let tw = (w - 16.0 - 132.0).max(80.0);
         let inside = body.contains(self.press_at.0, self.press_at.1);
-        let mut fired: Option<(String, String)> = None;
+        let mut fired: Option<(String, String, bool)> = None;
 
         for item in items {
             let ih = self.legacy_item_h(item, w);
@@ -876,7 +941,7 @@ impl Ui {
                 LegacyItem::Switch { key, label, description, on } => {
                     let (_, clicked) = self.general_switch_row(&format!("pd:{plugin_id}:{dialog_id}:sw:{key}"), label, description, *on, x, y, w);
                     if clicked && inside && fired.is_none() {
-                        fired = Some((key.clone(), if *on { "0" } else { "1" }.into()));
+                        fired = Some((key.clone(), if *on { "0" } else { "1" }.into(), false));
                     }
                 }
                 LegacyItem::Number { key, label, description, value, min, max, step } => {
@@ -893,7 +958,7 @@ impl Ui {
                         && inside
                         && fired.is_none()
                     {
-                        fired = Some((key.clone(), (*value - *step).max(*min).to_string()));
+                        fired = Some((key.clone(), (*value - *step).max(*min).to_string(), false));
                     }
                     let vs = ts(16.0, 600, self.c.strong, 20.0);
                     let txt = value.to_string();
@@ -903,7 +968,7 @@ impl Ui {
                         && inside
                         && fired.is_none()
                     {
-                        fired = Some((key.clone(), (*value + *step).min(*max).to_string()));
+                        fired = Some((key.clone(), (*value + *step).min(*max).to_string(), false));
                     }
                 }
                 LegacyItem::TextField { key, label, description, value, placeholder, max, secret } => {
@@ -924,7 +989,7 @@ impl Ui {
                     self.field_masked(&fid, placeholder, Rect::new(x, fy, w, 40.0), None, *secret);
                     let now = self.text.get(&fid).cloned().unwrap_or_default();
                     if self.focus.as_deref() == Some(fid.as_str()) && now != *value && fired.is_none() {
-                        fired = Some((key.clone(), now));
+                        fired = Some((key.clone(), now, false));
                     }
                 }
                 LegacyItem::Select { key, label, description, value, choices } => {
@@ -933,7 +998,7 @@ impl Ui {
                     let labels: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
                     if let Some(i) = self.dropdown(&format!("pd:{plugin_id}:{dialog_id}:sel:{key}"), labels, sel, Rect::new(x, fy, w, 40.0)) {
                         if let Some(choice) = choices.get(i).filter(|c| c.0 != *value && fired.is_none()) {
-                            fired = Some((key.clone(), choice.0.clone()));
+                            fired = Some((key.clone(), choice.0.clone(), false));
                         }
                     }
                 }
@@ -956,7 +1021,7 @@ impl Ui {
                         self.p.text(text, row.x + 34.0, row.y + 5.0 + lh + 4.0, cw, &desc_s, true);
                     }
                     if hit.clicked && inside && fired.is_none() {
-                        fired = Some((id.clone(), if *on { "0" } else { "1" }.into()));
+                        fired = Some((id.clone(), if *on { "0" } else { "1" }.into(), false));
                     }
                 }
                 LegacyItem::Row { id, title, text, button, danger, enabled } => {
@@ -976,7 +1041,7 @@ impl Ui {
                             self.button(&bid, label, None, bx, by, false, !*enabled)
                         };
                         if clicked && *enabled && inside && fired.is_none() {
-                            fired = Some((id.clone(), String::new()));
+                            fired = Some((id.clone(), String::new(), true));
                         }
                     }
                 }
@@ -1019,7 +1084,18 @@ impl Ui {
         (places, bottom)
     }
 
-    fn node_height(&self, node: &Node, w: f32) -> f32 {
+    /// How wide a widget without a style is by itself, None for one that takes what there is
+    pub(super) fn own_w(&self, widget: &Widget) -> Option<f32> {
+        match widget {
+            Widget::Button { label, .. } => Some(self.button_w(label, None)),
+            Widget::Badge { text, .. } => Some(self.p.measure(text, &ts(13.0, 600, self.c.strong, 18.0)).ceil() + 16.0),
+            Widget::Image { width, .. } => Some((*width).clamp(16, 160) as f32),
+            Widget::Icon(_) => Some(24.0),
+            _ => None,
+        }
+    }
+
+    pub(super) fn node_height(&self, node: &Node, w: f32) -> f32 {
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
                 let g = f32::from(*gap).min(48.0);
@@ -1045,7 +1121,7 @@ impl Ui {
         }
     }
 
-    fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
+    pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
         let mut out: Option<(u32, ExtInput)> = None;
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
@@ -1071,7 +1147,7 @@ impl Ui {
             }
             _ => {
                 let fid = format!("pd:{plugin_id}:{dialog_id}:n:{}", node.tag);
-                if let Some(input) = self.draw_dialog_widget(&fid, &node.widget, r) {
+                if let Some(input) = self.draw_dialog_widget(plugin_id, &fid, &node.widget, r) {
                     out = Some((node.tag, input));
                 }
             }
@@ -1079,7 +1155,7 @@ impl Ui {
         out
     }
 
-    fn draw_dialog_widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
+    fn draw_dialog_widget(&mut self, plugin_id: &str, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
         let colour = |rgb: Option<u32>, fallback| rgb.map_or(fallback, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match widget {
             Widget::Person(person) => {
@@ -1091,6 +1167,10 @@ impl Ui {
             }
             Widget::Icon(image) | Widget::Image { image, .. } => {
                 if r.bottom() <= self.view.y || r.y >= self.view.bottom() {
+                    return None;
+                }
+                if let Image::Url(url) = image {
+                    self.picture(plugin_id, url, widget, r);
                     return None;
                 }
                 let size = match widget {

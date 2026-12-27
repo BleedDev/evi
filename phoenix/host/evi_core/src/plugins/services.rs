@@ -12,6 +12,8 @@ use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicBool, AtomicU64, Ord
 pub(crate) mod appearance;
 pub(crate) mod chats;
 pub(super) mod choices;
+pub(crate) use choices::alerts_on;
+pub(crate) mod consent;
 pub(crate) mod discord_ops;
 mod dms;
 pub(crate) mod files;
@@ -20,16 +22,20 @@ pub(crate) mod gifs;
 pub(crate) mod gestures;
 pub(crate) mod history;
 pub(crate) mod hotkeys;
+mod intl;
+pub(crate) mod lines;
 mod panel;
+pub(crate) mod rest;
 pub(crate) mod review;
 pub(crate) mod sounds;
 pub(crate) mod viewer;
+pub(crate) mod voice;
 pub(super) use panel::items;
 #[cfg(test)]
 pub(crate) use panel::header_pressed;
 #[cfg(test)]
 pub(crate) use panel::run;
-pub(crate) use panel::{flush, input, mount_icon_pressed, run_local, valid_arguments};
+pub(crate) use panel::{dialog_supported, flush, input, mount_icon_pressed, run_local, valid_arguments, window_input};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -51,7 +57,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
                 && m.children.len() <= 8 && valid_choice(&m.row) && m.children.iter().all(valid_choice)
         }
         Resource::View { at: Mount::HeaderActions, root } => {
-            (crate::native_ui::header::available() || cfg!(test))
+            (crate::native_ui::header::available() || crate::preview::window::on() || cfg!(test))
                 && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
                 && panel::supported(root)
         }
@@ -59,6 +65,15 @@ pub(super) fn supported(resource: &Resource) -> bool {
             (crate::native_ui::composer_actions::available() || cfg!(test))
                 && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
                 && panel::supported(root)
+        }
+        Resource::View { at: Mount::AboveComposer, root } => {
+            (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
+        }
+        Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
+            (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
+        }
+        Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. } | Mount::SettingsPage, root } if root.widget.style().is_some() => {
+            crate::ui::boxes::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
@@ -118,6 +133,61 @@ pub(crate) fn composer_icons() -> Option<Vec<HeaderIcon>> {
     mount_icons(Mount::ComposerActions)
 }
 
+/// A button of a plugin's bar above the message box
+#[derive(Clone)]
+pub(crate) struct BarButton {
+    pub plugin: String,
+    pub label: String,
+    pub image: Option<Image>,
+    pub style: ButtonStyle,
+    pub disabled: bool,
+    scope: super::people::Scope,
+    key: NonZeroU64,
+    node: u32,
+}
+
+impl BarButton {
+    pub(crate) fn press(&self) {
+        press(self.plugin.clone(), self.scope.0, self.key, self.node);
+    }
+}
+
+/// Off Phoenix's UI thread: the plugin may take its time
+pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
+    let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press));
+}
+
+/// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
+fn bar(root: &Node) -> Option<Vec<(u32, &str, Option<&Image>, ButtonStyle, bool)>> {
+    let nodes = match &root.widget {
+        Widget::Stack { horizontal: true, .. } if root.children.len() <= 4 => root.children.as_slice(),
+        Widget::Stack { .. } => return None,
+        _ => std::slice::from_ref(root),
+    };
+    nodes.iter().map(|n| {
+        let (label, image, style, disabled) = match &n.widget {
+            Widget::Button { label, icon, style, active, disabled, .. } => (label.as_str(), icon.as_ref(), if *active { ButtonStyle::Primary } else { *style }, *disabled),
+            Widget::Icon(image) => ("", Some(image), ButtonStyle::Secondary, false),
+            _ => return None,
+        };
+        let drawn = image.is_none_or(|i| matches!(i, Image::Named(_) | Image::Svg(_))) && !(label.trim().is_empty() && image.is_none());
+        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some((n.tag, label, image, style, disabled))
+    }).collect()
+}
+
+pub(crate) fn above_composer() -> Option<Vec<BarButton>> {
+    let mut out = Vec::new();
+    for_current_plugins(|plugin, state| {
+        for (key, _, resource) in state.registry.entries() {
+            let Resource::View { at: Mount::AboveComposer, root } = resource else { continue };
+            for (node, label, image, style, disabled) in bar(root).unwrap_or_default() {
+                out.push(BarButton { plugin: plugin.id.clone(), label: label.into(), image: image.cloned(), style, disabled, scope: state.scope, key, node });
+            }
+        }
+    })?;
+    Some(out)
+}
+
 /// Snapshot the registrations, not plugin pointers. A picker can outlive its DLL.
 #[derive(Clone)]
 pub(crate) struct LocalCommand {
@@ -146,10 +216,25 @@ pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, Non
         return None;
     }
     let found = s.registry.entries().find_map(|(key, _, r)| match r {
-        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id => Some((s.scope.0, key, root.clone())),
+        Resource::View { at: Mount::Dialog { id }, root } if id == dialog_id && root.widget.style().is_none() => Some((s.scope.0, key, root.clone())),
         _ => None,
     });
     found
+}
+
+/// A view that is a window of its plugin's own design: (its mount, scope, key and root). The outer None: that
+/// can't be told right now
+pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(Mount, u64, NonZeroU64, Node)>> {
+    let g = LOADED.try_read().ok()?;
+    let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
+    let state = l.ctx.people.try_lock().ok()?;
+    let found = state.registry.entries().find_map(|(key, _, r)| match r {
+        Resource::View { at: at @ (Mount::Dialog { id: own } | Mount::Popout { id: own } | Mount::Card { id: own, .. }), root } if own == id && root.widget.style().is_some() => {
+            Some((at.clone(), state.scope.0, key, root.clone()))
+        }
+        _ => None,
+    });
+    Some(found.filter(|_| state.current()))
 }
 
 #[cfg(test)]
@@ -181,6 +266,8 @@ fn operation(available: bool) -> Answer {
 
 const MAX_EXCHANGE_BYTES: usize = 64 * 1024;
 const MAX_SAVE_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
+/// A window of 4096 nodes with short texts takes about 1 MB
+const MAX_VIEW_EXCHANGE_BYTES: usize = 4 * 1024 * 1024;
 
 fn parse_call(request: &str) -> Option<Call> {
     if request.len() <= MAX_EXCHANGE_BYTES {
@@ -189,8 +276,13 @@ fn parse_call(request: &str) -> Option<Call> {
     if request.len() > MAX_SAVE_EXCHANGE_BYTES {
         return None;
     }
-    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON).
+    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON), and views (up to 4 MiB).
     let head = &request.as_bytes()[..request.len().min(256)];
+    if request.len() <= MAX_VIEW_EXCHANGE_BYTES && head.windows(8).any(|w| w == b"\"view\":{") {
+        return serde_json::from_str(request).ok().filter(|call| {
+            matches!(call, Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } if matches!(r, Resource::View { .. }))
+        });
+    }
     if !head.windows(9).any(|w| w == b"\"perform\"") || !head.windows(11).any(|w| w == b"\"save_file\"") {
         return None;
     }
@@ -203,12 +295,9 @@ fn supports_action(action: &Action) -> bool {
         Action::ImportSound(name) => choices::enabled() && sounds::supported(name),
         Action::RecordShortcut => choices::enabled(),
         Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
-        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } => true,
-        // Navigation requires a live GPUI &mut App pointer on Phoenix's UI thread (available in menu handlers only).
-        Action::Navigate(_) => false,
+        Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } | Action::Navigate(_) | Action::OpenProfile(_) => true,
         Action::DiscordOp(op) => discord_ops::supports(op),
-        Action::Voice(_) | Action::OpenSharePicker | Action::InsertComposer(_) | Action::Choose { .. }
-        | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
+        Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
         _ => false,
     }
@@ -219,6 +308,43 @@ fn uses_stores(call: &Call) -> bool {
     match call {
         Call::Read(q) | Call::ProbeQuery(q) => q.capability() == Stores,
         Call::Probe(r) | Call::Register { resource: r, .. } => r.capability() == Stores,
+        _ => false,
+    }
+}
+
+/// Where a plugin's buttons sit between Phoenix's own
+fn among_phoenixs(at: &Mount) -> bool {
+    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList | Mount::UserPanel)
+}
+
+/// How many pieces a view there shows: an empty stack none, a widget by itself one
+fn drawn(root: &Node) -> usize {
+    if matches!(root.widget, Widget::Stack { .. }) { root.children.len() } else { 1 }
+}
+
+/// Whether a call changes what such buttons look like: GPUI shows a view it wasn't told about as it was
+fn redraws_phoenix(now: &super::registry::Registry, call: &Call) -> bool {
+    let had = |key: &NonZeroU64| now.entries().find(|(k, ..)| k == key).map(|(_, _, r)| r);
+    match call {
+        Call::Register { resource: Resource::View { at, .. }, .. } => among_phoenixs(at),
+        Call::Update { id, resource } => matches!(resource, Resource::View { at, .. } if among_phoenixs(at)) && had(id) != Some(resource),
+        Call::Release(id) => matches!(had(id), Some(Resource::View { at, .. }) if among_phoenixs(at)),
+        _ => false,
+    }
+}
+
+/// Whether a call moves what's around such buttons
+fn shifts(now: &super::registry::Registry, call: &Call) -> bool {
+    let pieces = |key: &NonZeroU64| {
+        now.entries().find_map(|(k, _, r)| match r {
+            Resource::View { ref at, ref root } if k == *key && among_phoenixs(at) => Some(drawn(root)),
+            _ => None,
+        })
+    };
+    match call {
+        Call::Register { resource: Resource::View { at, .. }, .. } => among_phoenixs(at),
+        Call::Update { id, resource: Resource::View { at, root } } => among_phoenixs(at) && pieces(id) != Some(drawn(root)),
+        Call::Release(id) => pieces(id).is_some(),
         _ => false,
     }
 }
@@ -244,9 +370,13 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
             } else {
+                if let Action::DiscordOp(op) = &action {
+                    discord_ops::probed(ctx, op);
+                }
                 Answer::Ok
             }
         }
+        Some(Call::ProbeQuery(ref query @ Query::Format { .. })) if query.validate().is_ok() => operation(intl::available()),
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
         Some(Call::ProbeQuery(query)) => {
             if let Err(e) = query.validate() {
@@ -254,7 +384,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else {
                 operation(matches!(
                     query,
-                    Query::Version | Query::LocalOffset(_) | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
+                    Query::Version | Query::LocalOffset(_) | Query::Region | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
                     | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
                     | Query::InlineMarks { .. } | Query::Entity(_) | Query::Entities(_) | Query::StoreSnapshot(_)
                     | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_)
@@ -262,21 +392,29 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             }
         }
         Some(Call::Read(query)) => read(ctx, query).map_or_else(Answer::Error, Answer::Data),
+        Some(Call::Probe(Resource::View { ref root, .. }) | Call::Register { resource: Resource::View { ref root, .. }, .. }
+            | Call::Update { resource: Resource::View { ref root, .. }, .. })
+            if !crate::ui::pictures::permitted(ctx, root) => Answer::Error(Error::Refused),
         Some(Call::Perform { tag, action }) => perform(ctx, tag, action).map_or_else(Answer::Error, |_| Answer::Ok),
         Some(mut call) => match appearance::prepare(&mut call) {
             Err(e) => Answer::Error(e),
             Ok(()) => {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
+                let mut redraws = false;
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                    redraws = redraws_phoenix(&state.registry, &call);
+                    if shifts(&state.registry, &call) {
+                        ctx.moved();
+                    }
                     match &call {
-                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id }, root } } => {
+                        Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id } | Mount::Card { id: dialog_id, .. }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
                         }
                         Call::Release(key) => {
                             dropped_hotkey = state.hotkeys.take_release(*key);
                             if state.registry.entries().any(|(k, _, r)| {
-                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. }, .. })
+                                k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. }, .. })
                             }) {
                                 dialog_release = Some(*key);
                             }
@@ -286,6 +424,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     hotkeys::apply(ctx, &mut state, call)
                 });
                 if !matches!(ans, Answer::Error(_)) {
+                    if redraws {
+                        crate::redraw::everything();
+                    }
                     if let Some((dialog_id, scope, key, root)) = dialog_update {
                         crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);
                     }
@@ -303,8 +444,8 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
 }
 
 fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
+    query.validate()?;
     if chats::reads(&query) {
-        query.validate()?;
         chats::check(ctx)?;
     }
     Ok(match query {
@@ -314,6 +455,11 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::OnlineFriends => json!(crate::discord::friends::online()),
         Query::Version => json!(env!("CARGO_PKG_VERSION")),
         Query::LocalOffset(ms) => json!(offset(ms).ok_or_else(|| Error::Invalid("timestamp outside Windows range".into()))?),
+        Query::Region => json!(region().ok_or(Error::Missing)?),
+        Query::Format { language, formats } => {
+            let language = language.or_else(region).ok_or(Error::Missing)?;
+            json!(intl::write(&language, &formats).ok_or(Error::Missing)?)
+        }
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
@@ -332,6 +478,17 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
     })
 }
 
+/// The language and country Windows writes dates in, as "de-DE"
+fn region() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+    }
+    let mut name = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&name[..len as usize - 1]))
+}
+
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
         // Needed Phoenix's accessibility tree (pages.rs)
@@ -340,7 +497,8 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }
         Action::ImportSound(_) | Action::RecordShortcut => choices::queue(ctx, tag, action),
-        Action::Choose { .. } | Action::Copy(_) | Action::OpenUrl(_) | Action::OpenImage(_) | Action::OpenThemesFolder => {
+        Action::Copy(_) => review::copy(ctx, tag, action),
+        Action::Choose { .. } | Action::OpenUrl(_) | Action::OpenImage(_) | Action::OpenThemesFolder => {
             review::queue(ctx, tag, action)
         }
         Action::Fetch { request, hosts } => crate::host::fetch_extension(ctx, tag, request, hosts),
@@ -351,7 +509,8 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
         Action::HistoryFetch(_) | Action::HistorySearch(_) => chats::start(ctx, tag, action),
         Action::HistoryCancel { tag: target } => history::cancel(ctx, target),
         Action::DiscordOp(op) => discord_ops::perform(ctx, tag, op),
-        Action::Navigate(_) => Err(Error::Unsupported),
+        Action::Navigate(to) => crate::handoff::go(ctx, tag, crate::handoff::Place::Chat(to)),
+        Action::OpenProfile(user) => crate::handoff::go(ctx, tag, crate::handoff::Place::Person(user)),
         _ => Err(Error::Unsupported),
     }
 }
@@ -440,6 +599,7 @@ pub(crate) fn panel_changed() {
     super::changed();
     crate::under::refresh();
     crate::native_ui::history_ops::reset();
+    crate::native_ui::custom_status::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();
     history::cancel_all();
@@ -688,19 +848,28 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
             break;
         }
     }
+    // Asked as it starts, not over what you're typing
+    let typing = state.current_user.is_some() && crate::host::has("drafts")
+        && (l.events.iter().any(|e| chats::private(e)) || listening(&state, crate::composer::TYPED));
     drop(state);
+    // What one account was asked says nothing about the next
+    l.ctx.asked.store(0, Ordering::Release);
+    if typing { chats::may_hear(&l.ctx, crate::composer::TYPED); }
+    rest::started(&l.ctx, &l.events);
     if had_appearance { appearance::changed(); }
     crate::render::wake();
     released_hotkey
 }
 
 pub(super) fn listens(ctx: &HostCtx, name: &str) -> bool {
-    ctx.people.lock().is_ok_and(|s| {
-        s.registry.entries().any(|(_, _, r)| match r {
-            Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
-            Resource::Subscribe { event, .. } => event == name,
-            _ => false,
-        })
+    ctx.people.lock().is_ok_and(|s| listening(&s, name))
+}
+
+pub(super) fn listening(s: &super::people::People, name: &str) -> bool {
+    s.registry.entries().any(|(_, _, r)| match r {
+        Resource::VoiceJoin => matches!(name, "VOICE_STATE_UPDATE" | "LOGOUT"),
+        Resource::Subscribe { event, .. } => event == name,
+        _ => false,
     })
 }
 

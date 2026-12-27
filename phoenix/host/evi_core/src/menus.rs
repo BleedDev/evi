@@ -701,6 +701,11 @@ unsafe fn ids_of(items: *const u8, len: usize, size: usize) -> Vec<(String, *con
         .collect()
 }
 
+/// Who wrote a message, when Evi has seen it (never waits)
+fn author(message: &str) -> Option<String> {
+    crate::discord::people::header_author(message.parse().ok()?).map(|id| id.to_string())
+}
+
 /// What the menu is about, from its items' ids and what their actions hold
 unsafe fn target(items: *const u8, len: usize, size: usize) -> evi_plugin::MenuTarget {
     use evi_plugin::{MenuKind, MenuTarget};
@@ -817,7 +822,8 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
     if ids_of(items, len, size).iter().any(|(id, _)| id.starts_with("evi:")) {
         return Vec::new();
     }
-    let t = target(items, len, size);
+    let mut t = target(items, len, size);
+    t.user = t.user.or_else(|| author(t.message.as_deref()?));
     let line = t.line();
     let wanted = crate::plugins::menu_items(&line);
     if wanted.is_empty() {

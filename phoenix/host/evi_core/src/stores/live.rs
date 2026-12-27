@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::Instant;
 
 use evi_plugin::extensions::stores::{
     Activity, ChannelSummary, ClientStatus, CustomStatus, DraftState, GuildSummary, MemberSummary,
@@ -15,6 +16,7 @@ use evi_plugin::extensions::stores::{
 };
 use serde_json::Value;
 
+use super::own_voice::{self, Choice, Own};
 use super::{
     merge_channel, merge_guild, merge_member, merge_quest, merge_read_state, merge_relationship,
     merge_user, merge_user_settings, opt_str, parse_activities, parse_channel, parse_client_status,
@@ -214,7 +216,9 @@ struct Accounts {
     background: HashMap<u64, LiveStore>,
     /// Your own voice states, read whether or not a plugin uses the store: Discord doesn't repeat
     /// them for one that starts after you joined
-    own_voice: HashMap<u64, VoiceState>,
+    own_voice: Own,
+    /// Accounts whose own status is Do Not Disturb, read whether or not a plugin uses the store
+    do_not_disturb: HashSet<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -225,6 +229,19 @@ struct ReadyFrame {
 #[derive(serde::Deserialize)]
 struct ReadyBody {
     user: ReadyUser,
+    session_id: Option<String>,
+    sessions: Option<Vec<OwnSession>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionsFrame {
+    d: Vec<OwnSession>,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnSession {
+    session_id: Option<String>,
+    status: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -232,9 +249,9 @@ struct ReadyUser {
     id: String,
 }
 
-fn ready_account(bytes: &[u8]) -> Option<u64> {
+fn ready_account(bytes: &[u8]) -> Option<(u64, ReadyBody)> {
     let ready = serde_json::from_slice::<ReadyFrame>(bytes).ok()?.d;
-    ready.user.id.parse().ok().filter(|&id| id != 0)
+    Some((ready.user.id.parse().ok().filter(|&id| id != 0)?, ready))
 }
 
 fn logged_out(bytes: &[u8]) -> Option<u64> {
@@ -243,42 +260,52 @@ fn logged_out(bytes: &[u8]) -> Option<u64> {
 }
 
 impl Accounts {
-    fn signed_in(&mut self, connection: usize, account: u64) {
+    fn signed_in(&mut self, connection: usize, account: u64, session: Option<String>) {
         self.connections.retain(|_, a| *a != account);
         self.connections.insert(connection, account);
-        self.own_voice.remove(&account);
+        own_voice::asked(|asked| self.own_voice.signed_in(account, session, asked, Instant::now()));
     }
 
-    fn note_own_voice(&mut self, connection: usize, bytes: &[u8]) {
+    /// Your own join or leave, when that's what this `VOICE_STATE_UPDATE` is
+    fn note_own_voice(&mut self, connection: usize, bytes: &[u8]) -> Option<Choice> {
         let named = |id: String| bytes.windows(id.len()).any(|w| w == id.as_bytes());
         if !self.connections.values().any(|a| named(a.to_string())) {
-            return;
+            return None;
         }
-        let Some(state) = serde_json::from_slice::<Value>(bytes).ok().and_then(|f| parse_voice_state(f.get("d")?, None)) else { return };
-        let user = state.user_id;
+        let frame: Value = serde_json::from_slice(bytes).ok()?;
+        let d = frame.get("d")?;
+        let state = parse_voice_state(d, None)?;
         // Another account in the same server hears of it too, but not where you went from there
-        let anothers = self.connections.get(&connection).is_some_and(|a| *a != user);
-        if anothers || !self.connections.values().any(|a| *a == user) {
-            return;
+        if self.connections.get(&connection).is_some_and(|a| *a != state.user_id) {
+            return None;
         }
-        if state.channel_id.is_some() {
-            self.own_voice.insert(user, state);
-        } else {
-            self.own_voice.remove(&user);
-        }
+        own_voice::asked(|asked| self.own_voice.update(state, d["session_id"].as_str(), asked, Instant::now()))
     }
 
     fn give_own_voice(&self, store: &mut LiveStore) {
-        if let Some(own) = store.account.and_then(|a| self.own_voice.get(&a)) {
+        if let Some(own) = store.account.and_then(|a| self.own_voice.state(a)) {
             store.voice_states.insert(own.user_id, own.clone());
         }
+    }
+
+    fn is_anothers(&self, connection: usize, shown: Option<u64>) -> bool {
+        self.connections.get(&connection).is_some_and(|account| Some(*account) != shown)
     }
 
     /// Everyone's when the logout doesn't say whose it is
     fn forget(&mut self, account: Option<u64>) {
         self.background.retain(|a, _| account.is_some_and(|out| *a != out));
         self.connections.retain(|_, a| account.is_some_and(|out| *a != out));
-        self.own_voice.retain(|a, _| account.is_some_and(|out| *a != out));
+        self.own_voice.retain(|a| account.is_some_and(|out| a != out));
+        self.do_not_disturb.retain(|a| account.is_some_and(|out| *a != out));
+    }
+
+    fn sessions(&mut self, account: u64, sessions: &[OwnSession]) {
+        if sessions.iter().any(|s| s.status.as_deref() == Some("dnd")) {
+            self.do_not_disturb.insert(account);
+        } else {
+            self.do_not_disturb.remove(&account);
+        }
     }
 
     /// Puts `shown`'s store in `live` and keeps the one that was there
@@ -296,16 +323,23 @@ impl Accounts {
 
     fn observe(&mut self, live: &mut LiveStore, connection: usize, event: &str, bytes: &[u8], shown: Option<u64>) -> Vec<(StoreDomain, Vec<u64>, bool)> {
         if event == "READY" {
-            if let Some(account) = ready_account(bytes) {
-                self.signed_in(connection, account);
+            if let Some((account, ready)) = ready_account(bytes) {
+                self.signed_in(connection, account, ready.session_id);
+                self.sessions(account, &ready.sessions.unwrap_or_default());
                 crate::log(&format!("stores: accounts with a connection of their own: {}", self.connections.len()));
             }
         }
         if event == "LOGOUT" {
             self.forget(logged_out(bytes));
         }
-        if event == "VOICE_STATE_UPDATE" {
-            self.note_own_voice(connection, bytes);
+        if event == "SESSIONS_REPLACE" {
+            if let Ok(SessionsFrame { d }) = serde_json::from_slice(bytes) {
+                // A resumed connection isn't known, but its session is the one it had
+                let its = |s: &OwnSession| self.own_voice.with_session(s.session_id.as_deref()?);
+                if let Some(account) = self.connections.get(&connection).copied().or_else(|| d.iter().find_map(its)) {
+                    self.sessions(account, &d);
+                }
+            }
         }
         if live.used_by == 0 {
             return Vec::new();
@@ -332,6 +366,30 @@ fn with_accounts<T>(f: impl FnOnce(&mut Accounts, &mut LiveStore) -> T) -> T {
     f(&mut accounts, &mut live)
 }
 
+/// The voice channel you just joined or left yourself on the account shown, when that's what this
+/// `VOICE_STATE_UPDATE` is
+pub(crate) fn voice_picked(connection: usize, bytes: &[u8]) -> Option<Value> {
+    let choice = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).note_own_voice(connection, bytes)?;
+    let shown = crate::discord::me().and_then(|me| crate::discord::id(&me));
+    (shown == Some(choice.account)).then(|| choice.data())
+}
+
+/// The voice channel `account` is in from this Phoenix
+pub(crate) fn own_channel(account: u64) -> Option<u64> {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.channel(account)
+}
+
+/// Whether `account` was taken out of `channel` here within the last few minutes, by a moderator or a
+/// lost connection, and you've picked nothing since
+pub(crate) fn just_in(account: u64, channel: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.just_in(account, channel, Instant::now())
+}
+
+/// Whether this account's own status is Do Not Disturb
+pub(crate) fn do_not_disturb(account: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb.contains(&account)
+}
+
 /// While no account is confirmed the last one's store stays; readers check whose it is.
 pub(crate) fn show_account() {
     let shown = crate::discord::confirmed();
@@ -340,6 +398,12 @@ pub(crate) fn show_account() {
             accounts.show(live, shown);
         }
     });
+}
+
+/// Whether a gateway connection is another account's than the one shown. Not when it's not known.
+pub(crate) fn is_anothers(connection: usize) -> bool {
+    let shown = crate::discord::confirmed();
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).is_anothers(connection, shown)
 }
 
 /// A plugin uses the store from now on (`host::Uses`).
@@ -1426,12 +1490,32 @@ mod tests {
     }
 
     #[test]
+    fn do_not_disturb_is_each_accounts_own() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        let status = |s: &str| format!(r#"{{"t":"SESSIONS_REPLACE","d":[{{"session_id":"all","status":"{s}"}},{{"session_id":"x"}}]}}"#).into_bytes();
+        let ready_on_dnd = br#"{"t":"READY","d":{"user":{"id":"1"},"sessions":[{"status":"dnd"}]}}"#;
+        accounts.observe(&mut live, 1, "READY", ready_on_dnd, None);
+        accounts.observe(&mut live, 2, "READY", &ready(2, 20), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1]));
+        accounts.observe(&mut live, 2, "SESSIONS_REPLACE", &status("dnd"), None);
+        accounts.observe(&mut live, 1, "SESSIONS_REPLACE", &status("online"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([2]));
+        accounts.observe(&mut live, 1, "READY", br#"{"t":"READY","d":{"user":{"id":"1"},"session_id":"x"}}"#, None);
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("dnd"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1, 2]), "after a resume");
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("idle"), None);
+        accounts.observe(&mut live, 2, "LOGOUT", br#"{"d":{"user_id":"2"}}"#, None);
+        assert!(accounts.do_not_disturb.is_empty());
+    }
+
+    #[test]
     fn a_reconnect_replaces_its_own_connection() {
         let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
         accounts.observe(&mut live, 1, "READY", &ready(1, 10), None);
         assert!(live.guild(10).is_none(), "nothing is kept while no plugin uses it");
         accounts.observe(&mut live, 2, "READY", &ready(1, 10), None);
         assert_eq!(accounts.connections, HashMap::from([(2, 1)]));
+        assert_eq!([(1, 3), (2, 1), (2, 3)].map(|(c, shown)| accounts.is_anothers(c, Some(shown))), [false, false, true]);
     }
 
     #[test]
@@ -1448,6 +1532,7 @@ mod tests {
             (2, "VOICE_STATE_UPDATE", update(101, 10, "null")),
         ] {
             accounts.observe(&mut live, connection, event, &bytes, Some(102));
+            accounts.note_own_voice(connection, &bytes);
         }
         assert!(live.voice_states(None).is_empty(), "nothing is kept in it while no plugin uses it");
 
@@ -1458,8 +1543,8 @@ mod tests {
         assert_eq!(live.voice_state(101).and_then(|v| v.channel_id), Some(6));
 
         // A resumed connection isn't known until its next READY
-        accounts.observe(&mut live, 3, "VOICE_STATE_UPDATE", &update(101, 11, "null"), Some(101));
-        assert!(accounts.own_voice.is_empty());
+        accounts.note_own_voice(3, &update(101, 11, "null"));
+        assert!(accounts.own_voice.state(101).is_none());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use crate::data::{self, Data};
 use crate::net::Fetch;
 use crate::paint::{Colour, Rect};
-use crate::ui::{ts, Ui};
+use crate::ui::{ts, Ui, SWITCH_W};
 
 // ---- constants --------------------------------------------------------------------------------
 
@@ -1962,7 +1962,7 @@ impl Ui {
 
     /// A row with a title, a hint and a switch at its end (Evi's SwitchRow): returns (height, toggled)
     pub(crate) fn store_switch_row(&mut self, id: &str, label: &str, hint: &str, on: bool, x: f32, y: f32, w: f32) -> (f32, bool) {
-        let tw = w - 40.0 - 16.0;
+        let tw = w - SWITCH_W - 16.0;
         let hs = ts(14.0, 400, self.c.subtle, 18.0);
         let hh = if hint.is_empty() { 0.0 } else { 4.0 + self.p.layout(hint, &hs, tw, true).2 };
         let h = 20.0 + hh;
@@ -1972,8 +1972,8 @@ impl Ui {
         if !hint.is_empty() {
             self.p.text(hint, x, y + 24.0, tw, &hs, true);
         }
-        let flipped = self.switch(id, on, x + w - 40.0, y + (h - 24.0) / 2.0);
-        (h, flipped || (resp.clicked && !Rect::new(x + w - 40.0, y + (h - 24.0) / 2.0, 40.0, 24.0).contains(self.press_at.0, self.press_at.1)))
+        let flipped = self.switch(id, on, x + w - SWITCH_W, y + (h - 24.0) / 2.0);
+        (h, flipped || (resp.clicked && !Rect::new(x + w - SWITCH_W, y + (h - 24.0) / 2.0, SWITCH_W, 24.0).contains(self.press_at.0, self.press_at.1)))
     }
 
     // ---- states before the registry --------------------------------------------------------------

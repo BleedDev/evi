@@ -1,5 +1,5 @@
 use crate::icons;
-use evi_plugin::extensions::ui::{Glyph, Image};
+use evi_plugin::extensions::ui::{Glyph, Image, Node};
 use resvg::{tiny_skia::{Pixmap, Transform}, usvg};
 use std::sync::{Arc, Mutex};
 
@@ -23,9 +23,41 @@ const OUTLINES: [(&str, &str); 12] = [
     ("GlobeEarth", r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c-5.5 5.5-5.5 12.5 0 18"/><path d="M12 3c5.5 5.5 5.5 12.5 0 18"/>"#),
 ];
 
-pub(crate) struct Mark { pub pixels: Arc<Pixmap>, pub tip: String }
+pub(crate) struct Mark {
+    pub pixels: Arc<Pixmap>,
+    pub tip: String,
+    /// What opens over it instead of the tooltip
+    pub popup: Option<Tree>,
+    pub click: Option<super::Click>,
+    /// An SVG in `currentColor`, which has the theme's colour and lights up under the mouse
+    pub themed: Option<Arc<str>>,
+}
+
+/// A popup's tree, and whose it is
+#[derive(Clone)]
+pub(crate) struct Tree {
+    pub plugin: Arc<str>,
+    pub root: Arc<Node>,
+    pub from: super::Click,
+}
+
+pub(crate) struct Popup {
+    pub tip: String,
+    pub tree: Option<Tree>,
+    /// The icon as it is under the mouse
+    pub lit: Option<Arc<Pixmap>>,
+}
 
 impl Mark {
+    fn new(pixels: Arc<Pixmap>, tip: &str) -> Self {
+        Self { pixels, tip: tip.chars().filter(|c| !c.is_control()).take(120).collect(), popup: None, click: None, themed: None }
+    }
+
+    pub(crate) fn popup(&self) -> Option<Popup> {
+        let lit = || Some(Self::in_colour(self.themed.as_ref()?, "interactive-text-hover", "")?.pixels);
+        (!self.tip.is_empty()).then(|| Popup { tip: self.tip.clone(), tree: self.popup.clone(), lit: lit() })
+    }
+
     pub(crate) fn data_url(&self) -> Option<String> { Self::png(&self.pixels) }
 
     pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
@@ -45,30 +77,25 @@ impl Mark {
     }
 
     fn from_name(name: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
-        let tint = Some(tint.unwrap_or(0xffb5bac1));
-        if let Some((_, shapes)) = OUTLINES.iter().find(|(n, _)| *n == name) {
-            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{shapes}</g></svg>"#);
-            return Self::svg(&svg, tint, tip);
-        }
-        let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
-        let Some((_, even_odd, paths)) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) else {
-            say_missing(name);
-            return None;
-        };
-        let rule = if *even_odd { "evenodd" } else { "nonzero" };
-        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
-        for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
-        svg.push_str("</svg>");
-        Self::svg(&svg, tint, tip)
+        Self::svg(&named_svg(name)?, Some(tint.unwrap_or(0xffb5bac1)), tip)
     }
 
     pub(crate) fn glyph(glyph: &Glyph, text: &str) -> Option<Self> {
         let tip = if text.is_empty() { glyph.fallback.as_deref().unwrap_or_default() } else { text };
         match &glyph.image {
             Image::Named(name) => Self::from_name(name, glyph.argb, tip),
+            Image::Svg(svg) if glyph.argb.is_none() && svg.contains("currentColor") => {
+                Some(Self { themed: Some(svg.as_str().into()), ..Self::in_colour(svg, "interactive-text-default", tip)? })
+            }
             Image::Svg(svg) => Self::svg(svg, glyph.argb, tip),
             _ => None,
         }
+    }
+
+    /// Its `currentColor` only: other colours in it stay
+    fn in_colour(svg: &str, token: &str, tip: &str) -> Option<Self> {
+        let [a, r, g, b] = super::token_argb(&[token]).to_be_bytes();
+        Self::svg(&svg.replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}{a:02x}")), None, tip)
     }
 
     fn svg(svg: &str, tint: Option<u32>, tip: &str) -> Option<Self> {
@@ -82,7 +109,7 @@ impl Mark {
                 let pixels = Arc::new(Self::rasterize(svg, tint)?);
                 if let Ok(mut images) = IMAGES.lock() {
                     if let Some((_, _, existing)) = images.iter().find(|(src, c, _)| src == svg && *c == tint) {
-                        return Some(Self { pixels: Arc::clone(existing), tip: tip.chars().filter(|c| !c.is_control()).take(120).collect() });
+                        return Some(Self::new(Arc::clone(existing), tip));
                     }
                     if images.len() >= 64 { images.remove(0); }
                     images.push((svg.into(), tint, Arc::clone(&pixels)));
@@ -90,26 +117,11 @@ impl Mark {
                 pixels
             }
         };
-        Some(Self { pixels, tip: tip.chars().filter(|c| !c.is_control()).take(120).collect() })
+        Some(Self::new(pixels, tip))
     }
 
     fn rasterize(svg: &str, tint: Option<u32>) -> Option<Pixmap> {
-        let doc = usvg::roxmltree::Document::parse(svg).ok()?;
-        for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
-            if i >= 64 || node.ancestors().count() > 12
-                || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc")
-            {
-                return None;
-            }
-        }
-        let options = usvg::Options {
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: Box::new(|_, _, _| None),
-                resolve_string: Box::new(|_, _| None),
-            },
-            ..Default::default()
-        };
-        let tree = usvg::Tree::from_xmltree(&doc, &options).ok()?;
+        let tree = svg_tree(svg)?;
         let (w, h) = (tree.size().width(), tree.size().height());
         let scale = 48.0 / w.max(h);
         if !scale.is_finite() { return None; }
@@ -137,6 +149,44 @@ fn say_missing(name: &str) {
     }
 }
 
+/// An icon by the name plugins ask for it with, black
+pub(crate) fn named_svg(name: &str) -> Option<String> {
+    if let Some((_, shapes)) = OUTLINES.iter().find(|(n, _)| *n == name) {
+        return Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{shapes}</g></svg>"#));
+    }
+    let name = match name { "CircleInformation" => "info", "Microphone" => "mic", n => n };
+    let Some((_, even_odd, paths)) = icons::ICONS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) else {
+        say_missing(name);
+        return None;
+    };
+    let rule = if *even_odd { "evenodd" } else { "nonzero" };
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
+    for path in *paths { svg.push_str(&format!(r#"<path fill-rule="{rule}" d="{path}"/>"#)); }
+    svg.push_str("</svg>");
+    Some(svg)
+}
+
+/// Only shapes: nothing that reads files, repeats itself or takes long
+pub(crate) fn svg_tree(svg: &str) -> Option<usvg::Tree> {
+    if svg.len() > 8192 { return None; }
+    let doc = usvg::roxmltree::Document::parse(svg).ok()?;
+    for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
+        if i >= 64 || node.ancestors().count() > 12
+            || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc" | "linearGradient" | "radialGradient" | "stop")
+        {
+            return None;
+        }
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    usvg::Tree::from_xmltree(&doc, &options).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +210,28 @@ mod tests {
         ] {
             assert!(Mark::from_name(icon.name(), None, "").is_some(), "{icon:?}");
         }
+    }
+
+    #[test]
+    fn an_svg_in_the_themes_colour_lights_up() {
+        let svg = |fill: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="{fill}" d="M0 0h8v8H0Z"/></svg>"#);
+        let popup = |glyph: Glyph| Mark::glyph(&glyph, "In voice").unwrap().popup().unwrap();
+        assert!(popup(Glyph::svg(svg("currentColor"), None)).lit.is_some());
+        assert!(popup(Glyph::svg(svg("currentColor"), Some(0xff11_2233))).lit.is_none());
+        assert!(popup(Glyph::svg(svg("#fff"), None)).lit.is_none());
+        let both = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="currentColor" d="M0 0h4v8H0Z"/><path fill="#ff0000" d="M4 0h4v8H4Z"/></svg>"##;
+        let lit = popup(Glyph::svg(both, None)).lit.unwrap();
+        let at = |x| lit.pixel(x, 24).unwrap().demultiply();
+        assert_eq!((at(40).red(), at(40).green(), at(40).blue()), (255, 0, 0), "its own colour stays");
+        assert_ne!(at(8), at(40));
+    }
+
+    #[test]
+    fn gradients_are_drawn() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient><path fill="url(#g)" d="M0 0h8v8H0Z"/></svg>"##;
+        let mark = Mark::glyph(&Glyph::svg(svg, None), "").unwrap();
+        let at = |x| mark.pixels.pixel(x, 24).unwrap();
+        assert!(at(2).red() > 200 && at(2).blue() < 50 && at(45).blue() > 200 && at(45).red() < 50);
     }
 
     #[test]

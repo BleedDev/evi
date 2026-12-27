@@ -12,7 +12,7 @@ pub(super) fn supported(node: &Node) -> bool {
         Widget::Icon(image) | Widget::Image { image, .. } => match image {
             Image::Frames { svgs, .. } => image.valid() && svgs.iter().all(|svg| svg.len() <= 8192),
             Image::Svg(svg) => svg.len() <= 8192,
-            Image::Named(_) => true,
+            Image::Named(_) | Image::Url(_) => true,
             _ => false,
         },
         Widget::Person(_) | Widget::Text { .. } | Widget::Badge { .. } | Widget::Toggle { .. }
@@ -23,7 +23,7 @@ pub(super) fn supported(node: &Node) -> bool {
     }
 }
 
-pub(super) fn dialog_supported(node: &Node) -> bool {
+pub(crate) fn dialog_supported(node: &Node) -> bool {
     match &node.widget {
         Widget::Stack { .. } => node.children.iter().all(dialog_supported),
         _ => supported(node),
@@ -31,7 +31,7 @@ pub(super) fn dialog_supported(node: &Node) -> bool {
 }
 
 fn find_node(root: &Node, tag: u32) -> bool {
-    root.tag == tag || root.children.iter().any(|child| find_node(child, tag))
+    root.tag == tag || root.parts().any(|child| find_node(child, tag))
 }
 
 fn append(out: &mut Vec<UiItem>, key: NonZeroU64, scope: u64, node: &Node) {
@@ -50,11 +50,15 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
     if let Some(review) = &s.review { items.push(UiItem::Review(Box::new(review.clone()))); }
     for (key, _, r) in s.registry.entries() {
         match r {
+            Resource::View { at: Mount::SettingsPage, root } if root.widget.style().is_some() => {
+                items.push(UiItem::Styled { key, scope: s.scope.0, root: crate::ui::panels::shared(&ctx.id, key, root) });
+            }
             Resource::View { at: Mount::SettingsPage, root } => append(&mut items, key, s.scope.0, root),
             _ => (),
         }
     }
-    items.extend(chats::row(&ctx.id));
+    crate::ui::panels::keep(&ctx.id, &items);
+    items.extend(consent::rows(ctx));
     items
 }
 
@@ -82,6 +86,10 @@ pub(crate) fn mount_icon_pressed(
         })?;
         found
     };
+    if plugin.ctx.steady() {
+        plugin.ctx.pressed();
+    }
+    crate::ui::plugin_windows::pressed(&icon.id, [anchor.left, anchor.top, anchor.right, anchor.bottom]);
     Some(unsafe { send(plugin.vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
 }
 
@@ -91,17 +99,28 @@ pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::
 }
 
 pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input) {
+    window_input(id, scope, key, node, input, true);
+}
+
+/// `meant`: a click on what had been there long enough, or Enter on what Tab had got to that long before
+pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input, meant: bool) {
     let Ok(g) = LOADED.try_read() else { return };
     let Some(l) = g.iter().find(|l| l.id == id) else { return };
     let tag = {
         let Ok(s) = l.ctx.people.lock() else { return };
         if !s.current() || s.scope.0 != scope { return; }
         let found = s.registry.entries().find_map(|(k, tag, r)| {
-            (k == key && matches!(r, Resource::View { root, .. } if find_node(root, node))).then_some(tag)
+            match r {
+                Resource::View { at, root } if k == key && find_node(root, node) => Some((tag, super::among_phoenixs(at))),
+                _ => None,
+            }
         });
         found
     };
-    if let Some(tag) = tag {
+    if let Some((tag, native)) = tag {
+        if meant && input == Input::Press && (!native || l.ctx.steady()) {
+            l.ctx.pressed();
+        }
         unsafe { send(l.vt, &Event::Input { tag, node, input, here: here() }) };
     }
 }
@@ -191,6 +210,7 @@ pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, se
     }
     let event = state.registry.invoke(&cmd.name, call, here).map_err(|_| "Command changed. Try again.")?;
     drop(state);
+    l.ctx.ran_command();
     match unsafe { send(l.vt, &event) } {
         Reply::Command(outcome) => Ok(outcome),
         _ => Err("No reply".into()),
@@ -241,7 +261,7 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     for Write { ticket, ctx, tag, key, value } in jobs {
         let Some(ctx) = ctx.upgrade() else { continue };
         if !ticket.valid(&ctx) { continue; }
-        let items = crate::plugins::ui(&ctx.id);
+        let items = crate::plugins::declared(&ctx.id);
         let Ok(g) = LOADED.try_read() else {
             complete(&ctx, ticket, tag, Err(Error::Refused));
             continue;
@@ -263,5 +283,18 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
     }
     for (ctx, ticket, tag, valid) in replies {
         complete(&ctx, ticket, tag, if valid { saved.clone() } else { Err(Error::Refused) });
+    }
+}
+
+#[test]
+fn a_hidden_setting_keeps_its_limits() {
+    use evi_plugin::Opt;
+    let choices = [("a", "A"), ("b", "B")];
+    let lines = [Opt::switch("on", "On", "", true).line(), Opt::number("n", "N", "", 3, 1, 9, 2).hidden().line(), Opt::select("s", "S", "", "a", &choices).hidden().line()];
+    let items = crate::plugins::parse_ui(&lines);
+    assert!(matches!(&items[..], [UiItem::Switch { .. }, UiItem::Hidden(_), UiItem::Hidden(_)]));
+    let declared: Vec<_> = items.into_iter().map(crate::plugins::shown_or_not).collect();
+    for (key, value, taken) in [("n", json!(9), true), ("n", json!(10), false), ("n", json!("9"), false), ("s", json!("b"), true), ("s", json!("c"), false), ("other", json!(1), false)] {
+        assert_eq!(accepts(&declared, key, &value), taken, "{key} {value}");
     }
 }

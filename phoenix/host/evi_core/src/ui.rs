@@ -21,20 +21,36 @@ pub struct Input {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    /// The right button was let go
+    pub right: bool,
     pub press_at: (f32, f32),
     /// WM_MOUSEWHEEL units (120 a notch), down is negative
     pub wheel: f32,
     pub chars: Vec<char>,
     pub keys: Vec<u32>,
+    /// The last of `chars` comes from a key held down
+    pub held: bool,
 }
 
+pub(crate) mod boxes;
+pub(crate) mod cards;
+pub(crate) mod corners;
 pub(crate) mod dialogs;
+mod drops;
 mod extensions;
+mod field;
+mod layout;
+pub(crate) mod panels;
 pub(crate) mod people;
+pub(crate) mod pictures;
+pub(crate) mod plugin_windows;
+pub(crate) mod tips;
+#[cfg(test)]
+mod window_tests;
 
 impl Input {
     pub const fn new() -> Input {
-        Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new() }
+        Input { mouse: None, down: false, pressed: false, released: false, right: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new(), held: false }
     }
 }
 
@@ -67,12 +83,14 @@ pub(crate) struct Dl {
     pub(crate) border_group: Colour,
     pub(crate) divider: Colour,
     pub(crate) control: Colour,
-    pub(crate) switch_on: Colour,
     pub(crate) brand: Colour,
     pub(crate) focus: Colour,
     pub(crate) danger: Colour,
     pub(crate) popout: Colour,
     pub(crate) popout_border: Colour,
+    pub(crate) tooltip: Colour,
+    /// Evi's dialogs on the desktop
+    pub(crate) dialog: Colour,
     pub(crate) thumb: Colour,
     pub(crate) on_accent: Colour,
 }
@@ -104,12 +122,13 @@ impl Dl {
             border_group: t.get("border-muted"),
             divider: t.get("border-subtle"),
             control: t.get("border-normal"),
-            switch_on: t.get("status-positive"),
             brand: hex("brand-500", "#5865f2"),
             focus: t.get("border-focus"),
             danger: hex("status-danger", "#da373c"),
             popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
+            tooltip: solid(t.get("background-surface-high")),
+            dialog: solid(t.get("background-base-lower")),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
         }
@@ -160,6 +179,17 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
 ];
 
 const PAGE_SIZE: usize = 12;
+/// Discord's switch
+pub(crate) const SWITCH_W: f32 = 48.0;
+/// The space in a plugin's settings dialog: the desktop's 24px start inside its border
+const SETTINGS_PAD: f32 = 25.0;
+
+/// How large a plugin's settings dialog gets, as the desktop's: its scrim keeps 24px on each side
+fn settings_room(window: Rect) -> (f32, f32) {
+    const MOST: (f32, f32) = (560.0, 720.0);
+    const SCRIM: f32 = 2.0 * 24.0;
+    (MOST.0.min(window.w - SCRIM), MOST.1.min(window.h - SCRIM))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -208,6 +238,20 @@ pub struct Ui {
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
     question: extensions::Question,
+    /// Seconds, which go on while nothing is drawn; `dt` is for what moves
+    pub(crate) clock: f64,
+    /// `clock` when the corner cards were last drawn
+    cards_seen: f64,
+    pub(crate) corners: corners::Corners,
+    /// Plugins' own designs; out while they're drawn
+    boxes: Option<Box<boxes::Boxes>>,
+    /// The tooltip of what's pointed at in one, drawn over all of them
+    box_tip: Option<(Rect, String)>,
+    /// The plugin whose settings its popouts lie over, and while those are drawn, what they hear
+    under: Option<String>,
+    beneath: Option<panels::Beneath>,
+    /// How much of its time the card being drawn has left (`Motion::RunOut`)
+    running_out: f32,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -274,6 +318,14 @@ impl Ui {
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
             question: extensions::Question::default(),
+            clock: 0.0,
+            cards_seen: 0.0,
+            corners: corners::Corners::new(),
+            boxes: Some(boxes::Boxes::new(tokens)),
+            box_tip: None,
+            under: None,
+            beneath: None,
+            running_out: 1.0,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -304,6 +356,7 @@ impl Ui {
     /// Phoenix's theme or colours changed
     pub(crate) fn set_tokens(&mut self, tokens: &Tokens) {
         self.c = Dl::new(tokens);
+        self.boxes.iter_mut().for_each(|b| b.set_tokens(tokens));
     }
 
     /// For previews: opens `page` on its `tab`, and never writes Evi's settings
@@ -341,9 +394,9 @@ impl Ui {
         self.hand
     }
 
-    /// Evi has the keyboard: a text field or a dialog
+    /// Evi has the keyboard: a text field or a dialog, but no popout without one
     pub fn typing(&self) -> bool {
-        self.focus.is_some() || self.dialog.is_some()
+        self.focus.is_some() || self.dialog.is_some() && !plugin_windows::leaves_keys()
     }
 
     // ---- frame ------------------------------------------------------------------------------
@@ -465,6 +518,7 @@ impl Ui {
                 self.mark_tooltip(window, rect, &tip);
             }
             self.draw_menu();
+            self.draw_window_name();
             if let Some(t) = turned {
                 self.p.turn_back(t);
             }
@@ -513,6 +567,9 @@ impl Ui {
     }
 
     pub(crate) fn typing_input(&mut self, input: &Input) {
+        if input.chars.contains(&'\u{1b}') && self.escape_window() {
+            return;
+        }
         if self.focus.is_none() && self.dialog.is_some() && input.chars.contains(&'\u{1b}') {
             self.close_dialog();
             return;
@@ -623,13 +680,13 @@ impl Ui {
         resp.clicked
     }
 
-    /// Evi's Switch: 40x24, the knob slides 16px
     pub(crate) fn switch(&mut self, id: &str, on: bool, x: f32, y: f32) -> bool {
-        let r = Rect::new(x, y, 40.0, 24.0);
+        let r = Rect::new(x, y, SWITCH_W, 24.0);
         let resp = self.hit(r);
         let t = self.ease(&format!("{id}:sw"), on as u8 as f32, 0.15);
-        self.p.fill(r, 12.0, self.c.switch_on.mix(self.c.muted, t));
-        self.p.circle(x + 3.0 + 9.0 + 16.0 * t, y + 12.0, 9.0, Colour::hex("#ffffff"));
+        if let Some(boxes) = self.boxes.as_deref() {
+            self.draw_switch(boxes, r, t);
+        }
         resp.clicked
     }
 
@@ -674,7 +731,9 @@ impl Ui {
         let value = if masked { "\u{2022}".repeat(value.chars().count()) } else { value };
         let tx = r.x + if icon.is_some() { 36.0 } else { 13.0 };
         let tw = r.right() - 12.0 - tx;
-        let style = ts(16.0, 400, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
+        // As Discord's light theme has every input
+        let weight = if self.boxes.as_ref().is_some_and(|b| b.light()) { 500 } else { 400 };
+        let style = ts(16.0, weight, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
         let shown = if value.is_empty() { placeholder } else { &value };
         self.p.clip(Rect::new(tx, r.y, tw, r.h));
         let (w, _) = self.p.text(shown, tx, r.y + 10.0, tw, &style, false);
@@ -1185,7 +1244,7 @@ impl Ui {
 
         // Name, badges, byline
         let tx = ix + 48.0;
-        let title_w = iw - 48.0 - 12.0 - 40.0;
+        let title_w = iw - 48.0 - 12.0 - SWITCH_W;
         let name_s = ts(16.0, 600, self.c.strong, 20.0);
         // Pulled by Evi (pulls.rs): it doesn't run, and the card says why instead of what it does
         let pull = crate::pulls::pull_for(&pl.id, &pl.version);
@@ -1206,7 +1265,7 @@ impl Ui {
             bx += self.badge(b, bx, y + 2.0, warn) + 8.0;
         }
         self.p.text(&Self::byline(&pl), tx, y + 22.0, title_w, &ts(12.0, 400, self.c.muted, 16.0), false);
-        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - 40.0, y + 7.0) {
+        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - SWITCH_W, y + 7.0) {
             self.data.set_enabled(&pl.id, !on);
             self.data.save();
             self.undo = None;
@@ -1316,7 +1375,18 @@ impl Ui {
         // It grows in from nothing (ease starts a new key at its target, so without this the
         // dialog appeared at once); opened again while closing, it turns back from where it is
         self.anim.entry("dialog".into()).or_insert(0.0);
-        if self.dialog.as_ref() != Some(&d) {
+        if d == Dialog::Plugin {
+            dialogs::hand_over();
+        }
+        let over_settings = matches!(&self.dialog, Some(Dialog::Settings(id)) if d == Dialog::Plugin && plugin_windows::popouts_of(id));
+        if over_settings {
+            self.under = self.dialog.take().and_then(|d| if let Dialog::Settings(id) = d { Some(id) } else { None });
+            self.boxes.iter_mut().for_each(|b| b.cards.clear());
+        } else {
+            self.under = None;
+            self.forget_panels();
+        }
+        if self.dialog.as_ref() != Some(&d) && !over_settings {
             self.anim.remove("dialog:scroll");
         }
         self.dialog = Some(d);
@@ -1332,6 +1402,8 @@ impl Ui {
         if matches!(self.dialog, Some(Dialog::Plugin)) {
             dialogs::close_from_ui();
         }
+        self.under = None;
+        self.forget_panels();
         self.dialog_open = false;
         self.mark_bitmaps.sweep();
         self.anim
@@ -1351,6 +1423,9 @@ impl Ui {
         if !self.dialog_open && t <= 0.01 {
             self.dialog = None;
             self.anim.remove("dialog");
+            return;
+        }
+        if d == Dialog::Plugin && self.own_windows(window) {
             return;
         }
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7 * t]));
@@ -1479,8 +1554,9 @@ impl Ui {
         };
         let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
-        let w = 520.0_f32.min(window.w - 32.0);
-        let inner = w - 32.0;
+        let mouse = self.begin_panels(&items);
+        let (w, most_h) = settings_room(window);
+        let inner = w - 2.0 * SETTINGS_PAD;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let note_s = ts(14.0, 400, self.c.subtle, 18.0);
@@ -1490,7 +1566,12 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
+                UiItem::Styled { key, root, .. } => {
+                    heights.push(self.panel_height(*key, root, inner));
+                    continue;
+                }
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
+                UiItem::Hidden(_) => 0.0,
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let tw = if let UiItem::Row { button, .. } = it { self.beside_button(inner, button.as_ref()) } else { tw };
@@ -1509,14 +1590,15 @@ impl Ui {
         let content_h: f32 = heights.iter().sum::<f32>() + 20.0 * heights.len().saturating_sub(1) as f32 + off;
         let head = 16.0 + 24.0 + 16.0;
         let foot = 16.0 + 34.0 + 16.0;
-        let h = (head + content_h + 24.0 + foot).min(window.h - 48.0);
+        let h = (head + content_h + 24.0 + foot).min(most_h);
         let body_h = h - head - foot;
         let x = window.x + (window.w - w) / 2.0;
         let y = window.y + (window.h - h) / 2.0;
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let transform = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy };
         unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
+            self.p.set_transform(&transform);
             self.p.ctx.PushLayer(
                 &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
                     contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
@@ -1528,9 +1610,9 @@ impl Ui {
             );
         }
         let r = Rect::new(x, y, w, h);
-        self.p.fill(r, 12.0, self.c.popout);
-        self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
-        self.p.text(&p.name, x + 16.0, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
+        self.p.fill(r, 16.0, self.c.dialog);
+        self.p.stroke(r, 16.0, 1.0, self.c.popout_border);
+        self.p.text(&p.name, x + SETTINGS_PAD, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
         if self.icon_button("dialog-close", "close", x + w - 16.0 - 32.0 + 6.0, y + 12.0) {
             self.close_dialog();
         }
@@ -1538,7 +1620,8 @@ impl Ui {
         let body = Rect::new(x, y + head, w, body_h);
         let max_scroll = (content_h + 24.0 - body_h).max(0.0);
         let mut scroll = *self.anim.get("dialog:scroll").unwrap_or(&0.0);
-        if self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
+        let scrolls_inside = self.boxes.as_ref().is_some_and(|b| b.scrolls_here && !b.panels.is_empty());
+        if !scrolls_inside && self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
             scroll -= self.input.wheel / 120.0 * 60.0;
         }
         scroll = scroll.clamp(0.0, max_scroll);
@@ -1548,18 +1631,20 @@ impl Ui {
         self.p.clip(body);
         let mut by = body.y - scroll;
         if !running {
-            self.p.text("Turn it on to use these. Changes are kept for then.", x + 16.0, by, inner, &note_s, true);
+            self.p.text("Turn it on to use these. Changes are kept for then.", x + SETTINGS_PAD, by, inner, &note_s, true);
             by += off;
         }
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
+                UiItem::Styled { key, scope, root } => self.draw_panel(id, (*scope, *key, root), Rect::new(x + SETTINGS_PAD, by, inner, *ih), body, transform),
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
-                    changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
+                    changed |= self.extension_item(id, it, Rect::new(x + SETTINGS_PAD, by, inner, *ih));
                 }
+                UiItem::Hidden(_) => {}
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
-                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
+                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + SETTINGS_PAD, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
                     if clicked && body.contains(self.press_at.0, self.press_at.1) {
                         self.data.set_plugin_setting(id, key, serde_json::json!(!on));
                         changed = true;
@@ -1567,15 +1652,15 @@ impl Ui {
                 }
                 UiItem::Number { key, label, description, default, min, max, step } => {
                     let v = self.data.plugin_setting(id, key).and_then(|v| v.as_i64()).unwrap_or(*default).clamp(*min, *max);
-                    self.p.text(label, x + 16.0, by, tw, &label_s, true);
+                    self.p.text(label, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     if !description.is_empty() {
-                        self.p.text(description, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(description, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     // − value +
                     let bw = self.button_w("+", None);
                     let vw = 56.0;
-                    let bx = x + 16.0 + inner - bw * 2.0 - vw;
+                    let bx = x + SETTINGS_PAD + inner - bw * 2.0 - vw;
                     let byy = by + (ih - 34.0) / 2.0;
                     let inside = body.contains(self.press_at.0, self.press_at.1);
                     if self.button(&format!("ps:{id}:{key}:-"), "\u{2212}", None, bx, byy, false, v <= *min) && inside {
@@ -1595,7 +1680,7 @@ impl Ui {
                     let fid = format!("ps:{id}:{key}");
                     let stored = self.data.plugin_setting(id, key).cloned();
                     let value = stored.as_ref().and_then(|v| if *secret { crate::secret::reveal(v) } else { v.as_str().map(String::from) }).unwrap_or_else(|| default.clone());
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     // The field shows what's saved, except while it's being typed in
                     if self.focus.as_deref() != Some(fid.as_str()) {
                         self.text.insert(fid.clone(), value.clone());
@@ -1609,7 +1694,7 @@ impl Ui {
                             t.truncate(cut);
                         }
                     }
-                    self.field_masked(&fid, placeholder, Rect::new(x + 16.0, fy, inner, 40.0), None, *secret);
+                    self.field_masked(&fid, placeholder, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0), None, *secret);
                     let now = self.text.get(&fid).cloned().unwrap_or_default();
                     if now != value {
                         let saved = if *secret { crate::secret::protect(&now) } else { Some(serde_json::json!(now)) };
@@ -1625,9 +1710,9 @@ impl Ui {
                 UiItem::Select { key, label, description, default, choices } => {
                     let cur = self.data.plugin_setting(id, key).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| default.clone());
                     let sel = choices.iter().position(|c| c.0 == cur).unwrap_or(0);
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     let labels: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
-                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + 16.0, fy, inner, 40.0)) {
+                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0)) {
                         if let Some(c) = choices.get(i).filter(|c| c.0 != cur) {
                             self.data.set_plugin_setting(id, key, serde_json::json!(c.0));
                             changed = true;
@@ -1636,14 +1721,14 @@ impl Ui {
                 }
                 UiItem::Row { id: row, title, text, button, danger, enabled } => {
                     let tw = self.beside_button(inner, button.as_ref());
-                    self.p.text(title, x + 16.0, by, tw, &label_s, true);
+                    self.p.text(title, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {
-                        self.p.text(text, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(text, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     if let Some(b) = button {
                         let bw = self.button_w(b, None);
-                        let (bx, byy) = (x + 16.0 + inner - bw, by + (ih - 34.0) / 2.0);
+                        let (bx, byy) = (x + SETTINGS_PAD + inner - bw, by + (ih - 34.0) / 2.0);
                         let usable = *enabled && running;
                         let pressed = if *danger && usable { self.danger_button(&format!("pr:{id}:{row}"), b, bx, byy) } else { self.button(&format!("pr:{id}:{row}"), b, None, bx, byy, false, !usable) };
                         if pressed && usable && body.contains(self.press_at.0, self.press_at.1) {
@@ -1661,14 +1746,16 @@ impl Ui {
         }
         let fy = y + h - 16.0 - 34.0;
         let cw = self.button_w("Done", None);
-        if self.button("dialog-done", "Done", None, x + w - 16.0 - cw, fy, true, false) {
+        if self.button("dialog-done", "Done", None, x + w - SETTINGS_PAD - cw, fy, true, false) {
             self.close_dialog();
         }
         unsafe {
             self.p.ctx.PopLayer();
             self.p.set_transform(&Matrix3x2::identity());
         }
-        if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
+        let shut = self.boxes.as_ref().is_some_and(|b| b.shut.is_some());
+        self.end_panels(window, id, &items, mouse);
+        if self.released && !self.clicked_any && !shut && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
     }
@@ -1687,7 +1774,7 @@ impl Ui {
 
     /// The height `general_switch_row` takes
     fn switch_row_h(&self, label: &str, desc: &str, w: f32) -> f32 {
-        let tw = w - 16.0 - 40.0;
+        let tw = w - 16.0 - SWITCH_W;
         let lh = self.p.layout(label, &ts(16.0, 500, self.c.strong, 20.0), tw, true).2.max(20.0);
         lh + 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2
     }

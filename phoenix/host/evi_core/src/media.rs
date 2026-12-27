@@ -79,7 +79,9 @@ pub fn keep(plugin: &str, name: &str, data: Option<&[u8]>) -> Result<(), String>
     let path = dir.join(name);
     let Some(data) = data else {
         crate::stand_in::noted(plugin, name, false);
-        return match std::fs::remove_file(&path) {
+        let removed = std::fs::remove_file(&path);
+        crate::ui::pictures::forget(&path);
+        return match removed {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
         };
@@ -98,6 +100,7 @@ pub fn keep(plugin: &str, name: &str, data: Option<&[u8]>) -> Result<(), String>
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })?;
+    crate::ui::pictures::forget(&path);
     crate::stand_in::noted(plugin, name, true);
     Ok(())
 }
@@ -108,6 +111,13 @@ pub fn url(plugin: &str, name: &str) -> Option<String> {
         return None;
     }
     Some(format!("http://127.0.0.1:{}/evi/{plugin}/{name}", port()?))
+}
+
+/// The file behind an address `url` gave this plugin, whatever port it was given on
+pub(crate) fn kept(plugin: &str, url: &str) -> Option<PathBuf> {
+    let (_, path) = url.strip_prefix("http://127.0.0.1:")?.split_once('/')?;
+    let (owner, name) = path.strip_prefix("evi/")?.split_once('/')?;
+    if owner == plugin && valid_name(name) { Some(files_dir(plugin)?.join(name)) } else { None }
 }
 
 fn content_type(name: &str) -> &'static str {

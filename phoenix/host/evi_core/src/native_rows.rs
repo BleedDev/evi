@@ -12,8 +12,12 @@ use std::{
     },
 };
 
+pub(crate) mod actions;
 pub(crate) mod lists;
+pub(crate) mod person_menu;
 mod phoenix;
+pub(crate) mod places;
+pub(crate) mod tips;
 
 pub(crate) use lists::pin;
 pub(crate) use phoenix::{group, retained_pin};
@@ -40,12 +44,13 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn owns(place: Place) -> bool {
     READY.load(Ordering::Acquire)
-        && matches!(place, Place::ChatHeader | Place::MemberList | Place::DmList | Place::FriendsList)
+        && (matches!(place, Place::ChatHeader | Place::MemberList | Place::DmList | Place::FriendsList) || places::ready(place))
 }
 
 pub(crate) fn finalize() {
     for place in Place::ALL {
-        if owns(place) {
+        // `decorate_profiles` says whether badges.rs can add badges
+        if owns(place) && place != Place::Profile {
             crate::host::able(place.feature().name(), true);
         }
     }
@@ -116,25 +121,67 @@ fn artwork(mark: &Mark, size: f32) -> Arc<Art> {
     })
 }
 
-fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
+/// Logical pixels
+const ICON: f32 = 16.0;
+
+pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph) -> Option<Arc<str>> {
+    artwork(&Mark::glyph(glyph, "")?, ICON).url()
+}
+
+struct RowIcon {
+    slot: Slot,
+    url: Arc<str>,
+    /// Names it while the mouse is on it (tips.rs), 0 if there's nothing to show
+    tag: u32,
+}
+
+fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, &Mark)> {
     let count = match place {
-        Place::DmList | Place::MemberList => 4,
+        Place::DmList | Place::MemberList | Place::VoiceList => 4,
         _ => 8,
     };
     let mut budget = (count * 19) as f32;
-    let size = if place == Place::ChatHeader { phoenix::HEADER_ICON } else { 16.0 };
     let mut out = Vec::new();
-    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp] {
-        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size))));
+    for slot in Slot::ALL {
+        // badges.rs puts a profile's badges in its JSON
+        if (place, slot) == (Place::Profile, Slot::ProfileBadges) {
+            continue;
+        }
+        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, m)));
     }
     out
 }
 
-fn marks(user: u64, place: Place) -> Vec<(Slot, Arc<Art>)> {
+/// What opens over a hovered icon
+pub(crate) fn popup(icon: tips::Icon) -> Option<people::Popup> {
+    ordered(&people::row(icon.user, icon.place), icon.place).get(icon.nth)?.1.popup()
+}
+
+fn size(place: Place, slot: Slot) -> f32 {
+    match (place, slot) {
+        (_, Slot::Actions) if actions::ready() => unsafe { actions::picture() },
+        (Place::ChatHeader, _) => phoenix::HEADER_ICON,
+        _ => ICON,
+    }
+}
+
+/// What goes on the row's name line
+fn marks(user: u64, place: Place) -> Vec<RowIcon> {
+    let mut icons = all_marks(user, place);
+    icons.retain(|i| i.slot != Slot::Actions || !actions::ready());
+    icons
+}
+
+fn all_marks(user: u64, place: Place) -> Vec<RowIcon> {
     if user == 0 || !owns(place) {
         return vec![];
     }
-    ordered(&people::row(user, place), place)
+    let row = people::row(user, place);
+    let icons = ordered(&row, place).into_iter().enumerate();
+    icons.filter_map(|(nth, (slot, mark))| {
+        let tag = if mark.tip.is_empty() || !crate::frame::on() { 0 } else { tips::tag(tips::Icon { user, place, nth, click: mark.click }) };
+        Some(RowIcon { slot, url: artwork(mark, size(place, slot)).url()?, tag })
+    }).collect()
 }
 
 #[cfg(test)]
@@ -163,13 +210,14 @@ mod tests {
         }
         people::sample_presence();
         for place in [Place::DmList, Place::FriendsList, Place::MemberList, Place::ChatHeader] {
-            let results = ordered(&people::row(42, place), place);
+            let row = people::row(42, place);
+            let results = ordered(&row, place);
             assert_eq!(results.len(), 4, "{place:?}");
             if place != Place::ChatHeader {
                 assert_eq!(results[0].0, Slot::AfterName);
                 assert_eq!(results[2].0, Slot::AfterBadges);
             }
-            assert!(results.iter().all(|(_, art)| art.url().is_some()));
+            assert!(results.iter().all(|(_, mark)| artwork(mark, ICON).url().is_some()));
             assert!(ordered(&people::row(43, place), place).is_empty());
         }
         plugins::unload("second");
@@ -196,6 +244,17 @@ mod tests {
     }
 
     #[test]
+    fn an_action_goes_after_the_name_where_buttons_cant_take_it() {
+        let mut row = InlineRow::new(Place::FriendsList);
+        for slot in [Slot::Actions, Slot::AfterName] {
+            row.push_resolved(slot, Mark::named("Clock", "icon-muted", "late").unwrap());
+        }
+        let marks = ordered(&row, Place::FriendsList);
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), [Slot::AfterName, Slot::Actions]);
+        assert!(!actions::ready() && size(Place::FriendsList, Slot::Actions) == ICON, "as large as the others there");
+    }
+
+    #[test]
     fn native_marks_share_one_budget_and_one_image_per_glyph() {
         let mut row = InlineRow::new(Place::DmList);
         row.push_resolved(Slot::AfterBadges, Mark::named("Clock", "icon-muted", "late").unwrap());
@@ -206,8 +265,8 @@ mod tests {
         assert_eq!(marks.len(), 4);
         assert_eq!(marks[0].0, Slot::AfterName);
         assert_eq!(marks[3].0, Slot::AfterBadges);
-        assert!(Arc::ptr_eq(&marks[0].1, &marks[3].1));
-        assert!(marks[0].1.url().unwrap().starts_with("data:image/png;base64,"));
+        assert!(Arc::ptr_eq(&artwork(marks[0].1, ICON), &artwork(marks[3].1, ICON)));
+        assert!(artwork(marks[0].1, ICON).url().unwrap().starts_with("data:image/png;base64,"));
         row.push_resolved(Slot::AfterName, Mark::named("Clock", "icon-muted", "d").unwrap());
         assert!(ordered(&row, Place::DmList).iter().all(|m| m.0 == Slot::AfterName));
     }

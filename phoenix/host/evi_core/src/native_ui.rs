@@ -5,7 +5,7 @@
 //! `PAGE_EXECUTE_READ` page: one that Discord rewrote is off, the others work.
 use crate::{scan::Image, tint};
 use crate::places::{code::{self, Memory}, known};
-use evi_plugin::extensions::{Call, Look, Resource};
+use evi_plugin::extensions::{discord::DiscordOp, Action, Call, Look, Resource};
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, Register};
 use std::{
     collections::HashMap,
@@ -21,9 +21,12 @@ use windows::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
+pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
+pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
+pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -32,13 +35,17 @@ pub(crate) mod history_ops;
 pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
+pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
+pub(crate) mod requests;
+pub(crate) mod rest;
 pub(crate) mod sidebar;
 pub(crate) mod targets;
 pub(crate) mod typing;
 pub(crate) mod viewer;
+pub(crate) mod voice_sent;
 
 /// The Phoenix the hooks were written against, 2.0.101989: every place in them is where it is there.
 /// In any other build they're where places/ found them.
@@ -343,10 +350,19 @@ fn groups() -> Vec<Group> {
     vec![
         menu::group(),
         crate::native_rows::group(),
+        crate::native_rows::actions::group(),
+        crate::native_rows::places::popout_group(),
+        crate::native_rows::places::profile_group(),
+        crate::native_rows::places::voice_group(),
+        crate::native_rows::places::active_now_group(),
         sidebar::group(),
         channels::group(),
         header::group(),
         composer_actions::group(),
+        mounts::text_group(),
+        mounts::members_group(),
+        mounts::panel_group(),
+        above_composer::group(),
         gifs::group(),
         viewer::group(),
         labels::group(),
@@ -354,15 +370,16 @@ fn groups() -> Vec<Group> {
         history_ops::group(),
         discord_ops::group(),
         quests::group(),
+        rest::group(),
         blur::group(),
         crate::page_element::group(),
     ]
 }
 
 /// Why a group stays off on a Phoenix nobody read by hand yet: quests read and write Phoenix's own
-/// structures at offsets the group's evidence doesn't all show
+/// structures at offsets the group's evidence doesn't all show, and requests start from one of them
 fn unchecked(img: &Image, name: &str) -> Option<String> {
-    (name == "native_quests" && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
+    (matches!(name, "native_quests" | "native_rest") && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
 }
 
 struct Pending {
@@ -573,7 +590,17 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_composer_actions"
                 | "native_discord_ops"
                 | "native_quests"
+                | "native_rest"
                 | "native_page"
+                | "native_friend_actions"
+                | "native_profile_popout"
+                | "native_profile_full"
+                | "native_voice_rows"
+                | "native_active_now"
+                | "native_line_text"
+                | "native_member_line"
+                | "native_panel_line"
+                | "native_above_composer"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -589,6 +616,9 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("native_channel_pins", channels_ready && rows_ready);
     crate::host::able("native_header_actions", header_ready && rows_ready);
     crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
+    crate::host::able("native_above_composer", above_composer::available());
+    crate::host::able("native_member_line", mounts::available(&evi_plugin::extensions::ui::Mount::MemberList));
+    crate::host::able("native_panel_line", mounts::available(&evi_plugin::extensions::ui::Mount::UserPanel));
     crate::host::able("native_discord_ops", discord_ops_live);
     crate::host::able("native_quests", quests_live);
     crate::host::able("discord_ops", any_discord_ops);
@@ -607,6 +637,13 @@ static TOLD_NO: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 /// The integration a plugin's call can't do without. They're looked for after Phoenix's first frame
 /// on a build nobody has read yet, so "it doesn't work here" can be too early.
 pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
+    if let Call::ProbeAction(Action::DiscordOp(op)) = call {
+        return match op {
+            DiscordOp::SetStatus { .. } => Some("native_status_ops"),
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Some("native_requests"),
+            _ => None,
+        };
+    }
     let (Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) = call else { return None };
     match r {
         Resource::HideTyping => Some("native_typing"),
@@ -655,17 +692,23 @@ fn start_again(now_in: &[&str]) {
     }
 }
 
-/// Installs the 6 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// Installs the signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 6] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 12] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
         ("native_navigation", |i| drop(navigation::find(i)), navigation::install),
         ("native_identify", |i| drop(identify::find(i)), identify::install),
         ("native_typing", |i| drop(typing::find(i)), typing::install),
+        ("channel_select", |i| drop(crate::composer::find_open(i)), crate::composer::install_open),
+        ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
+        ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
+        ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
+        ("native_status_ops", |i| drop(client_ops::find_status(i)), client_ops::install_status),
+        ("native_requests", |i| drop(requests::find(i)), requests::install),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -680,6 +723,11 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         crate::host::able(name, ok);
         if name == "native_identify" {
             crate::host::able("identify_properties", ok);
+        }
+        if name == "native_requests" {
+            crate::host::able("discord", rest::available());
+            crate::host::able("requests", ok);
+            crate::host::able("sending", ok);
         }
         settled(name);
         if ok && !early {
@@ -704,6 +752,12 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
         ("native_typing", "hide_typing", typing::find(img).map(|f| crate::log(&format!("typing: note {:#x}", f - img.base)))),
+        ("channel_select", "channel_select", crate::composer::find_open(img).map(|f| crate::log(&format!("composer: open {:#x}", f - img.base)))),
+        ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
+        ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
+        ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
+        ("native_status_ops", "the status in discord_ops", client_ops::find_status(img).map(|f| crate::log(&format!("status: set {:#x}", f - img.base)))),
+        ("native_requests", "discord, requests, sending", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,
@@ -719,10 +773,19 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
     out.extend(groups().into_iter().map(|g| {
         let features = match g.name {
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
+            "native_friend_actions" => "icons with a friend's round buttons",
+            "native_profile_popout" => "decorate_profile_popouts",
+            "native_profile_full" => "icons after the name on a full profile",
+            "native_voice_rows" => "decorate_voice",
+            "native_active_now" => "decorate_active_now",
             "native_dm_list" => "native_dm_list",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
             "native_composer_actions" => "native_composer_actions",
+            "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
+            "native_member_line" => "native_member_line",
+            "native_panel_line" => "native_panel_line",
+            "native_above_composer" => "native_above_composer",
             "native_gif_picker" => "native_gif_picker",
             "native_viewer_zoom" => "native_viewer_zoom",
             "native_menu_tree" => "attach_menu",
@@ -730,6 +793,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_history_ops" => "native_history_ops",
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
+            "native_rest" => "discord",
             "native_blur" => "fast image previews",
             "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",

@@ -22,6 +22,9 @@ mod mana;
 
 use crate::scan::Image;
 
+mod glyphs;
+pub mod rich;
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
@@ -203,6 +206,12 @@ pub struct Painter {
     families: Option<[String; 2]>,
     formats: RefCell<HashMap<(u32, u16, Font), IDWriteTextFormat>>,
     naturals: RefCell<HashMap<(u32, u16, Font), (f32, f32)>>,
+    /// Of plugins' own designs: which fonts take what Discord's doesn't have
+    fallback: Option<IDWriteFontFallback>,
+    ascents: RefCell<HashMap<(u16, Font), (f32, f32)>>,
+    glyphs: RefCell<glyphs::Glyphs>,
+    shadows: RefCell<Vec<([u32; 8], ID2D1Effect)>>,
+    shapes: RefCell<HashMap<String, Option<std::rc::Rc<rich::Shape>>>>,
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: std::cell::Cell<windows::Foundation::Numerics::Matrix3x2>,
@@ -223,7 +232,8 @@ impl Painter {
         let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
         let collection = Self::fonts(img, &dwrite).map_err(|e| crate::log(&format!("pages: fonts: {e}"))).ok();
-        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
+        let fallback = rich::fallback(&dwrite).map_err(|e| crate::log(&format!("pages: font fallback: {e}"))).ok();
+        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), fallback, ascents: Default::default(), glyphs: Default::default(), shadows: Default::default(), shapes: Default::default(), base: std::cell::Cell::new(windows::Foundation::Numerics::Matrix3x2::identity()) })
     }
 
     /// gg sans and gg mono, straight from Phoenix's image (no copy: the image stays mapped).
@@ -240,7 +250,7 @@ impl Painter {
         };
         let found = crate::scans::get(
             img.id,
-            "fonts1",
+            "fonts2",
             |v| v.len() % 2 == 0 && v.chunks(2).all(|c| sfnt(c[0]) && img.contains(base + (c[0] + c[1]) as usize - 1)),
             || {
                 let mut out = Vec::new();
@@ -280,6 +290,7 @@ impl Painter {
             self.families = families;
             self.formats.get_mut().clear();
             self.naturals.get_mut().clear();
+            self.ascents.get_mut().clear();
         }
     }
 
@@ -515,13 +526,13 @@ impl Painter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D11::*;
 
-    unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
+    pub(crate) unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
             Height: 400,
@@ -550,7 +561,7 @@ mod tests {
         p.end().unwrap();
     }
 
-    unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
+    pub(crate) unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
         desc.Usage = D3D11_USAGE_STAGING;

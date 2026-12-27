@@ -6,6 +6,7 @@ use resvg::tiny_skia::Pixmap;
 use std::{cell::{Cell, RefCell}, sync::{atomic::{AtomicU64, Ordering}, Arc}};
 use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM};
 
+const MAX_LARGE: usize = 8;
 static BITMAP_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn evict_large_bitmaps() { BITMAP_GEN.fetch_add(1, Ordering::Release); }
 
@@ -21,14 +22,17 @@ impl Bitmaps {
         }
     }
 
-    fn get(&self, ui: &Ui, px: &Arc<Pixmap>) -> windows::core::Result<ID2D1Bitmap1> {
+    pub(super) fn get(&self, ui: &Ui, px: &Arc<Pixmap>) -> windows::core::Result<ID2D1Bitmap1> {
         self.sweep();
         let mut cache = self.cache.borrow_mut();
         if let Some((_, bitmap)) = cache.iter().find(|(pixels, _)| Arc::ptr_eq(pixels, px)) {
             return Ok(bitmap.clone());
         }
         let bitmap = upload(ui, px)?;
-        if px.width().max(px.height()) > 128 { cache.retain(|(p, _)| p.width().max(p.height()) <= 128); }
+        let large = |p: &Pixmap| p.width().max(p.height()) > 128;
+        if large(px) && cache.iter().filter(|(p, _)| large(p)).count() >= MAX_LARGE {
+            if let Some(oldest) = cache.iter().position(|(p, _)| large(p)) { cache.remove(oldest); }
+        }
         if cache.len() >= 64 { cache.remove(0); }
         cache.push((Arc::clone(px), bitmap.clone()));
         Ok(bitmap)
@@ -66,7 +70,7 @@ impl Ui {
         let tag_w = person.badge.as_ref().map_or(0., |b| (p.measure(b, &tag).ceil() + 17.).max(42.)).min(r.w - min_name - time_w);
         let mut room = r.w - tag_w - time_w - min_name;
         let row = plugins::people::row(person.user, person.place);
-        let slots = [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges];
+        let slots = Slot::ALL;
         let mut icons = Vec::new();
         for slot in slots {
             if time_w <= 8. && matches!(slot, Slot::BeforeTimestamp | Slot::AfterTimestamp) { continue; }

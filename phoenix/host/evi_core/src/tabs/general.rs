@@ -27,7 +27,7 @@ use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout1, DWRITE_TEXT_RANG
 
 use crate::data::{self, Data};
 use crate::paint::{Colour, Rect};
-use crate::ui::{ts, Ui};
+use crate::ui::{ts, Ui, SWITCH_W};
 
 /// An answer from a worker thread: None until it arrives
 type Slot<T> = Arc<Mutex<Option<T>>>;
@@ -1341,7 +1341,7 @@ impl Ui {
     /// Evi's SwitchRow: label (16/500) and description (14/18) beside a switch. Returns (height, clicked)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn general_switch_row(&mut self, id: &str, label: &str, desc: &str, on: bool, x: f32, y: f32, w: f32) -> (f32, bool) {
-        let tw = w - 16.0 - 40.0;
+        let tw = w - 16.0 - SWITCH_W;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
@@ -1351,7 +1351,7 @@ impl Ui {
             self.p.text(label, x, y, tw, &label_s, true);
             self.p.text(desc, x, y + lh + 4.0, tw, &desc_s, true);
         }
-        let clicked = self.switch(id, on, x + w - 40.0, y + (h - 24.0) / 2.0);
+        let clicked = self.switch(id, on, x + w - SWITCH_W, y + (h - 24.0) / 2.0);
         (h, clicked)
     }
 

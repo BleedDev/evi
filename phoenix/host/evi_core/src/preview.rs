@@ -2,6 +2,7 @@
 //! Discord.exe, so they can be looked at without restarting Phoenix.
 
 mod people;
+pub mod window;
 
 use std::path::Path;
 
@@ -24,36 +25,62 @@ pub struct Step {
     pub wheel: f32,
 }
 
+/// A picture in memory to draw into
+pub(crate) struct Canvas {
+    pub dev: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub tex: ID3D11Texture2D,
+    pub desc: D3D11_TEXTURE2D_DESC,
+    pub surface: IDXGISurface,
+}
+
+impl Canvas {
+    pub unsafe fn new(w: u32, h: u32) -> windows::core::Result<Self> {
+        let mut dev = None;
+        let mut ctx = None;
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.unwrap();
+        let surface: IDXGISurface = tex.cast()?;
+        Ok(Self { dev, ctx, tex, desc, surface })
+    }
+
+    /// BGRA
+    pub unsafe fn pixels(&self) -> windows::core::Result<Vec<u8>> {
+        read_back(&self.dev, &self.ctx, &self.tex, self.desc)
+    }
+}
+
+fn save(out: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    std::fs::write(out, png(w, h, &rgba)).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, steps: &[Step], window: (f32, f32), pane: Rect, scale: f32, out: &Path) -> Result<(), String> {
     let e = |e: windows::core::Error| e.to_string();
     let (pw, ph) = ((window.0 * scale).round() as u32, (window.1 * scale).round() as u32);
-    let mut dev = None;
-    let mut ctx = None;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).map_err(e)?;
-    let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: pw,
-        Height: ph,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        ..Default::default()
-    };
-    let mut tex = None;
-    dev.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(e)?;
-    let tex = tex.unwrap();
-    let surface: IDXGISurface = tex.cast().map_err(e)?;
+    let Canvas { dev, ctx, tex, desc, surface } = Canvas::new(pw, ph).map_err(e)?;
     let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
         "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
         _ => None,
     };
-    let mut ui = if _sample.is_some() {
+    let mut ui = if _sample.is_some() || page == "popup" {
         // Data::load syncs plugins. The sample isn't installed, so that would unload it.
         let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
         Ui::with_data(painter, tokens, data)
@@ -71,7 +98,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         preview_plugin();
     } else if page == "notices" {
         ui.preview_notices();
-    } else {
+    } else if page != "popup" {
         ui.show_tab(page, tab);
     }
     // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs)
@@ -121,6 +148,8 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
             if page == "people" {
                 people::draw(&ui, win, step.mouse)?;
+            } else if page == "popup" {
+                preview_popup(&mut ui, win, &Input { mouse: step.mouse, ..input })?;
             } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
@@ -193,12 +222,11 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             }
         }
     }
-    let rgba: Vec<u8> = px.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-    std::fs::write(out, png(pw, ph, &rgba)).map_err(|e| e.to_string())
+    save(out, pw, ph, &px)
 }
 
 /// A texture's pixels, BGRA
-unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
+pub(crate) unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
     (sd.Usage, sd.BindFlags, sd.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
     let mut staging = None;
     dev.CreateTexture2D(&sd, None, Some(&mut staging))?;
@@ -282,6 +310,18 @@ fn preview_plugin() {
     ] {
         crate::plugins::gateway(&mut e.as_bytes().to_vec());
     }
+}
+
+/// The tree in the JSON file at EVI_POPUP, over an icon in the middle
+fn preview_popup(ui: &mut Ui, win: Rect, input: &Input) -> Result<(), String> {
+    use crate::ui::cards::{room, Float};
+    use evi_plugin::extensions::ui::{Node, Side};
+    let path = std::env::var("EVI_POPUP").map_err(|_| "EVI_POPUP names no file")?;
+    let node = std::sync::Arc::new(serde_json::from_slice::<Node>(&std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?);
+    ui.p.fill(win, 0.0, ui.c.pane);
+    let anchor = Rect::new(win.w / 2.0 - 8.0, win.h / 2.0 - 8.0, 16.0, 16.0);
+    ui.float(win, Float { plugin: "preview", key: "popup", node: &node, anchor, side: Side::Above, max_w: room(&node), input, age: 1.0 });
+    Ok(())
 }
 
 /// A stand-in for Phoenix's chat (four messages), then the plugin draws over it

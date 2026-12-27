@@ -19,7 +19,7 @@ use crate::in_frame::Which;
 use crate::log;
 use crate::paint::{Painter, Rect};
 use crate::scan::Image;
-use crate::ui::{Input, Ui};
+use crate::ui::{corners::Taken, Input, Ui};
 use crate::pages;
 
 static WAKE: Mutex<bool> = Mutex::new(false);
@@ -58,10 +58,14 @@ static HAND: AtomicBool = AtomicBool::new(false);
 static MODAL: AtomicBool = AtomicBool::new(false);
 /// Evi's text field has the keyboard
 pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// Tab has got to something in Evi's dialog or popout, which Enter and Space press
+static RING: AtomicBool = AtomicBool::new(false);
+/// In a key message's `lParam`: it was down already
+const HELD_KEY: isize = 1 << 30;
 /// The mouse over Evi's pop-ups (notices.rs), in window CSS px
 static NOTICE_INPUT: Mutex<Input> = Mutex::new(Input::new());
-/// Where the pop-ups take the mouse: their window, its scale, and their cards in client px
-static NOTICE_RECTS: Mutex<(isize, f32, Vec<windows::Win32::Foundation::RECT>)> = Mutex::new((0, 1.0, Vec::new()));
+/// Where the pop-ups take the mouse: their window, its scale, and what's there
+static NOTICE_RECTS: Mutex<(isize, f32, Taken)> = Mutex::new((0, 1.0, Taken::new()));
 /// The pointer is a hand over a pop-up's button
 static NOTICE_HAND: AtomicBool = AtomicBool::new(false);
 
@@ -70,7 +74,7 @@ static NOTICE_HAND: AtomicBool = AtomicBool::new(false);
 unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     let over = |x: i32, y: i32| -> Option<f32> {
         let g = NOTICE_RECTS.try_lock().ok()?;
-        (g.0 == hwnd.0 as isize && g.2.iter().any(|r| x >= r.left && y >= r.top && x < r.right && y < r.bottom)).then_some(g.1)
+        (g.0 == hwnd.0 as isize && g.2.has(x as f32 / g.1, y as f32 / g.1)).then_some(g.1)
     };
     match msg {
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
@@ -139,6 +143,66 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
+/// The mouse on Evi's menu for someone
+unsafe fn person_menu_msg(msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    use crate::native_rows::{person_menu, tips};
+    let taken = match msg {
+        WM_MOUSEMOVE => {
+            let on = person_menu::moved(lparam_point(lp));
+            if on {
+                tips::mouse(None);
+            }
+            on
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => person_menu::press(),
+        WM_LBUTTONUP => person_menu::release(),
+        WM_RBUTTONUP => person_menu::on_menu(),
+        WM_MOUSEWHEEL | WM_KILLFOCUS => {
+            person_menu::close();
+            false
+        }
+        WM_SETCURSOR if person_menu::on_menu() => {
+            SetCursor(LoadCursorW(None, if person_menu::on_item() { IDC_HAND } else { IDC_ARROW }).ok()?);
+            return Some(LRESULT(1));
+        }
+        _ => false,
+    };
+    taken.then_some(LRESULT(0))
+}
+
+/// Clicks on plugins' icons in Phoenix's rows, which the rows would take for their own, and the
+/// mouse on an icon's popup
+unsafe fn row_icon_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    use crate::native_rows::tips;
+    const HELD: usize = 0x0001 | 0x0002 | 0x0010;
+    let taken = match msg {
+        WM_MOUSEMOVE => {
+            tips::moved(lparam_point(lp), wp.0 & HELD != 0);
+            tips::on_popup()
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if tips::on_popup() => {
+            tips::popup_press();
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => tips::press(lparam_point(lp)),
+        WM_LBUTTONUP => tips::release(lparam_point(lp)) || tips::popup_release(),
+        WM_RBUTTONUP if tips::on_popup() => {
+            tips::popup_right_click();
+            true
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => tips::on_popup(),
+        WM_SETCURSOR if tips::on_popup() || tips::over_clickable() => {
+            SetCursor(LoadCursorW(None, if tips::on_target() || !tips::on_popup() { IDC_HAND } else { IDC_ARROW }).ok()?);
+            return Some(LRESULT(1));
+        }
+        _ => false,
+    };
+    if !taken && matches!(msg, MOUSE_LEFT | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        tips::mouse(None);
+    }
+    taken.then_some(LRESULT(0))
+}
+
 fn take_input(source: &Mutex<Input>) -> Input {
     let mut g = source.lock().unwrap();
     let input = std::mem::take(&mut *g);
@@ -174,6 +238,18 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
         return Some(r);
     }
     let pane = PANE.try_lock().ok().and_then(|g| *g);
+    if pages::main_hwnd() == Some(hwnd.0 as isize) {
+        if let Some(r) = person_menu_msg(msg, lp) {
+            return Some(r);
+        }
+        if pane.is_none() && !MODAL.load(Ordering::Relaxed) {
+            if let Some(r) = row_icon_msg(msg, wp, lp) {
+                return Some(r);
+            }
+        } else if msg == WM_MOUSEMOVE {
+            crate::native_rows::tips::mouse(None);
+        }
+    }
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
     }
@@ -199,6 +275,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                                 input.down = false;
                                 input.released = true;
                             }
+                            WM_RBUTTONUP => input.right = true,
                             _ => {}
                         }
                         drop(input);
@@ -249,7 +326,10 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                 }
                 WM_CHAR if TYPING.load(Ordering::Relaxed) => {
                     if let Some(c) = char::from_u32(wp.0 as u32) {
-                        INPUT.lock().unwrap().chars.push(c);
+                        let mut input = INPUT.lock().unwrap();
+                        input.chars.push(c);
+                        input.held = lp.0 & HELD_KEY != 0;
+                        drop(input);
                         wake();
                     }
                     return Some(LRESULT(0));
@@ -283,14 +363,35 @@ unsafe extern "system" fn before_phoenix(code: i32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe fn take_key(msg: &mut MSG) {
-    if msg.message != WM_KEYDOWN || !TYPING.load(Ordering::Relaxed) {
+    if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1b && crate::native_rows::person_menu::close() {
+        msg.message = WM_NULL;
+        return;
+    }
+    let typing = TYPING.load(Ordering::Relaxed);
+    // A popout leaves the keys to Discord but for these
+    let popouts = match (msg.wParam.0, RING.load(Ordering::Relaxed)) {
+        (0x1b, _) => Some('\u{1b}'),
+        (0x09, _) => Some('\t'),
+        (0x0d, true) => Some('\r'),
+        (0x20, true) => Some(' '),
+        _ => None,
+    };
+    if msg.message != WM_KEYDOWN || !(typing || MODAL.load(Ordering::Relaxed) && popouts.is_some()) {
         return;
     }
     if !PANE.lock().is_ok_and(|p| p.is_some_and(|(hwnd, ..)| hwnd == msg.hwnd.0 as isize)) {
         return;
     }
-    INPUT.lock().unwrap().keys.push(msg.wParam.0 as u32);
-    let _ = TranslateMessage(msg);
+    let mut input = INPUT.lock().unwrap();
+    input.keys.push(msg.wParam.0 as u32);
+    if !typing {
+        input.chars.extend(popouts);
+        input.held = msg.lParam.0 & HELD_KEY != 0;
+    }
+    drop(input);
+    if typing {
+        let _ = TranslateMessage(msg);
+    }
     msg.message = WM_NULL;
     wake();
 }
@@ -368,6 +469,8 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut over: Option<PageCanvas> = None;
     let mut over_idle: Option<Instant> = None;
     let mut over_unseen: Option<Instant> = None;
+    // What's open over a plugin's icon in one of Phoenix's rows
+    let mut row_tip: Option<(crate::native_rows::tips::Spot, crate::plugins::people::Popup)> = None;
     loop {
         followed = false;
         {
@@ -393,7 +496,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             }
             // A pop-up's clock running out (notices.rs)
-            if let Some(d) = ui.notices_wait() {
+            for d in [ui.notices_wait(), ui.cards_wait()].into_iter().flatten() {
+                wait = wait.min(d);
+            }
+            if let Some(d) = crate::native_rows::tips::wait() {
                 wait = wait.min(d);
             }
             if !*w {
@@ -472,7 +578,25 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         crate::plugins::services::appearance::flush(&mut ui.p);
         crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
-        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() { *pages::MAIN.lock().unwrap() } else { None };
+        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() || ui.cards_visible() { *pages::MAIN.lock().unwrap() } else { None };
+        crate::native_rows::tips::tell_clicks();
+        let tip = if open.is_none() && closing.is_none() && !chat_dialog {
+            crate::native_rows::tips::showing()
+        } else {
+            // Its wait would keep this loop awake
+            crate::native_rows::tips::mouse(None);
+            None
+        };
+        row_tip = tip.and_then(|spot| match crate::native_rows::tips::icon(spot.tag).and_then(crate::native_rows::popup) {
+            Some(popup) => Some((spot, popup)),
+            // The plugin was busy for a moment: what it said last stays
+            None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
+        });
+        if open.is_some() || closing.is_some() || chat_dialog && !crate::ui::plugin_windows::any() {
+            crate::native_rows::person_menu::close();
+        }
+        let person_menu = crate::native_rows::person_menu::current();
+        let tip_on = if row_tip.is_some() || person_menu.is_some() { *pages::MAIN.lock().unwrap() } else { None };
         let mut layers = comp::LAYERS.lock().unwrap();
         let plugin_dialog_open = crate::ui::dialogs::is_open();
         if open.is_some() {
@@ -488,14 +612,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             if plugin_dialog_open && ui.dialog != Some(crate::ui::Dialog::Plugin) {
                 ui.open_dialog(crate::ui::Dialog::Plugin);
             } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
-                ui.dialog = None;
-                ui.dialog_open = false;
+                ui.windows_gone();
             }
         } else if closing.is_none() {
-            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog {
+            if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog && !crate::ui::plugin_windows::any() {
                 ui.close_dialog();
             }
-            if let Some(id) = PENDING_DIALOG.lock().unwrap().take() {
+            if let Some(id) = PENDING_DIALOG.lock().unwrap().take().filter(|id| !crate::ui::plugin_windows::ask_over(id)) {
                 if plugin_dialog_open {
                     crate::ui::dialogs::close_from_ui();
                 }
@@ -509,15 +632,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 chat_dialog = true;
                 *INPUT.lock().unwrap() = Input::new();
             } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
-                ui.dialog = None;
-                ui.dialog_open = false;
                 ui.focus = None;
                 ui.menu = None;
-                chat_dialog = false;
+                chat_dialog = ui.windows_gone();
             }
         }
         let dialog_on = chat_dialog.then(|| *pages::MAIN.lock().unwrap()).flatten();
-        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on);
+        let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on).or(tip_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
@@ -535,9 +656,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // An animation starting after a quiet spell moves one frame's worth, not the whole quiet time
         // (that made toggles and hovers jump straight to their end)
         let dt = if ui.animating { (now - last_frame).as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
+        ui.clock += (now - last_frame).as_secs_f64();
         last_frame = now;
         ui.painter().begin(&layer.swapchain, dpi * zoom)?;
         let window = Rect::new(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+        let notice_in = take_input(&NOTICE_INPUT);
+        let front = GetForegroundWindow().0 as isize == layer.hwnd;
+        ui.corners.begin(&notice_in, front);
         // Settings closed while a page was shown at rest, with its frames not known:
         // finish the close from halfway rather than vanish
         if !follow && open.is_none() && closing.is_none() && last_s >= 0.999 {
@@ -592,6 +717,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 }
                 ui.frame(o.page, pane, window, &input, dt);
                 (ui.canvas, handed_over) = (None, ui.over.take().is_some() && ui.modal());
+                RING.store(ui.has_ring(), Ordering::Relaxed);
                 HAND.store(ui.hand(), Ordering::Relaxed);
                 TYPING.store(ui.typing(), Ordering::Relaxed);
                 MODAL.store(ui.modal(), Ordering::Relaxed);
@@ -692,6 +818,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     ui.p.base.set(windows::Foundation::Numerics::Matrix3x2::identity());
                     ui.p.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
                 }
+                RING.store(ui.has_ring(), Ordering::Relaxed);
                 HAND.store(ui.hand(), Ordering::Relaxed);
                 TYPING.store(ui.typing(), Ordering::Relaxed);
                 MODAL.store(ui.modal(), Ordering::Relaxed);
@@ -727,9 +854,6 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
         }
         // The pop-ups, over whatever was drawn
-        let notice_in = take_input(&NOTICE_INPUT);
-        let front = GetForegroundWindow().0 as isize == layer.hwnd;
-        let mut rects = Vec::new();
         if chat_dialog {
             ui.chat_dialog(window, &take_input(&INPUT), dt);
             chat_dialog = ui.modal();
@@ -742,18 +866,37 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if chat_dialog {
             *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
             MODAL.store(true, Ordering::Relaxed);
-            TYPING.store(true, Ordering::Relaxed);
+            TYPING.store(ui.typing(), Ordering::Relaxed);
+            RING.store(ui.has_ring(), Ordering::Relaxed);
             HAND.store(ui.hand(), Ordering::Relaxed);
         } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
             *PANE.lock().unwrap() = None;
             TYPING.store(false, Ordering::Relaxed);
         }
         if chat_dialog { shown_on = Some(layer.hwnd); }
-        rects.extend(ui.notices(window, &notice_in, front));
-        let noticed = ui.notices_visible();
-        NOTICE_HAND.store(notice_in.mouse.is_some() && ui.notices_busy() && ui.hand(), Ordering::Relaxed);
-        let px = |v: f32| (v * scale).round() as i32;
-        *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, rects.iter().map(|r| windows::Win32::Foundation::RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect());
+        ui.corners.taken.notices = ui.notices(window, &notice_in, front);
+        let hand = ui.notices_busy() && ui.hand();
+        ui.corner_cards(window);
+        let noticed = ui.notices_visible() || ui.cards_visible();
+        NOTICE_HAND.store(notice_in.mouse.is_some() && (hand || ui.corners.hand), Ordering::Relaxed);
+        *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, ui.corners.taken.clone());
+        if let Some((spot, popup)) = row_tip.as_ref().filter(|_| !chat_dialog) {
+            let [l, t, r, b] = spot.bounds.map(|v| v / scale);
+            let floated = ui.row_tip(window, Rect::new(l, t, r - l, b - t), popup, &crate::native_rows::tips::popup_input(spot.tag, scale));
+            let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
+            crate::native_rows::tips::popup_shown(spot.tag, floated.areas.into_iter().map(px).collect(), floated.hand);
+            if let (Some(tree), Some(icon)) = (&popup.tree, crate::native_rows::tips::icon(spot.tag)) {
+                floated.said.iter().for_each(|said| crate::plugins::people::popup_said(tree.from, icon.user, said));
+            }
+            // Its window gets one more frame when the popup ends, an empty one
+            shown_on = Some(layer.hwnd);
+        }
+        if let Some((menu, hovered)) = &person_menu {
+            let (area, rows) = ui.person_menu(window, (menu.at.0 as f32 / scale, menu.at.1 as f32 / scale), menu, *hovered);
+            let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
+            crate::native_rows::person_menu::shown(px(area), rows.into_iter().map(px).collect());
+            shown_on = Some(layer.hwnd);
+        }
         ui.painter().end()?;
         // (the dialog first: the frame the page asks for then has both)
         match over.as_mut().filter(|_| handed_over) {
@@ -925,6 +1068,24 @@ mod tests {
             assert_eq!(next().map(|m| m.0), Some(WM_NULL));
             assert_eq!((next(), next()), (Some((WM_CHAR, 0x1b)), None), "what the dialog closes on, once");
             assert_eq!(std::mem::take(&mut INPUT.lock().unwrap().keys), [0x1b]);
+            TYPING.store(false, Ordering::Relaxed);
+            MODAL.store(true, Ordering::Relaxed);
+            let popout_takes = |key: usize, held: isize| {
+                PostMessageW(window, WM_KEYDOWN, WPARAM(key), LPARAM(1 | held)).unwrap();
+                let taken = next().map(|m| m.0) == Some(WM_NULL);
+                while next().is_some() {}
+                let mut input = INPUT.lock().unwrap();
+                (taken, std::mem::take(&mut input.keys), std::mem::take(&mut input.chars), std::mem::take(&mut input.held))
+            };
+            assert_eq!(popout_takes(0x1b, 0), (true, vec![0x1b], vec!['\u{1b}'], false));
+            assert_eq!(popout_takes(0x09, HELD_KEY), (true, vec![0x09], vec!['\t'], true));
+            assert_eq!(popout_takes(0x0d, 0), (false, vec![], vec![], false), "Enter sends what's in the message box");
+            RING.store(true, Ordering::Relaxed);
+            assert_eq!(popout_takes(0x0d, 0), (true, vec![0x0d], vec!['\r'], false), "or presses what Tab has got to");
+            assert_eq!(popout_takes(0x41, 0), (false, vec![], vec![], false));
+            RING.store(false, Ordering::Relaxed);
+            MODAL.store(false, Ordering::Relaxed);
+            TYPING.store(true, Ordering::Relaxed);
             *PANE.lock().unwrap() = None;
             passes("not over this window");
             TYPING.store(false, Ordering::Relaxed);

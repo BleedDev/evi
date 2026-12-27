@@ -60,7 +60,7 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-fn route(d: Destination) -> String {
+pub(crate) fn route(d: Destination) -> String {
     let guild = d.guild.map_or_else(|| "@me".to_owned(), |id| id.to_string());
     let mut link = format!("discord://-/channels/{guild}/{}", d.channel);
     if let Some(id) = d.message {

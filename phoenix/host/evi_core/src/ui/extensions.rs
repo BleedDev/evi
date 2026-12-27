@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub(super) struct ImageClock { start: Option<Instant>, deadline: Option<Instant> }
 
 impl ImageClock {
-    fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
+    pub(super) fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
         let Image::Frames { svgs, frame_ms } = image else { return Some(image.clone()) };
         if svgs.len() <= 1 { return svgs.first().cloned().map(Image::Svg); }
         let elapsed = now.duration_since(*self.start.get_or_insert(now)).as_millis();
@@ -151,7 +151,7 @@ impl Ui {
             }
             UiItem::Widget { key, scope, node, widget } => {
                 let fid = format!("ext:{id}:{key}:{node}");
-                if let Some(input) = self.widget(&fid, widget, r) { services::input(id, *scope, *key, *node, input); }
+                if let Some(input) = self.widget(id, &fid, widget, r) { services::input(id, *scope, *key, *node, input); }
             }
             UiItem::Viewer(v) => {
                 let y = if let Some(px) = &v.pixels {
@@ -282,7 +282,7 @@ impl Ui {
         }
     }
 
-    fn widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
+    fn widget(&mut self, plugin: &str, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
         let colour = |rgb: Option<u32>, fallback| rgb.map_or(fallback, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match widget {
             Widget::Person(person) => {
@@ -292,6 +292,10 @@ impl Ui {
             }
             Widget::Icon(image) | Widget::Image { image, .. } => {
                 if r.bottom() <= self.view.y || r.y >= self.view.bottom() { return None; }
+                if let Image::Url(url) = image {
+                    self.picture(plugin, url, widget, r);
+                    return None;
+                }
                 let size = match widget { Widget::Image { width, .. } => *width as f32, _ => 24. }.min(r.w).min(r.h);
                 let glyph = evi_plugin::extensions::ui::Glyph { image: self.image_clock.frame(image, Instant::now())?, argb: None, fallback: None };
                 if let Some(mark) = crate::plugins::people::Mark::glyph(&glyph, "") {

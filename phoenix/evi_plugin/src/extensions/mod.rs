@@ -29,9 +29,11 @@ use ui::*;
 pub mod commands;
 pub mod discord;
 pub mod history;
+pub mod intl;
 pub mod menus;
 pub mod settings;
 pub mod stores;
+mod style;
 pub mod ui;
 
 /// The host can support one part of the interface without taking on the rest.
@@ -88,7 +90,9 @@ pub enum Resource {
     MessageClick,
     /// Scale Phoenix's existing image-viewer interactions without reading images.
     ViewerZoom(ViewerZoom),
-    /// First observed voice-state update in a new channel for the confirmed account.
+    /// First observed voice-state update in a new channel for the confirmed account, however it got
+    /// there: joined, moved, or on another device. What you do yourself, leaving too, is
+    /// `VOICE_CHANNEL_SELECT` in `Plugin::EVENTS`.
     VoiceJoin,
     Command(Command),
     Subscribe { event: String, filter: Filter },
@@ -148,7 +152,7 @@ impl Resource {
         match self {
             Self::View { at, root } => {
                 at.validate().map_err(Error::Invalid)?;
-                root.validate().map_err(Error::Invalid)
+                root.validate().and_then(|_| at.takes(root)).map_err(Error::Invalid)
             }
             Self::Command(cmd) => cmd.validate().map_err(Error::Invalid),
             Self::Menu(m) if std::iter::once(&m.row).chain(&m.children).any(|r| r.icon.as_ref().is_some_and(|i| !i.valid())) => {
@@ -249,6 +253,8 @@ pub enum Voice { ToggleMute, ToggleDeafen, Leave }
 pub enum Action {
     Choose { title: String, message: String, choices: Vec<Choice> },
     InsertComposer(String),
+    /// Right after the user's click on something of the plugin's own it copies at once. Any other
+    /// time Evi asks first.
     Copy(String),
     OpenUrl(String),
     OpenImage(String),
@@ -263,8 +269,11 @@ pub enum Action {
     OpenSharePicker,
     /// `hosts` narrows `Plugin::HOSTS`. It must never add a destination.
     Fetch { request: crate::Request, hosts: Vec<String> },
-    /// Navigate Phoenix to a validated channel or message destination.
+    /// Open a chat or a message in Phoenix. Only right after the user's click on something of the
+    /// plugin's own: a button in its dialog, settings or a menu, or its header or message box icon.
     Navigate(crate::links::Destination),
+    /// Open a person's profile in Phoenix, under the same rule as `Navigate`.
+    OpenProfile(NonZeroU64),
     /// Prompt the user with a native save dialog and write UTF-8 text to their chosen file.
     SaveFile { default_name: String, extension: String, content: String, reveal: bool },
     /// Execute a narrow, confirmation- and rate-limit-gated Discord operation.
@@ -282,7 +291,8 @@ impl Action {
         match self {
             Self::Choose { .. } => Capability::Views,
             Self::InsertComposer(_) => Capability::Composer,
-            Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::SaveFile { .. } => Capability::System,
+            Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::OpenProfile(_)
+            | Self::SaveFile { .. } => Capability::System,
             Self::OpenImage(_) => Capability::Media,
             Self::OpenUrl(_) | Self::Fetch { .. } => Capability::Http,
             Self::RecordShortcut => Capability::GlobalShortcuts,
@@ -333,6 +343,12 @@ impl Action {
 pub enum Query {
     Version,
     LocalOffset(u64),
+    /// Windows' region ("de-DE"), which Discord on the desktop writes dates and numbers by. Its
+    /// language is another setting (`UserSettings::locale`).
+    Region,
+    /// Dates, numbers and lists in `language` ("de", or Windows' region without one), as `Intl` writes
+    /// them on the desktop: a `Vec<String>` in the same order (see `intl`).
+    Format { language: Option<String>, formats: Vec<intl::Format> },
     /// Snapshot of Ctrl, Alt and Shift while Phoenix has focus. No character keys.
     KeysHeld,
     StorageKeys,
@@ -362,7 +378,7 @@ pub enum Query {
 impl Query {
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Version | Self::LocalOffset(_) | Self::KeysHeld | Self::PluginEnabled(_) => Capability::System,
+            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) => Capability::System,
             Self::StorageKeys => Capability::Storage,
             Self::Setting(_) => Capability::Settings,
             Self::Themes | Self::Fonts => Capability::Appearance,
@@ -378,6 +394,7 @@ impl Query {
 
     pub fn validate(&self) -> Result<(), Error> {
         match self {
+            Self::Format { language, formats } if !intl::valid(language.as_deref(), formats) => Err(Error::Invalid("a language, a date or a number Evi can't write".into())),
             Self::Entity(lookup) => lookup.validate().map_err(Error::Invalid),
             Self::Entities(batch) => batch.validate().map_err(Error::Invalid),
             Self::StoreSnapshot(kind) => kind.validate().map_err(Error::Invalid),
@@ -428,6 +445,12 @@ pub enum Input {
     Selected(String),
     Slider(f64),
     Range(f64, f64),
+    /// Picked in a `Widget::Date`'s calendar
+    Day(Day),
+    /// The room inside a box with `tell_size`, in px
+    Size { width: f32, height: f32 },
+    /// The user closed the window this root is of (not `Evi::hide`)
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -468,6 +491,13 @@ pub enum Event {
     Gif { tag: u32, gif: Gif },
     DoubleTap { tag: u32, message: Value },
     MessageClick { tag: u32, message: Value },
+    /// A click on the icon a `Rendered::clickable` decorator gave `user`. It counts as a press, as
+    /// for `Action::Navigate` and `Evi::voice`. A double click comes as two events, the first with
+    /// `double` false: wait with a timer if a single click does something else. `piece` counts in
+    /// `Rendered::pieces` from 0.
+    IconClick { tag: u32, user: u64, piece: u32, double: bool },
+    /// In `user`'s `Rendered::popup`. A click there counts as a press about them alone.
+    PopupInput { tag: u32, user: u64, node: u32, input: Input },
     VoiceJoin { tag: u32, channel: u64 },
     Dms { tag: u32, event: DmEvent },
     /// Move to the front of the local list, or remove this pin.
@@ -581,7 +611,9 @@ impl Evi {
         }
     }
 
-    /// Check whether a concrete registration is accepted without installing it.
+    /// Check whether a concrete registration is accepted without installing it. An older Evi answers
+    /// `Error::Protocol` for a resource, a field or a size it doesn't know, and `Error::Unsupported` for
+    /// what it knows but can't do here: take either as no.
     pub fn probe(self, resource: &Resource) -> Result<(), Error> {
         resource.validate()?;
         self.expect_ok(Call::Probe(resource.clone()))
@@ -641,6 +673,11 @@ impl Evi {
         self.query(Query::Entity(lookup))
     }
 
+    /// Dates, numbers and lists in a language (see `intl`), Windows' region without one
+    pub fn format(self, language: Option<&str>, formats: Vec<intl::Format>) -> Result<Vec<String>, Error> {
+        self.query(Query::Format { language: language.map(str::to_owned), formats })
+    }
+
     /// Read a typed snapshot from the confirmed account's native stores.
     pub fn store_snapshot<T: serde::de::DeserializeOwned>(self, kind: stores::StoreKind) -> Result<T, Error> {
         self.query(Query::StoreSnapshot(kind))
@@ -671,9 +708,14 @@ impl Evi {
         self.perform(tag, Action::DiscordOp(op))
     }
 
-    /// Navigate Phoenix to a validated channel or message destination.
+    /// Open a chat or a message, right after the user's click on something of the plugin's own.
     pub fn navigate(self, tag: u32, destination: crate::links::Destination) -> Result<(), Error> {
         self.perform(tag, Action::Navigate(destination))
+    }
+
+    /// Open a person's profile, right after the user's click on something of the plugin's own.
+    pub fn open_profile(self, tag: u32, user: NonZeroU64) -> Result<(), Error> {
+        self.perform(tag, Action::OpenProfile(user))
     }
 
     /// Prompt the user to save UTF-8 text to a file via a host-owned dialog.

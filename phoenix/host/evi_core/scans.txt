@@ -1,6 +1,6 @@
 # Phoenix builds Evi knows: <build> <query> <answers> (scans.rs), made by running probe on each build with
 # EVI_SCAN_FRESH=1 before a release, whenever Evi's version or what it looks for changes: probe leaves each
-# build's file in %LOCALAPPDATA%\Evi\phoenix\scans. fonts1 and under:dm1 come from a start of Evi itself.
+# build's file in %LOCALAPPDATA%\Evi\phoenix\scans. fonts2 and under:dm1 come from a start of Evi itself.
 # 01af81aefc12dbcd = Discord Phoenix 2.0.101652
 # by 0.4.0
 01af81aefc12dbcd bars:batches1 a8b7e10
@@ -189,7 +189,7 @@
 12b90a00ca396af2 calls:f1b1100 f183a4a
 12b90a00ca396af2 cmd:cat1 17f647a8,11,bf13460,11214a08,6140bfa
 12b90a00ca396af2 cmd:trigger1 7b6456d
-12b90a00ca396af2 fonts1 144fe636,17920,175a3bc4,17920,175d49d4,17938,17606a44,179f8,1766aa38,178f0,1769c9b8,f1cc,176abb84,f3cc
+12b90a00ca396af2 fonts2 144fe636,17920,175a3bc4,17920,175bb4e4,194f0,175d49d4,17938,175ec30c,1a738,17606a44,179f8,1761e43c,1a6a8,17650404,1a634,1766aa38,178f0,17682328,1a690,1769c9b8,f1cc,176abb84,f3cc
 12b90a00ca396af2 fonts:resolve1 cf80d90,cf774a0
 12b90a00ca396af2 frame:3 b96d590,cfa3a20,b8c9620,b96d590
 12b90a00ca396af2 history-readers:4 d3a2d00,d529a55,d52d071
@@ -346,7 +346,7 @@
 078b3d5495255e1e calls:f238790 f20b0da
 078b3d5495255e1e cmd:cat1 17f697a8,11,bf13460,113382f8,6140bfa
 078b3d5495255e1e cmd:trigger1 7b6456d
-078b3d5495255e1e fonts1 14503646,17920,175a8bd4,17920,175d99e4,17938,1760ba54,179f8,1766fa48,178f0,176a19c8,f1cc,176b0b94,f3cc
+078b3d5495255e1e fonts2 14503646,17920,175a8bd4,17920,175c04f4,194f0,175d99e4,17938,175f131c,1a738,1760ba54,179f8,1762344c,1a6a8,17655414,1a634,1766fa48,178f0,17687338,1a690,176a19c8,f1cc,176b0b94,f3cc
 078b3d5495255e1e fonts:resolve1 cf82b00,cf79210
 078b3d5495255e1e frame:3 b96d590,cfa5790,b8c9620,b96d590
 078b3d5495255e1e history-readers:4 d534315,d537931,fca4940

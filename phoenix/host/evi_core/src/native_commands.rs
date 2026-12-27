@@ -452,9 +452,42 @@ unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, curso
     TRIGGER_HOOK.get().unwrap().call(out, text, len, cursor)
 }
 
-fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
+/// A message in that channel that only you can see, as Discord's own commands answer: Phoenix is given
+/// it as an event and draws it itself. Gone once the channel is loaded again.
+pub(crate) fn only_you(channel: u64, text: &str) -> Result<(), String> {
+    let me = crate::discord::me().ok_or("no account yet")?;
+    let message = answer(channel, crate::discord::guild_of(&channel.to_string()).as_deref(), text, crate::tabs::store::now_ms() as u64).ok_or("nothing to say")?;
+    crate::inject::dispatch_to(&me, "MESSAGE_CREATE", &message.to_string())
+}
+
+/// As Discord's `sendBotMessage` makes one: from Clyde, with an id by the time
+fn answer(channel: u64, guild: Option<&str>, text: &str, now_ms: u64) -> Option<serde_json::Value> {
+    /// Two in the same millisecond are two messages
+    static NTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+    const EPHEMERAL: u32 = 1 << 6;
+    let text: String = text.trim().chars().take(2000).collect();
+    if channel == 0 || text.is_empty() {
+        return None;
+    }
+    let id = now_ms.checked_sub(DISCORD_EPOCH)? << 22 | NTH.fetch_add(1, Ordering::Relaxed) & 0xfff;
+    let mut message = serde_json::json!({
+        "id": id.to_string(), "channel_id": channel.to_string(), "type": 0, "flags": EPHEMERAL, "content": text,
+        "author": { "id": "1", "username": "Clyde", "global_name": null, "discriminator": "0000", "avatar": null, "bot": true },
+        "timestamp": crate::badges::iso(now_ms), "edited_timestamp": null, "tts": false, "pinned": false,
+        "mention_everyone": false, "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "components": [],
+    });
+    if let Some(guild) = guild {
+        message["guild_id"] = guild.into();
+    }
+    Some(message)
+}
+
+fn apply_outcome(selected: &services::LocalCommand, channel: u64, result: Result<Outcome, String>) {
     match result {
         Ok(Outcome::Reply(msg)) => {
+            let Err(why) = only_you(channel, &msg) else { return };
+            log(&format!("commands: /{}'s answer isn't in the chat: {why}", selected.command.name));
             crate::notices::plugin(
                 &selected.plugin,
                 &format!("/{}", selected.command.name),
@@ -523,7 +556,7 @@ fn dispatch(selected: services::LocalCommand, channel: u64, text: &str) -> bool 
         if !selected.current() {
             return;
         }
-        apply_outcome(&selected, result);
+        apply_outcome(&selected, channel, result);
     })
     .is_ok()
 }
@@ -884,11 +917,12 @@ mod tests {
         let _guard = crate::ui::dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let selected = services::test_command(sample());
         crate::ui::dialogs::clear_all();
-        apply_outcome(&selected, Ok(Outcome::Silent));
+        apply_outcome(&selected, 5, Ok(Outcome::Silent));
         assert!(!crate::ui::dialogs::is_open());
 
         apply_outcome(
             &selected,
+            5,
             Ok(Outcome::View {
                 title: "Command Output".into(),
                 root: Node::text(1, "Hello from slash command"),
@@ -899,6 +933,20 @@ mod tests {
         assert_eq!(active.title, "Command Output");
         crate::ui::dialogs::clear_all();
         assert!(!crate::ui::dialogs::is_open());
+    }
+
+    #[test]
+    fn an_answer_is_a_message_only_you_can_see() {
+        let now = 1_767_000_000_000;
+        let (a, b) = (answer(5, Some("9"), " Done ", now).unwrap(), answer(5, None, "Done", now).unwrap());
+        assert_eq!((a["content"].as_str(), a["flags"].as_u64(), a["guild_id"].as_str(), b.get("guild_id")), (Some("Done"), Some(64), Some("9"), None));
+        assert!(a["timestamp"].as_str().unwrap().starts_with("2025-12-29T09:20:00"), "{}", a["timestamp"]);
+        let id = |m: &serde_json::Value| m["id"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!((id(&a) >> 22) + 1_420_070_400_000, now);
+        assert_ne!(id(&a), id(&b));
+        assert_eq!(answer(5, None, &"é".repeat(3000), now).unwrap()["content"].as_str().unwrap().chars().count(), 2000);
+        assert!(answer(0, None, "Done", now).is_none() && answer(5, None, "  ", now).is_none());
+        assert!(only_you(5, "Done").is_err(), "nobody is signed in");
     }
 
     #[test]

@@ -50,6 +50,8 @@ pub struct ReadAll {
     state: Mutex<State>,
     /// Asked, and not answered yet
     busy: AtomicBool,
+    /// Where /readall was typed, if that's what asked: the answer goes there
+    asked_in: Mutex<Option<String>>,
     command: Option<Handle>,
     button: Option<Handle>,
     _changes: Vec<Handle>,
@@ -147,10 +149,11 @@ impl ReadAll {
     }
 
     /// Asks Evi to mark everything read, once at a time. It says how that went when it's done.
-    fn read_all(&self) {
+    fn read_all(&self, from: Option<String>) {
         if self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
+        *self.asked_in.lock().unwrap_or_else(|e| e.into_inner()) = from;
         let dms = self.state().config.dms;
         if let Err(why) = self.evi.discord_op(READ, DiscordOp::MarkAllRead { dms }) {
             self.done(Err(why));
@@ -161,13 +164,21 @@ impl ReadAll {
         self.busy.store(false, Ordering::Release);
         let result = result.and_then(|was| serde_json::from_value::<UnreadCounts>(was).map_err(|e| Error::Failed(e.to_string())));
         match result {
-            Ok(was) => self.evi.toast(summary(was), Tone::Success),
+            Ok(was) => self.say(&summary(was), Tone::Success),
             Err(why) => {
                 self.evi.log(&format!("not marked: {why:?}"));
                 // An Evi that doesn't know how, or a Discord this Evi doesn't know
-                self.evi.toast(t(if why == Error::Unsupported { "error.stores" } else { "error.failed" }), Tone::Failure)
+                self.say(t(if why == Error::Unsupported { "error.stores" } else { "error.failed" }), Tone::Failure)
             }
         };
+    }
+
+    /// In the chat for the command, a toast for the button and the menu
+    fn say(&self, text: &str, tone: Tone) {
+        let from = self.asked_in.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !from.is_some_and(|channel| self.evi.notice(Notice::only_you(&channel, text))) {
+            self.evi.toast(text, tone);
+        }
     }
 }
 
@@ -183,6 +194,7 @@ impl Plugin for ReadAll {
             _changes: [listen(UNREAD, StoreDomain::Unread), listen(LANGUAGE, StoreDomain::UserSettings)].into_iter().flatten().collect(),
             state: Mutex::new(State { config: Config { dms: false, button: true, menu: true }, unread: UnreadCounts::default(), shown: nothing }),
             busy: AtomicBool::new(false),
+            asked_in: Mutex::default(),
         };
         plugin.recount();
         plugin
@@ -211,16 +223,16 @@ impl Plugin for ReadAll {
     }
 
     fn menu_pressed(&self, _: &str, _: &MenuTarget) {
-        self.read_all();
+        self.read_all(None);
     }
 
     fn extension(&self, event: Event) -> Reply {
         match event {
-            Event::Run { tag: COMMAND, .. } => {
-                self.read_all();
+            Event::Run { tag: COMMAND, here, .. } => {
+                self.read_all(here.map(|h| h.channel));
                 return Reply::Command(Outcome::Silent);
             }
-            Event::Input { tag: BUTTON, input: Input::Press, .. } => self.read_all(),
+            Event::Input { tag: BUTTON, input: Input::Press, .. } => self.read_all(None),
             Event::Completed { tag: READ, result } => self.done(result),
             Event::StoreChanged { tag: UNREAD, .. } => self.recount(),
             Event::StoreChanged { tag: LANGUAGE, .. } => self.follow_language(),
@@ -316,7 +328,7 @@ mod tests {
     #[test]
     fn free_again_after_an_answer() {
         let p = ReadAll::new(Evi::for_tests());
-        p.read_all();
+        p.read_all(None);
         assert!(!p.busy.load(Ordering::Acquire), "a test Evi does nothing in Discord");
         for result in [Ok(json!({ "channels": 2, "servers": 1 })), Ok(Value::Null), Err(Error::Refused)] {
             p.busy.store(true, Ordering::Release);

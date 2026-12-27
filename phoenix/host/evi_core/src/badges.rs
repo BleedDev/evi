@@ -630,7 +630,7 @@ fn badge_number(key: &str) -> u32 {
 }
 
 /// "2026-07-01T10:00:00.000Z"
-fn iso(ms: u64) -> String {
+pub(crate) fn iso(ms: u64) -> String {
     let days = (ms / DAY_MS) as i64;
     let rem = ms % DAY_MS;
     let z = days + 719_468;

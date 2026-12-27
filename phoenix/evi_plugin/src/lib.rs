@@ -1972,6 +1972,9 @@ pub enum Notice {
     /// opens your DM with them (their profile when you have none). A new one takes the place of your
     /// last with the same `tag`. Silent. False on Do Not Disturb, unless `busy_too`.
     Person { user: String, tag: String, title: String, text: String, busy_too: bool },
+    /// A message in this channel that only you can see, as Discord's own commands answer. For a command
+    /// that has to ask first; one that knows returns `Outcome::Reply`, which looks the same.
+    OnlyYou { channel: String, text: String },
 }
 
 impl Notice {
@@ -1989,6 +1992,9 @@ impl Notice {
     }
     pub fn person(user: &str, tag: &str, title: &str, text: &str) -> Notice {
         Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into(), busy_too: false }
+    }
+    pub fn only_you(channel: &str, text: &str) -> Notice {
+        Notice::OnlyYou { channel: channel.into(), text: text.into() }
     }
     /// On Do Not Disturb too, for one about someone: only for people who asked for that in your settings
     pub fn busy_too(mut self, on: bool) -> Notice {
@@ -2013,6 +2019,7 @@ impl Notice {
             Notice::Status { text, tone, ms } => ui_line(&["status", tone.name(), &ms.to_string(), text]),
             Notice::Play { sound, volume } => ui_line(&["play", sound.name(), &volume.to_string()]),
             Notice::Person { user, tag, title, text, busy_too } => ui_line(&["person", user, tag, title, text, if *busy_too { "1" } else { "" }]),
+            Notice::OnlyYou { channel, text } => ui_line(&["only_you", channel, text]),
         }
     }
 }

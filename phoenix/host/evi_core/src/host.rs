@@ -366,6 +366,10 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
             let (Some(user), Some(tag), Some(title), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
             crate::notices::system::person(&ctx(c).id, user, tag, title, text, parts.next() == Some("1"))
         }
+        Some("only_you") => {
+            let (Some(channel), Some(text)) = (parts.next(), parts.next()) else { return false };
+            channel.parse().is_ok_and(|channel| crate::native_commands::only_you(channel, text).is_ok())
+        }
         _ => false,
     }
 }

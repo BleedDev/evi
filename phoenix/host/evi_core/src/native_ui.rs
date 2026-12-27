@@ -677,8 +677,12 @@ fn settled(name: &'static str) {
 
 /// The plugins that asked for one of `now_in` before it was in
 fn told_no(now_in: &[&str]) -> Vec<String> {
-    let all = std::mem::take(&mut *TOLD_NO.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut ids: Vec<String> = all.into_iter().filter(|(_, i)| now_in.contains(i)).map(|(p, _)| p).collect();
+    let mut all = TOLD_NO.lock().unwrap_or_else(|e| e.into_inner());
+    // The others may still go in
+    let (now, later) = std::mem::take(&mut *all).into_iter().partition(|(_, i)| now_in.contains(i));
+    *all = later;
+    let now: Vec<(String, &str)> = now;
+    let mut ids: Vec<String> = now.into_iter().map(|(p, _)| p).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -706,18 +710,27 @@ pub(crate) fn covers_settled(late: bool) {
     if SETTLED.lock().unwrap_or_else(|e| e.into_inner()).contains(&COVERS) {
         return;
     }
-    if late && entries::will_be_able() && crate::frame::on() {
+    let to_come = || !entries::able() && entries::will_be_able() && crate::frame::on() && crate::redraw::ready();
+    if !late || !to_come() {
+        settled(COVERS);
+        if late && entries::able() {
+            start_again(&[COVERS]);
+        }
+        return;
+    }
+    // Not waited for: Discord may start in the tray, and has a window to make again only once it shows
+    let _ = std::thread::Builder::new().name("evi covers".into()).spawn(move || {
         let from = std::time::Instant::now();
         // Asked again until it's done: the window is only known once a frame was read
-        while !entries::able() && from.elapsed() < std::time::Duration::from_secs(5) {
+        while to_come() {
             entries::frames_read(false);
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(if from.elapsed().as_secs() < 5 { 50 } else { 1000 }));
         }
-    }
-    settled(COVERS);
-    if late && entries::able() {
-        start_again(&[COVERS]);
-    }
+        settled(COVERS);
+        if entries::able() {
+            start_again(&[COVERS]);
+        }
+    });
 }
 
 /// Installs the signature/string-scanned native integrations (`scans.rs` cached; build-independent).
@@ -900,6 +913,7 @@ mod tests {
         ask(Resource::HideTyping);
         ask(Resource::IdentifyProperties { browser: Some("x".into()), os: None, device: None });
         assert_eq!(told_no(&["native_typing"]), ["asks-early"]);
+        assert_eq!(told_no(&["native_identify"]), ["asks-early"], "kept while something else went in");
         // Once it's in (or never will be), the answer is the last one
         settled("native_typing");
         ask(Resource::HideTyping);

@@ -30,19 +30,35 @@ const TRIGGER_PAT: &str = "48 81 ec 88 00 00 00 48 89 ce 48 8d 7c 24 28 48 89 f9
 const LEAVE: usize = 3;
 const EMPTY: usize = 4;
 
+/// The end of the composer's own `text -> command` lookup: describe the matched row, name its
+/// section, then store both with the rest of the text.
+const RESOLVE_PAT: &str = "e8 ?? ?? ?? ?? 90 48 c7 44 24 28 00 00 00 00 48 c7 44 24 20 08 00 00 00 4c 8d 0d ?? ?? ?? ?? 48 8d 8d ?? ?? ?? ?? 48 89 ?? 49 89 ?? e8 ?? ?? ?? ??";
+/// `mov byte ptr [rdi+0xb8], 0` in the same function.
+const RESOLVE_STORE: &[u8] = &[0xc6, 0x87, 0xb8, 0, 0, 0, 0];
+/// Words in a described command. After it: its section's name (3), a zero byte, the text after the name (2).
+const DESC: usize = 0xa0 / size_of::<usize>();
+
 type Descriptor = [usize; 11];
 type Iter = [usize; 2];
 type Collect = unsafe extern "C" fn(*mut usize, *mut Iter) -> *mut usize;
 type Classify = unsafe extern "C" fn(*mut usize, *const u8, u64, *const u8, usize) -> *mut usize;
 type Trigger = unsafe extern "C" fn(*mut usize, *const u8, usize, usize) -> *mut usize;
+/// (out, state, channel, text after `/`, its length, two access arguments, two locale arguments)
+type Resolve = unsafe extern "C" fn(*mut usize, usize, u64, *const u8, usize, usize, usize, usize, usize) -> *mut usize;
+type Describe = unsafe extern "C" fn(*mut usize, usize, *const Descriptor, usize, usize) -> *mut usize;
+type SectionName = unsafe extern "C" fn(*mut usize, usize, usize, usize, usize, usize) -> *mut usize;
 
 static COLLECT_HOOK: OnceLock<GenericDetour<Collect>> = OnceLock::new();
 static CLASSIFY_HOOK: OnceLock<GenericDetour<Classify>> = OnceLock::new();
 static TRIGGER_HOOK: OnceLock<GenericDetour<Trigger>> = OnceLock::new();
+static RESOLVE_HOOK: OnceLock<GenericDetour<Resolve>> = OnceLock::new();
+static RESOLVER: OnceLock<Resolver> = OnceLock::new();
 static TABLE_INFO: OnceLock<(usize, usize)> = OnceLock::new();
 static SUBMIT_RET: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_ORIGINAL: OnceLock<Classify> = OnceLock::new();
+#[cfg(test)]
+static TEST_RESOLVE: OnceLock<Resolve> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicBool = AtomicBool::new(false);
 static SHUT: AtomicBool = AtomicBool::new(false);
@@ -58,6 +74,17 @@ pub(crate) struct Found {
     /// Without it, the list of commands stays open over a finished one and Enter picks it again
     pub(crate) trigger: Option<usize>,
     pub(crate) empties: bool,
+    /// Without it, commands still run; Phoenix just doesn't list their options
+    resolver: Result<Resolver, String>,
+}
+
+/// Where Phoenix turns typed text into a command whose options it lists above the message box.
+#[derive(Clone, Copy)]
+pub(crate) struct Resolver {
+    pub(crate) resolve: usize,
+    describe: usize,
+    section_name: usize,
+    section_key: usize,
 }
 
 /// Whether submit's variant 4 is the step that empties the message box: its case is one call (the
@@ -209,7 +236,7 @@ fn scan_all(img: &Image) -> Result<Found, String> {
     let [submit_site] = submit_cands[..] else {
         return Err(format!("command submit call site ambiguous ({} candidates)", submit_cands.len()));
     };
-    Ok(Found { table, builtins, collect, classify, submit_site, trigger: None, empties: false })
+    Ok(Found { table, builtins, collect, classify, submit_site, trigger: None, empties: false, resolver: Err("not looked for".into()) })
 }
 
 pub(crate) fn find(img: &Image) -> Result<Found, String> {
@@ -267,7 +294,61 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
         submit_site: base + vals[4] as usize,
         trigger: find_trigger(img),
         empties: empties(img, base + vals[4] as usize),
+        // (Looked for here, so that it's kept or searched for along with the rest)
+        resolver: find_resolver(img, base + vals[0] as usize),
     })
+}
+
+/// The places used at `site`, when it's the code of `RESOLVE_PAT` inside `resolve`.
+fn resolver_at(img: &Image, resolve: usize, site: usize) -> Option<Resolver> {
+    const LEN: usize = 49;
+    if img.function_start(site) != Some(resolve) || !img.contains(site) || !img.contains(site + LEN - 1) {
+        return None;
+    }
+    let code = unsafe { std::slice::from_raw_parts(site as *const u8, LEN) };
+    // call describe; lea r9, [section_key]; call section_name
+    if code[0] != 0xe8 || code[24..27] != [0x4c, 0x8d, 0x0d] || code[44] != 0xe8 {
+        return None;
+    }
+    let (describe, section_key, section_name) = (img.rel32_target(site + 1), img.rel32_target(site + 27), img.rel32_target(site + 45));
+    let starts = |f: usize| img.function_start(f) == Some(f);
+    (starts(describe) && starts(section_name) && img.contains(section_key)).then_some(Resolver { resolve, describe, section_name, section_key })
+}
+
+pub(crate) fn find_resolver(img: &Image, table: usize) -> Result<Resolver, String> {
+    let base = img.base;
+    let mut found = 0;
+    let vals = crate::scans::get(
+        img.id,
+        "cmd:resolve1",
+        |v| match v {
+            // (this version looked, and it isn't there)
+            [] => true,
+            [resolve, site] => resolver_at(img, base + *resolve as usize, base + *site as usize).is_some(),
+            _ => false,
+        },
+        || {
+            let sites: Vec<(usize, usize)> = img
+                .find_text_hex(RESOLVE_PAT)
+                .into_iter()
+                .filter_map(|site| {
+                    let (start, end) = img.function_bounds(site)?;
+                    let body = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+                    (body.windows(RESOLVE_STORE.len()).any(|w| w == RESOLVE_STORE)
+                        && img.find_lea_in(table, start, end).is_some()
+                        && resolver_at(img, start, site).is_some())
+                    .then_some((start, site))
+                })
+                .collect();
+            found = sites.len();
+            match sites[..] {
+                [(start, site)] => vec![(start - base) as u64, (site - base) as u64],
+                _ => Vec::new(),
+            }
+        },
+    );
+    let [resolve, site] = vals[..] else { return Err(format!("command option lookup not found ({found} candidates)")) };
+    resolver_at(img, base + resolve as usize, base + site as usize).ok_or_else(|| "command option lookup changed".into())
 }
 
 fn is_live(c: &services::LocalCommand) -> bool {
@@ -289,7 +370,20 @@ fn strip_snowflake(raw: &str, prefixes: &[&str]) -> Option<String> {
     None
 }
 
+/// The choice `fits` accepts, as written if there's one (`A` and `a` can both be choices), else in
+/// any case. The longest: one can start with another.
+fn choice(param: &Parameter, fits: impl Fn(&str, fn(&str, &str) -> bool) -> bool) -> Option<&str> {
+    let exact: fn(&str, &str) -> bool = |a, b| a == b;
+    let any_case: fn(&str, &str) -> bool = |a, b| a.eq_ignore_ascii_case(b);
+    [exact, any_case].into_iter().find_map(|same| {
+        param.choices.iter().map(|(name, _)| name.as_str()).filter(|name| !name.is_empty() && fits(name, same)).max_by_key(|name| name.len())
+    })
+}
+
 fn normalize_value(param: &Parameter, value: &str) -> String {
+    if let Some(name) = choice(param, |name, same| same(name, value)) {
+        return name.into();
+    }
     match &param.kind {
         Kind::User => strip_snowflake(value, &["<@!", "<@"]).unwrap_or_else(|| value.into()),
         Kind::Role => strip_snowflake(value, &["<@&"]).unwrap_or_else(|| value.into()),
@@ -330,8 +424,9 @@ fn value<'a>(params: &[Parameter], param: &Parameter, text: &'a str, rest: bool)
     if let Some((quoted, after)) = text.strip_prefix('"').and_then(|t| t.split_once('"')).filter(|(_, after)| ends(after)) {
         return Some((quoted, after));
     }
-    let choice = param.choices.iter().map(|(name, _)| name.as_str()).filter(|name| text.strip_prefix(name).is_some_and(ends)).max_by_key(|name| name.len());
-    if let Some(name) = choice.filter(|name| !name.is_empty()) {
+    // (`get`: a choice's length can end inside one of the text's letters)
+    let starts = |name: &str, same: fn(&str, &str) -> bool| text.get(..name.len()).is_some_and(|t| same(t, name)) && ends(&text[name.len()..]);
+    if let Some(name) = choice(param, starts) {
         return Some(text.split_at(name.len()));
     }
     let (first, mut after) = word(text)?;
@@ -350,7 +445,7 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
         return None;
     }
     if command.shape == Shape::Raw {
-        return Some(text.strip_prefix("input:").map(str::trim_start).unwrap_or(text).into());
+        return Some(text.strip_prefix("input:").map(|t| t.strip_prefix(' ').unwrap_or(t)).unwrap_or(text).into());
     }
     if services::valid_arguments(command, text) {
         return Some(text.into());
@@ -395,9 +490,16 @@ fn arguments(command: &Command, text: &str) -> Option<String> {
     services::valid_arguments(command, &text).then_some(text)
 }
 
+/// The plugins' commands Phoenix gets: not those named like one of its own or like an earlier one,
+/// in any case, as typed names are looked up in any case.
+fn offered<'a>(native: &[Descriptor], commands: &'a [services::LocalCommand]) -> Vec<&'a services::LocalCommand> {
+    let mut names: HashSet<Vec<u8>> = native.iter().map(|i| unsafe { std::slice::from_raw_parts(i[2] as *const u8, i[3]) }.to_ascii_lowercase()).collect();
+    commands.iter().filter(|c| names.insert(c.command.name.to_ascii_lowercase().into_bytes())).collect()
+}
+
 fn reserve(c: &services::LocalCommand) -> Option<usize> {
     let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(index) = slots.iter().position(|old| old.command.name == c.command.name) {
+    if let Some(index) = slots.iter().position(|old| old.command.name.eq_ignore_ascii_case(&c.command.name)) {
         if is_live(&slots[index]) && slots[index].plugin != c.plugin {
             return None;
         }
@@ -415,13 +517,18 @@ fn reserve(c: &services::LocalCommand) -> Option<usize> {
     Some(FIRST_ID + slots.len() - 1)
 }
 
+/// Typed text without its `/`: the command's name, and the rest with the space before it
+fn split_name(text: &str) -> (&str, &str) {
+    text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()))
+}
+
 fn local(line: &str) -> Option<(services::LocalCommand, &str)> {
-    let rest = line.strip_prefix('/')?;
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(end);
+    let (name, tail) = split_name(line.strip_prefix('/')?);
+    // Only the space that ends the name: a line break after it is refused by `arguments`, and text
+    // taken as it is keeps its own spaces
     let tail = tail.strip_prefix(' ').unwrap_or(tail);
     let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    slots.iter().find(|s| s.command.name == name && is_live(s)).cloned().map(|c| (c, tail))
+    slots.iter().find(|s| s.command.name.eq_ignore_ascii_case(name) && is_live(s)).cloned().map(|c| (c, tail))
 }
 
 /// Whether the word being typed opens a list of its own (people, channels, emoji), by Phoenix's rule:
@@ -439,9 +546,30 @@ fn finished(line: &str, cursor: usize) -> bool {
     before.len() > selected.command.name.len() + 1 && !opens_a_list(before) && arguments(&selected.command, tail).is_some()
 }
 
+/// Whether Phoenix's list shows this command's options now, which it leaves to Enter by itself: with
+/// no word begun it runs the command, and Tab picks an option. A word that begins an option's name
+/// picks that option.
+fn lists_options(line: &str, cursor: usize) -> bool {
+    let Some(before) = line.get(..cursor.min(line.len())) else { return false };
+    let Some((selected, _)) = local(line) else { return false };
+    let Shape::Options(params) = &selected.command.shape else { return false };
+    let mut words = before.split(char::is_whitespace);
+    let word = words.next_back().unwrap_or("");
+    if params.is_empty() || word.starts_with('/') {
+        return false;
+    }
+    if word.is_empty() {
+        return true;
+    }
+    // Only names are given so far: what isn't one is a value, and could be this word's too
+    let given: Option<Vec<&str>> = words.skip(1).filter(|w| !w.is_empty()).map(|w| named(params, w).map(|(p, _)| p.name.as_str())).collect();
+    given.is_some_and(|given| params.iter().any(|p| p.name.starts_with(word) && !given.contains(&p.name.as_str())))
+}
+
 unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, cursor: usize) -> *mut usize {
     if (2..=4096).contains(&len) && !text.is_null() && *text == b'/' {
-        if std::str::from_utf8(std::slice::from_raw_parts(text, len)).is_ok_and(|line| finished(line, cursor)) {
+        let options = RESOLVER.get().is_some();
+        if std::str::from_utf8(std::slice::from_raw_parts(text, len)).is_ok_and(|line| finished(line, cursor) && !(options && lists_options(line, cursor))) {
             if !SHUT.swap(true, Ordering::Relaxed) {
                 log("commands: a finished plugin command closes the list");
             }
@@ -597,6 +725,28 @@ fn fields(name: &str, description: &str, flags: usize) -> Descriptor {
     [0, 0, 0, 0, name.as_ptr() as usize, name.len(), KEY.as_ptr() as usize, KEY.len(), description.as_ptr() as usize, description.len(), flags]
 }
 
+struct Rows {
+    rows: Vec<Descriptor>,
+    _said: Vec<String>,
+}
+
+impl std::ops::Deref for Rows {
+    type Target = [Descriptor];
+    fn deref(&self) -> &[Descriptor] {
+        &self.rows
+    }
+}
+
+/// An option's description, with the choices it has: Phoenix doesn't list those itself
+fn described(param: &Parameter) -> String {
+    let names: Vec<&str> = param.choices.iter().map(|(name, _)| name.as_str()).collect();
+    match (names.is_empty(), param.description.trim_end()) {
+        (true, _) => param.description.clone(),
+        (_, "") => format!("({})", names.join(" | ")),
+        (_, text) => format!("{text} ({})", names.join(" | ")),
+    }
+}
+
 /// Encodes a command's options into Phoenix's built-in `Descriptor` rows.
 ///
 /// Build-independent (`cmd:cat1`): `row[10] >> 32` carries the Discord application command
@@ -607,13 +757,17 @@ fn fields(name: &str, description: &str, flags: usize) -> Descriptor {
 /// Phoenix's own lists of choices and subcommands aren't used (`choices_from_preset`, the options
 /// nested at `CommandOption+0x68`: their allocations aren't verified). Those are typed instead:
 /// a choice by its name, subcommands as one line of input. `arguments` checks both.
-fn options(command: &Command) -> Option<Vec<Descriptor>> {
+///
+/// The rows point into `command` and into the descriptions they come with.
+fn options(command: &Command) -> Option<Rows> {
     let Shape::Options(parameters) = &command.shape else {
-        return Some(vec![fields("input", &command.description, 3 << 32)]);
+        return Some(Rows { rows: vec![fields("input", &command.description, 3 << 32)], _said: Vec::new() });
     };
-    parameters
+    let said: Vec<String> = parameters.iter().map(described).collect();
+    let rows = parameters
         .iter()
-        .map(|param| {
+        .zip(&said)
+        .map(|(param, said)| {
             let kind: usize = match param.kind {
                 _ if !param.choices.is_empty() => 3,
                 Kind::Text { .. } => 3,
@@ -627,7 +781,7 @@ fn options(command: &Command) -> Option<Vec<Descriptor>> {
                 Kind::Attachment => 11,
                 _ => return None,
             };
-            let mut row = fields(&param.name, &param.description, (kind << 32) | if param.required { 0x101 } else { 0 });
+            let mut row = fields(&param.name, said, (kind << 32) | if param.required { 0x101 } else { 0 });
             match param.kind {
                 _ if !param.choices.is_empty() => {}
                 Kind::Text { max: Some(max), .. } if max > 0 => {
@@ -651,7 +805,8 @@ fn options(command: &Command) -> Option<Vec<Descriptor>> {
             }
             Some(row)
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(Rows { rows, _said: said })
 }
 
 fn descriptor(command: &Command, id: usize, options: &[Descriptor]) -> Descriptor {
@@ -673,17 +828,11 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
         let native = std::slice::from_raw_parts(start as *const Descriptor, builtins);
         let mut entries = native.to_vec();
         let mut args = Vec::new();
-        {
-            let mut names: HashSet<&[u8]> = native.iter().map(|i| std::slice::from_raw_parts(i[2] as *const u8, i[3])).collect();
-            for c in &commands {
-                if !names.insert(c.command.name.as_bytes()) {
-                    continue;
-                }
-                let Some(params) = options(&c.command) else { continue };
-                let Some(id) = reserve(c) else { continue };
-                entries.push(descriptor(&c.command, id, &params));
-                args.push(params);
-            }
+        for c in offered(native, &commands) {
+            let Some(params) = options(&c.command) else { continue };
+            let Some(id) = reserve(c) else { continue };
+            entries.push(descriptor(&c.command, id, &params));
+            args.push(params);
         }
         if !args.is_empty() && !SEEN.swap(true, Ordering::Relaxed) {
             log(&format!("commands: Phoenix built {} plugin commands", args.len()));
@@ -698,6 +847,96 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
     let result = original.call(out, iter);
     iter.write([end, end]);
     result
+}
+
+unsafe fn resolve_passthrough(
+    out: *mut usize,
+    state: usize,
+    channel: u64,
+    text: *const u8,
+    len: usize,
+    access: usize,
+    access_flag: usize,
+    locale: usize,
+    locale_vt: usize,
+) -> *mut usize {
+    #[cfg(test)]
+    if let Some(&orig) = TEST_RESOLVE.get() {
+        return orig(out, state, channel, text, len, access, access_flag, locale, locale_vt);
+    }
+    RESOLVE_HOOK.get().unwrap().call(out, state, channel, text, len, access, access_flag, locale, locale_vt)
+}
+
+/// Phoenix looks a typed command up in its own table only, so a plugin's command had no option
+/// list. When Phoenix finds nothing, its own describer is run on the plugin's row instead. Until
+/// `RESOLVER` is set (or if it never is), what Phoenix answered stands.
+unsafe extern "C" fn resolve(
+    out: *mut usize,
+    state: usize,
+    channel: u64,
+    text: *const u8,
+    len: usize,
+    access: usize,
+    access_flag: usize,
+    locale: usize,
+    locale_vt: usize,
+) -> *mut usize {
+    let result = resolve_passthrough(out, state, channel, text, len, access, access_flag, locale, locale_vt);
+    let (Some(r), Some(&(start, builtins))) = (RESOLVER.get(), TABLE_INFO.get()) else { return result };
+    if *out != usize::MAX || text.is_null() || len == 0 || len > 8192 {
+        return result;
+    }
+    let built = catch_unwind(|| {
+        let line = std::str::from_utf8(std::slice::from_raw_parts(text, len)).ok()?;
+        let (name, tail) = split_name(line);
+        if name.is_empty() || tail.starts_with(['\r', '\n']) {
+            return None;
+        }
+        let native = std::slice::from_raw_parts(start as *const Descriptor, builtins);
+        let commands = services::local_commands()?;
+        let command = offered(native, &commands).into_iter().find(|c| c.command.name.eq_ignore_ascii_case(name))?.clone();
+        let params = options(&command.command)?;
+        let id = reserve(&command)?;
+        Some((command, params, id, tail))
+    })
+    .ok()
+    .flatten();
+    let Some((command, params, id, tail)) = built else { return result };
+    // `row`, `params` and `command` only have to outlive this call: what `describe` returns owns all
+    // its text. Read in 2.0.101989 (describe is at +cb9be30):
+    // - the name, row+0x10/+0x18: allocated (cb9c08b) and copied (cb9c0ba: memcpy)
+    // - the description, row+0x30/+0x38: borrowed while its markup is parsed (cb9bf65), which copies
+    //   it (f0be8ae allocates its length), and joined into a new string (cb9bfa5)
+    // - the options, row+0x40/+0x48: walked by cb9c05a into a new list; each one's name is allocated
+    //   and copied (ce38fb7, ce38fed), its description goes the same way as above (ce3903b), and its
+    //   numbers and flags are copied
+    // - the id, row+0x51: by value (cb9bfce), and formatted into a new string (cb9c476)
+    // Phoenix itself passes a row from its table; `collect` relies on the same for its rows. `tail`
+    // does stay borrowed, from Phoenix's own `text`, as in its own answers (cb9e97f).
+    let row = descriptor(&command.command, id, &params);
+    let mut desc = [0usize; DESC];
+    std::mem::transmute::<usize, Describe>(r.describe)(desc.as_mut_ptr(), state, &row, locale, locale_vt);
+    if desc[0] == usize::MAX {
+        return result;
+    }
+    let mut section = [0usize; 3];
+    std::mem::transmute::<usize, SectionName>(r.section_name)(section.as_mut_ptr(), locale, locale_vt, r.section_key, 8, 0);
+    std::ptr::copy_nonoverlapping(desc.as_ptr(), out, DESC);
+    std::ptr::copy_nonoverlapping(section.as_ptr(), out.add(DESC), 3);
+    out.add(DESC + 3).cast::<u8>().write(0);
+    out.add(DESC + 4).write(tail.as_ptr() as usize);
+    out.add(DESC + 5).write(tail.len());
+    static RESOLVED: AtomicBool = AtomicBool::new(false);
+    if !RESOLVED.swap(true, Ordering::Relaxed) {
+        log(&format!("commands: Phoenix lists the options of /{} ({})", command.command.name, params.len()));
+    }
+    result
+}
+
+unsafe fn install_resolver(found: Result<Resolver, String>) -> Result<(), String> {
+    let r = found?;
+    crate::hook::install(&RESOLVE_HOOK, std::mem::transmute::<usize, Resolve>(r.resolve), resolve as Resolve)?;
+    RESOLVER.set(r).map_err(|_| "already installed".into())
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
@@ -717,6 +956,9 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     };
     if let Err(e) = shuts {
         log(&format!("commands: the list stays open over a finished command ({e})"));
+    }
+    if let Err(e) = install_resolver(f.resolver) {
+        log(&format!("commands: option lists off ({e})"));
     }
     if !f.empties {
         log("commands: the message box keeps a command that ran");
@@ -977,6 +1219,144 @@ mod tests {
         assert!(finished("/say hi @al there", 17) && finished("/say é", 7) && !finished("/say é", 6));
     }
 
+    fn text_option(name: &str, choices: &[(&str, &str)]) -> Parameter {
+        Parameter {
+            name: name.into(),
+            description: "Pick".into(),
+            required: false,
+            kind: Kind::Text { min: None, max: None, autocomplete: false },
+            choices: choices.iter().map(|(label, value)| (label.to_string(), Argument::Text(value.to_string()))).collect(),
+        }
+    }
+
+    fn named_command(name: &str, shape: Shape) -> services::LocalCommand {
+        services::test_command(Command { name: name.into(), description: "Test".into(), icon: None, shape })
+    }
+
+    #[test]
+    fn a_typed_name_keeps_what_follows_it() {
+        assert_eq!(split_name("sample"), ("sample", ""));
+        assert_eq!(split_name("Sample  size: 2"), ("Sample", "  size: 2"));
+        assert_eq!(split_name("sample\ntext"), ("sample", "\ntext"));
+        assert_eq!(split_name(" sample"), ("", " sample"));
+        assert_eq!(split_name(""), ("", ""));
+        let text = "sample size:2";
+        assert_eq!(split_name(text).1.as_ptr() as usize, text.as_ptr() as usize + 6);
+    }
+
+    #[test]
+    fn builtin_in_another_case_is_not_taken() {
+        let shrug = Command { name: "shrug".into(), description: "Phoenix's".into(), icon: None, shape: Shape::Raw };
+        let native = [descriptor(&shrug, 1, &[])];
+        let commands = ["Shrug", "SHRUG", "shrug", "casing", "Casing", "other"].map(|name| named_command(name, Shape::Raw));
+        let names: Vec<&str> = offered(&native, &commands).iter().map(|c| c.command.name.as_str()).collect();
+        assert_eq!(names, ["casing", "other"]);
+
+        let slot = reserve(&commands[3]).unwrap();
+        assert_eq!(reserve(&commands[4]), Some(slot));
+        let mut stranger = commands[3].clone();
+        stranger.plugin = "another".into();
+        assert!(reserve(&stranger).is_none());
+        assert_eq!(local("/cASING x").unwrap().0.plugin, "test");
+    }
+
+    #[test]
+    fn newline_after_the_name_is_refused() {
+        for (name, shape) in [("breaks", Shape::Raw), ("breaks_opt", Shape::Options(vec![text_option("text", &[])]))] {
+            assert!(reserve(&named_command(name, shape)).is_some());
+            for gap in ["\n", "\r\n", "\r", " \n", "\n "] {
+                let line = format!("/{name}{gap}text");
+                let (selected, tail) = local(&line).unwrap();
+                assert!(arguments(&selected.command, tail).is_none(), "{line:?}");
+                assert!(!finished(&line, line.len()), "{line:?}");
+            }
+            let line = format!("/{name} text");
+            assert!(finished(&line, line.len()));
+        }
+    }
+
+    #[test]
+    fn raw_keeps_its_whitespace() {
+        assert!(reserve(&named_command("verbatim", Shape::Raw)).is_some());
+        for (line, text) in [("/verbatim x", "x"), ("/verbatim   x  y ", "  x  y "), ("/verbatim input: x", "x"), ("/verbatim input:   x", "  x"), ("/verbatim", "")] {
+            let (selected, tail) = local(line).unwrap();
+            assert_eq!(arguments(&selected.command, tail).as_deref(), Some(text), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn exact_choice_wins_over_case() {
+        let command = named_command("pick", Shape::Options(vec![text_option("grade", &[("A", "upper"), ("a", "lower"), ("Two Words", "two")])])).command;
+        for (line, args) in [
+            ("grade:A", "grade=A"),
+            ("grade:a", "grade=a"),
+            (r#"grade:"a""#, "grade=a"),
+            ("a", "grade=a"),
+            ("grade:two words", r#"grade="Two Words""#),
+            (r#"grade:"TWO WORDS""#, r#"grade="Two Words""#),
+        ] {
+            assert_eq!(arguments(&command, line).as_deref(), Some(args), "{line}");
+        }
+        assert!(arguments(&command, "grade:b").is_none());
+    }
+
+    #[test]
+    fn non_ascii_choice_prefix() {
+        let command = named_command("pick", Shape::Options(vec![text_option("size", &[("ab", "ab"), ("Été", "summer")])])).command;
+        // "ab" ends inside the 2nd letter of "aé" and "€"
+        for line in ["size:aé", "size:€", "size:é", "size:Ét", "size:Étés"] {
+            assert!(arguments(&command, line).is_none(), "{line}");
+        }
+        assert_eq!(arguments(&command, "size:Été").as_deref(), Some("size=Été"));
+        assert_eq!(arguments(&command, "size:ÉTé").as_deref(), Some("size=Été"));
+    }
+
+    #[test]
+    fn without_a_resolver_phoenix_answers() {
+        unsafe extern "C" fn phoenix(out: *mut usize, _: usize, _: u64, _: *const u8, len: usize, _: usize, _: usize, _: usize, _: usize) -> *mut usize {
+            out.write(if len == 5 { 7 } else { usize::MAX });
+            out
+        }
+        let _ = TEST_RESOLVE.set(phoenix);
+        assert!(RESOLVER.get().is_none());
+        assert!(reserve(&named_command("unlisted", Shape::Options(vec![text_option("note", &[])]))).is_some());
+        for (text, first) in [("shrug", 7), ("unlisted ", usize::MAX)] {
+            let mut out = [42usize; DESC + 6];
+            let at = out.as_mut_ptr();
+            assert_eq!(unsafe { resolve(at, 0, 0, text.as_ptr(), text.len(), 0, 0, 0, 0) }, at);
+            assert_eq!(out[0], first);
+            assert!(out[1..].iter().all(|&word| word == 42));
+        }
+        // The list closes over the finished command, so Enter still runs it
+        let line = "/unlisted ";
+        assert!(lists_options(line, line.len()));
+        let mut out = [0usize];
+        unsafe { trigger(out.as_mut_ptr(), line.as_ptr(), line.len(), line.len()) };
+        assert_eq!(out, [usize::MAX]);
+    }
+
+    #[test]
+    fn options_stay_listed_while_enter_still_runs_the_command() {
+        let mut count = text_option("count", &[]);
+        count.kind = Kind::Integer { min: Some(1), max: Some(10_000) };
+        let export = named_command("export_all", Shape::Options(vec![count, text_option("format", &[("txt", "txt"), ("JSON", "json")]), text_option("note", &[])]));
+        let rows = options(&export.command).unwrap();
+        let said = |i: usize| unsafe { std::str::from_utf8(std::slice::from_raw_parts(rows[i][8] as *const u8, rows[i][9])).unwrap() };
+        assert_eq!([said(0), said(1)], ["Pick", "Pick (txt | JSON)"]);
+        assert_eq!(arguments(&export.command, "count: 5 format: json").as_deref(), Some("count=5 format=JSON"));
+        assert_eq!(arguments(&export.command, "note:a é b").as_deref(), Some(r#"note="a é b""#));
+        assert!(reserve(&export).is_some());
+        for line in ["/export_all ", "/Export_All count:25 ", "/export_all no", "/export_all count:25 no", "/export_all count=25 no"] {
+            assert!(lists_options(line, line.len()), "{line}");
+        }
+        for line in [
+            "/export_all", "/export_all count:25", "/export_all format:txt", "/export_all note:a no", "/export_all note=a no", "/export_all note=",
+            "/export_all note:a b", "/missing ",
+        ] {
+            assert!(!lists_options(line, line.len()), "{line}");
+        }
+    }
+
     #[test]
     fn submit_only_consumes_registered_names() {
         unsafe extern "C" fn ordinary(out: *mut usize, _: *const u8, _: u64, _: *const u8, _: usize) -> *mut usize {
@@ -997,7 +1377,7 @@ mod tests {
         for line in ["text", "see /sample", "//sample", "/sam", "/sample2", "/shrug"] {
             assert_eq!(submit(line), [99, 42]);
         }
-        for line in ["/sample", "/sample size:2", "/sample invalid", "/sample\ntext"] {
+        for line in ["/sample", "/Sample size:2", "/sample size:2", "/sample invalid", "/sample\ntext"] {
             assert_eq!(submit(line), [LEAVE, 42]);
         }
         // Only what runs is taken out of the message box, and only where that's known to work

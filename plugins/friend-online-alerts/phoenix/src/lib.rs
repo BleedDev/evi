@@ -719,12 +719,12 @@ mod tests {
     fn a_toast_a_notification_and_a_sound() {
         let (_alone, p) = plugin(r#"{"watchAllFriends":true}"#);
         presence(&p, 8, "online");
-        assert_eq!(told(), ["status|info|5000|8 is online", "person|8|online|8|is online", "play|message2|40"]);
+        assert_eq!(told(), ["status|info|5000|8 is online", "person|8|online|8|is online|", "play|message2|40"]);
         presence(&p, 8, "offline");
         assert_eq!(told(), NOTHING, "only if asked");
         p.settings(r#"{"watchAllFriends":true,"onOffline":true,"showToast":false,"sound":"mention1","volume":85}"#);
         presence(&p, 7, "offline");
-        assert_eq!(told(), ["person|7|offline|Ada|went offline", "play|mention1|85"]);
+        assert_eq!(told(), ["person|7|offline|Ada|went offline|", "play|mention1|85"]);
         p.settings(r#"{"watchAllFriends":true,"onGame":true,"showDesktop":false,"sound":"none"}"#);
         p.lock().engine = Engine::default();
         presence(&p, 7, "online");

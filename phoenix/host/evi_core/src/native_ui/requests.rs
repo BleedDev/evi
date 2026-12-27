@@ -72,25 +72,28 @@ pub(crate) struct Found {
 const HEDGES_GET: &str = "45 8b b1 c8 00 00 00 41 83 fe ff 74 ?? 41 80 b9 d0 00 00 00 01 75 ?? 4d 8b b9 c0 00 00 00";
 /// The transport `dispatch` calls clones the body: `(vtable +0x68)[0](out, &data +0x80, ptr +0x70, len +0x78)`
 const CLONES_BODY: &str = "49 8b 41 68 4d 8b 41 70 48 8b 00 49 8d 91 80 00 00 00 4d 8b 49 78";
-/// and reads the address, a `String` at +0x98
-const READS_URL: &str = "49 8b 82 a8 00 00 00 ?? ?? ?? ?? 49 89 41 10 4c 89 95 ?? ?? ?? ?? 41 0f 10 82 98 00 00 00";
+/// and reads the address, a `String` at +0x98 (the second since 2.0.102203)
+const READS_URL: [&str; 2] = [
+    "49 8b 82 a8 00 00 00 ?? ?? ?? ?? 49 89 41 10 4c 89 95 ?? ?? ?? ?? 41 0f 10 82 98 00 00 00",
+    "48 8b 82 a8 00 00 00 ?? ?? ?? ?? 49 89 41 10 0f 10 82 98 00 00 00 41 0f 29 01",
+];
 /// Where a JSON body is made: `Bytes::from(vec)`, then its tag, 1, in front of it
 const JSON_BODY: &str = "48 8d 7d 68 48 89 f9 e8 ?? ?? ?? ?? 48 c7 47 f8 01 00 00 00";
 /// Letting go of a body: `(vtable)[4](data, ptr, len)`, after a call that loads `data` into rax
 const DROPS_BYTES: &str = "48 8b 4e 08 48 8b 56 10 4c 8b 49 20 4c 8b 46 18 48 89 c1 4c 89 c8";
 
 pub(crate) fn find(img: &Image) -> Result<Found, String> {
-    let one = |what: &str, pattern: &str| match img.find_text_hex(pattern)[..] {
+    let one = |what: &str, patterns: &[&str]| match patterns.iter().flat_map(|p| img.find_text_hex(p)).collect::<Vec<_>>()[..] {
         [at] => Ok(at),
         ref many => Err(format!("{} places look like {what}", many.len())),
     };
-    let holding = |what: &str, pattern: &str| {
-        let at = one(what, pattern)?;
+    let holding = |what: &str, patterns: &[&str]| {
+        let at = one(what, patterns)?;
         img.function_bounds(at).ok_or_else(|| format!("{what} isn't in a function"))
     };
-    let dispatch = holding("where Phoenix's requests leave", HEDGES_GET)?;
-    let transport = holding("a request's body", CLONES_BODY)?;
-    let address = holding("a request's address", READS_URL)?;
+    let dispatch = holding("where Phoenix's requests leave", &[HEDGES_GET])?;
+    let transport = holding("a request's body", &[CLONES_BODY])?;
+    let address = holding("a request's address", &READS_URL)?;
     // One request goes through all three, so what each says of it holds for the first
     if !img.calls_in(dispatch.0, dispatch.1).contains(&transport.0) || !img.calls_in(transport.0, transport.1).contains(&address.0) {
         return Err("Phoenix's requests leave another way".into());
@@ -104,7 +107,7 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
     if drops.is_empty() || !drops.into_iter().all(loads_data) {
         return Err("Phoenix lets go of bytes another way".into());
     }
-    let from_vec = img.rel32_target(one("a JSON body", JSON_BODY)? + 8);
+    let from_vec = img.rel32_target(one("a JSON body", &[JSON_BODY])? + 8);
     if img.function_start(from_vec) != Some(from_vec) {
         return Err("Phoenix makes bytes another way".into());
     }

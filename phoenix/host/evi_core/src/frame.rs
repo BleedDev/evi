@@ -78,6 +78,9 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 /// The scene of the window with the DM list, once a box was seen in it (one address per window)
 static MAIN_SCENE: AtomicUsize = AtomicUsize::new(0);
 static UNSEEN_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// The moves' table was where it's looked for, with moves in it; or something else was there too often
+static MOVES_FOUND: AtomicBool = AtomicBool::new(false);
+static ODD_MOVES: AtomicU32 = AtomicU32::new(0);
 /// Frames that had moves and nothing drawn with one, until something was
 static UNMOVED_FRAMES: AtomicU32 = AtomicU32::new(0);
 static MOVES_WORK: AtomicBool = AtomicBool::new(false);
@@ -153,8 +156,12 @@ pub(crate) fn box_colour(channel: u64, kind: Kind) -> Option<[f32; 4]> {
 
 /// A box's channel and what it's over. An element's opacity only changes the alpha
 fn box_of([h, s, l, a]: [f32; 4]) -> Option<(u64, Kind)> {
+    // First, as it's asked of every quad in every frame
+    if l.to_bits() != BOX_LIGHTNESS.to_bits() || !(a > 0.0 && a <= BOX_ALPHA) {
+        return None;
+    }
     let &(kind, _) = HUES.iter().find(|k| k.1.to_bits() == h.to_bits())?;
-    (l.to_bits() == BOX_LIGHTNESS.to_bits() && a > 0.0 && a <= BOX_ALPHA).then(|| (id_of((s * CODES as f32) as u32), kind))
+    Some((id_of((s * CODES as f32) as u32), kind))
 }
 
 // ---- finding -------------------------------------------------------------------------------------
@@ -530,6 +537,12 @@ unsafe extern "C" fn overlay_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32,
     }
 }
 
+/// Phoenix has another main window: which scene is its own is found anew
+pub(crate) fn new_window() {
+    MAIN_SCENE.store(0, Ordering::Relaxed);
+    crate::cover::new_window();
+}
+
 fn is_main_window(w: f32, h: f32) -> bool {
     let Some(main) = crate::pages::main_hwnd() else { return false };
     let (mw, mh) = crate::comp::client_size(main);
@@ -537,15 +550,37 @@ fn is_main_window(w: f32, h: f32) -> bool {
 }
 
 /// The first is the one that does nothing, and there's none until something is scrolled. None when
-/// that isn't what's there
+/// that isn't what's there: how far from the quads it is was only seen in some builds, so until a
+/// table with moves was found its memory is checked before it's read (a value that only looked like a
+/// pointer crashed Phoenix once), and after 600 frames with something else it's left alone
 unsafe fn moves<'a>(scene: *const u8) -> Option<&'a [Move]> {
+    if ODD_MOVES.load(Ordering::Relaxed) >= 600 {
+        return None;
+    }
+    let moves = moves_at(scene, MOVES_FOUND.load(Ordering::Relaxed));
+    match moves {
+        Some(m) if m.len() > 1 => MOVES_FOUND.store(true, Ordering::Relaxed),
+        None if ODD_MOVES.fetch_add(1, Ordering::Relaxed) == 599 => log("frame: how far lists are scrolled can't be read; plugins' icons go by where they were painted"),
+        _ => {}
+    }
+    moves
+}
+
+unsafe fn moves_at<'a>(scene: *const u8, found: bool) -> Option<&'a [Move]> {
     let at = QUADS_AT.load(Ordering::Relaxed) - 1 + MOVES_AFTER_QUADS;
     let (cap, ptr, len): (usize, usize, usize) = (rd(scene, at), rd(scene, at + 8), rd(scene, at + 16));
     if len > cap || cap > 1 << 16 || len > 0 && (ptr < 0x10000 || ptr % 4 != 0) {
         return None;
     }
-    let moves = if len == 0 { &[] } else { std::slice::from_raw_parts(ptr as *const Move, len) };
-    moves.first().is_none_or(|first| *first == STILL).then_some(moves)
+    if len == 0 {
+        return Some(&[]);
+    }
+    if !found && !readable(ptr, len * std::mem::size_of::<Move>()) {
+        return None;
+    }
+    let moves = std::slice::from_raw_parts(ptr as *const Move, len);
+    let known = |[scale, turn, x, y]: &Move| scale.is_finite() && turn.is_finite() && x.is_finite() && y.is_finite();
+    (moves[0] == STILL && (found || moves.iter().all(known))).then_some(moves)
 }
 
 /// A quad's bounds and mask where they're on the screen; None when its move can't be told
@@ -557,6 +592,11 @@ unsafe fn placed(q: *const u8, moves: Option<&[Move]>) -> Option<([f32; 4], [f32
     let known = scale.is_finite() && scale > 0.0 && turn == 0.0 && dx.is_finite() && dy.is_finite();
     let to = |[x, y, w, h]: [f32; 4]| [x * scale + dx, y * scale + dy, w * scale, h * scale];
     known.then(|| (to(rd(q, BOUNDS)), to(rd(q, MASK))))
+}
+
+/// The same for a row's icon and what may lie over it: where it was painted when its move can't be told
+unsafe fn placed_or_painted(q: *const u8, moves: Option<&[Move]>) -> ([f32; 4], [f32; 4]) {
+    placed(q, moves).unwrap_or_else(|| (rd(q, BOUNDS), rd(q, MASK)))
 }
 
 /// The small panels nothing clips, in a window of `w` by `h`: a tooltip is one
@@ -592,13 +632,19 @@ enum Spotted {
     Unknown,
 }
 
-/// Makes a box unseen, and says what it's over, and whose and where. None for any other quad
-unsafe fn take_box(q: *mut u8, moves: Option<&[Move]>) -> Option<(Kind, Spotted)> {
+/// Makes a box unseen, and says whose it is and what it's over. None for any other quad
+unsafe fn unsee(q: *mut u8) -> Option<(u64, Kind)> {
     if rd::<u32>(q, BG_TAG) != 0 {
         return None;
     }
-    let (channel, kind) = box_of(rd(q, SOLID))?;
+    let found = box_of(rd(q, SOLID))?;
     wr(q, SOLID + 12, rd::<f32>(q, SOLID + 12).min(crate::native_rows::tips::UNSEEN));
+    Some(found)
+}
+
+/// Makes a box unseen, and says what it's over, and whose and where. None for any other quad
+unsafe fn take_box(q: *mut u8, moves: Option<&[Move]>) -> Option<(Kind, Spotted)> {
+    let (channel, kind) = unsee(q)?;
     let Some(([x, y, w, h], [mx, my, mw, mh])) = placed(q, moves) else { return Some((kind, Spotted::Unknown)) };
     let px = |r: [f32; 4]| r.map(|v| v.round() as i32);
     let rect = px([x.max(mx), y.max(my), (x + w).min(mx + mw), (y + h).min(my + mh)]);
@@ -620,7 +666,10 @@ unsafe fn may_cover(quads: *const u8, len: usize, moves: Option<&[Move]>, icons:
     (0..len)
         .map(|i| quads.add(i * QUAD))
         .filter(|&q| rd::<u32>(q, ORDER) > lowest && rd::<f32>(q, SOLID + 12) > 0.3)
-        .filter_map(|q| placed(q, moves).map(|(bounds, mask)| Over { order: rd(q, ORDER), bounds, mask }))
+        .map(|q| {
+            let (bounds, mask) = placed_or_painted(q, moves);
+            Over { order: rd(q, ORDER), bounds, mask }
+        })
         .collect()
 }
 
@@ -683,11 +732,19 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         let mut icons: Vec<(u32, [f32; 4], [f32; 4], u32)> = Vec::new();
         let (mut fresh, mut near) = (0u64, 0u64);
         let moves = moves(scene);
-        let (mut boxes, mut listing, mut lost, mut moved) = (Vec::new(), false, false, false);
+        // Where the boxes are is only worked out while a plugin wants it
+        let read = crate::cover::reads_frames();
+        let (mut boxes, mut boxed, mut listing, mut lost, mut moved) = (Vec::new(), false, false, false, false);
         for i in 0..len {
             let q = ptr.add(i * QUAD);
-            moved |= rd::<u16>(q, MOVE) != 0;
-            if let Some((kind, spotted)) = take_box(q, moves) {
+            moved |= read && rd::<u16>(q, MOVE) != 0;
+            let taken = match rd::<f32>(q, SOLID + 8).to_bits() == BOX_LIGHTNESS.to_bits() {
+                true if read => take_box(q, moves),
+                true => unsee(q).map(|(_, kind)| (kind, Spotted::Hidden)),
+                false => None,
+            };
+            if let Some((kind, spotted)) = taken {
+                boxed = true;
                 listing |= matches!(kind, Kind::Row | Kind::Bubble);
                 match spotted {
                     Spotted::At(mark) => boxes.push(mark),
@@ -702,9 +759,8 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             let c: [f32; 4] = rd(q, SOLID);
             if let Some(tag) = crate::native_rows::tips::tag_of(c) {
                 wr(q, SOLID + 12, c[3].min(crate::native_rows::tips::UNSEEN));
-                if let Some((bounds, mask)) = placed(q, moves) {
-                    icons.push((tag, bounds, mask, rd(q, ORDER)));
-                }
+                let (bounds, mask) = placed_or_painted(q, moves);
+                icons.push((tag, bounds, mask, rd(q, ORDER)));
                 continue;
             }
             let code = match kept_code(c) {
@@ -739,15 +795,18 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         // A Phoenix that keeps the number elsewhere would have rows covered where they no longer are
         if moved {
             MOVES_WORK.store(true, Ordering::Relaxed);
-        } else if main == scene as usize && moves.is_some_and(|m| m.len() > 1) && !MOVES_WORK.load(Ordering::Relaxed) && UNMOVED_FRAMES.fetch_add(1, Ordering::Relaxed) == 600 {
+        } else if read && main == scene as usize && moves.is_some_and(|m| m.len() > 1) && !MOVES_WORK.load(Ordering::Relaxed) && UNMOVED_FRAMES.fetch_add(1, Ordering::Relaxed) == 600 {
             crate::native_ui::entries::fail("nothing is drawn with a move, though there are some");
         }
-        if lost && (main == scene as usize || is_main_window(dw, dh)) {
+        if !read {
+            crate::cover::unread();
+        } else if lost && (main == scene as usize || is_main_window(dw, dh)) {
             crate::cover::blind();
         } else if main == scene as usize || main == 0 && !boxes.is_empty() && is_main_window(dw, dh) {
-            let floats = floats(ptr, len, moves, dw, dh, scale);
-            crate::cover::listed(crate::cover::Listed { marks: boxes, floats, mouse: crate::cover::mouse(), scale });
-        } else if main == 0 && crate::native_ui::entries::planted() && is_main_window(dw, dh) && UNSEEN_FRAMES.fetch_add(1, Ordering::Relaxed) == 120 {
+            let (floats, mouse) = if crate::cover::watching() { (floats(ptr, len, moves, dw, dh, scale), crate::cover::mouse()) } else { Default::default() };
+            crate::cover::listed(crate::cover::Listed { marks: boxes, floats, mouse, scale });
+        }
+        if main == 0 && !boxed && crate::native_ui::entries::planted() && is_main_window(dw, dh) && UNSEEN_FRAMES.fetch_add(1, Ordering::Relaxed) == 120 {
             crate::native_ui::entries::fail("rows were boxed, but no box was in any frame");
         }
         if is_main_window(dw, dh) {
@@ -1178,6 +1237,38 @@ mod tests {
         }
     }
 
+    /// One frame of 4000 quads, 40 of them boxes: before this was asked for, and with it
+    #[test]
+    #[ignore = "a measurement: run by hand, alone, in release"]
+    fn what_reading_a_frame_costs() {
+        let window = [0.0, 0.0, 1200.0, 800.0];
+        let mut quads: Vec<[u8; QUAD]> = (0..4000).map(|i| quad([(i % 40) as f32 * 30.0, (i / 40) as f32 * 8.0, 28.0, 7.0], window, [0.6, 0.1, 0.2, 1.0], 0.0)).collect();
+        for i in 0..40 {
+            quads[i * 100] = quad([72.0, i as f32 * 20.0, 240.0, 20.0], window, box_colour(100 + i as u64, Kind::Row).unwrap(), 0.0);
+        }
+        let mut scene = vec![0usize; 0x400];
+        (scene[0x6a8 / 8], scene[0x6a8 / 8 + 1], scene[0x6a8 / 8 + 2]) = (quads.len(), quads.as_mut_ptr() as usize, quads.len());
+        scene[(0x6a8 + MOVES_AFTER_QUADS) / 8 + 1] = 4;
+        QUADS_AT.store(0x6a8 + 1, Ordering::Relaxed);
+        let mut time = |name: &str| {
+            let mut took: Vec<std::time::Duration> = (0..2000)
+                .map(|_| {
+                    let from = std::time::Instant::now();
+                    frame(scene.as_mut_ptr().cast(), 1200.0, 800.0, 1.0);
+                    crate::cover::presented();
+                    from.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!("{name}: median {:?}, p99 {:?}", took[1000], took[1980]);
+        };
+        time("not wanted");
+        crate::cover::want_a_chat(false);
+        time("a chat covered on streams, none on");
+        crate::cover::want_a_chat(true);
+        time("covered");
+    }
+
     /// The table in a window where nothing has been scrolled yet is empty, not unreadable
     #[test]
     fn rows_are_where_they_were_painted_until_something_is_scrolled() {
@@ -1193,6 +1284,19 @@ mod tests {
         scene[at + 1] = table[1..].as_ptr() as usize;
         scene[at + 2] = 1;
         assert_eq!(read(&scene), None, "something else is there");
+        // Two floats, and memory that's gone: neither is read
+        for odd in [0x3f80_0000_3f80_0000usize, 0x10000] {
+            (scene[at], scene[at + 1], scene[at + 2]) = (300, odd, 2);
+            assert_eq!(unsafe { moves_at(scene.as_ptr().cast(), false) }, None);
+        }
+        let wild = [STILL, [f32::NAN, 0.0, 0.0, 0.0]];
+        (scene[at], scene[at + 1], scene[at + 2]) = (2, wild.as_ptr() as usize, 2);
+        assert_eq!(unsafe { moves_at(scene.as_ptr().cast(), false) }, None);
+        let mut icon = quad([80.0, 90.0, 16.0, 16.0], [72.0, 80.0, 240.0, 200.0], [0.0; 4], 0.0);
+        unsafe { wr(icon.as_mut_ptr(), MOVE, 1u16) };
+        let at = |moves| unsafe { placed_or_painted(icon.as_ptr(), moves) }.0;
+        assert_eq!(at(None), [80.0, 90.0, 16.0, 16.0], "a row's icon goes by where it was painted then");
+        assert_eq!(at(Some(&table)), [80.0, 310.0, 16.0, 16.0]);
         QUADS_AT.store(0, Ordering::Relaxed);
         let mut q = quad([80.0, 90.0, 220.0, 44.0], [72.0, 80.0, 240.0, 200.0], box_colour(8, Kind::Row).unwrap(), 0.0);
         assert!(matches!(unsafe { take_box(q.as_mut_ptr(), Some(&[])) }, Some((_, Spotted::At(m))) if m.rect == [80, 90, 300, 134]));

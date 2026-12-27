@@ -370,6 +370,7 @@ fn a_strip_windows_refuses_is_all_of_discord_and_the_windows_are_made_anew() {
     assert_eq!(s.cover.show(), Show::Window);
     assert!(s.remake);
     s.cover.displaced();
+    s.cover.resting(Some(WINDOW));
     s.cover.redraw(t);
     s.cover.placed = true;
     assert!(black(&s.cover, on_screen(NEXT)) && s.cover.show() == Show::Pieces, "and back");
@@ -489,6 +490,60 @@ fn a_changed_source_ends_with_its_stream() {
     assert_eq!(s.cover.sharing, Sharing::OtherWindow, "someone else's");
     s.event("STREAM_DELETE", &yours(), mine, t);
     assert_eq!(s.cover.sharing, Sharing::No, "not 60 s later");
+}
+
+#[test]
+fn a_stream_of_discords_window_stays_covered_a_while_after_it_shows_a_screen() {
+    let (mut s, t) = (State::default(), Instant::now());
+    s.start(Sharing::DiscordWindow, mine, t);
+    s.event("STREAM_CREATE", &yours(), mine, t);
+    s.start(Sharing::Screen, mine, t);
+    assert_eq!(s.cover.sharing, Sharing::DiscordWindow, "the old picture may still be going out");
+    s.count_streams(mine, t + SWITCHES / 2);
+    assert_eq!(s.cover.sharing, Sharing::DiscordWindow);
+    s.count_streams(mine, t + SWITCHES);
+    assert_eq!(s.cover.sharing, Sharing::Screen);
+    s.start(Sharing::DiscordWindow, mine, t);
+    assert_eq!(s.cover.sharing, Sharing::DiscordWindow, "and at once the other way");
+    s.start(Sharing::Screen, mine, t);
+    s.event("STREAM_DELETE", &yours(), mine, t);
+    assert_eq!(s.cover.sharing, Sharing::No);
+}
+
+#[test]
+fn nothing_of_an_older_window_or_an_unread_frame_counts() {
+    let _alone = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with(|s| {
+        *s = State::default();
+        s.cover = cover_of(areas(&[Area::Chat])).0;
+    });
+    super::listed(drawn(&[head(MARKED)]));
+    assert!(asked() && has_read() && last_drawn().0.len() == 1);
+    // (There's no region window here to take it)
+    let show = || with(|s| {
+        s.cover.placed = true;
+        s.cover.show()
+    });
+    assert_eq!(show(), Show::Pieces);
+    // What pages.rs does when it finds another main window
+    new_window();
+    assert!(!has_read() && last_drawn().0.is_empty());
+    assert_eq!(show(), Show::Window, "until a frame of the new one is read");
+    with(|s| *s = State::default());
+    settle_up(|_| false);
+    assert!(!asked());
+}
+
+#[test]
+fn a_plugin_that_covers_something_says_so_in_its_settings() {
+    use crate::plugins::UiItem;
+    let text = |a: Asked| a.row().map(|r| match r {
+        UiItem::Row { id, text, button: None, .. } if id.starts_with("evi.") => text,
+        _ => panic!("not a row of Evi's"),
+    });
+    assert_eq!(text(Asked::default()), None);
+    assert_eq!(text(areas(&[Area::Chat]).into()).as_deref(), Some(effect(false)));
+    assert_eq!(text(ever(&[Area::Chat], &[])).as_deref(), Some(effect(true)));
 }
 
 #[test]

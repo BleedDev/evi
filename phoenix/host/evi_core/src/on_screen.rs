@@ -18,6 +18,10 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static CHANGED: Mutex<bool> = Mutex::new(false);
 static WAKE: Condvar = Condvar::new();
 
+pub(crate) fn wanted() -> bool {
+    WANTED.load(Ordering::Relaxed)
+}
+
 /// On Phoenix's thread, after each frame of its main window
 pub(crate) fn drawn() {
     if WANTED.load(Ordering::Relaxed) {
@@ -58,7 +62,12 @@ fn tell() {
         drop(g);
         let (marks, scale) = crate::cover::last_drawn();
         let all_told = crate::plugins::services::tell_on_screen(&shown(&marks, scale), &mut told);
-        WANTED.store(!all_told || !told.is_empty(), Ordering::Relaxed);
+        let wanted = !all_told || !told.is_empty();
+        WANTED.store(wanted, Ordering::Relaxed);
+        if wanted && !crate::cover::has_read() {
+            // The last frame was drawn while nobody wanted it read
+            crate::redraw::everything();
+        }
         std::thread::sleep(if all_told { PAUSE } else { AGAIN });
         if !all_told {
             changed();

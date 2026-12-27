@@ -14,7 +14,7 @@
 mod shade;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,9 @@ const RAIL: i32 = 72;
 /// How long Phoenix's window has to stay put before the curtains follow it: hanging them all takes
 /// longer than a step of a drag, and the region window follows by itself
 const RESTED: Duration = Duration::from_millis(250);
+/// How long a stream that changes from Discord's window to something else counts as one of that window
+/// still: Phoenix says what it's asked to show, not when the old picture ends
+const SWITCHES: Duration = Duration::from_secs(3);
 /// How long all of Discord stays covered after it was minimised, restored, hidden or shown
 const AWAY: Duration = Duration::from_millis(100);
 /// Bubbles whose tooltip gets a curtain of its own
@@ -208,6 +211,28 @@ impl Asked {
     pub fn is_empty(&self) -> bool {
         self.stream.is_empty() && self.ever.is_empty()
     }
+
+    /// The row in the plugin's settings that says so
+    pub fn row(&self) -> Option<crate::plugins::UiItem> {
+        (!self.is_empty()).then(|| crate::plugins::UiItem::Row { id: "evi.cover".into(), title: "Hides parts of Discord".into(), text: effect(!self.ever.is_empty()).into(), button: None, danger: false, enabled: true })
+    }
+}
+
+/// What you notice of it. `ever`: without a stream too
+pub(crate) fn effect(ever: bool) -> &'static str {
+    if ever {
+        "They're black in your screenshots, recordings and streams. You still see them."
+    } else {
+        "They're black in your streams, and in screenshots while you stream. You still see them."
+    }
+}
+
+/// Goes up as plugins begin or stop to cover something
+pub(crate) static GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The plugins that cover something, and whether they do without a stream too
+pub(crate) fn hiding() -> Vec<(String, bool)> {
+    with(|s| s.running.iter().map(|(id, a)| (id.clone(), !a.ever.is_empty())).collect())
 }
 
 #[cfg(test)]
@@ -585,11 +610,18 @@ impl Cover {
         self.curtains = windows.into_iter().map(kept).collect();
     }
 
-    /// The cover's own windows are gone or out of place
+    /// The cover's own windows are gone or out of place. Where Phoenix's window is isn't followed
+    /// without them, so it's read anew
     fn displaced(&mut self) {
-        self.placed = false;
+        (self.placed, self.window) = (false, None);
         self.curtains.clear();
         self.region.clear();
+    }
+
+    /// Frames aren't read, or the last one was another window's
+    fn unread(&mut self) {
+        (self.listed, self.pointed, self.pending) = (None, None, false);
+        self.before.clear();
     }
 
     fn share(&mut self, sharing: Sharing) {
@@ -697,6 +729,8 @@ struct State {
     /// It counts as a stream until one is confirmed, or ends
     starting: bool,
     source: Sharing,
+    /// What the stream showed before, as long as it may still
+    before: Option<(Sharing, Instant)>,
     /// What Windows took, not what was asked of it
     covered: Covered,
     /// Why it's all of Discord, when it is
@@ -705,6 +739,8 @@ struct State {
     alarm: u64,
     /// The region the region window has
     sent: Option<Vec<Rect>>,
+    /// Which one was sent last (`next_region`)
+    nth: u64,
     /// Windows refused one of the cover's windows, so they're made anew
     remake: bool,
     /// When Phoenix's window was last minimised, restored, hidden or shown
@@ -762,6 +798,9 @@ impl State {
     }
 
     fn start(&mut self, source: Sharing, heard_of: impl Fn(u64) -> bool, now: Instant) {
+        if matches!(self.cover.sharing, Sharing::DiscordWindow | Sharing::Unknown) {
+            self.before = Some((self.cover.sharing, now + SWITCHES));
+        }
         (self.asked, self.starting, self.source) = (Some((source, now + UNCONFIRMED)), true, source);
         self.count_streams(heard_of, now);
     }
@@ -782,11 +821,13 @@ impl State {
         self.asked = self.asked.filter(|(_, until)| now < *until);
         self.starting &= self.asked.is_some();
         let on = self.streams.on(heard_of, now) || self.starting;
+        self.before = self.before.filter(|(_, until)| on && now < *until);
         if !on {
             self.source = Sharing::No;
         }
         let sharing = match self.source {
             _ if !on => Sharing::No,
+            _ if self.before.is_some() => self.before.map_or(Sharing::Unknown, |b| b.0),
             Sharing::No => Sharing::Unknown,
             known => known,
         };
@@ -797,6 +838,10 @@ impl State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Read on Phoenix's thread for every frame and message, so without the lock
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// A plugin wants something covered, or was too busy to say. Without it Phoenix's frames aren't read for this
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// The last frame of the main window was read
+static READ: AtomicBool = AtomicBool::new(false);
 static WAKE: Condvar = Condvar::new();
 
 fn state() -> MutexGuard<'static, Option<State>> {
@@ -814,6 +859,46 @@ pub(crate) fn watching() -> bool {
     WATCHING.load(Ordering::Acquire)
 }
 
+pub(crate) fn asked() -> bool {
+    ASKED.load(Ordering::Acquire)
+}
+
+/// Whether where things are in a frame matters to any plugin
+pub(crate) fn reads_frames() -> bool {
+    asked() || crate::on_screen::wanted()
+}
+
+/// The last frame was read, so there's no need for another
+pub(crate) fn has_read() -> bool {
+    READ.load(Ordering::Acquire)
+}
+
+/// A frame nobody wanted read. What an older one had is no longer known
+pub(crate) fn unread() {
+    if READ.load(Ordering::Relaxed) {
+        new_window();
+        // Asked for while this frame was drawn
+        if reads_frames() {
+            crate::redraw::everything();
+        }
+    }
+}
+
+/// Phoenix's main window is another one than the last frame's
+pub(crate) fn new_window() {
+    READ.store(false, Ordering::Release);
+    settle_up(|s| {
+        s.cover.unread();
+        true
+    });
+}
+
+/// Counts the regions, in the order they were decided on
+fn next_region() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// After a change that may need more black: it's there, or all of Discord is, when this returns
 fn settle_up(change: impl FnOnce(&mut State) -> bool) {
     let region = {
@@ -821,6 +906,7 @@ fn settle_up(change: impl FnOnce(&mut State) -> bool) {
         let s = g.as_mut().expect("made in state()");
         let alarmed = change(s);
         WATCHING.store(s.cover.areas_can_do(), Ordering::Release);
+        ASKED.store(!s.cover.asked.is_empty() || s.cover.unsure, Ordering::Release);
         let why = s.cover.why();
         let refused = s.raise_curtains();
         if (refused || alarmed) && s.cover.show() == Show::Window {
@@ -828,13 +914,18 @@ fn settle_up(change: impl FnOnce(&mut State) -> bool) {
             s.cover_all(if refused { "Windows refused a curtain" } else { why });
             WAKE.notify_all();
         }
-        (s.cover.areas_can_do() && s.sent.as_ref() != Some(&s.cover.region)).then(|| s.cover.region.clone())
+        (s.cover.areas_can_do() && s.sent.as_ref() != Some(&s.cover.region)).then(|| {
+            s.nth = next_region();
+            (s.cover.region.clone(), s.nth)
+        })
     };
-    // Outside the lock: the region window's thread shapes it from the newest region there is
-    let Some(region) = region else { return };
-    let took = shade::region(&region);
+    // Outside the lock: another thread may have decided on a newer one meanwhile, and that one stays
+    let Some((region, nth)) = region else { return };
+    let took = shade::region(&region, nth);
     with(|s| {
-        s.sent = took.then_some(region);
+        if s.nth == nth {
+            s.sent = took.then_some(region);
+        }
         if !took && s.cover.placed {
             s.cover.placed = false;
             s.alarm += 1;
@@ -892,6 +983,7 @@ pub(crate) fn listed(listed: Listed) {
         }
         s.cover.listed(listed, window, Instant::now())
     });
+    READ.store(true, Ordering::Release);
     crate::on_screen::drawn();
 }
 
@@ -906,6 +998,7 @@ pub(crate) fn blind() {
         s.cover.blind = true;
         true
     });
+    READ.store(true, Ordering::Release);
     crate::on_screen::drawn();
 }
 
@@ -953,9 +1046,17 @@ fn gather(changed: bool) {
     }
     settle_up(|s| {
         let before = (s.cover.asked.clone(), s.cover.unsure);
+        if running.as_ref().is_some_and(|r| *r != s.running) {
+            GEN.fetch_add(1, Ordering::SeqCst);
+            crate::render::wake();
+        }
         s.gathered(running, Instant::now());
         before != (s.cover.asked.clone(), s.cover.unsure)
     });
+    // Nobody wanted the last frame read
+    if changed && asked() && !has_read() {
+        crate::redraw::everything();
+    }
 }
 
 /// This plugin is about to be stopped, and not by you: updated, reloaded or pulled
@@ -968,6 +1069,17 @@ pub(crate) fn keep(plugin: &str) {
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// As a plugin that covers the open chat, only on streams or everywhere
+#[cfg(test)]
+pub(crate) fn want_a_chat(everywhere: bool) {
+    let (areas, channels) = (vec![Area::Chat], vec![]);
+    let r = if everywhere { Resource::CaptureCover { areas, channels } } else { Resource::StreamCover { areas, channels } };
+    settle_up(|s| {
+        s.cover.want(Asked::of([&r].into_iter()));
+        false
+    });
+}
 
 #[cfg(test)]
 pub(crate) fn keeps(plugin: &str) -> bool {

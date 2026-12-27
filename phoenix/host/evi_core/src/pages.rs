@@ -336,6 +336,7 @@ pub fn start() {
             if window.is_none_or(|w| !unsafe { IsWindow(HWND(w as _)) }.as_bool()) {
                 window = main_window();
                 if let Some(w) = window {
+                    crate::frame::new_window();
                     crate::log(&format!("pages: Phoenix's window is {w:#x}"));
                 }
                 *MAIN.lock().unwrap() = window;

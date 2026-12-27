@@ -7,6 +7,8 @@
 //!   settings, the desktop app's own list, so one seen there doesn't show again here.
 //! - A plugin evi.rest turned off on Phoenix (pulls.rs): "{name} was turned off by Evi", once per pull,
 //!   for a plugin that was switched on. Told pulls are `phoenixPullNotices` in settings.
+//! - A plugin that began to hide parts of Discord from streams or recordings (cover.rs): "{name} hides
+//!   parts of Discord", once per plugin. Told ones are `phoenixCoverNotices` in settings.
 //! - New notifications in the account's inbox (tabs/inbox.rs), in the corner for six seconds as they
 //!   arrive, with "Pop up new notifications" (`liveToasts`). What was there when Evi started is old
 //!   news; a batch of more than three is one "N new notifications".
@@ -236,6 +238,7 @@ struct Current {
 pub struct Shown {
     feed_gen: u64,
     pulls_gen: u64,
+    covers_gen: u64,
     plugin_clear_gen: u64,
     current: Option<Current>,
     queue: Vec<Announcement>,
@@ -253,6 +256,7 @@ impl Default for Shown {
         Shown {
             feed_gen: 0,
             pulls_gen: u64::MAX,
+            covers_gen: 0,
             plugin_clear_gen: 0,
             current: None,
             queue: Vec::new(),
@@ -273,6 +277,15 @@ fn ease_out(x: f32) -> f32 {
 
 fn ease_in(x: f32) -> f32 {
     x.clamp(0.0, 1.0).powi(2)
+}
+
+/// Which of the plugins that hide something (without a stream too: true) you weren't told of yet, or
+/// only of what they hide while you stream
+fn covers_due(told: &mut serde_json::Map<String, Value>, hiding: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    let new = |(id, ever): &(String, bool)| told.get(id).is_none_or(|before| *ever && *before != json!(true));
+    let due: Vec<_> = hiding.into_iter().filter(new).collect();
+    told.extend(due.iter().map(|(id, ever)| (id.clone(), json!(ever))));
+    due
 }
 
 impl Ui {
@@ -351,6 +364,11 @@ impl Ui {
         if pg != self.notices.pulls_gen {
             self.notices.pulls_gen = pg;
             self.sync_pulls();
+        }
+        let cg = crate::cover::GEN.load(Ordering::SeqCst);
+        if cg != self.notices.covers_gen {
+            self.notices.covers_gen = cg;
+            self.sync_covers();
         }
     }
 
@@ -452,6 +470,20 @@ impl Ui {
         for t in due {
             log(&format!("notices: told about {}", t.key));
             self.notices.waiting.push_back(t);
+        }
+    }
+
+    fn sync_covers(&mut self) {
+        let mut told: serde_json::Map<String, Value> = self.data.settings.get("phoenixCoverNotices").and_then(Value::as_object).cloned().unwrap_or_default();
+        let due = covers_due(&mut told, crate::cover::hiding());
+        if due.is_empty() {
+            return;
+        }
+        self.data.save_key("phoenixCoverNotices", Value::Object(told));
+        for (id, ever) in due {
+            log(&format!("notices: told that {id} hides parts of Discord"));
+            let title = format!("{} hides parts of Discord", crate::plugins::services::consent::name(&id));
+            self.notices.waiting.push_back(Toast::new(format!("cover:{id}"), "update", "Evi".into(), title, crate::cover::effect(ever).into(), Open::Plugins));
         }
     }
 
@@ -727,6 +759,17 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_that_hides_something_is_told_of_once_and_again_when_it_hides_more() {
+        let mut told = serde_json::Map::new();
+        let of = |id: &str, ever| vec![(id.to_string(), ever)];
+        assert_eq!(covers_due(&mut told, of("a", false)), of("a", false));
+        assert!(covers_due(&mut told, of("a", false)).is_empty() && covers_due(&mut told, vec![]).is_empty());
+        assert_eq!(covers_due(&mut told, of("a", true)), of("a", true), "without a stream too now");
+        assert!(covers_due(&mut told, of("a", false)).is_empty() && covers_due(&mut told, of("a", true)).is_empty());
+        assert_eq!(covers_due(&mut told, of("b", true)), of("b", true));
+    }
 
     #[test]
     fn parses_announcements() {

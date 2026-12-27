@@ -20,7 +20,7 @@
 //!   and if Evi can't read a frame or lost track of what it draws. Popped-out windows, menus in
 //!   windows of their own and Activities are always black, since Evi can't tell what's in them.
 //! - **Sharing Discord's own window:** single areas can't be covered there. The whole window is black
-//!   for as long as you share it, so tell the person: `Event::StreamCover` says
+//!   for as long as you share it, and three seconds more when you change to something else, so tell the person: `Event::StreamCover` says
 //!   `Sharing::DiscordWindow`.
 //! - **Not covered:** Discord's in-game overlay, tooltips and other small hints outside the areas,
 //!   Windows notifications and sound.
@@ -57,6 +57,8 @@
 //!
 //! When your plugin is updated or withdrawn while a stream runs, its areas stay covered until the
 //! stream ends. They go at once when the person switches it off, or you drop the handle.
+//!
+//! Evi says once that your plugin hides parts of Discord, and its settings have a row that says so.
 //!
 //! The cover also shows in your own screenshots and recordings while the stream runs.
 //!

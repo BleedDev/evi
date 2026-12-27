@@ -58,6 +58,7 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
         }
     }
     crate::ui::panels::keep(&ctx.id, &items);
+    items.extend(crate::cover::Asked::of(s.registry.entries().map(|e| e.2)).row());
     items.extend(consent::rows(ctx));
     items
 }

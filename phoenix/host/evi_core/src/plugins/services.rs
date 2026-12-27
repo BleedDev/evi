@@ -406,13 +406,14 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let mut redraws = false;
-                let touches = |is: fn(&Resource) -> bool| match &call {
-                    Call::Register { resource, .. } | Call::Update { resource, .. } => is(resource),
-                    call => matches!(call, Call::Release(_)),
-                };
-                let (covers, follows) = (touches(is_cover), touches(|r| matches!(r, Resource::OnScreen { .. })));
+                let (mut covers, mut follows) = (false, false);
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
+                    (covers, follows) = match &call {
+                        Call::Register { resource, .. } | Call::Update { resource, .. } => reads(resource),
+                        Call::Release(key) => state.registry.entries().find(|e| e.0 == *key).map_or((false, false), |e| reads(e.2)),
+                        _ => (false, false),
+                    };
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
@@ -442,12 +443,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     if let Some(key) = dialog_release {
                         crate::ui::dialogs::release_mount(&ctx.id, key);
                     }
-                    if covers {
-                        crate::cover::refresh();
-                    }
-                    if follows {
-                        crate::on_screen::refresh();
-                    }
+                    refresh_frames((covers, follows));
                 }
                 ans
             }
@@ -777,6 +773,26 @@ pub(crate) fn channel_pins() -> Option<Vec<evi_plugin::links::Destination>> {
 
 fn is_cover(r: &Resource) -> bool {
     matches!(r, Resource::StreamCover { .. } | Resource::CaptureCover { .. })
+}
+
+/// Whether it covers something, and whether it follows what's on the screen
+fn reads(r: &Resource) -> (bool, bool) {
+    (is_cover(r), matches!(r, Resource::OnScreen { .. }))
+}
+
+/// The same for all a plugin has. Others start and stop without anyone being asked again
+pub(super) fn reads_frames(ctx: &HostCtx) -> (bool, bool) {
+    let Ok(s) = ctx.people.lock() else { return (true, true) };
+    s.registry.entries().map(|e| reads(e.2)).fold((false, false), |all, r| (all.0 || r.0, all.1 || r.1))
+}
+
+pub(super) fn refresh_frames((covers, follows): (bool, bool)) {
+    if covers {
+        crate::cover::refresh();
+    }
+    if follows {
+        crate::on_screen::refresh();
+    }
 }
 
 /// What each plugin wants covered, if anything, whatever account is shown. None while one is busy

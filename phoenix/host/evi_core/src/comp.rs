@@ -186,7 +186,7 @@ unsafe extern "system" fn present1(this: *mut c_void, sync: u32, flags: u32, par
 
 /// What the frame no longer shows can lose its cover once this one is composed
 unsafe fn frame_out(this: *mut c_void) {
-    if !EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
+    if crate::cover::asked() && !EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
         crate::cover::presented();
     }
 }

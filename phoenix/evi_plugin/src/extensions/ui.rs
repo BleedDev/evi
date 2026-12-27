@@ -85,7 +85,13 @@ pub enum Align { Start, Center, End, Stretch }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum TextStyle { Body, Muted, Heading, Label, Code, HighlightedCode, Markup }
+pub enum TextStyle {
+    Body, Muted, Heading, Label, Code, HighlightedCode, Markup,
+    /// A card's title: one line, cut off with an ellipsis when it's too long
+    Title,
+    /// Small text under a title
+    Caption,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,7 +155,8 @@ pub enum Widget {
     Range { scale: Scale, low: f64, high: f64 },
     Checkbox { label: String, checked: bool },
     Badge { text: String, rgb: Option<u32> },
-    /// Any widget but another `Styled`, in a box of your own design (`style`). For dialogs and popouts.
+    /// Any widget but another `Styled` or a `Card`, in a box of your own design (`style`). For dialogs and
+    /// popouts. A box with children is a `Stack` with a style.
     /// Controls lose their row: a `Checkbox` is its box, a `Toggle` its switch, each with the label beside it.
     /// Of the colours for a text the style's comes first, then `Text`'s `rgb`, then its `TextStyle`'s; without
     /// any it has the one of the box around it.
@@ -161,6 +168,10 @@ pub enum Widget {
     Bar(Option<f32>),
     /// `text`, over a calendar that opens beside it with the days from `first` to `last`
     Date { text: String, day: Option<Day>, first: Option<Day>, last: Option<Day> },
+    /// A panel with a background and padding of its own, its children under each other, `gap` px apart.
+    /// It takes no style, so `Node::validate` refuses one in a `Styled`: for a design of your own give a
+    /// `Stack` a style. It can be in a styled `Stack`, but Evi doesn't draw one with styled widgets in it.
+    Card { gap: u16 },
 }
 
 const MAX_NODES: usize = 4096;
@@ -196,7 +207,7 @@ impl Widget {
         // In a design of its own a box or switch with tag 0 is a picture of its state
         let shown = self.style().is_some() && matches!(self.plain(), Self::Checkbox { .. } | Self::Toggle { .. });
         self.style().is_some_and(|s| s.press || s.scroll != Scroll::No || s.tell_size)
-            || !matches!(self.plain(), Self::Person(_) | Self::Stack { .. } | Self::Text { .. } | Self::Runs(_) | Self::Image { .. }
+            || !matches!(self.plain(), Self::Person(_) | Self::Stack { .. } | Self::Card { .. } | Self::Text { .. } | Self::Runs(_) | Self::Image { .. }
                 | Self::Icon(_) | Self::Divider | Self::Progress { .. } | Self::Bar(_) | Self::Badge { .. }) && !shown
     }
 }
@@ -228,7 +239,7 @@ impl Node {
             if depth >= MAX_DEPTH || known || nodes > MAX_NODES {
                 return Err(format!("duplicate tag or oversized tree at {}", node.tag));
             }
-            if !node.children.is_empty() && !matches!(node.widget.plain(), Widget::Stack { .. }) {
+            if !node.children.is_empty() && !matches!(node.widget.plain(), Widget::Stack { .. } | Widget::Card { .. }) {
                 return Err(format!("{} cannot contain children", node.tag));
             }
             if let Some((key, press)) = node.widget.style().and_then(|s| Some((s.key?, s.press))) {
@@ -264,6 +275,7 @@ impl Node {
                 Widget::Image { image, width, height } => image.valid() && *width > 0 && *height > 0,
                 Widget::Icon(image) | Widget::Button { icon: Some(image), .. } => image.valid(),
                 Widget::Styled { .. } => false,
+                Widget::Card { .. } => node.widget.style().is_none(),
                 own @ (Widget::Runs(_) | Widget::Bar(_) | Widget::Date { .. }) => node.widget.style().is_some() && match own {
                     Widget::Runs(runs) => Run::all_valid(runs),
                     Widget::Bar(value) => value.is_none_or(|v| (0.0..=1.0).contains(&v)),

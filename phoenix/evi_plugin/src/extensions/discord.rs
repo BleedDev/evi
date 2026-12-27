@@ -70,11 +70,20 @@ pub enum DiscordOp {
         #[serde(default)]
         mention_replied_user: Option<bool>,
     },
+    /// Replace the text of one of your messages. The host holds it to the same rules as a request
+    /// made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
+    /// `PATCH /channels/*/messages/*`, and the person must have said yes to that list (Evi asks once).
+    /// A message over an hour old also needs a recent press of something of the plugin's, as
+    /// `Evi::discord` describes for what can't be undone; a newer one doesn't.
     EditMessage {
         channel: NonZeroU64,
         message: NonZeroU64,
         content: String,
     },
+    /// Delete a message: yours, or another's where you may. The host holds it to the same rules as a
+    /// request made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
+    /// `DELETE /channels/*/messages/*`, the person must have said yes to that list (Evi asks once), and
+    /// it always needs a recent press of something of the plugin's, however new the message is.
     DeleteMessage {
         channel: NonZeroU64,
         message: NonZeroU64,
@@ -152,6 +161,22 @@ pub enum DiscordOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<u16>,
     },
+    /// Read what the user's Spotify is playing now, on any device, through the Spotify account
+    /// connected to Discord. Evi asks the person for access to their Spotify first, once for each
+    /// plugin; without a yes it's refused. The plugin never gets a Spotify or Discord token.
+    ///
+    /// The result is an object that always has these fields:
+    /// - `connected` (bool): whether a Spotify account is connected to Discord
+    /// - `is_playing` (bool): false while paused, with nothing on, or when not connected
+    /// - `progress_ms` (integer): how far into it Spotify was when it measured, 0 with nothing on
+    /// - `age_ms` (integer): about how long before the result that was, so while `is_playing` the
+    ///   position is `progress_ms + age_ms`. 0 with nothing on or when not connected
+    /// - `track` (object or null): null when not connected, with nothing on, or for what isn't a track
+    ///   (a podcast episode, an ad)
+    ///
+    /// A `track` always has `id` (string, or null for a local file), `name` (string), `artists` (array
+    /// of strings), `album` (string, may be empty), `duration_ms` (integer) and `explicit` (bool).
+    SpotifyPlayer,
 }
 
 fn valid_message_content(content: &str) -> bool {
@@ -204,7 +229,8 @@ impl DiscordOp {
             | Self::RestoreCustomStatus
             | Self::RefreshQuests
             | Self::EnrollQuest { .. }
-            | Self::ClaimQuestReward { .. } => {}
+            | Self::ClaimQuestReward { .. }
+            | Self::SpotifyPlayer => {}
         }
         Ok(())
     }

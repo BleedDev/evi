@@ -553,6 +553,7 @@ fn discord_ops_mounts_outcomes_and_validation() {
         DiscordOp::ClearCustomStatus,
         DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: Some(1_800_000_000_000) },
         DiscordOp::RestoreCustomStatus,
+        DiscordOp::SpotifyPlayer,
     ];
     for op in &ops {
         op.validate().unwrap();
@@ -714,6 +715,83 @@ fn hide_typing_wire_name() {
     assert_eq!(serde_json::from_str::<Resource>(r#""hide_typing""#).unwrap(), Resource::HideTyping);
     assert_eq!(Resource::HideTyping.capability(), Capability::Gateway);
     Resource::HideTyping.validate().unwrap();
+}
+
+#[test]
+fn spotify_card_and_text_style_wire_names() {
+    use discord::DiscordOp;
+
+    fn same<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, wire: &str) {
+        assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<T>(wire).unwrap(), value);
+    }
+    same(DiscordOp::SpotifyPlayer, r#""spotify_player""#);
+    same(Action::DiscordOp(DiscordOp::SpotifyPlayer), r#"{"discord_op":"spotify_player"}"#);
+    same(Widget::Card { gap: 8 }, r#"{"card":{"gap":8}}"#);
+    same(TextStyle::Title, r#""title""#);
+    same(TextStyle::Caption, r#""caption""#);
+
+    DiscordOp::SpotifyPlayer.validate().unwrap();
+    assert!(!DiscordOp::SpotifyPlayer.requires_confirmation());
+}
+
+#[test]
+fn unknown_variants_are_refused() {
+    use discord::DiscordOp;
+
+    for bad in [r#""spotify_players""#, r#""SpotifyPlayer""#, r#"{"spotify_pause":{}}"#] {
+        assert!(serde_json::from_str::<DiscordOp>(bad).is_err(), "{bad}");
+    }
+    for bad in [r#"{"cards":{"gap":8}}"#, r#"{"Card":{"gap":8}}"#, r#""card""#, r#"{"card":{}}"#, r#"{"card":{"gap":-1}}"#] {
+        assert!(serde_json::from_str::<Widget>(bad).is_err(), "{bad}");
+    }
+    for bad in [r#""subtitle""#, r#""Title""#, r#""CAPTION""#] {
+        assert!(serde_json::from_str::<TextStyle>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn cards_hold_children_and_other_widgets_do_not() {
+    let text = |style| Node::new(0, Widget::Text { value: "Song".into(), style, rgb: None });
+    let button = |tag| Node::button(tag, "Play", ButtonStyle::Primary);
+    let card = |tag| Node::new(tag, Widget::Card { gap: 8 }).child(text(TextStyle::Title)).child(text(TextStyle::Caption));
+    let list = |children: Vec<Node>| Node::new(1, Widget::Stack { horizontal: false, gap: 8, align: Align::Stretch, wrap: false }).children(children);
+
+    card(1).child(button(2)).validate().unwrap();
+    card(0).child(card(0)).validate().unwrap();
+    let cards = list(vec![card(0).child(button(2)), card(0).child(button(3)), card(0)]);
+    cards.validate().unwrap();
+    assert_eq!(serde_json::from_str::<Node>(&serde_json::to_string(&cards).unwrap()).unwrap(), cards);
+    Resource::View { at: Mount::SettingsPage, root: cards }.validate().unwrap();
+
+    // What's in a card is checked as anything else
+    assert!(list(vec![card(2), card(2)]).validate().is_err(), "a tag twice");
+    assert!(list(vec![card(0).child(button(2)), card(0).child(button(2))]).validate().is_err(), "a tag twice, in two cards");
+    assert!(card(1).child(Node::new(2, Widget::Progress { value: 2.0, label: String::new() })).validate().is_err());
+
+    for widget in [text(TextStyle::Title).widget, Widget::Divider, button(0).widget, Widget::Badge { text: "New".into(), rgb: None }] {
+        let parent = Node::new(2, widget);
+        parent.validate().unwrap();
+        let holding = parent.child(Node::text(3, "in it"));
+        assert_eq!(holding.validate(), Err("2 cannot contain children".into()), "{:?}", holding.widget);
+        assert!(card(1).child(holding).validate().is_err(), "in a card too");
+    }
+}
+
+#[test]
+fn cards_take_no_style() {
+    let card = || Node::new(2, Widget::Card { gap: 8 });
+    let styled = || Node::new(2, Widget::Styled { style: Box::default(), widget: Box::new(Widget::Card { gap: 8 }) });
+    for refused in [styled(), styled().child(Node::text(3, "Song"))] {
+        assert_eq!(refused.validate(), Err("invalid widget 2".into()));
+        assert_eq!(Node::column(1).child(refused.clone()).validate(), Err("invalid widget 2".into()), "in a box");
+        assert_eq!(Node::new(1, Widget::Card { gap: 8 }).child(refused).validate(), Err("invalid widget 2".into()), "in a card");
+    }
+
+    card().child(Node::text(3, "Song")).validate().unwrap();
+    let boxed = Node::column(1).child(card().child(Node::text(3, "Song")));
+    assert!(boxed.widget.style().is_some());
+    boxed.validate().unwrap();
 }
 
 #[test]

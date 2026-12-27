@@ -49,6 +49,7 @@ pub struct HostCtx {
 pub(crate) struct Uses {
     stores: AtomicBool,
     friends: AtomicBool,
+    unread: AtomicBool,
 }
 
 impl Uses {
@@ -62,6 +63,11 @@ impl Uses {
             crate::discord::friends::start_use();
         }
     }
+    pub(crate) fn unread(&self) {
+        if !self.unread.swap(true, Ordering::SeqCst) {
+            crate::native_ui::unread::start_use();
+        }
+    }
 }
 
 impl Drop for Uses {
@@ -71,6 +77,9 @@ impl Drop for Uses {
         }
         if *self.friends.get_mut() {
             crate::discord::friends::end_use();
+        }
+        if *self.unread.get_mut() {
+            crate::native_ui::unread::end_use();
         }
     }
 }

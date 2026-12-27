@@ -144,9 +144,8 @@ pub enum DiscordOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<u16>,
     },
-    /// Mark every channel of every server read, and with `dms` your conversations too (at most 40 of
-    /// those at once). Answers `{"channels": n, "dms": n, "more": bool}`: how many were unread, and
-    /// whether unread conversations may be left.
+    /// Mark every channel of every server read, and with `dms` your conversations too. Answers with
+    /// [`super::stores::UnreadCounts`]: what was unread just before (`dms` 0 unless they were asked for).
     MarkAllRead {
         #[serde(default)]
         dms: bool,

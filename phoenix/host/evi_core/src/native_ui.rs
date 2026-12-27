@@ -40,11 +40,13 @@ pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod quests;
+pub(crate) mod rail;
 pub(crate) mod requests;
 pub(crate) mod rest;
 pub(crate) mod sidebar;
 pub(crate) mod targets;
 pub(crate) mod typing;
+pub(crate) mod unread;
 pub(crate) mod viewer;
 pub(crate) mod voice_sent;
 
@@ -371,6 +373,8 @@ fn groups() -> Vec<Group> {
         history_ops::group(),
         discord_ops::group(),
         read_all::group(),
+        unread::group(),
+        rail::group(),
         quests::group(),
         rest::group(),
         blur::group(),
@@ -561,8 +565,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
         mut history_ops_ready,
         mut discord_ops_ready,
         mut quests_ready,
-        mut read_all_ready,
-    ) = (false, false, false, false, false, false, false, false);
+    ) = (false, false, false, false, false, false, false);
     for entry in pending {
         let result = match (&entry.result, entry.hook) {
             (Ok(()), Some(install_hook)) => {
@@ -584,7 +587,6 @@ pub(crate) unsafe fn finalize(img: &Image) {
             "native_history_ops" => history_ops_ready = ok,
             "native_discord_ops" => discord_ops_ready = ok,
             "native_quests" => quests_ready = ok,
-            "native_read_all" => read_all_ready = ok,
             _ => {}
         }
         if !matches!(
@@ -595,6 +597,8 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_discord_ops"
                 | "native_quests"
                 | "native_read_all"
+                | "native_unread"
+                | "native_rail_button"
                 | "native_rest"
                 | "native_page"
                 | "native_friend_actions"
@@ -617,12 +621,14 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("here", history_ops_ready);
     let discord_ops_live = discord_ops_ready && history_ops_ready;
     let quests_live = quests_ready && history_ops_ready;
-    let read_all_live = read_all_ready && history_ops_ready;
+    let read_all_live = read_all::available();
     let any_discord_ops = discord_ops_live || quests_live || read_all_live;
     crate::host::able("native_channel_pins", channels_ready && rows_ready);
     crate::host::able("native_header_actions", header_ready && rows_ready);
     crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
     crate::host::able("native_above_composer", above_composer::available());
+    crate::host::able("native_rail_button", rail::available());
+    crate::host::able("native_unread", unread::available());
     crate::host::able("native_member_line", mounts::available(&evi_plugin::extensions::ui::Mount::MemberList));
     crate::host::able("native_panel_line", mounts::available(&evi_plugin::extensions::ui::Mount::UserPanel));
     crate::host::able("native_discord_ops", discord_ops_live);
@@ -801,6 +807,8 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
             "native_read_all" => "native_read_all",
+            "native_unread" => "native_unread",
+            "native_rail_button" => "native_rail_button",
             "native_rest" => "discord",
             "native_blur" => "fast image previews",
             "native_page" => "Evi's pages in GPUI's own frame",

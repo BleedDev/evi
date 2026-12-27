@@ -24,8 +24,8 @@ pub(super) fn ready() -> bool {
 
 const BUTTONS_SITE: usize = 0x02a8_7517;
 const CHILDREN: usize = 0x0b1e_5170;
-const ZOOM: usize = 0x143f_fa10;
-const THREAD_F32: usize = 0x0d3a_bb80;
+pub(crate) const ZOOM: usize = 0x143f_fa10;
+pub(crate) const THREAD_F32: usize = 0x0d3a_bb80;
 const SIDE: f32 = 36.0;
 const PICTURE: f32 = 20.0;
 
@@ -37,7 +37,8 @@ const ACTIVE: usize = 0x02a7_dc3c;
 const BACKGROUND: usize = 0x68;
 const BACKGROUND_ACTIVE: usize = 0x6c;
 
-const GROUP_HOVER: usize = 0x0379_b221;
+/// `(*mut Div, *mut Div, name, its length, RGBA)`
+pub(crate) const GROUP_HOVER: usize = 0x0379_b221;
 const ROW: &[u8] = b"friend-row";
 
 pub(crate) fn group() -> Group {

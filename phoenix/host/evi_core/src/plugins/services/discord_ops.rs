@@ -197,24 +197,6 @@ fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<Infligh
     .unwrap_or(Err(Error::Refused))
 }
 
-/// Conversations marked read at once: Discord has no request for several, so each is one of its own
-const DMS_AT_ONCE: usize = 40;
-
-/// How many conversations were unread, and whether there may be more
-fn mark_dms() -> (usize, bool) {
-    let mut marked = 0;
-    for channel in crate::discord::dms() {
-        if marked == DMS_AT_ONCE {
-            return (marked, true);
-        }
-        // One that isn't unread, or another account's, changes nothing and sends nothing
-        if crate::native_ui::discord_ops::mark_read(channel, None).is_ok_and(|o| o.acked) {
-            marked += 1;
-        }
-    }
-    (marked, false)
-}
-
 fn phoenix_foreground_hwnd() -> Result<isize, Error> {
     let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
@@ -319,10 +301,10 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                         }))
                     }
                     DiscordOp::MarkAllRead { dms } => {
-                        let channels = crate::native_ui::read_all::mark_servers(&crate::discord::servers())
-                            .map_err(|e| Error::Failed(e.into()))?;
-                        let (dms, more) = if dms { mark_dms() } else { (0, false) };
-                        Ok(json!({ "channels": channels, "dms": dms, "more": more }))
+                        let dms = if dms { crate::discord::dms() } else { Vec::new() };
+                        let was = crate::native_ui::read_all::mark(&crate::discord::servers(), &dms).map_err(|e| Error::Failed(e.into()))?;
+                        crate::native_ui::unread::poke();
+                        Ok(json!(was))
                     }
                     DiscordOp::RefreshQuests => {
                         if crate::native_ui::quests::refresh_quests() {

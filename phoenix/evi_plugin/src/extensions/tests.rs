@@ -584,6 +584,7 @@ fn discord_ops_mounts_outcomes_and_validation() {
         Mount::Popout { id: "quick".into() },
         Mount::MemberList,
         Mount::UserPanel,
+        Mount::ServerList,
     ] {
         Resource::View { at: mount, root: Node::text(1, "ok") }.validate().unwrap();
     }
@@ -608,6 +609,30 @@ fn discord_ops_mounts_outcomes_and_validation() {
     assert_eq!(evi.discord_op(1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));
     assert_eq!(evi.history_cancel(1), Err(Error::Unsupported));
     assert_eq!(evi.store_snapshot::<Vec<stores::GuildSummary>>(stores::StoreKind::Guilds), Err(Error::Unsupported));
+}
+
+#[test]
+fn a_button_in_the_server_list_and_how_much_is_unread() {
+    use stores::*;
+
+    let icon = Node::icon(1, Image::Svg("<svg/>".into()))
+        .press()
+        .background(Paint::token("background-surface-high", 0xff24_2429))
+        .colour(0xff23_a55a)
+        .hover(Change::fill(0xff23_a55a).colour(0xffff_ffff))
+        .tip("Mark 3 channels as read");
+    let button = Resource::View { at: Mount::ServerList, root: icon };
+    button.validate().unwrap();
+    assert_eq!(serde_json::from_str::<Resource>(&serde_json::to_string(&button).unwrap()).unwrap(), button);
+
+    let changes = Resource::StoreSubscribe { store: StoreDomain::Unread, filter: StoreFilter::default() };
+    changes.validate().unwrap();
+    assert_eq!(serde_json::to_value(&changes).unwrap()["store_subscribe"]["store"], "unread");
+    assert_eq!(serde_json::to_value(StoreKind::Unread).unwrap(), "unread");
+    // One from a later Evi may say more
+    let counts: UnreadCounts = serde_json::from_str(r#"{"channels":3,"servers":2,"later":1}"#).unwrap();
+    assert_eq!(counts, UnreadCounts { channels: 3, servers: 2, dms: 0 });
+    assert_eq!(serde_json::from_str::<Option<UnreadCounts>>("null").unwrap(), None);
 }
 
 #[test]

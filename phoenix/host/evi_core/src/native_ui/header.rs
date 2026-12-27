@@ -33,7 +33,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 const HEADER_PINS_SITE: usize = 0x089f_d572;
 const HEADER_PINS_FN: usize = 0x0891_b9c0;
-const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
+pub(super) const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
 const VEC_GROW_DYN_FN: usize = 0x0025_f640;
 const HITBOX_HOVERED: usize = 0x0b92_d7d0;
 const MOUSE_UP_VEC_OFF: usize = 0x1b0;
@@ -208,7 +208,7 @@ fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
 }
 
 /// GPUI's `flex_none()`: no growing, no shrinking, basis auto
-unsafe fn flex_none(style: *mut u8) {
+pub(super) unsafe fn flex_none(style: *mut u8) {
     style.add(0xf0).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
     style.add(0xf8).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
     style.add(0x238).cast::<u64>().write(0xffff_ffff);

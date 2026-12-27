@@ -125,7 +125,12 @@ fn artwork(mark: &Mark, size: f32) -> Arc<Art> {
 const ICON: f32 = 16.0;
 
 pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph) -> Option<Arc<str>> {
-    artwork(&Mark::glyph(glyph, "")?, ICON).url()
+    glyph_url_at(glyph, ICON)
+}
+
+/// `size`: logical pixels
+pub(crate) fn glyph_url_at(glyph: &evi_plugin::extensions::ui::Glyph, size: f32) -> Option<Arc<str>> {
+    artwork(&Mark::glyph(glyph, "")?, size).url()
 }
 
 struct RowIcon {

@@ -40,6 +40,8 @@ pub(super) struct Edit {
     anchor: usize,
     scroll: (f32, f32),
     clicked: Option<(Instant, usize)>,
+    /// `Style::limit`
+    pub(super) limit: u16,
 }
 
 fn wide(text: &str, at: usize) -> u32 {
@@ -49,6 +51,13 @@ fn wide(text: &str, at: usize) -> u32 {
 fn narrow(text: &str, at: u32) -> usize {
     let mut left = at as usize;
     text.char_indices().find(|(_, c)| if left == 0 { true } else { left = left.saturating_sub(c.len_utf16()); false }).map_or(text.len(), |(i, _)| i)
+}
+
+/// The start of `text` that's no longer than `room`
+fn fitting(text: &str, room: u32) -> &str {
+    let mut left = room as usize;
+    let end = text.char_indices().find(|(_, c)| left.checked_sub(c.len_utf16()).map(|rest| left = rest).is_none());
+    &text[..end.map_or(text.len(), |(i, _)| i)]
 }
 
 fn step(text: &str, at: usize, back: bool, word: bool) -> usize {
@@ -84,6 +93,11 @@ impl Edit {
 
     fn put(&mut self, text: &mut String, new: &str) {
         let range = self.range();
+        // What doesn't fit any more is left out, as in Chromium
+        let new = match self.limit {
+            0 => new,
+            limit => fitting(new, u32::from(limit).saturating_sub(wide(text, range.start) + wide(&text[range.end..], text.len() - range.end))),
+        };
         if text.len() - range.len() + new.len() > MAX {
             return;
         }
@@ -246,6 +260,20 @@ mod tests {
         let mut long = Edit { caret: 9, anchor: 2, ..Edit::default() };
         long.fit("a\u{e9}");
         assert_eq!((long.caret, long.anchor), (3, 1));
+    }
+
+    #[test]
+    fn a_full_field_takes_no_more() {
+        let mut edit = Edit { limit: 4, ..Edit::all_of("abc") };
+        let mut text = String::from("abc");
+        edit.put(&mut text, "wxyz\u{1f600}");
+        assert_eq!(text, "wxyz", "over what was selected");
+        edit.to(1, false);
+        edit.put(&mut text, "-");
+        assert_eq!((text.as_str(), edit.caret), ("wxyz", 1));
+        edit.to(4, true);
+        edit.put(&mut text, "ab\u{1f600}");
+        assert_eq!(text, "wab", "half a letter doesn't fit");
     }
 
     #[test]

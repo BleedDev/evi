@@ -28,6 +28,7 @@ pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
+pub(crate) mod dm_headers;
 pub(crate) mod read_all;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -357,6 +358,7 @@ fn groups() -> Vec<Group> {
         crate::native_rows::places::voice_group(),
         crate::native_rows::places::active_now_group(),
         sidebar::group(),
+        dm_headers::group(),
         channels::group(),
         header::group(),
         composer_actions::group(),
@@ -606,6 +608,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_member_line"
                 | "native_panel_line"
                 | "native_above_composer"
+                | "native_dm_headers"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -633,6 +636,9 @@ pub(crate) unsafe fn finalize(img: &Image) {
     if rows_ready {
         crate::native_rows::finalize();
     }
+    crate::host::able("native_dm_headers", dm_headers::available());
+    // The DM list may have been made without them already
+    crate::plugins::services::invalidate_layout();
 }
 
 /// The scanned integrations that went in or never will, this run
@@ -786,6 +792,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_voice_rows" => "decorate_voice",
             "native_active_now" => "decorate_active_now",
             "native_dm_list" => "native_dm_list",
+            "native_dm_headers" => "native_dm_headers",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
             "native_composer_actions" => "native_composer_actions",

@@ -58,6 +58,11 @@ pub(super) fn text_ok(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 128 && review::plain(s) && !s.contains(char::is_control)
 }
 
+/// As `text_ok`, with room for a long name in a long sentence
+pub(super) fn label_ok(s: &str) -> bool {
+    text_ok(s) || s.len() <= 256 && !s.trim().is_empty() && review::plain(s) && !s.contains(char::is_control)
+}
+
 fn clip(c: &Clip) -> Option<(&'static str, String)> {
     Some(match c {
         Clip::Id(id) => ("Copy ID", id.to_string()),
@@ -97,7 +102,7 @@ impl Tree {
     }
 
     fn item(&mut self, label: &str, detail: Option<&str>, action: Option<Delivery>) -> Option<MenuItem> {
-        if !text_ok(label) || detail.is_some_and(|s| !text_ok(s)) || self.count >= 192 {
+        if !label_ok(label) || detail.is_some_and(|s| !label_ok(s)) || self.count >= 192 {
             return None;
         }
         self.count += 1;
@@ -153,7 +158,7 @@ impl Tree {
     }
 
     fn render(&mut self, rows: &[Row], depth: usize, navigation: bool) -> Option<Vec<Entry>> {
-        if depth > 3 || rows.is_empty() || rows.len() > 32 { return None; }
+        if depth > 3 || rows.is_empty() || rows.len() > 64 { return None; }
         let mut result = Vec::new();
         for row in rows {
             let entry = match row {
@@ -163,6 +168,8 @@ impl Tree {
                     if children.is_empty() { continue; }
                     Entry::group(item, children)
                 }
+                Row::Separator => Entry::separator(),
+                Row::Disabled { label, detail } => Entry { disabled: true, ..self.item(label, detail.as_deref(), None)?.into() },
                 Row::Command { key, label, detail, checked, danger } => {
                     if key.is_empty() || key.len() > 512 || !review::plain(key) || !self.commands.insert(key.clone()) {
                         return None;
@@ -258,6 +265,17 @@ fn build(l: &Loaded, blocked: u32, scope: u64, tag: u32, m: &MenuEntry, id: u64,
                     return Some((plain(children, &tree, &m.row.label), tree));
                 }
                 return Some((vec![Entry::group(group, children)], tree));
+            }
+            Reply::MenuRows(rows) => {
+                let mut tree = Tree::new(l.id.clone(), blocked);
+                tree.snapshot(&l.ctx, scope)?;
+                let mut entries = tree.rows(rows, 0)?;
+                if !cfg!(test) && !crate::native_ui::menu::available() {
+                    entries = entries.into_iter().flat_map(|e| if e.children.is_empty() { vec![e] } else { plain(e.children, &tree, &e.item.label) }).collect();
+                    entries.retain(|e| tree.actions.contains_key(&e.id));
+                }
+                entries.truncate(8);
+                return Some((entries, tree));
             }
             Reply::Children(c) if c.is_empty() => return None,
             Reply::Children(c) => choices = c,
@@ -446,6 +464,18 @@ mod tests {
         assert!(rows.len() == 8 && rows.iter().all(|r| r.children.is_empty()));
         assert_eq!([0, 1].map(|n| (rows[n].label.as_str(), rows[n].subtext.as_deref())), [("0.zip", Some("Scan")), ("1.zip", Some("Clean"))]);
         assert_eq!(tree.actions[&rows[0].id], Delivery::Command("0".into()));
+    }
+
+    #[test]
+    fn separators_and_disabled_rows_do_nothing() {
+        let up = Row::Disabled { label: "Move Up".into(), detail: None };
+        let sub = Row::group("Move to Category", vec![Row::command("1", "Games").checked(true), Row::Separator, Row::command("new", "New Category")]);
+        let mut tree = Tree::new(String::new(), u32::MAX);
+        let rows = tree.rows(&[sub, up], 0).unwrap();
+        let sub = &rows[0].children;
+        assert_eq!((sub[0].checked, sub[1].separator, sub[2].label.as_str()), (Some(true), true, "New Category"));
+        assert!(rows[1].disabled && !tree.actions.contains_key(&rows[1].id) && !tree.actions.contains_key(&sub[1].id));
+        assert_eq!(tree.actions.len(), 2);
     }
 
     #[test]

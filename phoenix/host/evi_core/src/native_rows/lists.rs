@@ -214,14 +214,6 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
     if READY.load(Ordering::Acquire) && !result.is_null() && key != 0 {
         let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let arena = Arena::get();
-            if dm {
-                if let Some(rgb) = crate::native_ui::sidebar::color(key) {
-                    let priority = usize::from(rgb != pin_color(0));
-                    if let Some(url) = pin_url(priority) {
-                        arena.image_box(result, &url, 16.0, 3.0);
-                    }
-                }
-            }
             let (user, place) = if dm {
                 let Some(user) = crate::discord::dm_user(key) else { return };
                 (user, Place::DmList)

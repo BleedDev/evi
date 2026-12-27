@@ -705,6 +705,10 @@ fn formats_and_the_region_are_answered() {
         assert_eq!(ask(Call::ProbeQuery(query)), Answer::Ok);
     }
     assert_eq!(ask(Call::Read(format(Some("de")))), Answer::Data(json!(["gestern"])));
+    let sort = |language: &str, texts: usize| Query::SortKeys { language: Some(language.into()), texts: vec!["a".into(); texts] };
+    assert_eq!(ask(Call::ProbeQuery(sort("de", 1))), Answer::Ok);
+    assert!(matches!(ask(Call::Read(sort("de", 2))), Answer::Data(keys) if keys[0] == keys[1] && keys[0].is_string()));
+    assert!(matches!(ask(Call::Read(sort("de", 257))), Answer::Error(Error::Invalid(_))) && matches!(ask(Call::Read(sort("../de", 1))), Answer::Error(Error::Invalid(_))));
     for call in [Call::ProbeQuery, Call::Read] {
         assert!(matches!(ask(call(format(Some("../de")))), Answer::Error(Error::Invalid(_))));
     }
@@ -850,4 +854,16 @@ fn a_button_that_just_appeared_takes_no_press() {
     assert!(ctx.steady(), "nothing moved");
     ask(Call::Release(id));
     assert!(!ctx.steady());
+}
+
+#[test]
+fn a_long_dm_list_fits_and_nothing_else_does() {
+    let list = |channels| evi_plugin::extensions::ui::DmList {
+        sections: vec![evi_plugin::extensions::ui::DmSection { id: "a".into(), name: "a".into(), channels, ..Default::default() }],
+        ..Default::default()
+    };
+    let call = |channels: Vec<u64>| serde_json::to_string(&Call::Probe(Resource::DmList(list(channels)))).unwrap();
+    let long = call((0..5000).map(|n| 1_000_000_000_000_000_000 + n).collect());
+    assert!(long.len() > MAX_EXCHANGE_BYTES && parse_call(&long).is_some());
+    assert!(parse_call(&call((0..60_000).map(|n| 1_000_000_000_000_000_000 + n).collect())).is_none());
 }

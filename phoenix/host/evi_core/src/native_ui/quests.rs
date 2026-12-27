@@ -222,6 +222,12 @@ unsafe fn call_route<const N: usize>(route: usize, args: [u64; N]) -> PhxBoxFutu
     future
 }
 
+/// As `call_route`, for a function that returns two numbers that way
+pub(super) unsafe fn two_words<const N: usize>(function: usize, args: [u64; N]) -> [u64; 2] {
+    let words = call_route(function, args);
+    [words.ptr as u64, words.vtable as u64]
+}
+
 /// The first four arguments go in rcx, rdx, r8 (and xmm2, where a route takes a number that isn't
 /// whole) and r9, the others on the stack after the 32 bytes that are the function's own.
 #[unsafe(naked)]

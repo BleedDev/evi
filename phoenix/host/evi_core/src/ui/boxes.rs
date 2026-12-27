@@ -391,6 +391,7 @@ impl Boxes {
             Paint::Token { name, or } => self.tokens.maybe(name).unwrap_or_else(|| self.paint(or)),
             Paint::Faded { colour, part } => self.paint(colour).alpha(*part),
             Paint::Mix { colour, part, with } => blend(self.paint(with), self.paint(colour), *part),
+            Paint::LightDark { light, dark } => self.paint(if self.light() { light } else { dark }),
             _ => Colour::TRANSPARENT,
         }
     }
@@ -435,7 +436,7 @@ fn half(px: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
-fn reduced_motion() -> bool {
+pub(crate) fn reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut moves = windows::Win32::Foundation::BOOL(1);
     let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut moves as *mut windows::Win32::Foundation::BOOL).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
@@ -992,7 +993,8 @@ impl Ui {
             boxes.show_card(pass.plugin, pass.key, id, beside, r);
         }
         if let Some((around, corner, out)) = self.ringed(boxes, pass, node, i, content, framed) {
-            self.draw_ring(boxes, pass, around.map_or(snapped, |r| self.snap(r)), corner.unwrap_or(radius), out);
+            let colour = style.ring.as_ref().map_or_else(|| boxes.token("border-focus", 0xff00_a8fc), |c| boxes.paint(c));
+            self.draw_ring(pass, around.map_or(snapped, |r| self.snap(r)), corner.unwrap_or(radius), out, colour);
         }
         if opacity < 1.0 {
             self.p.unlayer();
@@ -1052,11 +1054,11 @@ impl Ui {
         }
     }
 
-    fn draw_ring(&self, boxes: &Boxes, pass: &Pass, r: Rect, radius: Round, out: f32) {
+    fn draw_ring(&self, pass: &Pass, r: Rect, radius: Round, out: f32, colour: Colour) {
         let whole = r.inset(-out, -out);
         // Inside where it would be cut off
         let out = if out > 1.0 && both(whole, pass.clip) != whole { 0.0 } else { out };
-        self.p.border(r.inset(-out, -out), radius.map(|v| v.min(r.h / 2.0) + out), [2.0; 4], boxes.token("border-focus", 0xff00_a8fc), false);
+        self.p.border(r.inset(-out, -out), radius.map(|v| v.min(r.h / 2.0) + out), [2.0; 4], colour, false);
     }
 
     fn tip(&mut self, boxes: &Boxes, pass: &Pass, style: &Style, id: u32, r: Rect) {
@@ -1288,6 +1290,7 @@ impl Ui {
                 text.clear();
             } else if pass.live {
                 let shown = boxes.texts.at(self, &spans_of(&text), &font, room);
+                boxes.edit.limit = node.widget.style().map_or(0, |s| s.limit);
                 sent = self.edit_field(&mut boxes.edit, &mut text, shown.as_ref(), r, multiline, started);
             }
             if text != before {

@@ -10,10 +10,14 @@ pub(crate) struct Entry {
     pub(crate) item: MenuItem,
     pub(crate) children: Vec<Entry>,
     pub(crate) destination: Option<Destination>,
+    /// Shown, but not to be chosen
+    pub(crate) disabled: bool,
+    /// Only a line between other entries
+    pub(crate) separator: bool,
 }
 impl From<MenuItem> for Entry {
     fn from(item: MenuItem) -> Self {
-        Self { item, children: Vec::new(), destination: None }
+        Self { item, children: Vec::new(), destination: None, disabled: false, separator: false }
     }
 }
 impl Deref for Entry {
@@ -24,7 +28,10 @@ impl Deref for Entry {
 }
 impl Entry {
     pub(crate) fn group(item: MenuItem, children: Vec<Entry>) -> Self {
-        Self { item, children, destination: None }
+        Self { children, ..item.into() }
+    }
+    pub(crate) fn separator() -> Self {
+        Self { separator: true, ..MenuItem::new("", "").into() }
     }
 }
 
@@ -77,7 +84,7 @@ unsafe extern "C" fn press(data: *const *const Binding, _window: usize, app: usi
             return;
         }
         let binding = &**data;
-        if !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
+        if !binding.entry.children.is_empty() || binding.entry.disabled || !binding_matches(binding.account, binding.revision) {
             return;
         }
         if let Some(dest) = binding.entry.destination {
@@ -125,7 +132,7 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
             return None;
         }
         let rows = &binding.entry.children;
-        if rows.is_empty() || rows.len() > 32 {
+        if rows.is_empty() || rows.len() > 64 {
             return None;
         }
         let ptr = native::allocate(native::ITEM * rows.len());
@@ -183,6 +190,11 @@ fn branch_layout(item: &mut [u64]) {
 }
 
 unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
+    if binding.entry.separator {
+        let mut line = vec![0; native::ITEM / 8];
+        line[0] = 4;
+        return Some(line);
+    }
     let branch = !binding.entry.children.is_empty();
     let owner = OwnedRc::new(binding)?;
     let Binding { entry, row, .. } = owner.data();
@@ -201,6 +213,9 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
         branch_layout(&mut item);
     } else {
         item[1] = 1;
+        if entry.disabled {
+            item = disabled(m, native::ITEM, &mut item).unwrap_or(item);
+        }
     }
     let _ = owner.into_raw();
     Some(item)
@@ -220,6 +235,26 @@ fn child_id(parent: &str, k: usize) -> String {
 pub(super) unsafe fn build(m: &Make, plugin: String, n: usize, entry: Entry, target: String) -> Option<Vec<u64>> {
     let (account, revision) = current_binding()?;
     owned(m, Binding { row: row_id(&plugin, n), plugin, target, entry, account, revision })
+}
+
+/// A menu of Evi's own, for Phoenix to show: (capacity, items, how many), as its `Vec<MenuItem>`
+pub(crate) unsafe fn menu(plugin: &str, entries: Vec<Entry>) -> Option<[usize; 3]> {
+    let m = MAKE.get().filter(|m| ready(m, ITEM.load(Ordering::Relaxed)))?;
+    let items: Vec<_> = entries.into_iter().enumerate().filter_map(|(n, e)| build(m, plugin.to_owned(), n, e, String::new())).collect();
+    let ptr = native::allocate(native::ITEM * items.len().max(1));
+    if items.is_empty() || ptr.is_null() {
+        release(&items);
+        return None;
+    }
+    for (k, item) in items.iter().enumerate() {
+        std::ptr::copy_nonoverlapping(item.as_ptr().cast::<u8>(), ptr.add(k * native::ITEM), native::ITEM);
+    }
+    Some([items.len(), ptr as usize, items.len()])
+}
+
+/// Whether Evi can make a menu of its own
+pub(crate) fn can_make() -> bool {
+    MAKE.get().is_some_and(|m| ready(m, ITEM.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]

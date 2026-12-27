@@ -625,6 +625,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
             local("VOICE_CHANNEL_SELECT", &picked);
         }
     }
+    crate::native_ui::dm_headers::heard(&event, buf);
     // `message` (host.rs) opens only the messages Discord's own event is about;
     // also tombstone deleted IDs in history so stale SQLite rows never resurrect.
     let about = crate::host::messages_about(&event, buf);

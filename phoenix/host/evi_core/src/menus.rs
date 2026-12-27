@@ -20,7 +20,7 @@ use crate::log;
 use crate::native_ui::menu as native;
 use crate::scan::Image;
 mod tree;
-pub(crate) use tree::Entry;
+pub(crate) use tree::{can_make, menu, Entry};
 
 type ToLeylineFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> *mut u8;
 static HOOK: OnceLock<GenericDetour<ToLeylineFn>> = OnceLock::new();
@@ -328,6 +328,8 @@ type RowNewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, u8) -> *mut u8;
 type WithIdFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8, usize) -> *mut u8;
 type WithSubFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
 type ToneFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
+/// Its last argument is 0 for an item that can't be chosen
+type EnabledFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
 type SmolNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +338,8 @@ pub struct Make {
     with_id: usize,
     with_sub: usize,
     tone: usize,
+    /// None when it wasn't found, or doesn't do what it did: every item can be chosen then
+    enabled: Option<usize>,
     /// Where an action item keeps its row, and the row's size
     row_at: usize,
     row_size: usize,
@@ -502,6 +506,20 @@ fn find_tone(img: &Image) -> Option<usize> {
     })
 }
 
+/// The enabled setter (out, &item, enabled): the one function that stores its argument the other way
+/// round into the item's row (`xor r8b,1; mov [rdx+rax+..],r8b`)
+fn find_enabled(img: &Image) -> Option<usize> {
+    const FLIP: [u8; 8] = [0x41, 0x80, 0xf0, 0x01, 0x44, 0x88, 0x84, 0x02];
+    let (start, _) = img.text;
+    let c = code(img);
+    let holds = |i: usize| c.get(i..).is_some_and(|c| c.starts_with(&FLIP)).then(|| img.function_start(start + i)).flatten();
+    witnessed(img, "menus:enabled1", |f, site| holds(site - start) == Some(f), || {
+        crate::scan::walk();
+        let mut all = (0..c.len()).filter_map(|i| if c[i] == FLIP[0] { holds(i).map(|f| (f, start + i)) } else { None });
+        all.next().filter(|_| all.next().is_none())
+    })
+}
+
 /// Where an inline SmolStr holding `s` sits in `buf`
 fn place_of(buf: &[u8], s: &str) -> Option<usize> {
     let mut want = vec![s.len() as u8];
@@ -547,6 +565,13 @@ unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, 
     b
 }
 
+/// The item again, greyed out and not to be chosen; None where Phoenix's way to say so isn't known
+unsafe fn disabled(m: &Make, size: usize, item: &mut [u64]) -> Option<Vec<u64>> {
+    let mut out = vec![0u64; size / 8 + 8];
+    std::mem::transmute::<usize, EnabledFn>(m.enabled?)(out.as_mut_ptr().cast(), item.as_mut_ptr().cast(), 0);
+    Some(out)
+}
+
 /// Finds Phoenix's item functions and measures where they put things, by making one item
 unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     let (row_new, row_at, row_size) = find_row_new(img).ok_or("MenuRow::new wasn't found")?;
@@ -567,8 +592,8 @@ unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     if heap[0] != 0x19 {
         return Err(format!("SmolStr isn't laid out as expected ({:#x})", heap[0]));
     }
-    let mut m = Make { row_new, with_id, with_sub, tone, row_at, row_size, label: 0, id: 0, sub: 0 };
-    let plain = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, 0, 0);
+    let mut m = Make { row_new, with_id, with_sub, tone, enabled: find_enabled(img), row_at, row_size, label: 0, id: 0, sub: 0 };
+    let mut plain = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, 0, 0);
     let red = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), true, None, 0, 0);
     let ticked = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, Some(true), 0, 0);
     let row = |v: &Vec<u64>| std::slice::from_raw_parts((v.as_ptr() as *const u8).add(row_at), row_size).to_vec();
@@ -589,6 +614,11 @@ unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     if !checks {
         log(&format!("menus: tick boxes off: a ticked item changed {} bytes", tdiff.len()));
     }
+    let off = disabled(&m, size, &mut plain).map(|v| row(&v));
+    if !off.is_some_and(|o| (0..row_size).filter(|&k| pr[k] != o[k]).map(|k| (pr[k], o[k])).eq([(0, 1)])) {
+        m.enabled = None;
+        log("menus: items that can't be chosen look like the others");
+    }
     Ok(m)
 }
 
@@ -599,6 +629,10 @@ pub fn find_make(img: &Image) -> Result<[usize; 4], String> {
     let with_id = find_with_id(img).ok_or("with_id wasn't found")?;
     let with_sub = find_with_sub(img).ok_or("the subtext setter wasn't found")?;
     let tone = find_tone(img).ok_or("the tone setter wasn't found")?;
+    log(&match find_enabled(img) {
+        Some(f) => format!("menus: enabled {:#x}", f - img.base),
+        None => "menus: the enabled setter wasn't found".into(),
+    });
     Ok([row_new, with_id, with_sub, tone])
 }
 

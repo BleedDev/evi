@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::Instant;
 
 use evi_plugin::extensions::stores::{
     Activity, ChannelSummary, ClientStatus, CustomStatus, DraftState, GuildSummary, MemberSummary,
@@ -15,6 +16,7 @@ use evi_plugin::extensions::stores::{
 };
 use serde_json::Value;
 
+use super::own_voice::{self, Choice, Own};
 use super::{
     merge_channel, merge_guild, merge_member, merge_quest, merge_read_state, merge_relationship,
     merge_user, merge_user_settings, opt_str, parse_activities, parse_channel, parse_client_status,
@@ -199,50 +201,242 @@ impl Default for LiveStore {
     }
 }
 
+/// The store of the account Phoenix shows.
 static LIVE: LazyLock<RwLock<LiveStore>> = LazyLock::new(Default::default);
+/// Locked before `LIVE`.
+static ACCOUNTS: LazyLock<Mutex<Accounts>> = LazyLock::new(Default::default);
+
+const MAX_BACKGROUND: usize = 4;
+
+/// Gateway events don't name their account, but each account has a connection of its own and only
+/// `READY` says whose it is.
+#[derive(Default)]
+struct Accounts {
+    connections: HashMap<usize, u64>,
+    background: HashMap<u64, LiveStore>,
+    /// Your own voice states, read whether or not a plugin uses the store: Discord doesn't repeat
+    /// them for one that starts after you joined
+    own_voice: Own,
+    /// Accounts whose own status is Do Not Disturb, read whether or not a plugin uses the store
+    do_not_disturb: HashSet<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadyFrame {
+    d: ReadyBody,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadyBody {
+    user: ReadyUser,
+    session_id: Option<String>,
+    sessions: Option<Vec<OwnSession>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionsFrame {
+    d: Vec<OwnSession>,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnSession {
+    session_id: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadyUser {
+    id: String,
+}
+
+fn ready_account(bytes: &[u8]) -> Option<(u64, ReadyBody)> {
+    let ready = serde_json::from_slice::<ReadyFrame>(bytes).ok()?.d;
+    Some((ready.user.id.parse().ok().filter(|&id| id != 0)?, ready))
+}
+
+fn logged_out(bytes: &[u8]) -> Option<u64> {
+    let frame: Value = serde_json::from_slice(bytes).ok()?;
+    frame.pointer("/d/user_id").or_else(|| frame.pointer("/d/user/id")).and_then(parse_snowflake)
+}
+
+impl Accounts {
+    fn signed_in(&mut self, connection: usize, account: u64, session: Option<String>) {
+        self.connections.retain(|_, a| *a != account);
+        self.connections.insert(connection, account);
+        own_voice::asked(|asked| self.own_voice.signed_in(account, session, asked, Instant::now()));
+    }
+
+    /// Your own join or leave, when that's what this `VOICE_STATE_UPDATE` is
+    fn note_own_voice(&mut self, connection: usize, bytes: &[u8]) -> Option<Choice> {
+        let named = |id: String| bytes.windows(id.len()).any(|w| w == id.as_bytes());
+        if !self.connections.values().any(|a| named(a.to_string())) {
+            return None;
+        }
+        let frame: Value = serde_json::from_slice(bytes).ok()?;
+        let d = frame.get("d")?;
+        let state = parse_voice_state(d, None)?;
+        // Another account in the same server hears of it too, but not where you went from there
+        if self.connections.get(&connection).is_some_and(|a| *a != state.user_id) {
+            return None;
+        }
+        own_voice::asked(|asked| self.own_voice.update(state, d["session_id"].as_str(), asked, Instant::now()))
+    }
+
+    fn give_own_voice(&self, store: &mut LiveStore) {
+        if let Some(own) = store.account.and_then(|a| self.own_voice.state(a)) {
+            store.voice_states.insert(own.user_id, own.clone());
+        }
+    }
+
+    fn is_anothers(&self, connection: usize, shown: Option<u64>) -> bool {
+        self.connections.get(&connection).is_some_and(|account| Some(*account) != shown)
+    }
+
+    /// Everyone's when the logout doesn't say whose it is
+    fn forget(&mut self, account: Option<u64>) {
+        self.background.retain(|a, _| account.is_some_and(|out| *a != out));
+        self.connections.retain(|_, a| account.is_some_and(|out| *a != out));
+        self.own_voice.retain(|a| account.is_some_and(|out| a != out));
+        self.do_not_disturb.retain(|a| account.is_some_and(|out| *a != out));
+    }
+
+    fn sessions(&mut self, account: u64, sessions: &[OwnSession]) {
+        if sessions.iter().any(|s| s.status.as_deref() == Some("dnd")) {
+            self.do_not_disturb.insert(account);
+        } else {
+            self.do_not_disturb.remove(&account);
+        }
+    }
+
+    /// Puts `shown`'s store in `live` and keeps the one that was there
+    fn show(&mut self, live: &mut LiveStore, shown: Option<u64>) {
+        let Some(shown) = shown.filter(|&s| live.account != Some(s)) else { return };
+        let mut next = self.background.remove(&shown).unwrap_or_default();
+        next.used_by = live.used_by;
+        next.account = Some(shown);
+        self.give_own_voice(&mut next);
+        let before = std::mem::replace(live, next);
+        if let Some(account) = before.account.filter(|_| self.background.len() < MAX_BACKGROUND) {
+            self.background.insert(account, before);
+        }
+    }
+
+    fn observe(&mut self, live: &mut LiveStore, connection: usize, event: &str, bytes: &[u8], shown: Option<u64>) -> Vec<(StoreDomain, Vec<u64>, bool)> {
+        if event == "READY" {
+            if let Some((account, ready)) = ready_account(bytes) {
+                self.signed_in(connection, account, ready.session_id);
+                self.sessions(account, &ready.sessions.unwrap_or_default());
+                crate::log(&format!("stores: accounts with a connection of their own: {}", self.connections.len()));
+            }
+        }
+        if event == "LOGOUT" {
+            self.forget(logged_out(bytes));
+        }
+        if event == "SESSIONS_REPLACE" {
+            if let Ok(SessionsFrame { d }) = serde_json::from_slice(bytes) {
+                // A resumed connection isn't known, but its session is the one it had
+                let its = |s: &OwnSession| self.own_voice.with_session(s.session_id.as_deref()?);
+                if let Some(account) = self.connections.get(&connection).copied().or_else(|| d.iter().find_map(its)) {
+                    self.sessions(account, &d);
+                }
+            }
+        }
+        if live.used_by == 0 {
+            return Vec::new();
+        }
+        self.show(live, shown);
+        let account = self.connections.get(&connection).copied();
+        let Some(other) = account.filter(|&a| live.account.is_some_and(|l| l != a)) else {
+            return live.observe_event(event, bytes, shown);
+        };
+        if self.background.len() < MAX_BACKGROUND || self.background.contains_key(&other) {
+            self.background.entry(other).or_default().observe_event(event, bytes, Some(other));
+        }
+        Vec::new()
+    }
+}
 
 pub(super) fn read_guard() -> Option<std::sync::RwLockReadGuard<'static, LiveStore>> {
     LIVE.read().ok()
 }
 
-/// Reset all live in-memory state when the confirmed Phoenix account changes.
-pub(crate) fn reset() {
-    let account = crate::discord::confirmed();
-    if let Ok(mut guard) = LIVE.write() {
-        guard.reset_for(account);
-    }
+fn with_accounts<T>(f: impl FnOnce(&mut Accounts, &mut LiveStore) -> T) -> T {
+    let mut accounts = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    f(&mut accounts, &mut live)
+}
+
+/// The voice channel you just joined or left yourself on the account shown, when that's what this
+/// `VOICE_STATE_UPDATE` is
+pub(crate) fn voice_picked(connection: usize, bytes: &[u8]) -> Option<Value> {
+    let choice = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).note_own_voice(connection, bytes)?;
+    let shown = crate::discord::me().and_then(|me| crate::discord::id(&me));
+    (shown == Some(choice.account)).then(|| choice.data())
+}
+
+/// The voice channel `account` is in from this Phoenix
+pub(crate) fn own_channel(account: u64) -> Option<u64> {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.channel(account)
+}
+
+/// Whether `account` was taken out of `channel` here within the last few minutes, by a moderator or a
+/// lost connection, and you've picked nothing since
+pub(crate) fn just_in(account: u64, channel: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).own_voice.just_in(account, channel, Instant::now())
+}
+
+/// Whether this account's own status is Do Not Disturb
+pub(crate) fn do_not_disturb(account: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb.contains(&account)
+}
+
+/// While no account is confirmed the last one's store stays; readers check whose it is.
+pub(crate) fn show_account() {
+    let shown = crate::discord::confirmed();
+    with_accounts(|accounts, live| {
+        if live.used_by != 0 {
+            accounts.show(live, shown);
+        }
+    });
+}
+
+/// Whether a gateway connection is another account's than the one shown. Not when it's not known.
+/// Whether this is one of the accounts signed in here
+pub(crate) fn signed_in(user: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).connections.values().any(|a| *a == user)
+}
+
+pub(crate) fn is_anothers(connection: usize) -> bool {
+    let shown = crate::discord::confirmed();
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).is_anothers(connection, shown)
 }
 
 /// A plugin uses the store from now on (`host::Uses`).
 pub(crate) fn start_use() {
-    let account = crate::discord::confirmed();
-    LIVE.write().unwrap_or_else(|e| e.into_inner()).start_use(account);
+    let shown = crate::discord::confirmed();
+    with_accounts(|accounts, live| {
+        live.start_use(shown);
+        accounts.give_own_voice(live);
+    });
 }
 
 /// That plugin stopped.
 pub(crate) fn end_use() {
-    LIVE.write().unwrap_or_else(|e| e.into_inner()).end_use();
+    with_accounts(|accounts, live| {
+        live.end_use();
+        if live.used_by == 0 {
+            accounts.background = HashMap::new();
+        }
+    });
 }
 
 /// Observe one raw gateway dispatch frame (`{"t": "...", "d": ...}`) and return coalesced store deltas.
-pub(crate) fn observe(event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
+pub(crate) fn observe(connection: usize, event: &str, bytes: &[u8]) -> Vec<(StoreDomain, Vec<u64>, bool)> {
     if !is_tracked_event(event) {
         return Vec::new();
     }
-    if crate::discord::revision() % 2 != 0 {
-        return Vec::new();
-    }
-    let confirmed = crate::discord::confirmed();
-    let Ok(mut guard) = LIVE.write() else {
-        return Vec::new();
-    };
-    if guard.used_by == 0 {
-        return Vec::new();
-    }
-    if let Some(active) = confirmed.filter(|&a| guard.account.is_some_and(|cur| cur != a)) {
-        guard.reset_for(Some(active));
-    }
-    guard.observe_event(event, bytes, confirmed)
+    let shown = crate::discord::confirmed();
+    with_accounts(|accounts, live| accounts.observe(live, connection, event, bytes, shown))
 }
 
 fn is_tracked_event(event: &str) -> bool {
@@ -263,6 +457,8 @@ fn is_tracked_event(event: &str) -> bool {
             | "THREAD_DELETE"
             | "THREAD_LIST_SYNC"
             | "GUILD_CREATE"
+            | "INITIAL_GUILD"
+            | "PASSIVE_UPDATE_V2"
             | "GUILD_UPDATE"
             | "GUILD_DELETE"
             | "GUILD_MEMBER_UPDATE"
@@ -684,6 +880,9 @@ impl LiveStore {
             return;
         };
         let uid = vs.user_id;
+        if let Some(member) = v.get("member") {
+            self.apply_member_value(member, vs.guild_id, deltas);
+        }
         if vs.channel_id.is_some() {
             self.voice_states.insert(uid, vs);
         } else {
@@ -1034,6 +1233,35 @@ impl LiveStore {
                 self.apply_guild_body(d, &mut deltas);
             }
 
+            "INITIAL_GUILD" => {
+                if let (Some(gid), Some(states)) = (d.get("id").and_then(parse_snowflake), d.get("voice_states").and_then(Value::as_array)) {
+                    self.voice_states.retain(|_, vs| vs.guild_id != Some(gid));
+                    deltas.reset(StoreDomain::VoiceStates);
+                    for vs in states {
+                        self.apply_voice_state_value(vs, Some(gid), &mut deltas);
+                    }
+                }
+            }
+
+            // Voice in servers you haven't opened only comes in these
+            "PASSIVE_UPDATE_V2" => {
+                if let Some(gid) = d.get("guild_id").and_then(parse_snowflake) {
+                    for gone in d.get("removed_voice_states").and_then(Value::as_array).into_iter().flatten() {
+                        let user = parse_snowflake(gone).or_else(|| gone.get("user_id").and_then(parse_snowflake));
+                        if let Some(uid) = user.filter(|u| self.voice_states.get(u).is_some_and(|vs| vs.guild_id == Some(gid))) {
+                            self.voice_states.remove(&uid);
+                            deltas.push(StoreDomain::VoiceStates, uid);
+                        }
+                    }
+                    for m in d.get("updated_members").and_then(Value::as_array).into_iter().flatten() {
+                        self.apply_member_value(m, Some(gid), &mut deltas);
+                    }
+                    for vs in d.get("updated_voice_states").and_then(Value::as_array).into_iter().flatten() {
+                        self.apply_voice_state_value(vs, Some(gid), &mut deltas);
+                    }
+                }
+            }
+
             "GUILD_UPDATE" => {
                 if let Some(guild) = parse_guild(d, None) {
                     let gid = self.upsert_guild(guild);
@@ -1217,5 +1445,129 @@ mod tests {
         assert!(s.user(1).is_none() && s.users.entries.capacity() == 0);
         s.start_use(Some(2));
         assert_eq!((s.account, s.used_by), (Some(2), 1));
+    }
+
+    fn ready(account: u64, guild: u64) -> Vec<u8> {
+        format!(r#"{{"t":"READY","d":{{"user":{{"id":"{account}"}},"guilds":[{{"id":"{guild}","name":"g{guild}"}}]}}}}"#).into_bytes()
+    }
+
+    fn already_in_voice(guild: u64, user: u64) -> Vec<u8> {
+        format!(r#"{{"t":"READY_SUPPLEMENTAL","d":{{"guilds":[{{"id":"{guild}","voice_states":[{{"user_id":"{user}","channel_id":"5"}}]}}]}}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn two_accounts_sign_in_before_one_is_shown() {
+        const A: usize = 0xa0;
+        const B: usize = 0xb0;
+        for shown in [1, 2] {
+            let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+            live.start_use(None);
+            for (connection, event, bytes) in [
+                (A, "READY", ready(1, 10)),
+                (B, "READY", ready(2, 20)),
+                (A, "READY_SUPPLEMENTAL", already_in_voice(10, 101)),
+                (B, "READY_SUPPLEMENTAL", already_in_voice(20, 201)),
+            ] {
+                accounts.observe(&mut live, connection, event, &bytes, None);
+            }
+            accounts.show(&mut live, Some(shown));
+            let has = |live: &LiveStore, a: u64| (live.guild(a * 10).is_some(), live.voice_state(a * 100 + 1).is_some());
+            assert_eq!(live.account, Some(shown));
+            assert_eq!(has(&live, shown), (true, true), "the shown account's data is there");
+            assert_eq!(has(&live, 3 - shown), (false, false), "the other account's isn't");
+
+            let changed = accounts.observe(&mut live, if shown == 1 { B } else { A }, "USER_UPDATE", br#"{"d":{"id":"77"}}"#, Some(shown));
+            assert!(changed.is_empty() && live.user(77).is_none(), "the other account's events stay out");
+
+            accounts.show(&mut live, None);
+            assert_eq!(live.account, Some(shown), "an unread panel throws nothing away");
+            accounts.show(&mut live, Some(3 - shown));
+            assert_eq!(has(&live, 3 - shown), (true, true), "switching brings the other's data");
+            assert!(live.user(77).is_some() && live.used_by == 1);
+            accounts.show(&mut live, Some(shown));
+            assert_eq!(has(&live, shown), (true, true), "and switching back keeps it");
+
+            let other = 3 - shown;
+            accounts.observe(&mut live, 0, "LOGOUT", format!(r#"{{"d":{{"user_id":"{other}"}}}}"#).as_bytes(), Some(shown));
+            assert!(accounts.background.is_empty() && !accounts.connections.values().any(|a| *a == other));
+            assert_eq!(has(&live, shown), (true, true), "the other account logging out leaves this one alone");
+        }
+    }
+
+    #[test]
+    fn do_not_disturb_is_each_accounts_own() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        let status = |s: &str| format!(r#"{{"t":"SESSIONS_REPLACE","d":[{{"session_id":"all","status":"{s}"}},{{"session_id":"x"}}]}}"#).into_bytes();
+        let ready_on_dnd = br#"{"t":"READY","d":{"user":{"id":"1"},"sessions":[{"status":"dnd"}]}}"#;
+        accounts.observe(&mut live, 1, "READY", ready_on_dnd, None);
+        accounts.observe(&mut live, 2, "READY", &ready(2, 20), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1]));
+        accounts.observe(&mut live, 2, "SESSIONS_REPLACE", &status("dnd"), None);
+        accounts.observe(&mut live, 1, "SESSIONS_REPLACE", &status("online"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([2]));
+        accounts.observe(&mut live, 1, "READY", br#"{"t":"READY","d":{"user":{"id":"1"},"session_id":"x"}}"#, None);
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("dnd"), None);
+        assert_eq!(accounts.do_not_disturb, HashSet::from([1, 2]), "after a resume");
+        accounts.observe(&mut live, 3, "SESSIONS_REPLACE", &status("idle"), None);
+        accounts.observe(&mut live, 2, "LOGOUT", br#"{"d":{"user_id":"2"}}"#, None);
+        assert!(accounts.do_not_disturb.is_empty());
+    }
+
+    #[test]
+    fn a_reconnect_replaces_its_own_connection() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        accounts.observe(&mut live, 1, "READY", &ready(1, 10), None);
+        assert!(live.guild(10).is_none(), "nothing is kept while no plugin uses it");
+        accounts.observe(&mut live, 2, "READY", &ready(1, 10), None);
+        assert_eq!(accounts.connections, HashMap::from([(2, 1)]));
+        assert_eq!([(1, 3), (2, 1), (2, 3)].map(|(c, shown)| accounts.is_anothers(c, Some(shown))), [false, false, true]);
+    }
+
+    #[test]
+    fn a_store_that_starts_late_has_your_own_voice_state() {
+        let (mut accounts, mut live) = (Accounts::default(), LiveStore::default());
+        let update = |user: u64, guild: u64, channel: &str| format!(r#"{{"t":"VOICE_STATE_UPDATE","d":{{"guild_id":"{guild}","user_id":"{user}","channel_id":{channel}}}}}"#).into_bytes();
+        for (connection, event, bytes) in [
+            (1, "READY", ready(101, 10)),
+            (2, "READY", ready(102, 10)),
+            (1, "VOICE_STATE_UPDATE", update(101, 10, r#""5""#)),
+            (1, "VOICE_STATE_UPDATE", update(303, 10, r#""5""#)),
+            // From server 10 to 11, which the other account isn't in
+            (1, "VOICE_STATE_UPDATE", update(101, 11, r#""6""#)),
+            (2, "VOICE_STATE_UPDATE", update(101, 10, "null")),
+        ] {
+            accounts.observe(&mut live, connection, event, &bytes, Some(102));
+            accounts.note_own_voice(connection, &bytes);
+        }
+        assert!(live.voice_states(None).is_empty(), "nothing is kept in it while no plugin uses it");
+
+        live.start_use(Some(102));
+        accounts.give_own_voice(&mut live);
+        assert!(live.voice_states(None).is_empty(), "the other account's isn't yours");
+        accounts.show(&mut live, Some(101));
+        assert_eq!(live.voice_state(101).and_then(|v| v.channel_id), Some(6));
+
+        // A resumed connection isn't known until its next READY
+        accounts.note_own_voice(3, &update(101, 11, "null"));
+        assert!(accounts.own_voice.state(101).is_none());
+    }
+
+    #[test]
+    fn voice_in_servers_you_havent_opened() {
+        let mut live = LiveStore::default();
+        live.reset_for(Some(1));
+        let mut voice = |event: &str, d: &str| {
+            assert!(is_tracked_event(event));
+            live.observe_event(event, format!(r#"{{"t":"{event}","d":{d}}}"#).as_bytes(), Some(1));
+            [202, 203].map(|u| live.voice_state(u).and_then(|v| v.channel_id))
+        };
+        assert_eq!(voice("INITIAL_GUILD", r#"{"id":"10","voice_states":[{"user_id":"202","channel_id":"100"}]}"#), [Some(100), None]);
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"10","updated_voice_states":[{"user_id":"203","channel_id":"102"}],"updated_members":[{"nick":"Ann","roles":[],"user":{"id":"203","username":"five"}}]}"#), [Some(100), Some(102)]);
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"11","removed_voice_states":["202"]}"#), [Some(100), Some(102)], "another server's");
+        assert_eq!(voice("PASSIVE_UPDATE_V2", r#"{"guild_id":"10","removed_voice_states":["202"]}"#), [None, Some(102)]);
+        assert_eq!(voice("INITIAL_GUILD", r#"{"id":"10","voice_states":[{"user_id":"202","channel_id":"103"}]}"#), [Some(103), None], "all there are in it");
+        voice("VOICE_STATE_UPDATE", r#"{"guild_id":"10","channel_id":"104","user_id":"204","member":{"nick":"Zed","roles":[],"user":{"id":"204","username":"four"}}}"#);
+        assert_eq!([203, 204].map(|u| live.member(10, u).and_then(|m| m.nick)), [Some("Ann".into()), Some("Zed".into())]);
+        assert_eq!(live.user(204).map(|u| u.username), Some("four".into()));
     }
 }

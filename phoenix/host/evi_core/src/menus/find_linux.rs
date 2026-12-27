@@ -290,10 +290,28 @@ pub(super) fn places(img: &Image, size: usize) -> Result<Places, String> {
     Places::read(img, &kept).ok_or(err)
 }
 
+/// What greys an item out (out, item, enabled): the one setter that turns its argument around first
+pub(super) fn find_enabled(img: &Image, size: usize) -> Option<usize> {
+    let is = |f: usize| {
+        let c = head(img, f, 0x81);
+        c.len() <= 0x80 && has(c, &[0x88, 0x94, 0x06]) && has(c, &[0x80, 0xf2, 0x01]) && copies_item(img, f, size)
+    };
+    let kept = crate::scans::get(
+        img.id,
+        "menus:enabled_linux1",
+        |v| v.is_empty() || matches!(*v, [f] if img.base.checked_add(f as usize).is_some_and(|f| img.contains(f) && is(f))),
+        || {
+            let all: BTreeSet<usize> = img.find_text_hex("80 f2 01").into_iter().filter_map(|a| img.function_start(a)).filter(|&f| is(f)).collect();
+            if all.len() == 1 { all.into_iter().map(|f| (f - img.base) as u64).collect() } else { Vec::new() }
+        },
+    );
+    kept.first().map(|&f| img.base + f as usize)
+}
+
 /// Phoenix's functions for menu items, not measured yet
 pub(super) fn parts(img: &Image, size: usize) -> Result<Make, String> {
     let Places { row_new, row_at, row_size, with_id, with_sub, tone, .. } = places(img, size)?;
-    Ok(Make { row_new, with_id, with_sub, tone, row_at, row_size, label: 0, id: 0, sub: 0 })
+    Ok(Make { row_new, with_id, with_sub, tone, enabled: find_enabled(img, size), row_at, row_size, label: 0, id: 0, sub: 0 })
 }
 
 pub(super) fn find_reserve(img: &Image, size: usize) -> Option<usize> {

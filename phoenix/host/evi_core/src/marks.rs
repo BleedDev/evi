@@ -23,6 +23,10 @@ pub(crate) type NoteLine = (&'static str, &'static str, bool);
 /// Message id -> its notes, in order
 static NOTES: RwLock<Vec<(u64, Vec<NoteLine>)>> = RwLock::new(Vec::new());
 
+/// The most lines one old version of a message is broken into: Phoenix goes through them every time it
+/// draws the message
+pub(crate) const MOST_LINES: usize = 200;
+
 /// For the log every 5 minutes (cost.rs): rows Phoenix asked about since, and how many were tinted
 pub fn summary() -> Option<String> {
     let (asked, hits) = (ASKED.swap(0, Ordering::Relaxed), HITS.swap(0, Ordering::Relaxed));
@@ -102,18 +106,37 @@ pub(crate) fn label(id: u64) -> Option<Label> {
     Some(g[i].1)
 }
 
+/// A note's text as it's shown. A plain note is one line. A formatted one (an old version's text)
+/// keeps its lines and their indentation, without blank lines around them; past MOST_LINES the last
+/// one goes on with the rest.
+pub(crate) fn note_text(text: &str, formatted: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if !formatted {
+        return text.replace(['\n', '\t'], " ").trim().to_string();
+    }
+    let text = text.replace('\t', "    ");
+    let lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
+    let Some(first) = lines.iter().position(|l| !l.is_empty()) else { return String::new() };
+    let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(first);
+    let lines = &lines[first..=last];
+    if lines.len() <= MOST_LINES {
+        return lines.join("\n");
+    }
+    let (kept, rest) = lines.split_at(MOST_LINES - 1);
+    let rest: Vec<&str> = rest.iter().map(|l| l.trim_start()).filter(|l| !l.is_empty()).collect();
+    format!("{}\n{}", kept.join("\n"), rest.join(" "))
+}
+
 /// The notes plugins want now: (message id, text, tooltip, formatted), each message's in order
 pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
     let mut v: Vec<(u64, Vec<NoteLine>)> = Vec::new();
     for (id, text, tip, formatted) in notes {
-        // A note is one line (Phoenix's marker draws its text as it is)
-        let text = text.replace(['\n', '\r', '\t'], " ");
-        let text = text.trim();
+        let text = note_text(&text, formatted);
         if text.is_empty() {
             continue;
         }
         let tip = tip.trim_end();
-        let entry = (intern(text), intern(if tip.trim().is_empty() { text } else { tip }), formatted);
+        let entry = (intern(&text), intern(if tip.trim().is_empty() { &text } else { tip }), formatted);
         match v.last_mut() {
             Some((last, lines)) if *last == id => lines.push(entry),
             _ => v.push((id, vec![entry])),
@@ -141,25 +164,54 @@ pub(crate) fn has_notes(id: u64) -> bool {
     NOTES.try_read().is_ok_and(|g| g.binary_search_by_key(&id, |e| e.0).is_ok())
 }
 
-/// Notes as the lines they're drawn in, (text, tooltip) each: a plain note followed by a formatted one
-/// is that version's time and the text it had until then, on one line; any other note is its own
-pub(crate) fn drawn(lines: &[NoteLine]) -> Vec<(&'static str, &'static str)> {
+/// One line of a message's notes, as it's shown
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Shown {
+    /// A small line on its own
+    Caption(&'static str),
+    /// An old version's text without a time
+    Body(&'static str),
+    /// When an old version was written, what that says on hover (itself, if nothing else), and what
+    /// the version said
+    Version { at: &'static str, tip: &'static str, body: &'static str },
+    /// A line with something else on hover: Phoenix's marker, which has the tooltip
+    Marker(&'static str, &'static str),
+}
+
+/// A plain note followed by a formatted one is that version's time and its text; any other note is
+/// a line of its own
+pub(crate) fn shown(lines: &[NoteLine]) -> Vec<Shown> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let (text, tip, formatted) = lines[i];
-        match lines.get(i + 1) {
-            Some((body, _, true)) if !formatted => {
-                i += 2;
-                out.push((intern(&format!("{text}\u{a0}\u{a0}{body}")), tip));
-            }
-            _ => {
+        i += 1;
+        out.push(match lines.get(i) {
+            Some(&(body, _, true)) if !formatted => {
                 i += 1;
-                out.push((text, tip));
+                Shown::Version { at: text, tip, body }
             }
-        }
+            _ if tip != text => Shown::Marker(text, tip),
+            _ if formatted => Shown::Body(text),
+            _ => Shown::Caption(text),
+        });
     }
     out
+}
+
+/// A line as one of Phoenix's markers, which is a single line: its text and its tooltip
+pub(crate) fn as_marker(line: Shown) -> (String, &'static str) {
+    match line {
+        Shown::Caption(t) | Shown::Body(t) => (t.replace('\n', " "), t),
+        Shown::Marker(t, tip) => (t.replace('\n', " "), tip),
+        Shown::Version { at, tip, body } => (format!("{at}\u{a0}\u{a0}{}", body.replace('\n', " ")), tip),
+    }
+}
+
+/// Notes as Phoenix's markers, a line and its tooltip each
+#[cfg(any(test, not(windows)))]
+pub(crate) fn drawn(lines: &[NoteLine]) -> Vec<(&'static str, &'static str)> {
+    shown(lines).into_iter().map(as_marker).map(|(text, tip)| (intern(&text), tip)).collect()
 }
 
 /// Two Rust Strings (cap, ptr, len) as Phoenix reads them in an "(edited)" marker's pair: the tooltip,

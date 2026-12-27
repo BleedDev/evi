@@ -127,7 +127,7 @@ pub(crate) fn account_shows(user: u64) {
     }
 }
 
-#[cfg(test)]
+/// For tests and previews: the account and the chat that Phoenix would show
 pub(crate) fn fixture_panel(name: Option<&str>, channel: Option<(&str, bool)>) {
     ACCOUNT.store(name.and_then(crate::discord::fixture_id).unwrap_or(0), Ordering::Release);
     CHATS.lock().unwrap_or_else(|e| e.into_inner()).open = channel.map_or(0, |(id, _)| id.parse().unwrap());

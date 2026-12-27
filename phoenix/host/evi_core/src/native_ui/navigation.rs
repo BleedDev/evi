@@ -70,15 +70,6 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-fn route(d: Destination) -> String {
-    let guild = d.guild.map_or_else(|| "@me".to_owned(), |id| id.to_string());
-    let mut link = format!("discord://-/channels/{guild}/{}", d.channel);
-    if let Some(id) = d.message {
-        link.push_str(&format!("/{id}"));
-    }
-    link
-}
-
 pub(crate) unsafe fn open(app: usize, d: Destination) {
     let Some(&addr) = OPEN_FN.get() else { return };
     if cfg!(test) || !available() || app == 0 || crate::discord::confirmed().is_none() {
@@ -88,7 +79,7 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
     if current == 0 || crate::pages::MAIN.try_lock().ok().and_then(|m| *m) != Some(current) {
         return;
     }
-    let link = route(d);
+    let link = crate::handoff::route(d);
     let go: unsafe extern "C" fn(*const u8, usize, usize) = std::mem::transmute(addr);
     go(link.as_ptr(), link.len(), app);
 }
@@ -97,8 +88,8 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
 fn paths_only_contain_numeric_components_or_me() {
     use std::num::NonZeroU64 as N;
     let mut d = Destination { guild: None, channel: N::new(45).unwrap(), message: None };
-    assert_eq!(route(d), "discord://-/channels/@me/45");
+    assert_eq!(crate::handoff::route(d), "discord://-/channels/@me/45");
     d.guild = N::new(123);
     d.message = N::new(76);
-    assert_eq!(route(d), "discord://-/channels/123/45/76");
+    assert_eq!(crate::handoff::route(d), "discord://-/channels/123/45/76");
 }

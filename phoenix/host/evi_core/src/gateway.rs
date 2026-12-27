@@ -6,10 +6,12 @@
 //! plugins that asked for its event, in place, before Phoenix reads it.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::log;
-use crate::phoenix::gateway::{clone_with, string_clone, unpacker, CloneFn};
+pub(crate) use crate::phoenix::gateway::CloneFn;
+use crate::phoenix::gateway::{clone_with, string_clone, unpacker};
 use crate::scan::Image;
 
 /// What the inflater returns through its hidden return pointer (Rust's ABI on x64 Windows: rcx =
@@ -48,13 +50,49 @@ unsafe fn put(o: &mut Inflated, v: &[u8]) {
         o.len = v.len();
         return;
     }
-    let Some(clone) = CLONE.get() else { return };
-    let out = clone_with(*clone, &[v.len(), v.as_ptr() as usize, v.len()]);
-    if out[1] != 0 && out[2] == v.len() {
+    let Some(&clone) = CLONE.get() else { return };
+    if let Some(out) = vec(clone, v) {
         #[cfg(elf)]
         crate::phoenix::memory::release(o.ptr, o.cap, 1);
         (o.cap, o.ptr, o.len) = (out[0], out[1] as *mut u8, out[2]);
     }
+}
+
+/// Phoenix's own `Vec<u8>` (cap, ptr, len) of these bytes
+pub(crate) unsafe fn vec(clone: CloneFn, v: &[u8]) -> Option<[usize; 3]> {
+    let out = clone_with(clone, &[v.len(), v.as_ptr() as usize, v.len()]);
+    (out[1] != 0 && out[2] == v.len()).then_some(out)
+}
+
+/// Closed until Evi's plugins have started. Discord can sign in before they have, and READY isn't
+/// sent twice, so its events wait here.
+struct StartGate(Mutex<bool>, Condvar);
+
+static PLUGINS_STARTED: StartGate = StartGate::new();
+const LONGEST_HOLD: Duration = Duration::from_secs(5);
+
+impl StartGate {
+    const fn new() -> Self {
+        Self(Mutex::new(false), Condvar::new())
+    }
+
+    fn open(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.1.notify_all();
+    }
+
+    /// Opens by itself after `limit`: Discord must sign in even when a plugin hangs while starting.
+    fn pass(&self, limit: Duration) {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            let (mut open, _) = self.1.wait_timeout_while(open, limit, |open| !*open).unwrap_or_else(|e| e.into_inner());
+            *open = true;
+        }
+    }
+}
+
+pub fn plugins_started() {
+    PLUGINS_STARTED.open();
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
@@ -81,7 +119,7 @@ unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *
     #[cfg(elf)]
     let r = HOOK.get().unwrap()(out, this, wire, len);
     if !r.is_null() {
-        pass_on(&mut *r);
+        pass_on(this as usize, &mut *r);
     }
     r
 }
@@ -89,14 +127,15 @@ unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *
 #[cfg(mac)]
 unsafe extern "C" fn inflate_hook(this: *mut c_void, wire: *const u8, len: usize) -> std::mem::MaybeUninit<Inflated> {
     let mut r = HOOK.get().unwrap()(this, wire, len);
-    pass_on(&mut *r.as_mut_ptr());
+    pass_on(this as usize, &mut *r.as_mut_ptr());
     r
 }
 
-/// What was unpacked, if it's a whole message, to the plugins that want it
-unsafe fn pass_on(o: &mut Inflated) {
+/// What was unpacked, if it's a whole message, to the plugins that want it. `connection` tells one from another
+unsafe fn pass_on(connection: usize, o: &mut Inflated) {
     if o.tag == 0 && (o.cap as isize) >= 0 && !o.ptr.is_null() && o.len > 0 && o.len <= o.cap {
-        if let Some(v) = crate::plugins::gateway(std::slice::from_raw_parts_mut(o.ptr, o.len)) {
+        PLUGINS_STARTED.pass(LONGEST_HOLD);
+        if let Some(v) = crate::plugins::gateway_on(connection, std::slice::from_raw_parts_mut(o.ptr, o.len)) {
             put(o, &v);
         }
     }

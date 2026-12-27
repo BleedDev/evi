@@ -33,15 +33,6 @@ use places::{CACHE_LOCK_INNER_OFF, CLIENT_MIN_READABLE};
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// Which native history fetch direction/anchor to trigger on Phoenix's `Client`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FetchTrigger {
-    /// Preload the latest window for the channel via `ops::history::preload_channel` (`r8 = 0`, `r9 = 0`).
-    Latest,
-    /// Anchored history fetch (not supported by `preload_channel`; returns `false` so callers fall back cleanly).
-    Around(u64),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapturedClient {
     arc_inner: usize,
@@ -156,6 +147,22 @@ unsafe fn user_of(arc_inner: usize, wait: Duration) -> Option<u64> {
     None
 }
 
+/// Whose client a function was given that a scan found: nothing checked how it takes it, so its
+/// memory is checked first
+pub(crate) unsafe fn owner(arc_inner: usize) -> Option<u64> {
+    if !available() {
+        return None;
+    }
+    owner_within(Duration::from_micros(100), || try_read_cache(arc_inner, |c| self_user_id(c))).flatten()
+}
+
+/// Whether an `HttpClient` is the one in the shown account's client
+#[cfg(windows)]
+pub(super) fn shown_is_behind(http_client: usize) -> bool {
+    let Some(http) = super::rest::client_http() else { return false };
+    has_client() && CAPTURED.lock().is_ok_and(|c| c.is_some_and(|c| c.arc_inner + http == http_client))
+}
+
 /// Records an observed `ArcInner<ClientInner>` (`user_id`'s) if it matches the currently confirmed account.
 fn capture(arc_inner: usize, user_id: u64, revision: u64) {
     if revision % 2 != 0 || crate::discord::confirmed() != Some(user_id) || crate::discord::revision() != revision {
@@ -231,6 +238,54 @@ fn owner_within(wait: Duration, mut read: impl FnMut() -> Option<Option<u64>>) -
     }
 }
 
+/// Why the captured `Client` couldn't be used just now
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoClient {
+    /// The hooks are off
+    Off,
+    /// Phoenix shows another account
+    Account,
+    /// No account shown, or no `Client` seen for it yet
+    Unseen,
+    /// Phoenix is writing to its cache, so whose `Client` this is can't be read this instant
+    Busy,
+}
+
+impl NoClient {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::Off => "hooks are off",
+            Self::Account => "Phoenix shows another account",
+            Self::Unseen => "no client seen for this account yet",
+            Self::Busy => "Phoenix's cache stayed busy",
+        }
+    }
+
+    /// Whether the next try can go differently
+    fn passes(self) -> bool {
+        matches!(self, Self::Busy | Self::Unseen)
+    }
+}
+
+/// What reading a captured client's account says about it. `None` is a cache that was busy all along,
+/// which says nothing about whose it is.
+fn check_owner(read: Option<Option<u64>>, confirmed: u64) -> Result<(), NoClient> {
+    match read {
+        None => Err(NoClient::Busy),
+        Some(Some(id)) if id == confirmed => Ok(()),
+        Some(_) => Err(NoClient::Account),
+    }
+}
+
+/// Drops `stale`, unless a newer client was captured in the meantime
+fn forget(stale: CapturedClient) {
+    if let Ok(mut slot) = CAPTURED.lock() {
+        if *slot == Some(stale) {
+            *slot = None;
+        }
+    }
+}
+
 /// Runs `f(&client_slot)` with the confirmed account's `ArcInner<ClientInner>` pinned
 /// (`strong >= 2` transient bump) and verified against `discord::confirmed()` + `revision()`.
 /// Returns `None` cleanly if hooks are unavailable, no validated `Client` has been captured, or an
@@ -239,28 +294,66 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Op
     if cfg!(test) || !available() {
         return None;
     }
+    try_client(crate::discord::confirmed()?, &mut Some(f)).ok().flatten()
+}
+
+/// `with_pinned_client` for a worker thread: waits up to `wait` for a client of `account`, or of the
+/// account that's shown now. `f` runs at most once, and never for another account. `Ok(None)` means
+/// it panicked.
+pub(crate) fn with_client_within<R>(account: Option<u64>, wait: Duration, f: impl FnOnce(*const *const u8) -> R) -> Result<Option<R>, NoClient> {
+    if cfg!(test) || !available() {
+        return Err(NoClient::Off);
+    }
+    let (mut account, mut f) = (account, Some(f));
+    retry(wait, || {
+        let id = the_account(&mut account, crate::discord::confirmed())?;
+        try_client(id, &mut f)
+    })
+}
+
+/// The account to wait for: once it's known it stays the same, whichever is shown later
+fn the_account(wanted: &mut Option<u64>, shown: Option<u64>) -> Result<u64, NoClient> {
+    *wanted = wanted.or(shown);
+    wanted.ok_or(NoClient::Unseen)
+}
+
+/// Tries until it works, can't work, or `wait` is over
+fn retry<R>(wait: Duration, mut attempt: impl FnMut() -> Result<R, NoClient>) -> Result<R, NoClient> {
+    let until = Instant::now() + wait;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        match attempt() {
+            Err(why) if why.passes() && Instant::now() < until => {
+                std::thread::sleep(nap.min(until.saturating_duration_since(Instant::now())));
+                nap = (nap * 2).min(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// One try. Takes `f` only when it's about to run it.
+fn try_client<R, F: FnOnce(*const *const u8) -> R>(account: u64, f: &mut Option<F>) -> Result<Option<R>, NoClient> {
+    // The panel can be unreadable for a moment, which is no other account
+    match crate::discord::confirmed() {
+        Some(id) if id == account => {}
+        Some(_) => return Err(NoClient::Account),
+        None => return Err(NoClient::Unseen),
+    }
     let revision = crate::discord::revision();
     if revision % 2 != 0 {
-        return None;
+        return Err(NoClient::Busy);
     }
-    let confirmed = crate::discord::confirmed()?;
-
-    let captured = match CAPTURED.lock() {
-        Ok(mut slot) => match *slot {
-            Some(c) if c.user_id == confirmed && c.revision == revision => c,
-            Some(_) => {
-                *slot = None;
-                return None;
-            }
-            None => return None,
-        },
-        Err(_) => return None,
-    };
+    let captured = CAPTURED.lock().ok().and_then(|slot| *slot).ok_or(NoClient::Unseen)?;
+    if captured.user_id != account || captured.revision != revision {
+        forget(captured);
+        return Err(NoClient::Unseen);
+    }
 
     let arc_inner = captured.arc_inner;
     if arc_inner == 0 || arc_inner % 8 != 0 || !crate::frame::readable(arc_inner, CLIENT_MIN_READABLE) {
-        reset();
-        return None;
+        forget(captured);
+        return Err(NoClient::Unseen);
     }
 
     // Pin the Arc strong count (`ArcInner` offset +0x00) strictly while strong >= 2 so Phoenix
@@ -270,8 +363,8 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Op
         let mut cur = strong.load(Ordering::Acquire);
         loop {
             if cur < 2 || cur >= (isize::MAX as usize) / 2 {
-                reset();
-                return None;
+                forget(captured);
+                return Err(NoClient::Unseen);
             }
             match strong.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
@@ -289,46 +382,43 @@ pub(crate) fn with_pinned_client<R>(f: impl FnOnce(*const *const u8) -> R) -> Op
         }
         let _pin = PinGuard(strong);
 
-        let owner = owner_within(BUSY_WAIT, || try_read_cache(arc_inner, |c| self_user_id(c)));
-        if crate::discord::revision() != revision || crate::discord::confirmed() != Some(confirmed) {
-            reset();
-            return None;
+        if crate::discord::revision() != revision || crate::discord::confirmed() != Some(account) {
+            return Err(NoClient::Busy);
         }
-        match owner {
-            Some(Some(user)) if user == confirmed => {}
-            // Another account's, or nobody's
-            Some(_) => {
-                reset();
-                return None;
+        // Only another account's client is thrown away: a busy cache is no reason to
+        let owner = owner_within(BUSY_WAIT, || try_read_cache(arc_inner, |c| self_user_id(c)));
+        if crate::discord::revision() != revision || crate::discord::confirmed() != Some(account) {
+            return Err(NoClient::Busy);
+        }
+        if let Err(why) = check_owner(owner, account) {
+            if why == NoClient::Account {
+                forget(captured);
+                return Err(NoClient::Unseen);
             }
-            // Still being written: that says nothing about whose it is, so it's kept for next time
-            None => return None,
+            return Err(why);
         }
 
+        let Some(f) = f.take() else { return Err(NoClient::Off) };
         let client_slot = arc_inner as *const u8;
-        catch_unwind(AssertUnwindSafe(|| f(&client_slot))).ok()
+        Ok(catch_unwind(AssertUnwindSafe(|| f(&client_slot))).ok())
     }
 }
 
-/// Triggers an asynchronous Phoenix history fetch (`ops::history::preload_channel`) for
-/// `channel_id` on the confirmed account's validated `Client`.
+/// Triggers an asynchronous Phoenix fetch of a channel's latest messages
+/// (`ops::history::preload_channel`, `r8 = 0`, `r9 = 0`) on the confirmed account's validated `Client`.
 ///
 /// Results arrive asynchronously through `crate::history` (`LOAD_MESSAGES_SUCCESS`) ->
 /// `crate::plugins::services::history::on_loaded_page`. Returns `false` cleanly if exact-build
 /// hooks are unavailable, no validated `Client` has been observed for the confirmed account, or an
 /// account switch is in progress.
-pub(crate) fn trigger_fetch(channel_id: u64, trigger: FetchTrigger) -> bool {
-    match trigger {
-        FetchTrigger::Latest => {}
-        FetchTrigger::Around(_) => return false,
-    }
-    if channel_id == 0 {
+pub(crate) fn trigger_fetch(channel: u64) -> bool {
+    if channel == 0 {
         return false;
     }
     with_pinned_client(|client| unsafe {
         let preload_fn: unsafe extern "C" fn(*const *const u8, u64, u64, u64) -> u8 =
             transmute(places::preload_channel());
-        preload_fn(client, channel_id, 0u64, 0u64) != 0
+        preload_fn(client, channel, 0u64, 0u64) != 0
     })
     .unwrap_or(false)
 }
@@ -400,9 +490,46 @@ mod tests {
         assert!(!g.evidence.is_empty());
         assert!(!available());
         assert!(!has_client());
-        assert!(!trigger_fetch(42, FetchTrigger::Latest));
-        assert!(!trigger_fetch(42, FetchTrigger::Around(100)));
+        assert!(!trigger_fetch(42));
         reset();
         assert!(!has_client());
+    }
+
+    #[test]
+    fn a_busy_lock_is_not_another_account() {
+        assert_eq!(check_owner(Some(Some(7)), 7), Ok(()));
+        assert_eq!(check_owner(None, 7), Err(NoClient::Busy));
+        assert_eq!(check_owner(Some(Some(8)), 7), Err(NoClient::Account));
+        assert_eq!(check_owner(Some(None), 7), Err(NoClient::Account));
+    }
+
+    #[test]
+    fn the_account_waited_for_never_changes() {
+        let mut any = None;
+        assert_eq!(the_account(&mut any, None), Err(NoClient::Unseen));
+        assert_eq!(the_account(&mut any, Some(7)), Ok(7));
+        assert_eq!(the_account(&mut any, Some(8)), Ok(7));
+        assert_eq!(the_account(&mut Some(9), Some(8)), Ok(9));
+        assert_eq!(with_client_within(Some(9), Duration::from_secs(5), |_| ()), Err(NoClient::Off));
+    }
+
+    #[test]
+    fn a_busy_client_is_tried_again() {
+        let run = |answers: &[Result<u8, NoClient>]| {
+            let mut n = 0;
+            let out = retry(Duration::from_secs(5), || {
+                n += 1;
+                answers[n - 1]
+            });
+            (out, n)
+        };
+        use NoClient::*;
+        assert_eq!(run(&[Err(Unseen), Err(Busy), Ok(1)]), (Ok(1), 3));
+        assert_eq!(run(&[Err(Account), Ok(1)]), (Err(Account), 1));
+        assert_eq!(run(&[Err(Off), Ok(1)]), (Err(Off), 1));
+        // and it gives up when the time is over
+        let start = Instant::now();
+        assert_eq!(retry(Duration::from_millis(20), || Err::<(), _>(Busy)), Err(Busy));
+        assert!(start.elapsed() >= Duration::from_millis(20) && start.elapsed() < Duration::from_secs(2));
     }
 }

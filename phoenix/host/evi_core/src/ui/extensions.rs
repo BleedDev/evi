@@ -3,17 +3,18 @@ use super::{ts, Colour, Rect, Ui};
 use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{
     settings::{Control, Field},
-    ui::{ButtonStyle, Image, Scale, Shortcut, TextStyle, Widget},
+    ui::{Image, Scale, Shortcut, Widget},
     Input,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct ImageClock { start: Option<Instant>, deadline: Option<Instant> }
 
 impl ImageClock {
-    fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
+    pub(super) fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
         let Image::Frames { svgs, frame_ms } = image else { return Some(image.clone()) };
         if svgs.len() <= 1 { return svgs.first().cloned().map(Image::Svg); }
         let elapsed = now.duration_since(*self.start.get_or_insert(now)).as_millis();
@@ -47,6 +48,72 @@ fn panel_images_share_the_earliest_deadline_and_skip_late_frames() {
     assert_eq!(clock.wait(later), Some(Duration::from_millis(75)));
     clock.frame(&Image::Frames { svgs: vec!["one".into()], frame_ms: 20 }, later);
     assert_eq!(clock.wait(later), None);
+}
+
+/// Since when each of a plugin's buttons is where it is, for those drawn in the last frame
+#[derive(Default)]
+pub(super) struct Settled {
+    last: HashMap<String, (Rect, Instant)>,
+    now: HashMap<String, (Rect, Instant)>,
+}
+
+impl Settled {
+    pub(super) fn next_frame(&mut self) {
+        self.last = std::mem::take(&mut self.now);
+    }
+    /// Asked in every frame the button is drawn in: whether a click on it now was meant for it, and not for
+    /// what was there before
+    pub(super) fn is(&mut self, id: &str, r: Rect, now: Instant) -> bool {
+        let (_, since) = self.last.get(id).copied().filter(|(at, _)| *at == r).unwrap_or((r, now));
+        self.now.insert(id.into(), (r, since));
+        now.duration_since(since) >= Duration::from_millis(500)
+    }
+}
+
+#[test]
+fn a_button_settles_where_it_stays() {
+    let (start, mut settled) = (Instant::now(), Settled::default());
+    let mut frame = |ms, y: Option<f32>| {
+        settled.next_frame();
+        y.is_some_and(|y| settled.is("a", Rect::new(0., y, 80., 34.), start + Duration::from_millis(ms)))
+    };
+    assert!(!frame(0, Some(10.)) && !frame(499, Some(10.)) && frame(500, Some(10.)));
+    assert!(!frame(600, Some(50.)), "it moved");
+    assert!(frame(1100, Some(50.)));
+    assert!(!frame(1200, None) && !frame(1300, Some(50.)), "it was gone");
+}
+
+/// The question that's up, and since when
+#[derive(Default)]
+pub(super) struct Question(Option<(u64, Instant)>);
+
+impl Question {
+    const READ_FIRST: Duration = Duration::from_millis(600);
+
+    fn up(&mut self, token: u64, now: Instant) {
+        if self.0.is_none_or(|(t, _)| t != token) { self.0 = Some((token, now)); }
+    }
+    /// A click that comes too early starts the wait again: clicking on doesn't answer
+    fn takes_click(&mut self, now: Instant) -> bool {
+        let read = self.0.is_some_and(|(_, since)| now.duration_since(since) >= Self::READ_FIRST);
+        if !read { self.0 = self.0.map(|(token, _)| (token, now)); }
+        read
+    }
+}
+
+#[test]
+fn a_question_takes_a_click_once_it_has_been_up() {
+    let mut question = Question::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    question.up(7, at(0));
+    assert!(!question.takes_click(at(599)));
+    question.up(7, at(700));
+    assert!(!question.takes_click(at(1198)), "the early click started the wait again");
+    question.up(7, at(1800));
+    assert!(question.takes_click(at(1800)));
+    question.up(8, at(1800));
+    assert!(!question.takes_click(at(1900)), "another question");
 }
 
 fn fraction(scale: &Scale, n: f64) -> f32 { ((n - scale.min) / (scale.max - scale.min)).clamp(0., 1.) as f32 }
@@ -89,13 +156,16 @@ impl Ui {
             UiItem::Viewer(v) => if v.pixels.is_some() { 328. } else { 68. },
             UiItem::Review(p) => heading(&p.title, &p.body) + (p.choices.len() + 1) as f32 * 40.,
             UiItem::Widget { widget, .. } => match widget {
-                Widget::Text { value, .. } => self.p.layout(value, &ts(16., 600, self.c.strong, 20.), w, true).2,
+                Widget::Text { value, style, .. } => self.text_node_h(value, *style, w),
+                Widget::Picker { style, choices, .. } => self.picker_height(*style, choices, w),
                 Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => self.switch_row_h(label, "", w),
                 Widget::Input { multiline: true, .. } => 100.,
                 Widget::Image { height, .. } => (*height).min(128) as f32,
                 Widget::Range { .. } => 88.,
                 _ => 40.,
             },
+            // A card or a row of Evi's own controls; a design has `panel_height`
+            UiItem::Styled { root, .. } => self.node_height(root, w),
             _ => 0.,
         }
     }
@@ -118,7 +188,14 @@ impl Ui {
             }
             UiItem::Widget { key, scope, node, widget } => {
                 let fid = format!("ext:{id}:{key}:{node}");
-                if let Some(input) = self.widget(&fid, widget, r) { services::input(id, *scope, *key, *node, input); }
+                let meant = self.settled.is(&fid, r, Instant::now());
+                if let Some(input) = self.widget(id, &fid, widget, r) { services::window_input(id, *scope, *key, *node, input, meant); }
+            }
+            UiItem::Styled { key, scope, root } => {
+                // The view is in its controls' ids: another one of the plugin's can have the same tags
+                if let Some((node, input, meant)) = self.draw_node(id, &format!("settings:{key}"), root, r) {
+                    services::window_input(id, *scope, *key, node, input, meant);
+                }
             }
             UiItem::Viewer(v) => {
                 let y = if let Some(px) = &v.pixels {
@@ -137,15 +214,18 @@ impl Ui {
             UiItem::Review(request) => {
                 let mut y = self.heading(&request.title, &request.body, r);
                 let disabled = self.data.read_only || !self.dialog_open;
+                self.question.up(request.token, Instant::now());
+                let mut said = None;
                 for (index, c) in request.choices.iter().enumerate() {
                     let k = format!("review:{}:{index}", request.token);
                     let clicked = if c.danger && !disabled { self.danger_button(&k, &c.label, r.x, y) }
                         else { self.button(&k, &c.label, None, r.x, y, false, disabled) };
-                    if clicked && !disabled { services::review::answer(id, request.token, Some(index)); }
+                    if clicked { said = Some(Some(index)); }
                     y += 40.;
                 }
-                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) && !disabled {
-                    services::review::answer(id, request.token, None);
+                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) { said = Some(None); }
+                if let Some(choice) = said.filter(|_| !disabled && self.question.takes_click(Instant::now())) {
+                    services::review::answer(id, request.token, choice);
                 }
             }
             _ => (),
@@ -246,7 +326,7 @@ impl Ui {
         }
     }
 
-    fn widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
+    fn widget(&mut self, plugin: &str, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
         let colour = |rgb: Option<u32>, fallback| rgb.map_or(fallback, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match widget {
             Widget::Person(person) => {
@@ -256,6 +336,10 @@ impl Ui {
             }
             Widget::Icon(image) | Widget::Image { image, .. } => {
                 if r.bottom() <= self.view.y || r.y >= self.view.bottom() { return None; }
+                if let Image::Url(url) = image {
+                    self.picture(plugin, url, widget, r);
+                    return None;
+                }
                 let size = match widget { Widget::Image { width, .. } => *width as f32, _ => 24. }.min(r.w).min(r.h);
                 let glyph = evi_plugin::extensions::ui::Glyph { image: self.image_clock.frame(image, Instant::now())?, argb: None, fallback: None };
                 if let Some(mark) = crate::plugins::people::Mark::glyph(&glyph, "") {
@@ -263,9 +347,7 @@ impl Ui {
                 }
             }
             Widget::Text { value, style, rgb } => {
-                let col = if *style == TextStyle::Muted { self.c.subtle } else { self.c.strong };
-                let weight = if *style == TextStyle::Heading { 600 } else { 400 };
-                self.p.text(value, r.x, r.y, r.w, &ts(16., weight, colour(*rgb, col), 20.), true);
+                self.draw_text_node(value, *style, *rgb, r);
             }
             Widget::Badge { text, rgb } => {
                 let style = ts(14., 600, self.c.strong, 18.);
@@ -273,10 +355,9 @@ impl Ui {
                 self.p.fill(Rect::new(r.x, r.y, w, 26.), 6., colour(*rgb, self.c.emphasis));
                 self.p.text(text, r.x + 8., r.y + 4., w - 16., &style, false);
             }
-            Widget::Button { style, label, disabled, active, .. } => {
-                let hit = if *style == ButtonStyle::Danger && !disabled { self.danger_button(id, label, r.x, r.y) }
-                    else { self.button(id, label, None, r.x, r.y, *active || *style == ButtonStyle::Primary, *disabled) };
-                return hit.then_some(Input::Press);
+            Widget::Button { style, label, icon, disabled, active, .. } => {
+                let place = Rect::new(r.x, r.y, r.w, 34.);
+                return self.dialog_button(id, label, icon.as_ref(), *style, place, *active, *disabled).then_some(Input::Press);
             }
             Widget::Input { value, placeholder, multiline, .. } => {
                 let next = self.edit_value(id, value, placeholder, *multiline, r);
@@ -290,10 +371,8 @@ impl Ui {
                 return self.general_switch_row(id, label, "", *on, r.x, r.y, r.w).1.then_some(Input::Toggled(!on));
             }
             Widget::Divider => self.p.fill(Rect::new(r.x, r.y + 18., r.w, 1.), 0., self.c.divider),
-            Widget::Picker { choices, selected, .. } => {
-                let sel = choices.iter().position(|(k, _)| selected.as_ref() == Some(k)).unwrap_or(0);
-                let index = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel, r)?;
-                return Some(Input::Selected(choices.get(index)?.0.clone()));
+            Widget::Picker { style, choices, selected } => {
+                return self.draw_picker(id, *style, choices, selected.as_ref(), r).map(Input::Selected);
             }
             Widget::Progress { value, label } => {
                 self.p.text(label, r.x, r.y, r.w, &ts(14., 500, self.c.strong, 20.), false);
@@ -309,5 +388,58 @@ impl Ui {
             _ => (),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::window_tests::bare;
+    use evi_plugin::extensions::ui::{Node, TextStyle};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_text_in_settings_is_as_high_as_in_a_card() {
+        let Some((_canvas, ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+        let text = |style, value: &str| Widget::Text { value: value.into(), style, rgb: None };
+        let height = |widget: Widget, w| ui.extension_height(&UiItem::Widget { key: NonZeroU64::MIN, scope: 1, node: 1, widget }, w);
+        let long = "Words that take more than one line where there is this little room for them";
+        assert_eq!(height(text(TextStyle::Title, "Title"), 400.), 20.);
+        assert_eq!(height(text(TextStyle::Title, long), 100.), 20., "one line, cut off");
+        assert_eq!(height(text(TextStyle::Caption, "Caption"), 400.), 18.);
+        let wrapped = height(text(TextStyle::Caption, long), 100.);
+        assert!(wrapped >= 36. && wrapped % 18. == 0., "{wrapped}");
+        assert_eq!(height(text(TextStyle::Heading, "Heading"), 400.), 22.);
+        for style in [TextStyle::Body, TextStyle::Muted, TextStyle::Heading, TextStyle::Label, TextStyle::Code, TextStyle::Title, TextStyle::Caption] {
+            assert_eq!(height(text(style, long), 150.), ui.node_height(&Node::new(1, text(style, long)), 150.), "{style:?}");
+        }
+    }
+
+    #[test]
+    fn views_with_the_same_tags_have_controls_of_their_own() {
+        let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+        let input = Node::new(3, Widget::Input { value: String::new(), placeholder: String::new(), search: false, multiline: false });
+        let select = Node::new(4, Widget::Picker {
+            style: evi_plugin::extensions::ui::Picker::Select, choices: vec![("a".into(), "A".into()), ("b".into(), "B".into())], selected: None,
+        });
+        let root = Arc::new(Node { children: vec![input, select], ..Node::new(0, Widget::Card { gap: 8 }) });
+        let item = |key| UiItem::Styled { key: NonZeroU64::new(key).unwrap(), scope: 1, root: root.clone() };
+        let place = |n: usize| Rect::new(0., 200. * n as f32, 300., 112.);
+        let mut click = |x: f32, y: f32| {
+            canvas.begin(&mut ui);
+            ui.view = Rect::new(0., 0., 800., 600.);
+            (ui.mouse, ui.press_at, ui.released) = (Some((x, y)), (x, y), true);
+            for n in 0..2 { ui.extension_item("p", &item(n as u64 + 1), place(n)); }
+            canvas.end(&mut ui);
+            (ui.focus.clone(), ui.menu.as_ref().map(|m| (m.id.clone(), m.anchor.y)))
+        };
+        let first = click(50., 30.).0.expect("the first view's field");
+        let second = click(50., 230.).0.expect("the second view's field");
+        assert_ne!(first, second);
+        let (one, y) = click(50., 80.).1.expect("the first view's list");
+        assert_eq!(y, 60., "only the first view's list is open");
+        let (two, y) = click(50., 280.).1.expect("the second view's list");
+        assert!(one != two && y == 260.);
     }
 }

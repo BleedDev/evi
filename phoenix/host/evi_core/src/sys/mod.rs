@@ -2,6 +2,8 @@
 //! only that one is built. What a system can't do (yet) answers no (None, false, an error), never as
 //! if it had worked.
 
+#[cfg(not(windows))]
+mod dates;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

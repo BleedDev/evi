@@ -22,7 +22,14 @@ pub const MAX_PRESENCE_IDS: usize = 512;
 #[non_exhaustive]
 pub enum EntityKind {
     User,
+    /// [`GuildSummary`], and where Phoenix knows them Discord's `features`, `premium_tier`,
+    /// `premium_subscription_count`, `verification_level`, `mfa_level`, `explicit_content_filter` and
+    /// `nsfw_level`, `banner`, `description` and `vanity_url_code`, with `role_count` (@everyone is
+    /// one), `emoji_count` and `sticker_count`. Asked for alone, not in a batch, also `roles`: each
+    /// one's `id`, `name`, `color`, `position` and `permissions` (a number as text).
     Guild,
+    /// [`ChannelSummary`], and in a server `permissions` where Phoenix knows them: what you may do there
+    /// (a number as text), in a thread what its channel says.
     Channel,
     Member,
     ReadState,
@@ -38,7 +45,7 @@ pub enum EntityKind {
 pub struct EntityLookup {
     pub kind: EntityKind,
     pub id: NonZeroU64,
-    /// Required for [`EntityKind::Member`]; ignored for other entity kinds.
+    /// Required for [`EntityKind::Member`]. For [`EntityKind::User`], a server they're in makes it faster.
     pub guild: Option<NonZeroU64>,
 }
 
@@ -96,6 +103,9 @@ pub enum StoreDomain {
     Sessions,
     VoiceStates,
     Drafts,
+    /// How much is unread (`StoreKind::Unread`). Its changes name no ids, come about a second and a half
+    /// after the last thing that happened, and only when a number is another.
+    Unread,
 }
 
 /// Optional ID filter for store change subscriptions.
@@ -155,6 +165,9 @@ pub enum StoreKind {
     Draft {
         channel: NonZeroU64,
     },
+    /// [`UnreadCounts`], or `null` while they aren't known: just after signing in, or where Evi can't count
+    /// them. Which channels they are isn't told.
+    Unread,
 }
 
 impl StoreKind {
@@ -491,4 +504,18 @@ pub struct DraftState {
     pub content: String,
     pub reply_message_id: Option<u64>,
     pub reply_mention_author: Option<bool>,
+}
+
+/// How much is unread for the signed-in account, muted channels and servers included, as marking all of
+/// it read counts it. Forums and media channels count when they have posts you haven't seen, threads
+/// when you're in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnreadCounts {
+    /// Channels and threads in servers
+    pub channels: u32,
+    /// Servers they're in
+    pub servers: u32,
+    /// Conversations, with one person or a group
+    pub dms: u32,
 }

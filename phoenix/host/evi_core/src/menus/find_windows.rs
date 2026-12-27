@@ -159,13 +159,27 @@ fn find_tone(img: &Image) -> Option<usize> {
     })
 }
 
+/// The enabled setter (out, &item, enabled): the one function that stores its argument the other way
+/// round into the item's row (`xor r8b,1; mov [rdx+rax+..],r8b`)
+pub(super) fn find_enabled(img: &Image, _size: usize) -> Option<usize> {
+    const FLIP: [u8; 8] = [0x41, 0x80, 0xf0, 0x01, 0x44, 0x88, 0x84, 0x02];
+    let (start, _) = img.text;
+    let c = code(img);
+    let holds = |i: usize| c.get(i..).is_some_and(|c| c.starts_with(&FLIP)).then(|| img.function_start(start + i)).flatten();
+    witnessed(img, "menus:enabled1", |f, site| holds(site - start) == Some(f), || {
+        crate::scan::walk();
+        let mut all = (0..c.len()).filter_map(|i| if c[i] == FLIP[0] { holds(i).map(|f| (f, start + i)) } else { None });
+        all.next().filter(|_| all.next().is_none())
+    })
+}
+
 /// Phoenix's functions for menu items, not measured yet
-pub(super) fn parts(img: &Image, _size: usize) -> Result<Make, String> {
+pub(super) fn parts(img: &Image, size: usize) -> Result<Make, String> {
     let (row_new, row_at, row_size) = find_row_new(img).ok_or("MenuRow::new wasn't found")?;
     let with_id = find_with_id(img).ok_or("with_id wasn't found")?;
     let with_sub = find_with_sub(img).ok_or("the subtext setter wasn't found")?;
     let tone = find_tone(img).ok_or("the tone setter wasn't found")?;
-    Ok(Make { row_new, with_id, with_sub, tone, row_at, row_size, label: 0, id: 0, sub: 0 })
+    Ok(Make { row_new, with_id, with_sub, tone, enabled: find_enabled(img, size), row_at, row_size, label: 0, id: 0, sub: 0 })
 }
 
 /// The first function `f` calls soon after it starts

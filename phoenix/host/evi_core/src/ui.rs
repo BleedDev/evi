@@ -6,7 +6,7 @@
 //! each page is on, scroll positions, text typed, animations) is kept between frames.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 
 use crate::data::{self, Data};
@@ -20,20 +20,39 @@ pub struct Input {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    /// The right button was let go
+    pub right: bool,
     pub press_at: (f32, f32),
     /// WM_MOUSEWHEEL units (120 a notch), down is negative
     pub wheel: f32,
     pub chars: Vec<char>,
     pub keys: Vec<u32>,
+    /// The last of `chars` comes from a key held down
+    pub held: bool,
 }
 
+pub(crate) mod boxes;
+pub(crate) mod cards;
+pub(crate) mod corners;
 pub(crate) mod dialogs;
+mod drops;
 mod extensions;
+mod field;
+mod layout;
+pub(crate) mod panels;
 pub(crate) mod people;
+pub(crate) mod pictures;
+pub(crate) mod plugin_windows;
+pub(crate) mod tips;
+#[cfg(all(test, windows))]
+mod window_tests;
+#[cfg(all(test, not(windows)))]
+#[path = "ui/memory_tests.rs"]
+mod window_tests;
 
 impl Input {
     pub const fn new() -> Input {
-        Input { mouse: None, down: false, pressed: false, released: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new() }
+        Input { mouse: None, down: false, pressed: false, released: false, right: false, press_at: (0.0, 0.0), wheel: 0.0, chars: Vec::new(), keys: Vec::new(), held: false }
     }
 }
 
@@ -66,12 +85,14 @@ pub(crate) struct Dl {
     pub(crate) border_group: Colour,
     pub(crate) divider: Colour,
     pub(crate) control: Colour,
-    pub(crate) switch_on: Colour,
     pub(crate) brand: Colour,
     pub(crate) focus: Colour,
     pub(crate) danger: Colour,
     pub(crate) popout: Colour,
     pub(crate) popout_border: Colour,
+    pub(crate) tooltip: Colour,
+    /// Evi's dialogs on the desktop
+    pub(crate) dialog: Colour,
     pub(crate) thumb: Colour,
     pub(crate) on_accent: Colour,
 }
@@ -103,12 +124,13 @@ impl Dl {
             border_group: t.get("border-muted"),
             divider: t.get("border-subtle"),
             control: t.get("border-normal"),
-            switch_on: t.get("status-positive"),
             brand: hex("brand-500", "#5865f2"),
             focus: t.get("border-focus"),
             danger: hex("status-danger", "#da373c"),
             popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
+            tooltip: solid(t.get("background-surface-high")),
+            dialog: solid(t.get("background-base-lower")),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
         }
@@ -159,6 +181,17 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
 ];
 
 const PAGE_SIZE: usize = 12;
+/// Discord's switch
+pub(crate) const SWITCH_W: f32 = 48.0;
+/// The space in a plugin's settings dialog: the desktop's 24px start inside its border
+const SETTINGS_PAD: f32 = 25.0;
+
+/// How large a plugin's settings dialog gets, as the desktop's: its scrim keeps 24px on each side
+fn settings_room(window: Rect) -> (f32, f32) {
+    const MOST: (f32, f32) = (560.0, 720.0);
+    const SCRIM: f32 = 2.0 * 24.0;
+    (MOST.0.min(window.w - SCRIM), MOST.1.min(window.h - SCRIM))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -180,6 +213,37 @@ pub(crate) struct Menu {
     anchor: Rect,
     options: Vec<String>,
     selected: usize,
+}
+
+const MENU_ROW: f32 = 36.0;
+/// Between a menu's edge and its rows
+const MENU_PAD: f32 = 7.0;
+
+/// Where a dropdown's list goes in `room`, and how far it scrolls: under its button, or over it when it
+/// doesn't fit there and there's more space above
+fn menu_layout(anchor: Rect, options: usize, room: Rect) -> (Rect, f32) {
+    const GAP: f32 = 4.0;
+    const MARGIN: f32 = 8.0;
+    const MOST: f32 = 320.0;
+    const LEAST: f32 = MENU_ROW + 2.0 * MENU_PAD;
+    let full = 2.0 * MENU_PAD + MENU_ROW * options as f32;
+    let under = anchor.bottom() + GAP;
+    if room.w <= 0.0 || room.h <= 0.0 {
+        return (Rect::new(anchor.x, under, anchor.w, full), 0.0);
+    }
+    let most = (room.h - 2.0 * MARGIN).clamp(LEAST, MOST);
+    let below = room.bottom() - MARGIN - under;
+    let above = anchor.y - GAP - room.y - MARGIN;
+    let up = full.min(most) > below && above > below;
+    let h = full.min(if up { above } else { below }.clamp(LEAST, most));
+    let y = if up { anchor.y - GAP - h } else { under.min(room.bottom() - MARGIN - h) };
+    let x = anchor.x.min(room.right() - MARGIN - anchor.w);
+    (Rect::new(x.max(room.x + MARGIN), y.max(room.y + MARGIN), anchor.w, h), full - h)
+}
+
+/// How far a menu `h` high is scrolled when it opens: its selected row in the middle
+fn menu_scroll_to(selected: usize, h: f32, max_scroll: f32) -> f32 {
+    ((selected as f32 + 0.5) * MENU_ROW + MENU_PAD - h / 2.0).clamp(0.0, max_scroll)
 }
 
 pub struct Ui {
@@ -211,6 +275,22 @@ pub struct Ui {
     mark_hover: people::Hover,
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
+    question: extensions::Question,
+    settled: extensions::Settled,
+    /// Seconds, which go on while nothing is drawn; `dt` is for what moves
+    pub(crate) clock: f64,
+    /// `clock` when the corner cards were last drawn
+    cards_seen: f64,
+    pub(crate) corners: corners::Corners,
+    /// Plugins' own designs; out while they're drawn
+    pub(crate) boxes: Option<Box<boxes::Boxes>>,
+    /// The tooltip of what's pointed at in one, drawn over all of them
+    box_tip: Option<(Rect, String)>,
+    /// The plugin whose settings its popouts lie over, and while those are drawn, what they hear
+    under: Option<String>,
+    beneath: Option<panels::Beneath>,
+    /// How much of its time the card being drawn has left (`Motion::RunOut`)
+    running_out: f32,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -230,6 +310,10 @@ pub struct Ui {
     pub(crate) clicked_any: bool,
     /// The pane, where the page is
     pub(crate) view: Rect,
+    /// The whole window: where a dialog's menus can go
+    pub(crate) window_rect: Rect,
+    /// (plugin, dialog) of the plugin dialog last drawn, whose focus and scroll position these are
+    pub(crate) plugin_dialog_key: Option<(String, String)>,
     /// Where the focused text field was drawn this frame (editors set it too)
     pub(crate) focus_rect: Option<Rect>,
     /// This frame's raw input (window CSS px are in `mouse`/`press_at`): keys and chars for editors
@@ -278,6 +362,16 @@ impl Ui {
             mark_hover: None,
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
+            question: extensions::Question::default(),
+            settled: extensions::Settled::default(),
+            clock: 0.0,
+            cards_seen: 0.0,
+            corners: corners::Corners::new(),
+            boxes: Some(boxes::Boxes::new(tokens)),
+            box_tip: None,
+            under: None,
+            beneath: None,
+            running_out: 1.0,
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -295,6 +389,8 @@ impl Ui {
             caret_t: 0.0,
             clicked_any: false,
             view: Rect::default(),
+            window_rect: Rect::default(),
+            plugin_dialog_key: None,
             focus_rect: None,
             input: Input::new(),
             tabs: Default::default(),
@@ -308,6 +404,7 @@ impl Ui {
     /// Phoenix's theme or colours changed
     pub(crate) fn set_tokens(&mut self, tokens: &Tokens) {
         self.c = Dl::new(tokens);
+        self.boxes.iter_mut().for_each(|b| b.set_tokens(tokens));
     }
 
     /// For previews: opens `page` on its `tab`, and never writes Evi's settings
@@ -345,9 +442,9 @@ impl Ui {
         self.hand
     }
 
-    /// Evi has the keyboard: a text field or a dialog
+    /// Evi has the keyboard: a text field or a dialog, but no popout without one
     pub fn typing(&self) -> bool {
-        self.focus.is_some() || self.dialog.is_some()
+        self.focus.is_some() || self.dialog.is_some() && !plugin_windows::leaves_keys()
     }
 
     // ---- frame ------------------------------------------------------------------------------
@@ -362,6 +459,7 @@ impl Ui {
 
     fn frame_with_dialog(&mut self, page: Option<&'static str>, pane: Rect, window: Rect, input: &Input, dt: f32) {
         self.dt = dt;
+        self.settled.next_frame();
         self.animating = false;
         self.hand = false;
         self.beam = false;
@@ -387,6 +485,7 @@ impl Ui {
         self.released = input.released;
         self.down = input.down;
         self.view = pane;
+        self.window_rect = window;
         self.input = input.clone();
         // An open dialog takes the mouse from the page
         let mut dialog_mouse = self.mouse;
@@ -470,6 +569,7 @@ impl Ui {
                 self.mark_tooltip(window, rect, &tip);
             }
             self.draw_menu();
+            self.draw_window_name();
             if let Some(t) = turned {
                 self.p.turn_back(t);
             }
@@ -518,6 +618,9 @@ impl Ui {
     }
 
     pub(crate) fn typing_input(&mut self, input: &Input) {
+        if input.chars.contains(&'\u{1b}') && self.escape_window() {
+            return;
+        }
         if self.focus.is_none() && self.dialog.is_some() && input.chars.contains(&'\u{1b}') {
             self.close_dialog();
             return;
@@ -579,6 +682,12 @@ impl Ui {
         2.0 + 24.0 + text.ceil() + icon.map_or(0.0, |_| 22.0)
     }
 
+    /// How wide a row's text can be with its button to the right
+    pub(crate) fn beside_button(&self, w: f32, button: Option<&String>) -> f32 {
+        let taken = button.map_or(0.0, |label| self.button_w(label, None)).max(132.0);
+        (w - 16.0 - taken).max(80.0)
+    }
+
     /// Evi's Button: secondary (or accent), 34 tall with its border
     pub(crate) fn button(&mut self, id: &str, label: &str, icon: Option<&str>, x: f32, y: f32, accent: bool, disabled: bool) -> bool {
         let w = self.button_w(label, icon);
@@ -619,13 +728,13 @@ impl Ui {
         resp.clicked
     }
 
-    /// Evi's Switch: 40x24, the knob slides 16px
     pub(crate) fn switch(&mut self, id: &str, on: bool, x: f32, y: f32) -> bool {
-        let r = Rect::new(x, y, 40.0, 24.0);
+        let r = Rect::new(x, y, SWITCH_W, 24.0);
         let resp = self.hit(r);
         let t = self.ease(&format!("{id}:sw"), on as u8 as f32, 0.15);
-        self.p.fill(r, 12.0, self.c.switch_on.mix(self.c.muted, t));
-        self.p.circle(x + 3.0 + 9.0 + 16.0 * t, y + 12.0, 9.0, Colour::hex("#ffffff"));
+        if let Some(boxes) = self.boxes.as_deref() {
+            self.draw_switch(boxes, r, t);
+        }
         resp.clicked
     }
 
@@ -670,7 +779,9 @@ impl Ui {
         let value = if masked { "\u{2022}".repeat(value.chars().count()) } else { value };
         let tx = r.x + if icon.is_some() { 36.0 } else { 13.0 };
         let tw = r.right() - 12.0 - tx;
-        let style = ts(16.0, 400, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
+        // As Discord's light theme has every input
+        let weight = if self.boxes.as_ref().is_some_and(|b| b.light()) { 500 } else { 400 };
+        let style = ts(16.0, weight, if value.is_empty() { self.c.muted } else { self.c.strong }, 20.0);
         let shown = if value.is_empty() { placeholder } else { &value };
         self.p.clip(Rect::new(tx, r.y, tw, r.h));
         let (w, _) = self.p.text(shown, tx, r.y + 10.0, tw, &style, false);
@@ -725,6 +836,11 @@ impl Ui {
         }
     }
 
+    /// Where menus can go: a dialog's all over the window, a page's on the page, which cuts them off
+    fn menu_room(&self) -> Rect {
+        if self.dialog.is_some() { self.window_rect } else { self.view }
+    }
+
     pub(crate) fn draw_menu(&mut self) {
         let opening = self.menu.as_ref().map(|m| m.id.clone());
         let Some(menu) = self.menu.take() else {
@@ -734,27 +850,32 @@ impl Ui {
             let t = self.ease("menu:t", 0.0, 0.1);
             if t <= 0.02 {
                 self.menu_last = None;
+                self.anim.remove("menu:scroll");
                 return;
             }
-            let row = 36.0;
-            let h = 12.0 + row * last.options.len() as f32 + 2.0;
-            let r = Rect::new(last.anchor.x, last.anchor.bottom() + 4.0, last.anchor.w, h);
-            self.menu_layer(r, t);
-            self.menu_body(&last, r, false);
+            let (r, max_scroll) = menu_layout(last.anchor, last.options.len(), self.menu_room());
+            let scroll = self.anim.get("menu:scroll").unwrap_or(&0.0).clamp(0.0, max_scroll);
+            self.menu_layer(r, t, r.y < last.anchor.y);
+            self.menu_body(&last, r, scroll, max_scroll, false);
             self.menu_layer_end();
             return;
         };
+        let (r, max_scroll) = menu_layout(menu.anchor, menu.options.len(), self.menu_room());
         // A menu opening (or a different one) starts from closed: Discord's popouts scale and fade in
         if self.menu_last.as_ref().map(|m| m.id.clone()) != opening || !self.anim.contains_key("menu:t") {
             self.anim.insert("menu:t".into(), 0.0);
+            self.anim.insert("menu:scroll".into(), menu_scroll_to(menu.selected, r.h, max_scroll));
         }
         let t = self.ease("menu:t", 1.0, 0.15);
-        let row = 36.0;
-        let h = 12.0 + row * menu.options.len() as f32 + 2.0;
-        let r = Rect::new(menu.anchor.x, menu.anchor.bottom() + 4.0, menu.anchor.w, h);
+        let mut scroll = *self.anim.get("menu:scroll").unwrap_or(&0.0);
+        if self.menu_mouse.is_some() && self.input.wheel != 0.0 {
+            scroll -= self.input.wheel / 120.0 * 48.0;
+        }
+        scroll = scroll.clamp(0.0, max_scroll);
+        self.anim.insert("menu:scroll".into(), scroll);
         self.menu_rect = Some(r);
-        self.menu_layer(r, t);
-        let picked = self.menu_body(&menu, r, true);
+        self.menu_layer(r, t, r.y < menu.anchor.y);
+        let picked = self.menu_body(&menu, r, scroll, max_scroll, true);
         self.menu_layer_end();
         self.menu_last = Some(menu.clone());
         if let Some(i) = picked {
@@ -768,10 +889,10 @@ impl Ui {
         }
     }
 
-    /// Scales (95% to 100%, from its top edge) and fades a menu at `t` of the way open
-    fn menu_layer(&self, r: Rect, t: f32) {
+    /// Scales (95% to 100%, from its anchored edge) and fades a menu at `t` of the way open
+    fn menu_layer(&self, r: Rect, t: f32, flip_up: bool) {
         let s = 0.95 + 0.05 * t;
-        let (cx, cy) = (r.x + r.w / 2.0, r.y);
+        let (cx, cy) = (r.x + r.w / 2.0, if flip_up { r.bottom() } else { r.y });
         self.p.set_transform(&paint::scaled(s, cx, cy));
         self.p.push_layer(Rect::new(r.x - 8.0, r.y - 8.0, r.w + 16.0, r.h + 24.0), t);
     }
@@ -782,8 +903,7 @@ impl Ui {
     }
 
     /// Draws a menu's card and rows; with `live`, returns the row clicked
-    fn menu_body(&mut self, menu: &Menu, r: Rect, live: bool) -> Option<usize> {
-        let row = 36.0;
+    fn menu_body(&mut self, menu: &Menu, r: Rect, scroll: f32, max_scroll: f32, live: bool) -> Option<usize> {
         // Discord's shadow-high, softly
         for i in 0..6 {
             let f = i as f32;
@@ -791,10 +911,16 @@ impl Ui {
         }
         self.p.fill(r, 8.0, self.c.popout);
         self.p.stroke(r, 8.0, 1.0, self.c.popout_border);
+        let list_clip = Rect::new(r.x + 1.0, r.y + MENU_PAD, (r.w - 2.0).max(0.0), (r.h - 2.0 * MENU_PAD).max(0.0));
+        let row_w = r.w - if max_scroll > 0.5 { 20.0 } else { 14.0 };
+        self.p.clip(list_clip);
         let mut picked = None;
         for (i, label) in menu.options.iter().enumerate() {
-            let o = Rect::new(r.x + 7.0, r.y + 7.0 + i as f32 * row, r.w - 14.0, row);
-            let hover = live && self.menu_mouse.is_some_and(|(x, y)| o.contains(x, y));
+            let o = Rect::new(r.x + MENU_PAD, r.y + MENU_PAD + i as f32 * MENU_ROW - scroll, row_w, MENU_ROW);
+            if o.bottom() <= list_clip.y || o.y >= list_clip.bottom() {
+                continue;
+            }
+            let hover = live && self.menu_mouse.is_some_and(|(x, y)| list_clip.contains(x, y) && o.contains(x, y));
             if hover {
                 self.hand = true;
             }
@@ -805,13 +931,20 @@ impl Ui {
                 self.p.fill(o, 6.0, self.c.selected);
             }
             let colour = if hover || sel { self.c.strong } else { self.c.default };
-            self.p.text(label, o.x + 10.0, o.y + 8.0, o.w - 44.0, &ts(15.0, if sel { 500 } else { 400 }, colour, 20.0), false);
+            self.p.text(label, o.x + 10.0, o.y + 8.0, (o.w - 44.0).max(0.0), &ts(15.0, if sel { 500 } else { 400 }, colour, 20.0), false);
             if sel {
                 self.icon("tick", o.right() - 10.0 - 18.0, o.y + 9.0, 18.0, self.c.brand);
             }
-            if hover && self.released && o.contains(self.press_at.0, self.press_at.1) {
+            if hover && self.released && list_clip.contains(self.press_at.0, self.press_at.1) && o.contains(self.press_at.0, self.press_at.1) {
                 picked = Some(i);
             }
+        }
+        self.p.unclip();
+        if max_scroll > 0.5 {
+            let track = Rect::new(r.right() - 7.0, list_clip.y + 2.0, 4.0, (list_clip.h - 4.0).max(8.0));
+            let thumb_h = (track.h * r.h / (r.h + max_scroll)).max(24.0).min(track.h);
+            let thumb_y = track.y + (track.h - thumb_h) * (scroll / max_scroll);
+            self.p.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), 2.0, self.c.thumb);
         }
         picked
     }
@@ -1174,7 +1307,7 @@ impl Ui {
 
         // Name, badges, byline
         let tx = ix + 48.0;
-        let title_w = iw - 48.0 - 12.0 - 40.0;
+        let title_w = iw - 48.0 - 12.0 - SWITCH_W;
         let name_s = ts(16.0, 600, self.c.strong, 20.0);
         // Pulled by Evi (pulls.rs): it doesn't run, and the card says why instead of what it does
         let pull = crate::pulls::pull_for(&pl.id, &pl.version);
@@ -1195,7 +1328,7 @@ impl Ui {
             bx += self.badge(b, bx, y + 2.0, warn) + 8.0;
         }
         self.p.text(&Self::byline(&pl), tx, y + 22.0, title_w, &ts(12.0, 400, self.c.muted, 16.0), false);
-        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - 40.0, y + 7.0) {
+        if self.switch(&format!("pl:{}", pl.id), on, r.right() - 15.0 - SWITCH_W, y + 7.0) {
             self.data.set_enabled(&pl.id, !on);
             self.data.save();
             self.undo = None;
@@ -1305,11 +1438,25 @@ impl Ui {
         // It grows in from nothing (ease starts a new key at its target, so without this the
         // dialog appeared at once); opened again while closing, it turns back from where it is
         self.anim.entry("dialog".into()).or_insert(0.0);
-        if self.dialog.as_ref() != Some(&d) {
+        if d == Dialog::Plugin {
+            dialogs::hand_over();
+        }
+        let over_settings = matches!(&self.dialog, Some(Dialog::Settings(id)) if d == Dialog::Plugin && plugin_windows::popouts_of(id));
+        if over_settings {
+            self.under = self.dialog.take().and_then(|d| if let Dialog::Settings(id) = d { Some(id) } else { None });
+            self.boxes.iter_mut().for_each(|b| b.cards.clear());
+        } else {
+            self.under = None;
+            self.forget_panels();
+        }
+        if self.dialog.as_ref() != Some(&d) && !over_settings {
             self.anim.remove("dialog:scroll");
         }
         self.dialog = Some(d);
         self.dialog_open = true;
+        self.question = Default::default();
+        // It can be drawn in this same frame, where the click that opened it isn't one on it
+        (self.pressed, self.released) = (false, false);
         self.focus = None;
         self.menu = None;
     }
@@ -1318,7 +1465,12 @@ impl Ui {
         if matches!(self.dialog, Some(Dialog::Plugin)) {
             dialogs::close_from_ui();
         }
+        self.under = None;
+        self.forget_panels();
         self.dialog_open = false;
+        self.focus = None;
+        self.menu = None;
+        self.plugin_dialog_key = None;
         self.mark_bitmaps.sweep();
         self.anim
             .retain(|k, _| !k.starts_with("review:") && !k.starts_with("close-image:"));
@@ -1337,6 +1489,9 @@ impl Ui {
         if !self.dialog_open && t <= 0.01 {
             self.dialog = None;
             self.anim.remove("dialog");
+            return;
+        }
+        if d == Dialog::Plugin && self.own_windows(window) {
             return;
         }
         self.p.fill(window, 0.0, Colour([0.0, 0.0, 0.0, 0.7 * t]));
@@ -1451,10 +1606,16 @@ impl Ui {
             self.dialog = None;
             return;
         };
-        let items = crate::plugins::ui(id);
+        let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
-        let w = 520.0_f32.min(window.w - 32.0);
-        let inner = w - 32.0;
+        let mouse = self.begin_panels(&items);
+        // Cards and rows of Evi's own controls come as `Styled` items too, without a style
+        let designs = items.iter().any(|i| matches!(i, UiItem::Styled { root, .. } if root.widget.style().is_some()));
+        if !designs && self.beneath.is_none() {
+            self.forget_panels();
+        }
+        let (w, most_h) = settings_room(window);
+        let inner = w - 2.0 * SETTINGS_PAD;
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let note_s = ts(14.0, 400, self.c.subtle, 18.0);
@@ -1464,9 +1625,20 @@ impl Ui {
         for it in &items {
             // As each is drawn: a switch row by general_switch_row, the others beside their controls
             let h = match it {
+                UiItem::Styled { key, root, .. } if root.widget.style().is_some() => {
+                    heights.push(self.panel_height(*key, root, inner));
+                    continue;
+                }
+                // As high as they are: the 34 below is for rows with a control
+                UiItem::Styled { .. } | UiItem::Widget { widget: evi_plugin::extensions::ui::Widget::Text { .. }, .. } => {
+                    heights.push(self.extension_height(it, inner));
+                    continue;
+                }
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
+                UiItem::Hidden(_) => 0.0,
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
+                    let tw = if let UiItem::Row { button, .. } = it { self.beside_button(inner, button.as_ref()) } else { tw };
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     lh + if description.is_empty() { 0.0 } else { 4.0 + self.p.layout(description, &desc_s, tw, true).2 }
                 }
@@ -1482,18 +1654,19 @@ impl Ui {
         let content_h: f32 = heights.iter().sum::<f32>() + 20.0 * heights.len().saturating_sub(1) as f32 + off;
         let head = 16.0 + 24.0 + 16.0;
         let foot = 16.0 + 34.0 + 16.0;
-        let h = (head + content_h + 24.0 + foot).min(window.h - 48.0);
+        let h = (head + content_h + 24.0 + foot).min(most_h);
         let body_h = h - head - foot;
         let x = window.x + (window.w - w) / 2.0;
         let y = window.y + (window.h - h) / 2.0;
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        self.p.set_transform(&paint::scaled(s, cx, cy));
+        let transform = paint::scaled(s, cx, cy);
+        self.p.set_transform(&transform);
         self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let r = Rect::new(x, y, w, h);
-        self.p.fill(r, 12.0, self.c.popout);
-        self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
-        self.p.text(&p.name, x + 16.0, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
+        self.p.fill(r, 16.0, self.c.dialog);
+        self.p.stroke(r, 16.0, 1.0, self.c.popout_border);
+        self.p.text(&p.name, x + SETTINGS_PAD, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
         if self.icon_button("dialog-close", "close", x + w - 16.0 - 32.0 + 6.0, y + 12.0) {
             self.close_dialog();
         }
@@ -1501,7 +1674,8 @@ impl Ui {
         let body = Rect::new(x, y + head, w, body_h);
         let max_scroll = (content_h + 24.0 - body_h).max(0.0);
         let mut scroll = *self.anim.get("dialog:scroll").unwrap_or(&0.0);
-        if self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
+        let scrolls_inside = self.boxes.as_ref().is_some_and(|b| b.scrolls_here && !b.panels.is_empty());
+        if !scrolls_inside && self.menu.is_none() && self.menu_mouse.is_none() && self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
             scroll -= self.input.wheel / 120.0 * 60.0;
         }
         scroll = scroll.clamp(0.0, max_scroll);
@@ -1511,18 +1685,22 @@ impl Ui {
         self.p.clip(body);
         let mut by = body.y - scroll;
         if !running {
-            self.p.text("Turn it on to use these. Changes are kept for then.", x + 16.0, by, inner, &note_s, true);
+            self.p.text("Turn it on to use these. Changes are kept for then.", x + SETTINGS_PAD, by, inner, &note_s, true);
             by += off;
         }
         let mut changed = false;
         for (it, ih) in items.iter().zip(&heights) {
             match it {
-                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
-                    changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
+                UiItem::Styled { key, scope, root } if root.widget.style().is_some() => {
+                    self.draw_panel(id, (*scope, *key, root), Rect::new(x + SETTINGS_PAD, by, inner, *ih), body, transform);
                 }
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Styled { .. } => {
+                    changed |= self.extension_item(id, it, Rect::new(x + SETTINGS_PAD, by, inner, *ih));
+                }
+                UiItem::Hidden(_) => {}
                 UiItem::Switch { key, label, description, default } => {
                     let on = self.data.plugin_setting(id, key).and_then(|v| v.as_bool()).unwrap_or(*default);
-                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + 16.0, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
+                    let (_, clicked) = self.general_switch_row(&format!("ps:{id}:{key}"), label, description, on, x + SETTINGS_PAD, by + (ih - self.switch_row_h(label, description, inner)) / 2.0, inner);
                     if clicked && body.contains(self.press_at.0, self.press_at.1) {
                         self.data.set_plugin_setting(id, key, serde_json::json!(!on));
                         changed = true;
@@ -1530,15 +1708,15 @@ impl Ui {
                 }
                 UiItem::Number { key, label, description, default, min, max, step } => {
                     let v = self.data.plugin_setting(id, key).and_then(|v| v.as_i64()).unwrap_or(*default).clamp(*min, *max);
-                    self.p.text(label, x + 16.0, by, tw, &label_s, true);
+                    self.p.text(label, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     if !description.is_empty() {
-                        self.p.text(description, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(description, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     // − value +
                     let bw = self.button_w("+", None);
                     let vw = 56.0;
-                    let bx = x + 16.0 + inner - bw * 2.0 - vw;
+                    let bx = x + SETTINGS_PAD + inner - bw * 2.0 - vw;
                     let byy = by + (ih - 34.0) / 2.0;
                     let inside = body.contains(self.press_at.0, self.press_at.1);
                     if self.button(&format!("ps:{id}:{key}:-"), "\u{2212}", None, bx, byy, false, v <= *min) && inside {
@@ -1558,7 +1736,7 @@ impl Ui {
                     let fid = format!("ps:{id}:{key}");
                     let stored = self.data.plugin_setting(id, key).cloned();
                     let value = stored.as_ref().and_then(|v| if *secret { crate::secret::reveal(v) } else { v.as_str().map(String::from) }).unwrap_or_else(|| default.clone());
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     // The field shows what's saved, except while it's being typed in
                     if self.focus.as_deref() != Some(fid.as_str()) {
                         self.text.insert(fid.clone(), value.clone());
@@ -1572,7 +1750,7 @@ impl Ui {
                             t.truncate(cut);
                         }
                     }
-                    self.field_masked(&fid, placeholder, Rect::new(x + 16.0, fy, inner, 40.0), None, *secret);
+                    self.field_masked(&fid, placeholder, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0), None, *secret);
                     let now = self.text.get(&fid).cloned().unwrap_or_default();
                     if now != value {
                         let saved = if *secret { crate::secret::protect(&now) } else { Some(serde_json::json!(now)) };
@@ -1588,9 +1766,9 @@ impl Ui {
                 UiItem::Select { key, label, description, default, choices } => {
                     let cur = self.data.plugin_setting(id, key).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| default.clone());
                     let sel = choices.iter().position(|c| c.0 == cur).unwrap_or(0);
-                    let fy = self.option_heading(label, description, x + 16.0, by, inner, &label_s, &desc_s);
+                    let fy = self.option_heading(label, description, x + SETTINGS_PAD, by, inner, &label_s, &desc_s);
                     let labels: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
-                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + 16.0, fy, inner, 40.0)) {
+                    if let Some(i) = self.dropdown(&format!("ps:{id}:{key}"), labels, sel, Rect::new(x + SETTINGS_PAD, fy, inner, 40.0)) {
                         if let Some(c) = choices.get(i).filter(|c| c.0 != cur) {
                             self.data.set_plugin_setting(id, key, serde_json::json!(c.0));
                             changed = true;
@@ -1598,18 +1776,20 @@ impl Ui {
                     }
                 }
                 UiItem::Row { id: row, title, text, button, danger, enabled } => {
-                    self.p.text(title, x + 16.0, by, tw, &label_s, true);
+                    let tw = self.beside_button(inner, button.as_ref());
+                    self.p.text(title, x + SETTINGS_PAD, by, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {
-                        self.p.text(text, x + 16.0, by + lh + 4.0, tw, &desc_s, true);
+                        self.p.text(text, x + SETTINGS_PAD, by + lh + 4.0, tw, &desc_s, true);
                     }
                     if let Some(b) = button {
                         let bw = self.button_w(b, None);
-                        let (bx, byy) = (x + 16.0 + inner - bw, by + (ih - 34.0) / 2.0);
+                        let (bx, byy) = (x + SETTINGS_PAD + inner - bw, by + (ih - 34.0) / 2.0);
                         let usable = *enabled && running;
                         let pressed = if *danger && usable { self.danger_button(&format!("pr:{id}:{row}"), b, bx, byy) } else { self.button(&format!("pr:{id}:{row}"), b, None, bx, byy, false, !usable) };
+                        let meant = self.settled.is(&format!("pr:{id}:{row}"), Rect::new(bx, byy, bw, 34.0), Instant::now());
                         if pressed && usable && body.contains(self.press_at.0, self.press_at.1) {
-                            crate::plugins::press(id, row);
+                            crate::plugins::press(id, row, meant);
                         }
                     }
                 }
@@ -1618,19 +1798,32 @@ impl Ui {
         }
         self.p.unclip();
         self.view = saved_view;
+        self.body_scrollbar(body, scroll, max_scroll);
         if changed {
             self.data.save();
         }
         let fy = y + h - 16.0 - 34.0;
         let cw = self.button_w("Done", None);
-        if self.button("dialog-done", "Done", None, x + w - 16.0 - cw, fy, true, false) {
+        if self.button("dialog-done", "Done", None, x + w - SETTINGS_PAD - cw, fy, true, false) {
             self.close_dialog();
         }
         self.p.pop_layer();
         self.p.set_transform(&paint::IDENTITY);
-        if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
+        let shut = self.boxes.as_ref().is_some_and(|b| b.shut.is_some());
+        self.end_panels(window, id, &items, mouse);
+        if self.released && !self.clicked_any && !shut && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
+    }
+
+    /// At the right edge of a dialog's `body`, while there's more in it than it shows
+    fn body_scrollbar(&self, body: Rect, scroll: f32, max_scroll: f32) {
+        if max_scroll <= 0.5 {
+            return;
+        }
+        let track = Rect::new(body.right() - 8.0, body.y + 4.0, 4.0, (body.h - 8.0).max(8.0));
+        let h = (track.h * body.h / (body.h + max_scroll)).max(28.0).min(track.h);
+        self.p.fill(Rect::new(track.x, track.y + (track.h - h) * (scroll / max_scroll), track.w, h), 2.0, self.c.thumb);
     }
 
     /// A setting's label and description, full width; where its control goes under them
@@ -1647,9 +1840,9 @@ impl Ui {
 
     /// The height `general_switch_row` takes
     fn switch_row_h(&self, label: &str, desc: &str, w: f32) -> f32 {
-        let tw = w - 16.0 - 40.0;
+        let tw = w - 16.0 - SWITCH_W;
         let lh = self.p.layout(label, &ts(16.0, 500, self.c.strong, 20.0), tw, true).2.max(20.0);
-        lh + 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2
+        lh + if desc.is_empty() { 0.0 } else { 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2 }
     }
 
     pub(crate) fn danger_button(&mut self, id: &str, label: &str, x: f32, y: f32) -> bool {
@@ -1692,4 +1885,49 @@ pub(crate) enum Dialog {
 /// The clipboard's text (Ctrl+V into a text field), at most 4096 characters of it
 fn clipboard() -> String {
     crate::sys::read_clipboard().chars().take(4096).collect()
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    const ROOM: Rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+
+    #[test]
+    fn a_menu_opens_below_flips_above_and_scrolls() {
+        let button = |y| Rect::new(100.0, y, 200.0, 40.0);
+        assert_eq!(menu_layout(button(100.0), 3, ROOM), (Rect::new(100.0, 144.0, 200.0, 122.0), 0.0), "it fits below");
+        assert_eq!(menu_layout(button(540.0), 3, ROOM), (Rect::new(100.0, 414.0, 200.0, 122.0), 0.0), "only above");
+        let (r, scroll) = menu_layout(button(100.0), 20, ROOM);
+        assert_eq!((r, scroll), (Rect::new(100.0, 144.0, 200.0, 320.0), 14.0 + 20.0 * 36.0 - 320.0));
+        // 600 - 8 - 244 below, which is less than what it takes, but the most there is
+        let (r, scroll) = menu_layout(button(200.0), 9, Rect { h: 480.0, ..ROOM });
+        assert_eq!((r, scroll), (Rect::new(100.0, 244.0, 200.0, 228.0), 338.0 - 228.0));
+        assert_eq!(menu_layout(Rect::new(700.0, 100.0, 200.0, 40.0), 3, ROOM).0.x, 592.0, "never past the right edge");
+    }
+
+    #[test]
+    fn a_menu_has_a_place_in_any_window() {
+        let button = Rect::new(10.0, 20.0, 200.0, 40.0);
+        assert_eq!(menu_layout(button, 2, Rect::default()), (Rect::new(10.0, 64.0, 200.0, 86.0), 0.0), "no window yet");
+        for (w, h) in [(1.0, 1.0), (30.0, 40.0), (200.0, 66.0), (5000.0, 20.0)] {
+            for options in [0, 1, 2, 500] {
+                let (r, scroll) = menu_layout(button, options, Rect::new(0.0, 0.0, w, h));
+                assert!([r.x, r.y, r.w, r.h, scroll].iter().all(|v| v.is_finite()) && r.h >= 14.0 && scroll >= 0.0);
+                assert!(r.x >= 8.0 && r.y >= 8.0 && r.h <= 320.0, "{w}x{h}, {options}: {r:?}");
+                assert_eq!(r.h + scroll, 14.0 + 36.0 * options as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_menu_opens_at_what_is_selected() {
+        let (r, most) = menu_layout(Rect::new(0.0, 0.0, 200.0, 40.0), 20, ROOM);
+        assert_eq!(menu_scroll_to(0, r.h, most), 0.0);
+        assert_eq!(menu_scroll_to(19, r.h, most), most);
+        assert_eq!(menu_scroll_to(usize::MAX, r.h, most), most);
+        let top = 7.0 + 10.0 * 36.0 - menu_scroll_to(10, r.h, most);
+        assert_eq!(top + 18.0, r.h / 2.0);
+        assert_eq!(menu_scroll_to(2, 122.0, 0.0), 0.0, "a short one doesn't scroll");
+    }
 }

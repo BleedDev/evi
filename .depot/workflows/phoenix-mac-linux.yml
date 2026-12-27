@@ -1,0 +1,95 @@
+# Evi for Phoenix for the Mac and Linux, built by Depot CI. Started by hand only, and it publishes nothing:
+# what it builds is in the run's artifacts.
+#
+#   depot ci run --workflow .depot/workflows/phoenix-mac-linux.yml
+#
+# One system alone: --job linux, or --job mac. Once this file is on the main branch, this works too, and also
+# tries Evi in that Discord on the Mac:
+#   depot ci dispatch --repo BleedDev/evi --workflow phoenix-mac-linux.yml --ref main --input discord=2.0.102170
+name: Phoenix for Mac and Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      discord:
+        description: Phoenix build to try Evi in on the Mac (empty = don't)
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  HOST: phoenix/host
+  RUST: "1.98.0"
+  PLUGINS: message-logger last-seen silent-typing
+
+jobs:
+  # evi-setup-linux: the program people run, as an archive, and its plugins
+  linux:
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: bash $HOST/tools/linux/ci.sh "$RUNNER_TEMP/evi" $PLUGINS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: evi-setup-linux
+          path: ${{ runner.temp }}/evi/
+
+  # evi-setup-mac: the setup, and Evi itself for both kinds of Mac
+  mac:
+    runs-on: depot-macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: bash $HOST/tools/mac/build.sh test --release
+      - run: bash $HOST/tools/mac/release.sh
+      - run: bash $HOST/tools/mac/plugins.sh . "$RUNNER_TEMP/plugins" $PLUGINS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: evi-setup-mac
+          path: ${{ env.HOST }}/evi_setup_mac/target/mac/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: evi-plugins-mac
+          path: ${{ runner.temp }}/plugins/
+      # First whether macOS lets the load test do what hooks need, then Evi itself
+      - name: Evi in Discord's own app
+        if: inputs.discord != ''
+        env:
+          VERSION: ${{ inputs.discord }}
+        run: bash $HOST/tools/mac/real-app.sh "$VERSION" "$HOST/evi_setup_mac/target/mac" "$RUNNER_TEMP/plugins"
+
+  mac-tests:
+    runs-on: depot-macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: cargo test --release --locked -p evi_core -p evi_chain
+        working-directory: ${{ env.HOST }}
+      - name: Hook engine, signed as Discord will be
+        if: "!cancelled()"
+        env:
+          CARGO: --locked
+        run: bash $HOST/tools/mac/hooks.sh
+
+  # Evi's hooks with the Mac's Phoenix's own code running through them, on a Linux with such a processor
+  mac-code:
+    runs-on: depot-ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - name: Tests, and Phoenix's own code
+        env:
+          VERSION: ${{ inputs.discord }}
+        run: |
+          app=
+          [ -z "$VERSION" ] || app=$(bash $HOST/tools/mac/get-app.sh "$VERSION" arm64 "$RUNNER_TEMP/app")
+          bash $HOST/tools/mac/check.sh $app

@@ -253,6 +253,17 @@ pub(super) struct Mask {
     pub cover: Vec<u8>,
 }
 
+impl Mask {
+    #[inline]
+    pub fn at(&self, x: i32, y: i32) -> u8 {
+        let (x, y) = (x - self.left, y - self.top);
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return 0;
+        }
+        self.cover.get(y as usize * self.w as usize + x as usize).copied().unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

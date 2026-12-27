@@ -1,65 +1,22 @@
 //! Whether a plugin may read your saved chats (history, search, drafts). Evi asks the first time a
-//! plugin wants them and keeps the answer; its settings have a row to change it.
-use super::{history, review, Ticket};
-use crate::{host::HostCtx, plugins::UiItem};
+//! plugin wants them and keeps the answer for the account shown; its settings have a row to change it.
+//! What you type, as you type it, is a question of its own (`TYPING`).
+use super::{consent::Consent, history};
+use crate::host::HostCtx;
 use evi_plugin::extensions::{stores::{EntityKind, StoreKind}, Action, Error, Query};
-use std::{
-    collections::BTreeMap,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
-    time::Duration,
+use std::sync::{Arc, Mutex};
+
+pub(super) static SAVED: Consent = Consent {
+    file: "chat-access.json",
+    row: "evi.chat-access",
+    title: "Reading your chats",
+    asks: "read your chats?",
+    allowed: |_| "It can read and search the messages saved on this PC, DMs included, and your drafts.".into(),
+    refused: "It can't read the messages saved on this PC or your drafts.",
+    scope: |_| "",
+    bit: 1,
+    answers: Mutex::new(None),
 };
-
-/// The row in a plugin's settings (`plugins::press` hands it here, not to the plugin)
-pub(crate) const ROW: &str = "evi.chat-access";
-const ASK_FOR: Duration = Duration::from_secs(60);
-
-/// Answers by plugin id, as in chat-access.json
-static ANSWERS: Mutex<Option<BTreeMap<String, bool>>> = Mutex::new(None);
-/// One question at a time, whichever plugin asks
-static ASKING: AtomicBool = AtomicBool::new(false);
-
-struct Asking;
-impl Drop for Asking {
-    fn drop(&mut self) {
-        ASKING.store(false, Ordering::Release);
-    }
-}
-
-fn with<R>(f: impl FnOnce(&mut BTreeMap<String, bool>) -> R) -> R {
-    let mut g = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(|| {
-        std::fs::read_to_string(crate::data::dir().join("chat-access.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }))
-}
-
-fn answer(id: &str) -> Option<bool> {
-    with(|a| a.get(id).copied())
-}
-
-/// None forgets the answer, so Evi asks again
-fn set(id: &str, allow: Option<bool>) {
-    with(|a| {
-        let before = match allow {
-            Some(v) => a.insert(id.into(), v),
-            None => a.remove(id),
-        };
-        if before == allow {
-            return;
-        }
-        let text = serde_json::to_string(a).expect("chat access");
-        if let Err(e) = crate::data::write_atomic(&crate::data::dir().join("chat-access.json"), &text) {
-            crate::log(&format!("plugins: couldn't save who may read chats: {e}"));
-        }
-    });
-}
-
-/// A removed plugin is asked about again if it comes back
-pub(crate) fn forget(id: &str) {
-    set(id, None);
-}
 
 pub(super) fn reads(query: &Query) -> bool {
     match query {
@@ -70,13 +27,43 @@ pub(super) fn reads(query: &Query) -> bool {
     }
 }
 
+/// Events that carry what you write
+pub(super) fn private(event: &str) -> bool {
+    event == crate::composer::TYPED
+}
+
+pub(super) static TYPING: Consent = Consent {
+    file: "typing-access.json",
+    row: "evi.typing-access",
+    title: "Reading what you type",
+    asks: "read what you type?",
+    allowed: |_| "It sees what's in the message box as you type it, also what you never send.".into(),
+    refused: "It can't see what you type.",
+    scope: |_| "",
+    bit: 2,
+    answers: Mutex::new(None),
+};
+
+/// Whether a plugin gets an event. Events come by themselves, so an unanswered question isn't asked
+/// again with every key.
+pub(in crate::plugins) fn may_hear(ctx: &Arc<HostCtx>, event: &str) -> bool {
+    if !private(event) {
+        return true;
+    }
+    TYPING.answer(ctx).unwrap_or_else(|| {
+        TYPING.may_ask(ctx);
+        let _ = TYPING.ask(ctx, |_, _, _| ());
+        false
+    })
+}
+
 /// For a query, which can't wait: refused while Evi asks, answered once you allowed it
 pub(super) fn check(ctx: &Arc<HostCtx>) -> Result<(), Error> {
-    match answer(&ctx.id) {
+    match SAVED.answer(ctx) {
         Some(true) => Ok(()),
         Some(false) => Err(Error::Refused),
         None => {
-            let _ = ask(ctx, |_, _, _| ());
+            let _ = SAVED.ask(ctx, |_, _, _| ());
             Err(Error::Refused)
         }
     }
@@ -85,10 +72,10 @@ pub(super) fn check(ctx: &Arc<HostCtx>) -> Result<(), Error> {
 /// A history job: it starts once you allow it, or ends with `Error::Refused`
 pub(super) fn start(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     action.validate()?;
-    match answer(&ctx.id) {
+    match SAVED.answer(ctx) {
         Some(true) => run(ctx, tag, action),
         Some(false) => Err(Error::Refused),
-        None => ask(ctx, move |ctx, ticket, yes| {
+        None => SAVED.ask(ctx, move |ctx, ticket, yes| {
             let started = if yes { run(ctx, tag, action) } else { Err(Error::Refused) };
             if let Err(e) = started {
                 history::refuse(ctx, ticket, tag, e);
@@ -105,70 +92,12 @@ fn run(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     }
 }
 
-fn ask(ctx: &Arc<HostCtx>, then: impl FnOnce(&Arc<HostCtx>, Ticket, bool) + Send + 'static) -> Result<(), Error> {
-    let ticket = Ticket::capture(ctx)?;
-    if ASKING.swap(true, Ordering::AcqRel) {
-        return Err(Error::Refused);
-    }
-    let asking = Asking;
-    let ctx = ctx.clone();
-    std::thread::Builder::new()
-        .name("evi chat access".into())
-        .spawn(move || {
-            let valid = || ticket.valid(&ctx) && ctx.alive.read().is_ok_and(|alive| *alive);
-            // No answer (closed, timed out, another account) isn't a no: Evi asks again next time
-            let said = question(&ctx).ok().and_then(|q| q.answer(ASK_FOR, valid)).filter(|_| valid());
-            if said.is_some() {
-                set(&ctx.id, said);
-            }
-            drop(asking);
-            then(&ctx, ticket, said == Some(true));
-        })
-        .map(|_| ())
-        .map_err(|_| Error::Failed("couldn't ask".into()))
-}
-
-fn question(ctx: &Arc<HostCtx>) -> Result<review::ConfirmGuard, Error> {
-    let name = crate::plugins::installed()
-        .into_iter()
-        .find(|p| p.id == ctx.id)
-        .map(|p| p.name)
-        .filter(|n| !n.trim().is_empty() && n.len() <= 100 && review::plain(n))
-        .unwrap_or_else(|| ctx.id.clone());
-    review::confirm(
-        ctx,
-        format!("Let {name} read your chats?"),
-        "It can then read and search the messages saved on this PC, DMs included, and your drafts. You can change this in its settings.".into(),
-        "Allow",
-        false,
-    )
-}
-
-/// The settings row, once you've answered
-pub(super) fn row(id: &str) -> Option<UiItem> {
-    let allowed = answer(id)?;
-    let (text, button) = if allowed {
-        ("It can read and search the messages saved on this PC, DMs included, and your drafts.", "Turn off")
-    } else {
-        ("It can't read the messages saved on this PC or your drafts.", "Allow")
-    };
-    Some(UiItem::Row { id: ROW.into(), title: "Reading your chats".into(), text: text.into(), button: Some(button.into()), danger: false, enabled: true })
-}
-
-pub(crate) fn pressed(id: &str) {
-    let Some(allowed) = answer(id) else { return };
-    set(id, Some(!allowed));
-    if allowed {
-        history::cancel_plugin(id);
-    }
-    crate::render::wake();
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::{consent, review}, *};
+    use crate::plugins::UiItem;
     use evi_plugin::extensions::{history::*, stores::*};
-    use std::num::NonZeroU64;
+    use std::{num::NonZeroU64, sync::atomic::Ordering, time::Duration};
 
     #[test]
     fn chats_need_your_yes() {
@@ -193,7 +122,8 @@ mod tests {
             let mut people = ctx.people.lock().unwrap();
             (people.revision, people.current_user) = crate::discord::panel_snapshot();
         }
-        assert!(row(&ctx.id).is_none());
+        let row = || consent::rows(&ctx).next();
+        assert!(row().is_none());
         // Unanswered: it's asked, and nothing is read meanwhile
         assert_eq!(check(&ctx), Err(Error::Refused));
         let token = loop {
@@ -202,21 +132,22 @@ mod tests {
         };
         assert_eq!(start(&ctx, 1, Action::HistorySearch(search.clone())), Err(Error::Refused), "one question at a time");
         review::reply(token, true);
-        while ASKING.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
+        while consent::ASKING.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!(check(&ctx), Ok(()));
         let saved = std::fs::read_to_string(crate::data::dir().join("chat-access.json")).unwrap();
-        assert_eq!(serde_json::from_str::<BTreeMap<String, bool>>(&saved).unwrap().get(&ctx.id), Some(&true));
+        assert_eq!(saved, format!(r#"{{"{} 0":true}}"#, ctx.id), "kept with the account it's for");
 
         // Turned off in its settings: refused without asking
-        pressed(&ctx.id);
+        SAVED.set(&ctx, false);
         assert_eq!(check(&ctx), Err(Error::Refused));
         assert_eq!(start(&ctx, 2, Action::HistorySearch(search)), Err(Error::Refused));
         assert!(ctx.people.lock().unwrap().review.is_none());
-        assert!(matches!(row(&ctx.id), Some(UiItem::Row { button: Some(b), .. }) if b == "Allow"));
-        forget(&ctx.id);
-        assert_eq!(answer(&ctx.id), None);
+        assert!(matches!(row(), Some(UiItem::Row { button: Some(b), .. }) if b == "Allow"));
+        consent::forget(&ctx.id);
+        assert_eq!(SAVED.answer(&ctx), None);
 
         match old { Some(v) => std::env::set_var(crate::sys::EVI_DIR_VAR, v), None => std::env::remove_var(crate::sys::EVI_DIR_VAR) }
         let _ = std::fs::remove_dir_all(root);
     }
+
 }

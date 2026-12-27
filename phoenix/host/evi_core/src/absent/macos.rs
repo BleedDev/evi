@@ -48,6 +48,10 @@ pub(crate) mod native_commands {
     pub(crate) fn available() -> bool {
         false
     }
+
+    pub(crate) fn only_you(_channel: u64, _text: &str) -> Result<(), String> {
+        Err("not on this system yet".into())
+    }
 }
 
 /// Right-click menus

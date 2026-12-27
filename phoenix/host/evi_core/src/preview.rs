@@ -8,6 +8,21 @@ mod stage;
 #[cfg(not(windows))]
 #[path = "preview/memory.rs"]
 mod stage;
+#[cfg(windows)]
+pub mod window;
+
+/// Whether the preview tool draws a plugin's own window (a header button opens it)
+pub(crate) fn shows_windows() -> bool {
+    #[cfg(windows)]
+    return window::on();
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
+pub(crate) use stage::Canvas;
+#[cfg(all(test, windows))]
+pub(crate) use stage::read_back;
 
 use std::path::Path;
 
@@ -23,26 +38,38 @@ pub struct Step {
     pub wheel: f32,
 }
 
+/// A picture in memory to draw into
+#[cfg(windows)]
+fn save(out: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    std::fs::write(out, png(w, h, &rgba)).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, steps: &[Step], window: (f32, f32), pane: Rect, scale: f32, out: &Path) -> Result<(), String> {
     let (pw, ph) = ((window.0 * scale).round() as u32, (window.1 * scale).round() as u32);
     let (mut stage, painter) = stage::Stage::new(img, pw, ph, scale)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
-        "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
+        "people" | "counter" | "row" | "settings" => Some(people::Sample::load(&tokens, page)?),
         _ => None,
     };
-    let mut ui = if _sample.is_some() {
+    let mut ui = if _sample.is_some() || page == "popup" {
         // Data::load syncs plugins. The sample isn't installed, so that would unload it.
         let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
         Ui::with_data(painter, tokens, data)
     } else {
         Ui::new(painter, tokens)
     };
-    if matches!(page, "row" | "counter") {
-        let name = if page == "row" { "Row inspector" } else { "Message counter" };
+    if matches!(page, "row" | "counter" | "settings") {
+        // "settings": any plugin's page, called EVI_PLUGIN_NAME
+        let name = match page {
+            "row" => "Row inspector".to_string(),
+            "counter" => "Message counter".to_string(),
+            _ => std::env::var("EVI_PLUGIN_NAME").unwrap_or_else(|_| "Plugin".into()),
+        };
         ui.data.plugins.push(crate::data::Plugin {
-            id: people::ID.into(), name: name.into(), description: String::new(), version: "1".into(),
+            id: people::ID.into(), name, description: String::new(), version: "1".into(),
             authors: vec![], native: false, enabled_by_default: true, has_settings: true, store: false, changelog: vec![],
         });
         ui.open_dialog(crate::ui::Dialog::Settings(people::ID.into()));
@@ -52,7 +79,9 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         // Drawn below
     } else if page == "notices" {
         ui.preview_notices();
-    } else {
+    } else if page == "toast" {
+        ui.preview_status(tab);
+    } else if page != "popup" {
         ui.show_tab(page, tab);
     }
     // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs),
@@ -88,12 +117,14 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
             if page == "people" {
                 people::draw(&ui, win, step.mouse)?;
+            } else if page == "popup" {
+                preview_popup(&mut ui, win, &Input { mouse: step.mouse, ..input })?;
             } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
             } else if page == "card" {
                 card(&ui);
-            } else if page == "notices" {
+            } else if matches!(page, "notices" | "toast") {
                 // Evi's pop-ups over a stand-in for Phoenix's chat (window CSS px, not the pane's)
                 ui.painter().fill(win, 0.0, ui.c.pane);
                 let mut n = input.clone();
@@ -276,6 +307,18 @@ fn preview_plugin() {
     ] {
         crate::plugins::gateway(&mut e.as_bytes().to_vec());
     }
+}
+
+/// The tree in the JSON file at EVI_POPUP, over an icon in the middle
+fn preview_popup(ui: &mut Ui, win: Rect, input: &Input) -> Result<(), String> {
+    use crate::ui::cards::{room, Float};
+    use evi_plugin::extensions::ui::{Node, Side};
+    let path = std::env::var("EVI_POPUP").map_err(|_| "EVI_POPUP names no file")?;
+    let node = std::sync::Arc::new(serde_json::from_slice::<Node>(&std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?);
+    ui.p.fill(win, 0.0, ui.c.pane);
+    let anchor = Rect::new(win.w / 2.0 - 8.0, win.h / 2.0 - 8.0, 16.0, 16.0);
+    ui.float(win, Float { plugin: "preview", key: "popup", node: &node, anchor, side: Side::Above, max_w: room(&node), input, age: 1.0 });
+    Ok(())
 }
 
 /// A stand-in for Phoenix's chat (four messages), then the plugin draws over it

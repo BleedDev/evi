@@ -40,6 +40,8 @@ struct State {
     /// A 1:1 DM's channel id -> the person it's with
     dm_user: HashMap<u64, u64>,
     group_dms: std::collections::HashSet<u64>,
+    /// Every account's servers, those no channel has been heard of in too
+    servers: std::collections::HashSet<u64>,
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
@@ -126,6 +128,15 @@ pub fn me() -> Option<String> {
     }
 }
 
+/// The signed-in account when there's just one (never waits)
+pub(crate) fn only_account() -> Option<u64> {
+    let g = STATE.try_read().ok()?;
+    match g.as_ref()?.users.as_slice() {
+        [one] => id(&one.id),
+        _ => None,
+    }
+}
+
 /// The account Phoenix started on, from its crash reporter's note (crashes/sentry-user: "<pid>
 /// <user id> <n>", written for this run): before Evi has read the user panel, Phoenix already asks
 /// for your badge list (2026-12-20)
@@ -143,7 +154,23 @@ static LAST_ME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// A channel's server, None for a DM or a channel not heard of
 pub fn is_guild(id: &str) -> bool {
     let Ok(id) = id.parse::<u64>() else { return false };
-    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.guild_of.values().any(|g| *g == id))).unwrap_or(false)
+    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.servers.contains(&id) || s.guild_of.values().any(|g| *g == id))).unwrap_or(false)
+}
+
+/// Every server Evi has heard of, those of your other accounts too
+pub(crate) fn servers() -> Vec<u64> {
+    let Ok(state) = STATE.read() else { return vec![] };
+    let Some(s) = state.as_ref() else { return vec![] };
+    let mut all: Vec<u64> = s.servers.iter().chain(s.guild_of.values()).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// Every conversation, with one person or a group
+pub(crate) fn dms() -> Vec<u64> {
+    let Ok(state) = STATE.read() else { return vec![] };
+    state.as_ref().map(|s| s.dm_user.keys().chain(&s.group_dms).copied().collect()).unwrap_or_default()
 }
 
 /// Who a 1:1 DM is with, by its channel id
@@ -351,6 +378,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                     s.guild_of.clear();
                     s.dm_user.clear();
                     s.group_dms.clear();
+                    s.servers.clear();
                 }
             });
             if let Ok(mut last) = LAST_ME.lock() {
@@ -369,6 +397,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
             with(|s| {
                 for g in &r.d.guilds {
                     channels += add_guild(&mut s.guild_of, g);
+                    s.servers.extend(id(&g.id));
                 }
                 for (c, u) in r.d.private_channels.iter().filter_map(Channel::dm) {
                     s.dm_user.insert(c, u);
@@ -389,6 +418,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
             let g: Msg<Guild> = serde_json::from_slice(buf).map_err(e)?;
             with(|s| {
                 add_guild(&mut s.guild_of, &g.d);
+                s.servers.extend(id(&g.d.id));
             });
         }
         "THREAD_LIST_SYNC" => {
@@ -433,7 +463,6 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
 pub(crate) fn fixture_id(name: &str) -> Option<u64> {
     let g = STATE.read().unwrap();
     id(&g.as_ref()?.users.iter().find(|u| u.names.iter().any(|n| n == name))?.id)
@@ -520,6 +549,11 @@ mod tests {
         read("MESSAGE_CREATE", br#"{"t":"MESSAGE_CREATE","d":{"id":"5","channel_id":"90","guild_id":"9","message_reference":{"channel_id":"91","guild_id":"6"},"content":"\"guild_id\":\"1\""}}"#, 0).unwrap();
         assert_eq!(guild_of("90").as_deref(), Some("9"));
         assert_eq!(guild_of("91"), None);
+        // Every server is known, one Phoenix sent no channels for too
+        read("GUILD_CREATE", br#"{"d":{"id":"6"}}"#, 0).unwrap();
+        assert_eq!(servers(), [6, 7, 8, 9]);
+        assert!(is_guild("6") && !is_guild("5"));
+        assert_eq!(dms(), [96]);
         // A second account: both kept, so `me` asks which one Phoenix shows
         read("READY", br#"{"t":"READY","d":{"user":{"id":"43","username":"y"},"guilds":[]}}"#, 2).unwrap();
         assert_eq!(STATE.read().unwrap().as_ref().unwrap().users.len(), 2);

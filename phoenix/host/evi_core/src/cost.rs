@@ -35,7 +35,8 @@ pub static GATEWAY: Part = Part::new("Discord events to plugins");
 pub static LISTS: Part = Part::new("plugins' tinted, labels and notes lists");
 pub static FRAME: Part = Part::new("reading each frame");
 pub static HISTORY: Part = Part::new("loaded messages to plugins");
-static PARTS: [&Part; 4] = [&GATEWAY, &LISTS, &FRAME, &HISTORY];
+pub static UNREAD: Part = Part::new("counting what's unread");
+static PARTS: [&Part; 5] = [&GATEWAY, &LISTS, &FRAME, &HISTORY, &UNREAD];
 
 /// Phoenix's UI thread: the one GPUI draws frames on (frame.rs says which)
 static UI_THREAD: AtomicU32 = AtomicU32::new(0);

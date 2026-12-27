@@ -296,17 +296,11 @@ unsafe fn line_for(model: usize) -> Option<String> {
     #[cfg(target_os = "linux")]
     if let Some(at) = CHANNEL_AT.load(Ordering::Relaxed).checked_sub(1) {
         let channel = crate::gpui_abi::rd::<u64>(model as *const u8, at);
-        if let Some(name) = crate::native_ui::sidebar::available().then(|| crate::native_ui::sidebar::label(channel)).flatten() {
-            return Some(name);
-        }
         fast_user = Some(crate::discord::dm_user(channel)?);
     }
     #[cfg(windows)]
     if crate::native_ui::sidebar::available() {
         let channel = crate::gpui_abi::rd::<u64>(model as *const u8, crate::native_ui::offset(0x015a_dc65, 0x58) as usize);
-        if let Some(name) = crate::native_ui::sidebar::label(channel) {
-            return Some(name);
-        }
         fast_user = crate::discord::dm_user(channel);
     }
     let user = match fast_user {

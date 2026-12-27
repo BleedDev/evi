@@ -5,19 +5,20 @@
 use super::*;
 use crate::{
     gpui_abi,
-    native_rows::lists::{px, Arena, Div, CORNER_RADII},
+    native_rows::{
+        glyph_url,
+        lists::{px, Arena, Div, CORNER_RADII},
+    },
     plugins::{
-        people::{self, Mark},
+        people,
         services::{self, HeaderIcon},
     },
 };
 use evi_plugin::extensions::{
-    ui::{Glyph, Image as UiImage, Mount},
+    ui::{Glyph, Mount},
     HeaderAnchor, Reply,
 };
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
     ffi::c_void,
     mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -34,7 +35,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 const HEADER_PINS_SITE: usize = 0x089f_d572;
 const HEADER_PINS_FN: usize = 0x0891_b9c0;
-const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
+pub(super) const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
 const VEC_GROW_DYN_FN: usize = 0x0025_f640;
 const HITBOX_HOVERED: usize = 0x0b92_d7d0;
 const MOUSE_UP_VEC_OFF: usize = 0x1b0;
@@ -103,13 +104,10 @@ pub(super) fn group() -> Group {
     }
 }
 
-struct IconClick {
-    mount: IconMount,
-    icon: HeaderIcon,
-}
+struct Click(Box<dyn Fn(HeaderAnchor)>);
 
 /// Rust's `drop_in_place::<Box<dyn Fn>>` runs `vtable[0](data)` and skips `__rust_dealloc`
-/// when `vtable[1]` (size) is 0, so GPUI frees `IconClick` through our allocator only.
+/// when `vtable[1]` (size) is 0, so GPUI frees `Click` through our allocator only.
 static MOUSE_UP_VT: LazyLock<gpui_abi::DynVt> = LazyLock::new(|| {
     gpui_abi::DynVt([
         drop_click as *const () as usize,
@@ -124,7 +122,7 @@ static MOUSE_UP_VT: LazyLock<gpui_abi::DynVt> = LazyLock::new(|| {
 unsafe extern "C" fn drop_click(data: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !data.is_null() {
-            drop(Box::from_raw(data.cast::<IconClick>()));
+            drop(Box::from_raw(data.cast::<Click>()));
         }
     }));
 }
@@ -169,12 +167,15 @@ unsafe extern "C" fn on_mouse_up(
         if !hovered(hitbox, window) {
             return;
         }
-        let click = &*data.cast::<IconClick>();
+        let click = &*data.cast::<Click>();
         let hwnd = crate::pages::main_hwnd().unwrap_or(0);
         #[cfg(windows)]
         let (x, y) = pressed_at(hwnd, event);
         #[cfg(not(windows))]
         let (x, y) = pressed_at(window, event);
+        if !services::gestures::went_down_by(x, y) {
+            return;
+        }
         let anchor = HeaderAnchor {
             window: hwnd as u64,
             left: (x - 16).max(0),
@@ -182,20 +183,19 @@ unsafe extern "C" fn on_mouse_up(
             right: (x + 16).max(0),
             bottom: (y + 16).max(0),
         };
-        if matches!(services::mount_icon_pressed(click.mount.as_mount(), &click.icon, anchor), Some(Reply::Pass)) {
-            crate::render::open_plugin_dialog(click.icon.id.clone());
-        }
+        (click.0)(anchor);
     }));
 }
 
-unsafe fn attach_mouse_up(div: &mut Div, mount: IconMount, icon: HeaderIcon) {
-    listen(div, || Box::into_raw(Box::new(IconClick { mount, icon })) as usize)
+/// What a Div listens to and how it looks, for as long as the Div stays where it is
+pub(super) unsafe fn interactivity(div: &mut Div) -> *mut u8 {
+    let interactivity: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
+    interactivity(div)
 }
 
-unsafe fn listen(div: &mut Div, click: impl FnOnce() -> usize) {
-    let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
+pub(super) unsafe fn attach_mouse_up(div: &mut Div, press: Box<dyn Fn(HeaderAnchor)>) {
     let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(at(VEC_GROW_DYN_FN));
-    let interactivity = interactivity_fn(div);
+    let interactivity = interactivity(div);
     if interactivity.is_null() {
         return;
     }
@@ -210,32 +210,20 @@ unsafe fn listen(div: &mut Div, click: impl FnOnce() -> usize) {
         return;
     }
     let vt: *const gpui_abi::DynVt = &*MOUSE_UP_VT;
-    buf.add(len).write([click(), vt as usize]);
+    let boxed = Box::into_raw(Box::new(Click(press)));
+    buf.add(len).write([boxed as usize, vt as usize]);
     vec_ptr.add(16).cast::<usize>().write(len + 1);
 }
 
-thread_local! {
-    static ICON_CACHE: RefCell<VecDeque<(String, UiImage, u32, Option<Arc<str>>)>> =
-        const { RefCell::new(VecDeque::new()) };
-}
+/// Logical pixels
+const ICON: f32 = 20.0;
 
 fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
-    ICON_CACHE.with_borrow_mut(|cache| {
-        if let Some((_, _, _, uri)) = cache.iter().find(|(id, img, c, _)| *id == icon.id && *img == icon.image && *c == argb) {
-            return uri.clone();
-        }
-        let glyph = Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None };
-        let uri = Mark::glyph(&glyph, &icon.id).and_then(|m| Mark::png(&m.pixels)).map(Arc::from);
-        if cache.len() >= 32 {
-            cache.pop_front();
-        }
-        cache.push_back((icon.id.clone(), icon.image.clone(), argb, uri.clone()));
-        uri
-    })
+    glyph_url(&Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None }, ICON)
 }
 
 /// GPUI's `flex_none()`: no growing, no shrinking, basis auto
-unsafe fn flex_none(style: *mut u8) {
+pub(super) unsafe fn flex_none(style: *mut u8) {
     style.add(0xf0).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
     style.add(0xf8).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
     style.add(0x238).cast::<u64>().write(0xffff_ffff);
@@ -272,12 +260,16 @@ pub(super) unsafe fn append_icon_buttons(
         let mut btn = arena.cell(32.0, 32.0);
         button_style(arena.style_mut(&mut btn));
 
-        let mut inner = arena.cell(20.0, 20.0);
+        let mut inner = arena.cell(ICON, ICON);
         flex_none(arena.style_mut(&mut inner));
         arena.push_image((&mut inner as *mut Div).cast(), &uri);
         arena.child((&mut btn as *mut Div).cast(), &mut inner);
 
-        attach_mouse_up(&mut btn, mount, icon);
+        attach_mouse_up(&mut btn, Box::new(move |anchor| {
+            if matches!(services::mount_icon_pressed(mount.as_mount(), &icon, anchor), Some(Reply::Pass)) {
+                crate::render::open_plugin_dialog(icon.id.clone());
+            }
+        }));
         arena.child(parent.cast(), &mut btn);
     }
 }
@@ -347,13 +339,13 @@ mod tests {
             let mut div: Div = unsafe { std::mem::zeroed() };
             unsafe {
                 (&mut div as *mut Div).cast::<*mut usize>().write(element.as_mut_ptr());
-                listen(&mut div, || 8);
-                listen(&mut div, || 16);
+                attach_mouse_up(&mut div, Box::new(|_| {}));
+                attach_mouse_up(&mut div, Box::new(|_| {}));
             }
             let [room, list, n] = [0, 1, 2].map(|i| element[MOUSE_UP_VEC_OFF / 8 + i]);
             assert_eq!((room, n), (4, 2));
             let calls = (&*MOUSE_UP_VT as *const gpui_abi::DynVt) as usize;
-            assert_eq!(unsafe { (list as *const [[usize; 2]; 2]).read() }, [[8, calls], [16, calls]]);
+            assert_eq!(unsafe { (list as *const [[usize; 2]; 2]).read() }.map(|l| l[1]), [calls; 2]);
         }
 
         #[test]

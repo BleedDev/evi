@@ -23,6 +23,7 @@ mod data;
 mod discord;
 mod feel;
 mod gateway;
+mod handoff;
 #[cfg(any(windows, target_os = "linux"))]
 mod history;
 pub mod hook;
@@ -31,6 +32,7 @@ mod icons;
 pub mod image;
 /// The name the rest of Evi knows it by
 pub use image as scan;
+mod json_spans;
 mod marks;
 mod media;
 mod messages;
@@ -64,6 +66,10 @@ mod bars;
 mod chain;
 #[cfg(windows)]
 mod comp;
+#[cfg(windows)]
+mod composer;
+#[cfg(windows)]
+mod cover;
 #[cfg(any(windows, target_os = "linux"))]
 mod frame;
 #[cfg(any(windows, target_os = "linux"))]
@@ -81,13 +87,15 @@ mod label;
 mod menus;
 #[cfg(any(windows, target_os = "linux"))]
 mod native_commands;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "macos", path = "native_rows/macos.rs")]
 mod native_rows;
 #[cfg_attr(target_os = "linux", path = "native_ui/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "native_ui/macos.rs")]
 mod native_ui;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod places;
+#[cfg(windows)]
+mod on_screen;
 #[cfg(windows)]
 mod page_body;
 #[cfg(windows)]
@@ -99,6 +107,8 @@ mod redraw;
 mod render;
 #[cfg(any(windows, target_os = "linux"))]
 mod settings_section;
+#[cfg(windows)]
+mod sounds;
 #[cfg(any(windows, target_os = "linux"))]
 mod stand_in;
 #[cfg(windows)]
@@ -113,7 +123,7 @@ pub mod update;
 #[cfg(not(windows))]
 mod absent;
 #[cfg(not(windows))]
-use absent::{glass, in_frame};
+use absent::{composer, cover, glass, in_frame, on_screen, redraw, sounds};
 #[cfg(target_os = "linux")]
 use absent::comp;
 #[cfg(target_os = "macos")]

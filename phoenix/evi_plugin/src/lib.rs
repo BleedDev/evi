@@ -26,16 +26,26 @@
 //! `LOAD_MESSAGES_SUCCESS`, on Phoenix builds where Evi finds them. Changing one changes nothing,
 //! and `replace_event` answers false for it, except `MESSAGE_SEND`:
 //! - `VOICE_CHANNEL_SELECT` (`Feature::VoiceSelect`): `{guild_id, channel_id}` for a voice channel
-//!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`.
+//!   you joined yourself, `channel_id` null when you left. Being moved is `VOICE_STATE_UPDATE`,
+//!   which also follows each of these: Discord's answer comes after the event, never before it.
+//!   A join or leave a plugin asked for (`Evi::voice`) counts as yours.
 //! - `CHANNEL_SELECT` (`Feature::ChannelSelect`): `{guild_id, channel_id}` for a chat you opened,
-//!   `guild_id` null for a DM.
-//! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type, at most ten a second.
-//! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself made to
+//!   `guild_id` null for a DM and missing while Evi can't tell. Not sent again for the chat that's
+//!   open already, nor for a thread beside it.
+//! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type: the first change at
+//!   once, then one every half second at most, always ending with the last. `content` is what would
+//!   be sent (a mention is `<@id>`), and "" once it's sent or emptied. Evi asks the person before a
+//!   plugin's first one; until they allow it none arrive.
+//! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself is making to
 //!   Discord's API ("DELETE", "/users/@me/relationships/5"), the path without its query. Never a
 //!   body, never a route Evi refuses plugins (`Evi::discord`), and never a plugin's own requests.
+//!   It's told as the request leaves, so it may still fail, and once more each time Phoenix tries
+//!   again.
 //! - `MESSAGE_SEND` (`Feature::Sending`): `{channel_id, content}` of a message you're sending,
 //!   before it leaves. Discord gets the `content` that comes out of `gateway`, changed in place or
-//!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere.
+//!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere. Evi asks
+//!   the person first; until they allow it none arrive. The chat shows what they typed until
+//!   Discord answers, then what was sent.
 //!
 //! ```ignore
 //! use evi_plugin::*;
@@ -109,7 +119,7 @@ impl Str {
 
 /// In Phoenix's window, in CSS px (Evi's zoom and DPI already applied)
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -479,10 +489,15 @@ pub enum Feature {
     InterPlugin,
     /// Rewriting outbound gateway `IDENTIFY` client properties (`Resource::IdentifyProperties`).
     IdentifyProperties,
+    /// Clicks on a row's icons (`Rendered::clickable`) and a popup of your own over them (`Rendered::popup`)
+    RowPopups,
+    /// Muted texts by a name in chat, the member list, voice and profiles (`Piece::px`), and what's by a name
+    /// for each message (`Decorate::Message`)
+    RowText,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 52] = [
+    pub const ALL: [Feature; 54] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -535,6 +550,8 @@ impl Feature {
         Feature::DiscordOps,
         Feature::InterPlugin,
         Feature::IdentifyProperties,
+        Feature::RowPopups,
+        Feature::RowText,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -591,6 +608,8 @@ impl Feature {
             Feature::DiscordOps => "discord_ops",
             Feature::InterPlugin => "inter_plugin",
             Feature::IdentifyProperties => "identify_properties",
+            Feature::RowPopups => "row_popups",
+            Feature::RowText => "row_text",
         }
     }
 }
@@ -768,13 +787,22 @@ impl Evi {
     /// Makes a request to Discord's API as you (the account `me` names), through Phoenix's own
     /// client, so it waits behind Phoenix's rate limits for its route. `req.url` is a path under
     /// the API, a query allowed ("/channels/5/messages?limit=100"); `done` gets the status,
-    /// Discord's headers (its rate limit ones too) and body, later, on another thread. The plugin
-    /// never holds your token: of its own headers only `Content-Type` and `X-Audit-Log-Reason` go.
+    /// Discord's headers (its rate limit ones, `Retry-After` and `Content-Type`) and body, later,
+    /// on another thread, whatever the status: a search that isn't indexed yet comes as Discord's
+    /// 202 with its `retry_after`. The next request can be made from `done`. The plugin never holds
+    /// your token: of its own headers only `X-Audit-Log-Reason` goes, and a body is JSON.
+    ///
+    /// Evi asks the person once per list of routes, in plain words, when the first request is made;
+    /// `done` waits for the answer. What can't be undone (a DELETE, a ban or a block, roles, a
+    /// member's or a channel's settings) is only made in a run they started: by pressing a button or
+    /// menu item of the plugin's or running its command, up to an hour ago, with no more than five
+    /// minutes between such requests since. Shortcuts don't count.
     ///
     /// False when Evi won't make it (then `done` isn't called): a request the plugin's `API`
-    /// doesn't list (`api_allows`); a route Evi never makes for a plugin, whatever it lists
-    /// (signing in and out, tokens, MFA, your email, phone and password, payments, deleting or
-    /// disabling the account, OAuth); while another of its requests is out; after Discord answered
+    /// doesn't list (`api_allows`); a route Evi makes for no plugin, whatever it lists. Messages,
+    /// reactions, channels, servers, members, expressions, relationships, notes and profiles are
+    /// open; signing in and out, tokens, MFA, your account and its settings, payments, purchases,
+    /// quests, OAuth and webhooks aren't. Also while another of its requests is out; after Discord answered
     /// one with 401 or asked for a captcha or a verification, when Evi stops the plugin's
     /// requests and tells you; or on an Evi without it (`Feature::Discord`).
     pub fn discord(&self, req: Request, done: impl FnOnce(Result<Response, String>) + Send + 'static) -> bool {
@@ -859,9 +887,10 @@ impl Evi {
         self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), u64::MAX) }
     }
     /// A partial JSON description if the host has one (`Feature::Lookup`).
-    /// Windows Phoenix returns only recently rendered labels for the confirmed
-    /// account. It does not fetch data. Treat missing fields and `None` as
-    /// unknown and never use a display label as a permission or an identifier.
+    /// Windows Phoenix answers for the confirmed account, from what Discord saved on
+    /// this PC and what it said since, then from names on screen. Nothing is fetched.
+    /// It can take some milliseconds: not while rows are drawn. Treat missing fields
+    /// and `None` as unknown, and never use a name as a permission or an identifier.
     pub fn lookup(&self, kind: &str, id: &str) -> Option<String> {
         let mut found = false;
         let v = self.strings(std::mem::offset_of!(Host, lookup), |sink, push| found = unsafe { ((*self.host).lookup)((*self.host).ctx, Str::new(kind), Str::new(id), sink, push) });
@@ -871,15 +900,15 @@ impl Evi {
             None
         }
     }
-    /// A server. On Windows, `id` and `name` from the server rail.
+    /// A server: `id`, `name` and more when known.
     pub fn guild(&self, id: &str) -> Option<String> {
         self.lookup("guild", id)
     }
-    /// A conversation. On Windows, `id`, `name`, `dm` and a `guild_id` when known.
+    /// A conversation: `id`, `name` (the other person's in a DM), `dm`, `recipient_ids` and a `guild_id` when known.
     pub fn channel(&self, id: &str) -> Option<String> {
         self.lookup("channel", id)
     }
-    /// On Windows, the Friends row `id` and `display_name`, which may be a nickname.
+    /// A person: `id`, `display_name` (it can be a nickname) and more when known.
     pub fn user(&self, id: &str) -> Option<String> {
         self.lookup("user", id)
     }
@@ -904,6 +933,14 @@ impl Evi {
     }
     /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
     /// On hosts that ask first, true means queued for approval, not that the mic changed.
+    /// `Voice::Join` needs the person's yes once, and then a reason to believe they want that channel,
+    /// by Evi's own knowledge rather than the plugin's:
+    /// - they were in it a few minutes ago and didn't leave by themselves, or
+    /// - their press just now was about it: `Event::IconClick` with `double` on someone who is in it, or
+    ///   an item in that person's or the channel's menu.
+    ///
+    /// For any other channel it has to follow a press on something of the plugin's, and Evi asks by the
+    /// channel's name each time. It never unmutes them, and Evi limits how often.
     pub fn voice(&self, v: Voice) -> bool {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
     }
@@ -1300,6 +1337,8 @@ pub enum OptKind {
     /// One of a few choices, each a value and the label shown for it, and the value it has until
     /// changed
     Select { default: String, choices: Vec<(String, String)> },
+    /// One of the others, which Evi doesn't show (`Opt::hidden`)
+    Hidden(Box<OptKind>),
 }
 
 impl Opt {
@@ -1333,6 +1372,15 @@ impl Opt {
     pub fn select(key: &str, label: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Opt {
         let choices = choices.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
         Opt { key: key.into(), label: label.into(), description: description.into(), kind: OptKind::Select { default: default.into(), choices } }
+    }
+    /// Not shown by Evi, for a setting your own design in `Mount::SettingsPage` changes with
+    /// `Action::SetSetting`: Evi takes only what this setting's kind and limits allow, as for a shown
+    /// one. Last, after `max` and `secret`.
+    pub fn hidden(mut self) -> Opt {
+        if !matches!(self.kind, OptKind::Hidden(_)) {
+            self.kind = OptKind::Hidden(Box::new(self.kind));
+        }
+        self
     }
     /// Whether every Evi that shows settings shows this one (switches and numbers)
     #[doc(hidden)]
@@ -1472,7 +1520,7 @@ pub enum MenuKind {
     /// A menu Evi can't tell (plugins get no target ids for it)
     #[default]
     Other,
-    /// A chat message (`channel`, `message`)
+    /// A chat message (`channel`, `message`, and its author in `user` when Evi has seen it)
     Message,
     /// A channel, thread or group DM in the list (`channel`)
     Channel,
@@ -1539,11 +1587,13 @@ pub struct MenuItem {
     pub danger: bool,
     /// A tick box in front, ticked or not, as Discord's own checkbox items; None for a plain item
     pub checked: Option<bool>,
+    /// Greyed out, as Discord's own items that can't be picked now
+    pub disabled: bool,
 }
 
 impl MenuItem {
     pub fn new(id: &str, label: &str) -> MenuItem {
-        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false, checked: None }
+        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false, checked: None, disabled: false }
     }
 
     /// A tick box in front of the label. Evis without `Feature::Checks` show a plain item, so say
@@ -1563,12 +1613,23 @@ impl MenuItem {
         self
     }
 
+    /// Greyed out; Evi doesn't pass its press on. Evis from before this show it as any other.
+    pub fn disabled(mut self, off: bool) -> MenuItem {
+        self.disabled = off;
+        self
+    }
+
     #[doc(hidden)]
     pub fn line(&self) -> String {
         let mut fields = vec![self.id.as_str(), self.label.as_str(), if self.danger { "1" } else { "0" }, self.subtext.as_deref().unwrap_or("")];
-        // A plain item's line is what it always was; a tick box adds a fifth field
-        if let Some(on) = self.checked {
-            fields.push(if on { "1" } else { "0" });
+        // A plain item's line is what it always was; a tick box adds a fifth field, greyed out a sixth
+        match self.checked {
+            Some(on) => fields.push(if on { "1" } else { "0" }),
+            None if self.disabled => fields.push(""),
+            None => {}
+        }
+        if self.disabled {
+            fields.push("1");
         }
         ui_line(&fields)
     }
@@ -1585,7 +1646,8 @@ impl MenuItem {
             Some("0") => Some(false),
             _ => None,
         };
-        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger, checked })
+        let disabled = p.next() == Some("1");
+        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger, checked, disabled })
     }
 }
 
@@ -1605,6 +1667,11 @@ impl Opt {
                 let mut fields = vec!["opt", self.key.as_str(), "select", self.label.as_str(), self.description.as_str(), default.as_str()];
                 fields.extend(choices.iter().flat_map(|(v, l)| [v.as_str(), l.as_str()]));
                 ui_line(&fields)
+            }
+            // As the line of a shown one, under a name an older Evi passes over
+            OptKind::Hidden(kind) => {
+                let shown = Opt { kind: (**kind).clone(), ..self.clone() }.line();
+                format!("hidden{}", shown.trim_start_matches("opt"))
             }
         }
     }
@@ -1731,6 +1798,7 @@ impl Icon {
     pub const HEART: Icon = Icon("Heart");
     pub const BELL: Icon = Icon("Bell");
     pub const EYE: Icon = Icon("Eye");
+    pub const EYE_SLASH: Icon = Icon("EyeSlash");
     pub const PIN: Icon = Icon("Pin");
     pub const LOCK: Icon = Icon("Lock");
     pub const GLOBE: Icon = Icon("GlobeEarth");
@@ -1890,10 +1958,23 @@ impl Sound {
 pub enum Notice {
     /// One of Discord's toasts at the bottom of Phoenix's window
     Toast { text: String, tone: Tone, icon: Option<Icon> },
-    /// A Windows notification, shown only while Phoenix isn't in front; clicking it brings
-    /// Phoenix forward
+    /// A Windows notification, shown only while Phoenix isn't in front (`notice` is false while it
+    /// is, so a toast can stand in); clicking it brings Phoenix forward
     System { title: String, text: String },
     Sound(Sound),
+    /// Discord's own status toast: a pill at the top of the window, one at a time, the rest waiting
+    /// their turn. Up for `ms` (1 to 30 seconds; Discord's own stay 3).
+    Status { text: String, tone: Tone, ms: u32 },
+    /// One of Discord's sounds at a volume, 0 to 100. False within a second of the last one; a name
+    /// this Phoenix doesn't have plays nothing.
+    Play { sound: Sound, volume: u8 },
+    /// A Windows notification about someone, in front or not: their picture beside it, and a click
+    /// opens your DM with them (their profile when you have none). A new one takes the place of your
+    /// last with the same `tag`. Silent. False on Do Not Disturb, unless `busy_too`.
+    Person { user: String, tag: String, title: String, text: String, busy_too: bool },
+    /// A message in this channel that only you can see, as Discord's own commands answer. For a command
+    /// that has to ask first; one that knows returns `Outcome::Reply`, which looks the same.
+    OnlyYou { channel: String, text: String },
 }
 
 impl Notice {
@@ -1902,6 +1983,25 @@ impl Notice {
     }
     pub fn system(title: &str, text: &str) -> Notice {
         Notice::System { title: title.into(), text: text.into() }
+    }
+    pub fn status(text: &str, tone: Tone, ms: u32) -> Notice {
+        Notice::Status { text: text.into(), tone, ms }
+    }
+    pub fn play(sound: Sound, volume: u8) -> Notice {
+        Notice::Play { sound, volume }
+    }
+    pub fn person(user: &str, tag: &str, title: &str, text: &str) -> Notice {
+        Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into(), busy_too: false }
+    }
+    pub fn only_you(channel: &str, text: &str) -> Notice {
+        Notice::OnlyYou { channel: channel.into(), text: text.into() }
+    }
+    /// On Do Not Disturb too, for one about someone: only for people who asked for that in your settings
+    pub fn busy_too(mut self, on: bool) -> Notice {
+        if let Notice::Person { busy_too, .. } = &mut self {
+            *busy_too = on;
+        }
+        self
     }
     /// A toast's icon; nothing for other notices
     pub fn icon(mut self, with: Icon) -> Notice {
@@ -1916,6 +2016,10 @@ impl Notice {
             Notice::Toast { text, tone, icon } => ui_line(&["toast", tone.name(), icon.map_or("", Icon::name), text]),
             Notice::System { title, text } => ui_line(&["system", title, text]),
             Notice::Sound(s) => ui_line(&["sound", s.name()]),
+            Notice::Status { text, tone, ms } => ui_line(&["status", tone.name(), &ms.to_string(), text]),
+            Notice::Play { sound, volume } => ui_line(&["play", sound.name(), &volume.to_string()]),
+            Notice::Person { user, tag, title, text, busy_too } => ui_line(&["person", user, tag, title, text, if *busy_too { "1" } else { "" }]),
+            Notice::OnlyYou { channel, text } => ui_line(&["only_you", channel, text]),
         }
     }
 }
@@ -2587,6 +2691,12 @@ mod tests {
         assert!(evi.notice(Notice::Sound(Sound::MENTION)));
         let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
         assert_eq!(told, [vec!["toast", "success", "CircleCheck", "Saved twice"], vec!["system", "Removed", "Five left Evi"], vec!["sound", "mention2"]]);
+        evi.notice(Notice::status(&format!("Five{LABEL_SEP}is online"), Tone::Info, 5000));
+        evi.notice(Notice::play(Sound::MESSAGE, 40));
+        evi.notice(Notice::person("5", "online", "Five", "is online"));
+        evi.notice(Notice::person("5", "game", "Five", "is playing").busy_too(true));
+        let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
+        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["person", "5", "online", "Five", "is online", ""], vec!["person", "5", "game", "Five", "is playing", "1"]]);
         assert_eq!(Sound::named("stream_started").map(Sound::name), Some("stream_started"));
         assert_eq!(Sound::named("../x.mp3"), None);
     }
@@ -2627,7 +2737,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 52);
+        assert_eq!(Feature::ALL.len(), 54);
         let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
         assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);
@@ -2741,6 +2851,8 @@ mod tests {
         assert!(Opt::switch("on", "On", "", true).basic());
         // `max` and `secret` are for text only
         assert_eq!(Opt::switch("on", "On", "", true).max(3).secret(), Opt::switch("on", "On", "", true));
+        let line = Opt::number("n", "N", "", 3, 1, 9, 2).hidden().hidden().line();
+        assert_eq!(line.split(LABEL_SEP).collect::<Vec<_>>(), ["hidden", "n", "number", "N", "", "3", "1", "9", "2"]);
     }
 
     #[test]
@@ -2754,5 +2866,10 @@ mod tests {
         let plain = MenuItem::new("clear", "Clear").danger();
         assert_eq!(plain.line(), ui_line(&["clear", "Clear", "1", ""]));
         assert_eq!(MenuItem::parse(&plain.line()), Some(plain));
+        // Greyed out comes after the tick, which Evis from before it read as ever
+        for i in [MenuItem::new("on", "Alerts").disabled(true), MenuItem::new("on", "Alerts").checked(true).disabled(true)] {
+            assert_eq!(i.line().split(LABEL_SEP).nth(5), Some("1"));
+            assert_eq!(MenuItem::parse(&i.line()), Some(i));
+        }
     }
 }

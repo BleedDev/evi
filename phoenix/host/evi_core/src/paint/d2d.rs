@@ -12,8 +12,11 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
-use super::{Colour, Font, Gradient, Hit, Line, Rect, TextStyle, Transform, IDENTITY};
+use super::{then, Colour, Font, Gradient, Hit, Line, Rect, TextStyle, Transform, IDENTITY};
 use crate::scan::Image;
+
+mod glyphs;
+pub mod rich;
 
 impl Rect {
     fn d2d(&self) -> D2D_RECT_F {
@@ -184,6 +187,12 @@ pub struct Painter {
     families: Option<[String; 2]>,
     formats: RefCell<HashMap<(u32, u16, Font), IDWriteTextFormat>>,
     naturals: RefCell<HashMap<(u32, u16, Font), (f32, f32)>>,
+    /// Of plugins' own designs: which fonts take what Discord's doesn't have
+    fallback: Option<IDWriteFontFallback>,
+    ascents: RefCell<HashMap<(u16, Font), (f32, f32)>>,
+    glyphs: RefCell<glyphs::Glyphs>,
+    shadows: RefCell<Vec<([u32; 8], ID2D1Effect)>>,
+    shapes: RefCell<HashMap<String, Option<std::rc::Rc<rich::Shape>>>>,
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: Cell<Transform>,
@@ -205,7 +214,8 @@ impl Painter {
         let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
         let collection = Self::fonts(img, &dwrite).map_err(|e| crate::log(&format!("pages: fonts: {e}"))).ok();
-        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), base: Cell::new(IDENTITY), transform: Cell::new(IDENTITY) })
+        let fallback = rich::fallback(&dwrite).map_err(|e| crate::log(&format!("pages: font fallback: {e}"))).ok();
+        Ok(Painter { ctx, d2d, dwrite, collection, brush, families: None, formats: RefCell::new(HashMap::new()), naturals: RefCell::new(HashMap::new()), fallback, ascents: Default::default(), glyphs: Default::default(), shadows: Default::default(), shapes: Default::default(), base: Cell::new(IDENTITY), transform: Cell::new(IDENTITY) })
     }
 
     /// gg sans and gg mono, straight from Phoenix's image (no copy: the image stays mapped).
@@ -240,6 +250,7 @@ impl Painter {
             self.families = families;
             self.formats.get_mut().clear();
             self.naturals.get_mut().clear();
+            self.ascents.get_mut().clear();
         }
     }
 
@@ -335,7 +346,7 @@ impl Painter {
         let (layout, w, h) = self.layout_box(text, s, max_w, max_h, wrap);
         unsafe {
             self.brush.SetColor(&s.colour.d2d());
-            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout.0, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout.0, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         (w, h)
     }
@@ -343,7 +354,7 @@ impl Painter {
     pub fn draw_layout(&self, layout: &Layout, x: f32, y: f32, c: Colour) {
         unsafe {
             self.brush.SetColor(&c.d2d());
-            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout.0, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.ctx.DrawTextLayout(D2D_POINT_2F { x, y }, &layout.0, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
 
@@ -578,13 +589,13 @@ impl Painter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D11::*;
 
-    unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
+    pub(crate) unsafe fn target(dev: &ID3D11Device) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
             Height: 400,
@@ -613,7 +624,7 @@ mod tests {
         p.end().unwrap();
     }
 
-    unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
+    pub(crate) unsafe fn pixels(dev: &ID3D11Device, tex: &ID3D11Texture2D) -> Vec<u8> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
         desc.Usage = D3D11_USAGE_STAGING;
@@ -682,6 +693,23 @@ mod tests {
             let (page, _) = crate::comp::new_device().unwrap();
             let (back, _) = crate::comp::new_device().unwrap();
             assert_eq!(wrong_frames(&page, back, 300), 0);
+        }
+    }
+
+    #[test]
+    fn emoji_have_their_colours() {
+        unsafe {
+            let (dev, _) = crate::comp::new_device().unwrap();
+            let p = Painter::new(&Image::current().unwrap(), &dev.cast().unwrap()).unwrap();
+            let coloured = |text: &str| {
+                let tex = target(&dev);
+                p.begin_surface(&tex.cast().unwrap(), 96.0).unwrap();
+                p.text(text, 8.0, 8.0, 200.0, &crate::ui::ts(48.0, 400, Colour([1.0; 4]), 56.0), false);
+                p.end().unwrap();
+                pixels(&dev, &tex).chunks(4).filter(|px| px[0].abs_diff(px[2]) > 60).count()
+            };
+            assert_eq!(coloured("A"), 0);
+            assert!(coloured("\u{1f600}") > 200);
         }
     }
 }

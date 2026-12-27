@@ -27,11 +27,15 @@ use std::{ffi::c_void, mem::Discriminant, num::NonZeroU64, sync::{Mutex, MutexGu
 use ui::*;
 
 pub mod commands;
+pub mod cover;
 pub mod discord;
 pub mod history;
+pub mod intl;
 pub mod menus;
+pub mod on_screen;
 pub mod settings;
 pub mod stores;
+mod style;
 pub mod ui;
 
 /// The host can support one part of the interface without taking on the rest.
@@ -40,7 +44,7 @@ pub mod ui;
 pub enum Capability {
     Views, Decorations, Menus, Composer, Dms, Shortcuts, GlobalShortcuts, Commands, Messages,
     Gateway, Settings, Appearance, Sounds, System, Storage, Media, Voice, Http,
-    History, Stores, DiscordOps,
+    History, Stores, DiscordOps, StreamCover, OnScreen,
 }
 
 impl Capability {
@@ -67,6 +71,8 @@ impl Capability {
             Self::History => "ext.history",
             Self::Stores => "ext.stores",
             Self::DiscordOps => "ext.discord_ops",
+            Self::StreamCover => "ext.stream_cover",
+            Self::OnScreen => "ext.on_screen",
         }
     }
 }
@@ -88,7 +94,9 @@ pub enum Resource {
     MessageClick,
     /// Scale Phoenix's existing image-viewer interactions without reading images.
     ViewerZoom(ViewerZoom),
-    /// First observed voice-state update in a new channel for the confirmed account.
+    /// First observed voice-state update in a new channel for the confirmed account, however it got
+    /// there: joined, moved, or on another device. What you do yourself, leaving too, is
+    /// `VOICE_CHANNEL_SELECT` in `Plugin::EVENTS`.
     VoiceJoin,
     Command(Command),
     Subscribe { event: String, filter: Filter },
@@ -109,6 +117,27 @@ pub enum Resource {
     /// While registered, Discord isn't told you're typing: Phoenix skips its "is typing" request.
     /// Drop the handle to show it again. Probe first: only Evis that find that request take it.
     HideTyping,
+    /// Keep these areas out of the user's own Go Live stream (see `cover`): always, or with `channels`
+    /// only those chats' own.
+    StreamCover {
+        areas: Vec<cover::Area>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
+    /// The same, for as long as it's registered and whatever records the screen: a stream, OBS, a clip,
+    /// your own screenshots (see `cover`).
+    CaptureCover {
+        areas: Vec<cover::Area>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
+    /// Hear where Discord shows these parts of these chats, or of any without `channels` (see
+    /// `on_screen`).
+    OnScreen {
+        parts: Vec<on_screen::Part>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
 }
 
 impl Resource {
@@ -133,6 +162,8 @@ impl Resource {
             Self::Look(_) => Capability::Appearance,
             Self::Sound { .. } => Capability::Sounds,
             Self::StoreSubscribe { .. } => Capability::Stores,
+            Self::StreamCover { .. } | Self::CaptureCover { .. } => Capability::StreamCover,
+            Self::OnScreen { .. } => Capability::OnScreen,
         }
     }
 
@@ -148,7 +179,7 @@ impl Resource {
         match self {
             Self::View { at, root } => {
                 at.validate().map_err(Error::Invalid)?;
-                root.validate().map_err(Error::Invalid)
+                root.validate().and_then(|_| at.takes(root)).map_err(Error::Invalid)
             }
             Self::Command(cmd) => cmd.validate().map_err(Error::Invalid),
             Self::Menu(m) if std::iter::once(&m.row).chain(&m.children).any(|r| r.icon.as_ref().is_some_and(|i| !i.valid())) => {
@@ -165,11 +196,18 @@ impl Resource {
             Self::Decorator { target: Decorate::Person { place, slot }, .. } if !slot.fits(*place) => {
                 invalid("slot missing from row")
             }
+            Self::Decorator { target: Decorate::Message { slot }, .. } if !slot.fits(crate::Place::ChatHeader) => {
+                invalid("slot missing from row")
+            }
             Self::Look(Look::PhoenixFonts { main, mono })
                 if [main, mono].iter().any(|s| s.len() > 23 || s.contains(char::is_control)) =>
             {
                 invalid("font family names must be at most 23 UTF-8 bytes without control characters")
             }
+            Self::StreamCover { areas, channels } | Self::CaptureCover { areas, channels } if !cover::valid(areas, channels) => {
+                invalid("expected distinct chats, with areas of the open chat")
+            }
+            Self::OnScreen { parts, channels } if !on_screen::valid(parts, channels) => invalid("expected distinct parts, and up to 200 distinct chats"),
             Self::Sound { name, .. } if name.trim().is_empty() => invalid("sound name cannot be empty"),
             Self::Sound { mode: SoundMode::Notification { volume, .. }, .. } if *volume > 100 => {
                 invalid("volume cannot exceed Phoenix's level")
@@ -249,6 +287,8 @@ pub enum Voice { ToggleMute, ToggleDeafen, Leave }
 pub enum Action {
     Choose { title: String, message: String, choices: Vec<Choice> },
     InsertComposer(String),
+    /// Right after the user's click on something of the plugin's own it copies at once. Any other
+    /// time Evi asks first.
     Copy(String),
     OpenUrl(String),
     OpenImage(String),
@@ -263,8 +303,11 @@ pub enum Action {
     OpenSharePicker,
     /// `hosts` narrows `Plugin::HOSTS`. It must never add a destination.
     Fetch { request: crate::Request, hosts: Vec<String> },
-    /// Navigate Phoenix to a validated channel or message destination.
+    /// Open a chat or a message in Phoenix. Only right after the user's click on something of the
+    /// plugin's own: a button in its dialog, settings or a menu, or its header or message box icon.
     Navigate(crate::links::Destination),
+    /// Open a person's profile in Phoenix, under the same rule as `Navigate`.
+    OpenProfile(NonZeroU64),
     /// Prompt the user with a native save dialog and write UTF-8 text to their chosen file.
     SaveFile { default_name: String, extension: String, content: String, reveal: bool },
     /// Execute a narrow, confirmation- and rate-limit-gated Discord operation.
@@ -282,7 +325,8 @@ impl Action {
         match self {
             Self::Choose { .. } => Capability::Views,
             Self::InsertComposer(_) => Capability::Composer,
-            Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::SaveFile { .. } => Capability::System,
+            Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::OpenProfile(_)
+            | Self::SaveFile { .. } => Capability::System,
             Self::OpenImage(_) => Capability::Media,
             Self::OpenUrl(_) | Self::Fetch { .. } => Capability::Http,
             Self::RecordShortcut => Capability::GlobalShortcuts,
@@ -333,6 +377,12 @@ impl Action {
 pub enum Query {
     Version,
     LocalOffset(u64),
+    /// Windows' region ("de-DE"), which Discord on the desktop writes dates and numbers by. Its
+    /// language is another setting (`UserSettings::locale`).
+    Region,
+    /// Dates, numbers and lists in `language` ("de", or Windows' region without one), as `Intl` writes
+    /// them on the desktop: a `Vec<String>` in the same order (see `intl`).
+    Format { language: Option<String>, formats: Vec<intl::Format> },
     /// Snapshot of Ctrl, Alt and Shift while Phoenix has focus. No character keys.
     KeysHeld,
     StorageKeys,
@@ -357,12 +407,21 @@ pub enum Query {
     HistorySearch(history::SearchQuery),
     /// Whether another installed plugin ID is currently enabled (`bool`).
     PluginEnabled(String),
+    /// How far a time zone ("Europe/Berlin", or this PC's own without one) is ahead of UTC, from then until
+    /// two years from now: an `intl::TimeZone`. `Error::Missing` for one Windows doesn't know.
+    TimeZone { id: Option<String>, since_ms: i64 },
+    /// For each of up to 256 texts a key: keys compared as strings (`str::cmp`) sort as the desktop's
+    /// `Intl.Collator` does for names, with `sensitivity: "base"` and `numeric: true` ("a2" before "A10",
+    /// "\u{e9}" with "e"). `language` as for `Format`, and the same for every text you sort together.
+    SortKeys { language: Option<String>, texts: Vec<String> },
+    /// What the user's stream shows and what's covered in it (`CoverState`).
+    StreamCover,
 }
 
 impl Query {
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Version | Self::LocalOffset(_) | Self::KeysHeld | Self::PluginEnabled(_) => Capability::System,
+            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) | Self::TimeZone { .. } | Self::SortKeys { .. } => Capability::System,
             Self::StorageKeys => Capability::Storage,
             Self::Setting(_) => Capability::Settings,
             Self::Themes | Self::Fonts => Capability::Appearance,
@@ -373,11 +432,15 @@ impl Query {
             Self::FavoriteGifs => Capability::Media,
             Self::Entity(_) | Self::Entities(_) | Self::StoreSnapshot(_) => Capability::Stores,
             Self::History(_) | Self::HistorySearch(_) => Capability::History,
+            Self::StreamCover => Capability::StreamCover,
         }
     }
 
     pub fn validate(&self) -> Result<(), Error> {
         match self {
+            Self::Format { language, formats } if !intl::valid(language.as_deref(), formats) => Err(Error::Invalid("a language, a date or a number Evi can't write".into())),
+            Self::TimeZone { id: Some(id), .. } if !intl::zone_valid(id) => Err(Error::Invalid("not a time zone's name".into())),
+            Self::SortKeys { language, texts } if !intl::sortable(language.as_deref(), texts) => Err(Error::Invalid("a language or a text Evi can't sort by".into())),
             Self::Entity(lookup) => lookup.validate().map_err(Error::Invalid),
             Self::Entities(batch) => batch.validate().map_err(Error::Invalid),
             Self::StoreSnapshot(kind) => kind.validate().map_err(Error::Invalid),
@@ -428,6 +491,12 @@ pub enum Input {
     Selected(String),
     Slider(f64),
     Range(f64, f64),
+    /// Picked in a `Widget::Date`'s calendar
+    Day(Day),
+    /// The room inside a box with `tell_size`, in px
+    Size { width: f32, height: f32 },
+    /// The user closed the window this root is of (not `Evi::hide`)
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -461,6 +530,9 @@ pub enum Event {
         id: u64,
         /// On a message action, only IDs from the clicked target (`id`, `channel_id`, `guild_id`).
         message: Option<Value>,
+        /// The DM whose menu it is: for a person's or a group's, opened on it in the DM list
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dm: Option<u64>,
     },
     /// A named command returned by a dynamic Phoenix menu (key is never a row index).
     MenuCommand { tag: u32, target: Menu, id: u64, command: String, message: Option<Value> },
@@ -468,6 +540,13 @@ pub enum Event {
     Gif { tag: u32, gif: Gif },
     DoubleTap { tag: u32, message: Value },
     MessageClick { tag: u32, message: Value },
+    /// A click on the icon a `Rendered::clickable` decorator gave `user`. It counts as a press, as
+    /// for `Action::Navigate` and `Evi::voice`. A double click comes as two events, the first with
+    /// `double` false: wait with a timer if a single click does something else. `piece` counts in
+    /// `Rendered::pieces` from 0.
+    IconClick { tag: u32, user: u64, piece: u32, double: bool },
+    /// In `user`'s `Rendered::popup`. A click there counts as a press about them alone.
+    PopupInput { tag: u32, user: u64, node: u32, input: Input },
     VoiceJoin { tag: u32, channel: u64 },
     Dms { tag: u32, event: DmEvent },
     /// Move to the front of the local list, or remove this pin.
@@ -484,6 +563,14 @@ pub enum Event {
     HistoryPage { tag: u32, page: history::HistoryPage },
     /// Terminal completion event for an async history or search job.
     HistoryDone { tag: u32, result: Result<history::HistoryResult, Error> },
+    /// As `Render`, for a `Decorate::Message` decorator: `user` wrote `message`. Asked while the row is
+    /// drawn, once until it's invalidated.
+    RenderMessage { tag: u32, message: u64, user: u64 },
+    /// For `Resource::StreamCover` and `CaptureCover`: a stream of the user's began, ended or shows
+    /// something else now, or what's covered changed.
+    StreamCover { tag: u32, state: cover::CoverState },
+    /// For `Resource::OnScreen`: all of it that's on the screen, by part and from top to bottom.
+    OnScreen { tag: u32, shown: Vec<on_screen::Shown> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -502,6 +589,8 @@ pub enum Reply {
     OpenChannelActions,
     Command(Outcome),
     Suggestions(Vec<(String, String)>),
+    /// As `MenuTree`, with the rows in the menu itself, up to 8, instead of a submenu with the entry's label
+    MenuRows(Vec<menus::Row>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -581,7 +670,9 @@ impl Evi {
         }
     }
 
-    /// Check whether a concrete registration is accepted without installing it.
+    /// Check whether a concrete registration is accepted without installing it. An older Evi answers
+    /// `Error::Protocol` for a resource, a field or a size it doesn't know, and `Error::Unsupported` for
+    /// what it knows but can't do here: take either as no.
     pub fn probe(self, resource: &Resource) -> Result<(), Error> {
         resource.validate()?;
         self.expect_ok(Call::Probe(resource.clone()))
@@ -641,6 +732,21 @@ impl Evi {
         self.query(Query::Entity(lookup))
     }
 
+    /// Dates, numbers and lists in a language (see `intl`), Windows' region without one
+    pub fn format(self, language: Option<&str>, formats: Vec<intl::Format>) -> Result<Vec<String>, Error> {
+        self.query(Query::Format { language: language.map(str::to_owned), formats })
+    }
+
+    /// A time zone's offsets since then, this PC's own without an `id`. Not while something is drawn.
+    pub fn time_zone(self, id: Option<&str>, since_ms: i64) -> Result<intl::TimeZone, Error> {
+        self.query(Query::TimeZone { id: id.map(str::to_owned), since_ms })
+    }
+
+    /// See `Query::SortKeys`
+    pub fn sort_keys(self, language: Option<&str>, texts: Vec<String>) -> Result<Vec<String>, Error> {
+        self.query(Query::SortKeys { language: language.map(str::to_owned), texts })
+    }
+
     /// Read a typed snapshot from the confirmed account's native stores.
     pub fn store_snapshot<T: serde::de::DeserializeOwned>(self, kind: stores::StoreKind) -> Result<T, Error> {
         self.query(Query::StoreSnapshot(kind))
@@ -671,9 +777,14 @@ impl Evi {
         self.perform(tag, Action::DiscordOp(op))
     }
 
-    /// Navigate Phoenix to a validated channel or message destination.
+    /// Open a chat or a message, right after the user's click on something of the plugin's own.
     pub fn navigate(self, tag: u32, destination: crate::links::Destination) -> Result<(), Error> {
         self.perform(tag, Action::Navigate(destination))
+    }
+
+    /// Open a person's profile, right after the user's click on something of the plugin's own.
+    pub fn open_profile(self, tag: u32, user: NonZeroU64) -> Result<(), Error> {
+        self.perform(tag, Action::OpenProfile(user))
     }
 
     /// Prompt the user to save UTF-8 text to a file via a host-owned dialog.

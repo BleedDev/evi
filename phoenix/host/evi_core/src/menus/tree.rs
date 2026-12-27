@@ -32,7 +32,7 @@ pub(super) unsafe fn prepare(img: &Image, m: &Make, size: usize) {
         let table = TABLE.get_or_init(|| gpui_abi::make_vtable::<Tried>(never, never)) as *const DynVt as usize;
         for branch in [false, true] {
             let owner = OwnedRc::new(Tried).ok_or("Phoenix's allocator isn't known")?;
-            let mut item = make(m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, owner.as_ptr() as usize, table);
+            let mut item = make(m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, false, owner.as_ptr() as usize, table);
             finish(&mut item, branch);
             let _ = owner.into_raw();
             drop(item.as_mut_ptr().cast());
@@ -96,7 +96,7 @@ unsafe extern "C" fn press(data: *const *const Binding, _window: usize, app: usi
             return;
         }
         let binding = &**data;
-        if !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
+        if binding.entry.disabled || !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
             return;
         }
         if let Some(dest) = binding.entry.destination {
@@ -144,7 +144,7 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
             return None;
         }
         let rows = &binding.entry.children;
-        if rows.is_empty() || rows.len() > 32 {
+        if rows.is_empty() || rows.len() > 64 {
             return None;
         }
         let ptr = native::allocate(native::ITEM * rows.len());
@@ -211,6 +211,11 @@ fn finish(item: &mut [u64], branch: bool) {
 }
 
 unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
+    if binding.entry.separator {
+        let mut line = vec![0; native::ITEM / 8];
+        line[0] = 4;
+        return Some(line);
+    }
     let branch = !binding.entry.children.is_empty();
     let owner = OwnedRc::new(binding)?;
     let Binding { entry, row, .. } = owner.data();
@@ -222,6 +227,7 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
         entry.subtext.as_deref(),
         entry.danger,
         entry.checked.filter(|_| crate::host::has("checks")),
+        entry.disabled,
         owner.as_ptr() as usize,
         table(branch),
     );
@@ -244,6 +250,26 @@ fn child_id(parent: &str, k: usize) -> String {
 pub(super) unsafe fn build(m: &Make, plugin: String, n: usize, entry: Entry, target: String) -> Option<Vec<u64>> {
     let (account, revision) = current_binding()?;
     owned(m, Binding { row: row_id(&plugin, n), plugin, target, entry, account, revision })
+}
+
+/// A menu of Evi's own, for Phoenix to show: (capacity, items, how many), as its `Vec<MenuItem>`
+pub(crate) unsafe fn menu(plugin: &str, entries: Vec<Entry>) -> Option<[usize; 3]> {
+    let m = MAKE.get().filter(|m| ready(m, ITEM.load(Ordering::Relaxed)))?;
+    let items: Vec<_> = entries.into_iter().enumerate().filter_map(|(n, e)| build(m, plugin.to_owned(), n, e, String::new())).collect();
+    let ptr = native::allocate(native::ITEM * items.len().max(1));
+    if items.is_empty() || ptr.is_null() {
+        release(&items);
+        return None;
+    }
+    for (k, item) in items.iter().enumerate() {
+        std::ptr::copy_nonoverlapping(item.as_ptr().cast::<u8>(), ptr.add(k * native::ITEM), native::ITEM);
+    }
+    Some([items.len(), ptr as usize, items.len()])
+}
+
+/// Whether Evi can make a menu of its own
+pub(crate) fn can_make() -> bool {
+    MAKE.get().is_some_and(|m| ready(m, ITEM.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]
@@ -322,7 +348,7 @@ mod tests {
             native::frees_with(free);
             ITEM.store(native::ITEM, Ordering::Relaxed);
             let [row_new, with_id, with_sub, tone] = [row_new as *const (), with_id as *const (), with_sub as *const (), tone as *const ()].map(|f| f as usize);
-            MAKE.get_or_init(|| Make { row_new, with_id, with_sub, tone, row_at: 0x20, row_size: native::ROW, label: 0x90, id: 0xa8, sub: 0xf0 })
+            MAKE.get_or_init(|| Make { row_new, with_id, with_sub, tone, enabled: None, row_at: 0x20, row_size: native::ROW, label: 0x90, id: 0xa8, sub: 0xf0 })
         }
     }
 

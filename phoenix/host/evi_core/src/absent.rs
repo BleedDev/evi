@@ -56,6 +56,91 @@ pub(crate) mod comp {
     pub fn off_with_phoenix(_window: isize) {}
 }
 
+/// Parts of Discord kept out of screenshots and streams: nothing is here, and plugins that ask for it are
+/// told so
+#[path = "cover/asked.rs"]
+mod asked;
+
+pub(crate) mod cover {
+    use std::sync::atomic::AtomicU64;
+
+    use evi_plugin::extensions::cover::CoverState;
+
+    pub(crate) use super::asked::*;
+
+    pub(crate) static GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn hiding() -> Vec<(String, bool)> {
+        Vec::new()
+    }
+
+    pub(crate) fn reads_frames() -> bool {
+        false
+    }
+
+    pub(crate) fn watching() -> bool {
+        false
+    }
+
+    pub(crate) fn mouse() -> Option<(i32, i32)> {
+        None
+    }
+
+    pub(crate) fn listed(_listed: Listed) {}
+
+    pub(crate) fn unread() {}
+
+    pub(crate) fn blind() {}
+
+    pub(crate) fn lose() {}
+
+    pub(crate) fn new_window() {}
+
+    pub(crate) fn heard() {}
+
+    pub(crate) fn gateway(_event: &str, _bytes: &[u8]) {}
+
+    pub(crate) fn refresh() {}
+
+    pub(crate) fn keep(_plugin: &str) {}
+
+    pub(crate) fn let_go(_plugin: &str) {}
+
+    pub(crate) fn current() -> CoverState {
+        CoverState::default()
+    }
+}
+
+/// Where Discord's rows and headers are on the screen
+pub(crate) mod on_screen {
+    pub(crate) fn refresh() {}
+}
+
+/// What was typed into Discord's message box: it isn't followed here
+pub(crate) mod composer {
+    pub(crate) const TYPED: &str = "DRAFT_CHANGE";
+}
+
+/// All of Discord's window with its next frame
+pub(crate) mod redraw {
+    pub fn everything() {
+        crate::frame::redraw();
+    }
+
+    pub fn soon() {
+        crate::frame::redraw();
+    }
+
+    pub fn seen(_scene: *const u8, _size: [f32; 2]) {}
+}
+
+/// Discord's own sounds
+pub(crate) mod sounds {
+    pub(crate) fn play(_id: &str, _name: &str, _volume: &str) -> bool {
+        false
+    }
+}
+
 /// What Linux has by now and the Mac doesn't
 #[cfg(target_os = "macos")]
 mod macos;

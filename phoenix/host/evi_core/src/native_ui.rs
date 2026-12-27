@@ -5,8 +5,8 @@
 //! `PAGE_EXECUTE_READ` page: one that Discord rewrote is off, the others work.
 use crate::{scan::Image, tint};
 use crate::places::{code::{self, Memory}, known};
-use evi_plugin::extensions::{Call, Look, Resource};
-use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, Register};
+use evi_plugin::extensions::{discord::DiscordOp, Action, Call, Look, Resource};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -21,10 +21,16 @@ use windows::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
+pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
+pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
+pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
+pub(crate) mod dm_headers;
+pub(crate) mod read_all;
+pub(crate) mod entries;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
 pub(crate) mod header;
@@ -32,13 +38,23 @@ pub(crate) mod history_ops;
 pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
+pub(crate) mod messages;
+pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
+pub(crate) mod presence;
 pub(crate) mod quests;
+pub(crate) mod rail;
+pub(crate) mod requests;
+pub(crate) mod rest;
+pub(crate) mod share_source;
 pub(crate) mod sidebar;
+pub(crate) mod spotify;
 pub(crate) mod targets;
 pub(crate) mod typing;
+pub(crate) mod unread;
 pub(crate) mod viewer;
+pub(crate) mod voice_sent;
 
 /// The Phoenix the hooks were written against, 2.0.101989: every place in them is where it is there.
 /// In any other build they're where places/ found them.
@@ -51,6 +67,8 @@ struct Here {
     places: Vec<(u32, u32)>,
     /// (instruction in BUILD, the offset it uses here), sorted
     offsets: Vec<(u32, i32)>,
+    /// (instruction in BUILD, the constant it uses here), sorted: the groups' `values`
+    values: Vec<(u32, u64)>,
 }
 static HERE: OnceLock<Here> = OnceLock::new();
 
@@ -64,10 +82,17 @@ pub(crate) fn at(was: usize) -> usize {
     h.places.binary_search_by_key(&(was as u32), |p| p.0).map_or(0, |i| h.base + h.places[i].1 as usize)
 }
 
-/// The offset (of a field, or in a function's frame) that the instruction at `place` uses here; it
-/// used `was` in BUILD. The place has to be in its group's evidence.
+/// The offset (of a field, or in a function's frame) that the instruction at `place` uses here, or the
+/// number it puts in a register; it used `was` in BUILD. The place has to be in its group's evidence.
 pub(crate) fn offset(place: usize, was: i32) -> i32 {
     HERE.get().and_then(|h| Some(h.offsets[h.offsets.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1)).unwrap_or(was)
+}
+
+/// Where a field is that Phoenix adds to an address by itself (`mov ecx, 0x7e0; add rcx, [client]`):
+/// the constant of the instruction at `place`, which was `was` in BUILD. The place has to be in its
+/// group's `values`.
+pub(crate) fn value(place: usize, was: usize) -> usize {
+    HERE.get().and_then(|h| Some(h.values[h.values.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1 as usize)).unwrap_or(was)
 }
 
 pub(crate) type Check = (usize, &'static [u8]);
@@ -82,6 +107,9 @@ pub(crate) enum Extra {
     Address(Arg, usize),
     /// The register it writes
     Register(Arg, usize),
+    /// The struct it reads a field of, soon after the call: in a register the call keeps, or taken
+    /// from the frame in between
+    Struct(Arg, usize),
 }
 /// The third and fourth arguments
 #[derive(Clone, Copy)]
@@ -112,9 +140,11 @@ impl Site {
 
 #[derive(Default)]
 pub(crate) struct Layout {
-    /// Instructions in the evidence whose field may be elsewhere, as Evi reads where (`offset`) or
-    /// only Phoenix uses it. Those in one list have to have moved by the same.
+    /// Instructions in the evidence whose field may be elsewhere, or that put another size or offset in
+    /// a register, as Evi reads which (`offset`) or only Phoenix uses it. Those in one list have to have moved by the same.
     pub(crate) moves: &'static [&'static [usize]],
+    /// Instructions in the evidence whose constant is where a field is, which may be elsewhere (`value`)
+    pub(crate) values: &'static [usize],
     /// Pairs whose offsets have to stay as far apart as they were
     pub(crate) apart: &'static [(usize, usize)],
     /// (table, offset in it, what's there)
@@ -164,6 +194,11 @@ fn displacement(i: &Instruction) -> Option<i64> {
     }
 }
 
+/// A size or an offset put in a register: `mov r32, 0x1f10`
+fn number(i: &Instruction) -> Option<i64> {
+    (i.code() == Code::Mov_r32_imm32).then(|| i.immediate32() as i64)
+}
+
 impl Group {
     fn instructions(&self) -> impl Iterator<Item = Instruction> + '_ {
         self.evidence.iter().flat_map(|&(at, bytes)| code::instructions(at as u32, bytes))
@@ -179,6 +214,7 @@ impl Group {
     pub(crate) fn differences(&self, see: &Seen) -> Vec<String> {
         let mut bad = Vec::new();
         let may_move = |at: u64| self.layout.moves.iter().any(|m| m.iter().any(|&p| p as u64 == at));
+        let a_value = |at: u64| self.layout.values.iter().any(|&p| p as u64 == at);
         let mut moved: HashMap<u32, i64> = HashMap::new();
         // A place in a function's frame can be elsewhere, but it's one place for all who use it
         let mut frame: HashMap<(usize, i64), (i64, u64)> = HashMap::new();
@@ -188,9 +224,19 @@ impl Group {
                     bad.push(format!("+{:#x} {:?} isn't there", was.ip(), was.mnemonic()));
                     continue;
                 };
-                let ok = if may_move(was.ip()) { code::alike_but_moved(&was, &now) } else { code::alike(&was, &now) };
+                let ok = if a_value(was.ip()) {
+                    // A field of one of Phoenix's biggest structures, aligned as a pointer is
+                    code::alike_but_for_the_constant(&was, &now) && code::constant(&now).is_some_and(|c| (8..0x10000).contains(&c) && c % 8 == 0)
+                } else if may_move(was.ip()) {
+                    code::alike_but_moved(&was, &now) || number(&was).and(number(&now)).is_some()
+                } else {
+                    code::alike(&was, &now)
+                };
                 if !ok {
                     bad.push(format!("+{:#x} {:?} {:x?} is {:?} {:x?} at +{:#x}", was.ip(), was.mnemonic(), code::memory(&was), now.mnemonic(), code::memory(&now), now.ip()));
+                }
+                if let (Some(a), Some(b)) = (number(&was), number(&now)) {
+                    moved.insert(was.ip() as u32, b - a);
                 }
                 if let (Some(a), Some(b)) = (displacement(&was), displacement(&now)) {
                     moved.insert(was.ip() as u32, b - a);
@@ -268,8 +314,19 @@ impl Site {
     fn stub(&self, see: &Seen, adapter: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         for extra in self.extra {
-            let (Extra::Value(to, from) | Extra::Address(to, from) | Extra::Register(to, from)) = *extra;
-            let i = see.instruction(from as u32).ok_or_else(|| format!("+{from:#x} isn't there"))?;
+            let (Extra::Value(to, from) | Extra::Address(to, from) | Extra::Register(to, from) | Extra::Struct(to, from)) = *extra;
+            let mut i = see.instruction(from as u32).ok_or_else(|| format!("+{from:#x} isn't there"))?;
+            let mut value = matches!(extra, Extra::Value(..));
+            if let Extra::Struct(..) = extra {
+                match self.comes_from(see, &i)? {
+                    Some(load) => (i, value) = (load, true),
+                    None => {
+                        let n = i.memory_base().number() as u8;
+                        out.extend([0x49 | (n >> 3) << 2, 0x89, 0xc0 | (n & 7) << 3 | to as u8]);
+                        continue;
+                    }
+                }
+            }
             if let Extra::Register(..) = extra {
                 let r = i.op0_register();
                 self.still(see, &i, r)?;
@@ -288,7 +345,7 @@ impl Site {
             }
             let by = i32::try_from(by).map_err(|_| "too far")?;
             let n = base.number() as u8;
-            let op = if matches!(extra, Extra::Value(..)) { 0x8b } else { 0x8d };
+            let op = if value { 0x8b } else { 0x8d };
             out.extend([0x4c | n >> 3, op, 0x80 | (to as u8) << 3 | n & 7]);
             if n & 7 == 4 {
                 out.push(0x24);
@@ -298,6 +355,31 @@ impl Site {
         out.extend([0xff, 0x25, 0, 0, 0, 0]);
         out.extend(adapter.to_le_bytes());
         if out.len() > STUB { Err("its stub is too long".into()) } else { Ok(out) }
+    }
+
+    /// Where the struct that `reads` uses is at the call, which comes before it: `None` when that's its
+    /// register already, else the `mov` from the frame that puts it there
+    fn comes_from(&self, see: &Seen, reads: &Instruction) -> Result<Option<Instruction>, String> {
+        use Register::*;
+        let r = reads.memory_base();
+        let call = (see.find)(self.at as u32).ok_or("the call isn't there")?.0;
+        let n = reads.ip().checked_sub(call as u64).filter(|n| (5..0x400).contains(n)).ok_or("it isn't soon after the call")?;
+        let between = (see.bytes)(call as usize, n as usize).map(|b| code::instructions(call, b)).ok_or("the call isn't there")?;
+        let mut info = InstructionInfoFactory::new();
+        let mut writes = |i: &Instruction| info.info(i).used_registers().iter().any(|u| u.register().full_register() == r && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None));
+        let kept = matches!(r, RBX | RSI | RDI | R12 | R13 | R14 | R15);
+        let Some(load) = between.iter().rev().find(|i| writes(i)) else {
+            return if kept { Ok(Option::None) } else { Err(format!("{r:?} isn't kept up to +{:#x}", reads.ip())) };
+        };
+        let slot = |i: &Instruction| (i.memory_base() == RBP && i.memory_index() == Register::None).then(|| i.memory_displacement64());
+        if load.code() != Code::Mov_r64_rm64 || load.op1_kind() != OpKind::Memory || slot(load).is_none() {
+            return Err(format!("{r:?} is written at +{:#x}, after the call", load.ip()));
+        }
+        // The frame's place is written before the call, not after
+        if between.iter().any(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Memory && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) && slot(i) == slot(load)) {
+            return Err(format!("what +{:#x} reads is written after the call", load.ip()));
+        }
+        Ok(Some(*load))
     }
 
     /// `r` holds at the call what it holds at `from`: one calls keep, not written in between
@@ -343,18 +425,34 @@ fn groups() -> Vec<Group> {
     vec![
         menu::group(),
         crate::native_rows::group(),
+        crate::native_rows::text_group(),
+        crate::native_rows::actions::group(),
+        crate::native_rows::places::popout_group(),
+        crate::native_rows::places::profile_group(),
+        crate::native_rows::places::voice_group(),
+        crate::native_rows::places::active_now_group(),
         sidebar::group(),
+        dm_headers::group(),
         channels::group(),
         header::group(),
         composer_actions::group(),
+        mounts::text_group(),
+        mounts::members_group(),
+        mounts::panel_group(),
+        above_composer::group(),
         gifs::group(),
         viewer::group(),
         labels::group(),
         targets::group(),
         history_ops::group(),
         discord_ops::group(),
+        read_all::group(),
+        unread::group(),
+        rail::group(),
         quests::group(),
+        rest::group(),
         blur::group(),
+        entries::group(),
         crate::page_element::group(),
     ]
 }
@@ -431,13 +529,20 @@ pub(crate) unsafe fn install(img: &Image) {
     let mut offsets: Vec<(u32, i32)> = verified
         .iter()
         .flat_map(|(g, _)| g.instructions().collect::<Vec<_>>())
-        .filter_map(|i| Some((i.ip() as u32, displacement(&see.instruction(i.ip() as u32)?)? as i32)))
+        .filter_map(|i| Some((i.ip() as u32, see.instruction(i.ip() as u32).and_then(|i| number(&i).or(displacement(&i)))? as i32)))
         .collect();
     offsets.sort_unstable();
     offsets.dedup();
+    let mut values: Vec<(u32, u64)> = verified
+        .iter()
+        .flat_map(|(g, _)| g.layout.values)
+        .filter_map(|&p| Some((p as u32, code::constant(&see.instruction(p as u32)?)?)))
+        .collect();
+    values.sort_unstable();
+    values.dedup();
     let places = found.iter().flatten().map(|(&was, &(now, _))| (was, now)).collect::<Vec<_>>();
     let nothing = found.is_some() && places.is_empty();
-    if HERE.set(Here { base: img.base, places, offsets }).is_err() || nothing {
+    if HERE.set(Here { base: img.base, places, offsets, values }).is_err() || nothing {
         return;
     }
     sidebar::ready_ids();
@@ -573,7 +678,23 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_composer_actions"
                 | "native_discord_ops"
                 | "native_quests"
+                | "native_read_all"
+                | "native_unread"
+                | "native_rail_button"
+                | "native_rest"
                 | "native_page"
+                | "native_friend_actions"
+                | "native_profile_popout"
+                | "native_profile_full"
+                | "native_voice_rows"
+                | "native_active_now"
+                | "native_line_text"
+                | "native_row_text"
+                | "native_member_line"
+                | "native_panel_line"
+                | "native_above_composer"
+                | "native_dm_headers"
+                | "native_stream_entries"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -585,17 +706,28 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("here", history_ops_ready);
     let discord_ops_live = discord_ops_ready && history_ops_ready;
     let quests_live = quests_ready && history_ops_ready;
-    let any_discord_ops = discord_ops_live || quests_live;
+    let read_all_live = read_all::available();
+    let any_discord_ops = discord_ops_live || quests_live || read_all_live;
     crate::host::able("native_channel_pins", channels_ready && rows_ready);
     crate::host::able("native_header_actions", header_ready && rows_ready);
     crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
+    crate::host::able("native_above_composer", above_composer::available());
+    crate::host::able("native_rail_button", rail::available());
+    crate::host::able("native_unread", unread::available());
+    crate::host::able("native_member_line", mounts::available(&evi_plugin::extensions::ui::Mount::MemberList));
+    crate::host::able("native_panel_line", mounts::available(&evi_plugin::extensions::ui::Mount::UserPanel));
     crate::host::able("native_discord_ops", discord_ops_live);
     crate::host::able("native_quests", quests_live);
+    crate::host::able("native_read_all", read_all_live);
     crate::host::able("discord_ops", any_discord_ops);
     crate::host::able("ext.discord_ops", any_discord_ops);
     if rows_ready {
+        crate::host::able("row_text", crate::native_rows::texts());
         crate::native_rows::finalize();
     }
+    crate::host::able("native_dm_headers", dm_headers::available());
+    // The DM list may have been made without them already
+    crate::plugins::services::invalidate_layout();
 }
 
 /// The scanned integrations that went in or never will, this run
@@ -607,12 +739,21 @@ static TOLD_NO: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 /// The integration a plugin's call can't do without. They're looked for after Phoenix's first frame
 /// on a build nobody has read yet, so "it doesn't work here" can be too early.
 pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
+    if let Call::ProbeAction(Action::DiscordOp(op)) = call {
+        return match op {
+            DiscordOp::SetStatus { .. } => Some("native_status_ops"),
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus
+            | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
+            _ => None,
+        };
+    }
     let (Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) = call else { return None };
     match r {
         Resource::HideTyping => Some("native_typing"),
         Resource::IdentifyProperties { .. } => Some("native_identify"),
         Resource::Look(Look::PhoenixFonts { .. }) => Some("native_font_families"),
         Resource::Sound { name, .. } if name == "message1" => Some("native_message_sound"),
+        Resource::StreamCover { .. } | Resource::CaptureCover { .. } | Resource::OnScreen { .. } => Some(COVERS),
         _ => None,
     }
 }
@@ -635,8 +776,12 @@ fn settled(name: &'static str) {
 
 /// The plugins that asked for one of `now_in` before it was in
 fn told_no(now_in: &[&str]) -> Vec<String> {
-    let all = std::mem::take(&mut *TOLD_NO.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut ids: Vec<String> = all.into_iter().filter(|(_, i)| now_in.contains(i)).map(|(p, _)| p).collect();
+    let mut all = TOLD_NO.lock().unwrap_or_else(|e| e.into_inner());
+    // The others may still go in
+    let (now, later) = std::mem::take(&mut *all).into_iter().partition(|(_, i)| now_in.contains(i));
+    *all = later;
+    let now: Vec<(String, &str)> = now;
+    let mut ids: Vec<String> = now.into_iter().map(|(p, _)| p).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -655,17 +800,57 @@ fn start_again(now_in: &[&str]) {
     }
 }
 
-/// Installs the 6 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// What `StreamCover`, `CaptureCover` and `OnScreen` can't do without: frames that can be read, with
+/// everything in them made with its box
+const COVERS: &str = "covers";
+
+/// Once frames can be read, or never will be. `late`: plugins may have been told no
+pub(crate) fn covers_settled(late: bool) {
+    if SETTLED.lock().unwrap_or_else(|e| e.into_inner()).contains(&COVERS) {
+        return;
+    }
+    let to_come = || !entries::able() && entries::will_be_able() && crate::frame::on() && crate::redraw::ready();
+    if !late || !to_come() {
+        settled(COVERS);
+        if late && entries::able() {
+            start_again(&[COVERS]);
+        }
+        return;
+    }
+    // Not waited for: Discord may start in the tray, and has a window to make again only once it shows
+    let _ = std::thread::Builder::new().name("evi covers".into()).spawn(move || {
+        let from = std::time::Instant::now();
+        // Asked again until it's done: the window is only known once a frame was read
+        while to_come() {
+            entries::frames_read(false);
+            std::thread::sleep(std::time::Duration::from_millis(if from.elapsed().as_secs() < 5 { 50 } else { 1000 }));
+        }
+        settled(COVERS);
+        if entries::able() {
+            start_again(&[COVERS]);
+        }
+    });
+}
+
+/// Installs the signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 6] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 14] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
         ("native_navigation", |i| drop(navigation::find(i)), navigation::install),
         ("native_identify", |i| drop(identify::find(i)), identify::install),
         ("native_typing", |i| drop(typing::find(i)), typing::install),
+        ("native_presence", |i| drop(presence::find(i)), presence::install),
+        ("channel_select", |i| drop(crate::composer::find_open(i)), crate::composer::install_open),
+        ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
+        ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
+        ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
+        ("native_status_ops", |i| drop(client_ops::find_status(i)), client_ops::install_status),
+        ("native_requests", |i| drop(requests::find(i)), requests::install),
+        ("native_share_source", |i| drop(share_source::find(i)), share_source::install),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -681,9 +866,21 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         if name == "native_identify" {
             crate::host::able("identify_properties", ok);
         }
+        if name == "native_requests" {
+            crate::host::able("discord", rest::available());
+            crate::host::able("requests", ok);
+            crate::host::able("sending", ok);
+        }
         settled(name);
         if ok && !early {
             late.push(name);
+        }
+        if name == "native_requests" {
+            // Its group went in (or didn't) at the start, but it works only with these
+            settled("native_rest");
+            if !early && rest::available() {
+                late.push("native_rest");
+            }
         }
         match res {
             Ok(()) => crate::log(&format!("Phoenix: {name} ready")),
@@ -704,6 +901,14 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
         ("native_typing", "hide_typing", typing::find(img).map(|f| crate::log(&format!("typing: note {:#x}", f - img.base)))),
+        ("native_presence", "showing a custom status at once", presence::find(img).map(|f| crate::log(&format!("presence: send {:#x}", f - img.base)))),
+        ("channel_select", "channel_select", crate::composer::find_open(img).map(|f| crate::log(&format!("composer: open {:#x}", f - img.base)))),
+        ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
+        ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
+        ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
+        ("native_status_ops", "the status in discord_ops", client_ops::find_status(img).map(|f| crate::log(&format!("status: set {:#x}", f - img.base)))),
+        ("native_requests", "discord, requests, sending", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
+        ("native_share_source", "what a stream shows, for ext.stream_cover", share_source::find(img).map(|f| crate::log(&format!("share source: {:#x}", f - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,
@@ -719,10 +924,21 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
     out.extend(groups().into_iter().map(|g| {
         let features = match g.name {
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
+            "native_friend_actions" => "icons with a friend's round buttons",
+            "native_profile_popout" => "decorate_profile_popouts",
+            "native_profile_full" => "icons after the name on a full profile",
+            "native_voice_rows" => "decorate_voice",
+            "native_active_now" => "decorate_active_now",
             "native_dm_list" => "native_dm_list",
+            "native_dm_headers" => "native_dm_headers",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
+            "native_stream_entries" => "single rows in ext.stream_cover, and ext.on_screen",
             "native_composer_actions" => "native_composer_actions",
+            "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
+            "native_member_line" => "native_member_line",
+            "native_panel_line" => "native_panel_line",
+            "native_above_composer" => "native_above_composer",
             "native_gif_picker" => "native_gif_picker",
             "native_viewer_zoom" => "native_viewer_zoom",
             "native_menu_tree" => "attach_menu",
@@ -730,6 +946,10 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_history_ops" => "native_history_ops",
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
+            "native_read_all" => "native_read_all",
+            "native_unread" => "native_unread",
+            "native_rail_button" => "native_rail_button",
+            "native_rest" => "discord, editing and deleting messages, custom statuses, Spotify and searching history",
             "native_blur" => "fast image previews",
             "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",
@@ -778,9 +998,9 @@ mod tests {
             // What they read offsets from is in the evidence, so it's checked
             let evidence: std::collections::HashSet<usize> = group.instructions().map(|i| i.ip() as usize).collect();
             let extras = group.sites.iter().flat_map(|s| s.extra).map(|e| match *e {
-                Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) => p,
+                Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) | Extra::Struct(_, p) => p,
             });
-            for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)) {
+            for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)).chain(group.layout.values.iter().copied()) {
                 assert!(evidence.contains(&p), "{}: +{p:#x} isn't in its evidence", group.name);
             }
         }
@@ -805,11 +1025,36 @@ mod tests {
         ask(Resource::HideTyping);
         ask(Resource::IdentifyProperties { browser: Some("x".into()), os: None, device: None });
         assert_eq!(told_no(&["native_typing"]), ["asks-early"]);
+        assert_eq!(told_no(&["native_identify"]), ["asks-early"], "kept while something else went in");
         // Once it's in (or never will be), the answer is the last one
         settled("native_typing");
         ask(Resource::HideTyping);
         assert!(told_no(&["native_typing"]).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A struct read just after the call is found in the register the call keeps, or where it's taken
+    /// from the frame, and nowhere else
+    #[test]
+    fn a_struct_read_after_the_call_is_passed_to_it() {
+        const CALL: [u8; 6] = [0xe8, 0, 1, 0, 0, 0x90];
+        const KEEPS_RESULT: [u8; 4] = [0x48, 0x89, 0x45, 0x20];
+        const LOADS: [u8; 4] = [0x48, 0x8b, 0x45, 0x10];
+        const FROM_RAX: [u8; 4] = [0x0f, 0xb6, 0x40, 0x2f];
+        const FROM_RDI: [u8; 4] = [0x0f, 0xb6, 0x47, 0x2f];
+        let stub = |parts: &[&[u8]]| {
+            let code = parts.concat();
+            let bytes = |at: usize, n: usize| code.get(at..at + n).map(|b| unsafe { std::slice::from_raw_parts(b.as_ptr(), n) });
+            let reads = code.len() - 4;
+            let see = Seen { bytes: &bytes, find: &|r| Some((r, true)) };
+            let extra: &'static [Extra] = Box::leak(Box::new([Extra::Struct(Arg::R8, reads)]));
+            Site::with(0, 0x105, std::ptr::null(), extra).stub(&see, 0).map(|s| s[..s.len() - 14].to_vec())
+        };
+        assert_eq!(stub(&[&CALL, &KEEPS_RESULT, &FROM_RDI]).unwrap(), [0x49, 0x89, 0xf8]);
+        assert_eq!(stub(&[&CALL, &KEEPS_RESULT, &LOADS, &FROM_RAX]).unwrap(), [0x4c, 0x8b, 0x85, 0x10, 0, 0, 0]);
+        // In a register the call doesn't keep, or in a place of the frame written since
+        assert!(stub(&[&CALL, &KEEPS_RESULT, &FROM_RAX]).is_err());
+        assert!(stub(&[&CALL, &[0x48, 0x89, 0x45, 0x10], &LOADS, &FROM_RAX]).is_err());
     }
 
     /// Every `at(..)` and `offset(..)` in the hooks names a place some group has checked
@@ -839,6 +1084,46 @@ mod tests {
         assert_eq!(settled(&[(call, (0, false)), (place, (0x100, true))]), None);
         assert_eq!(settled(&[(call, (5, true)), (place, (0x100, true))]), None);
         assert_eq!(settled(&[(place, (0x100, true))]), None);
+    }
+
+    /// A field's place that's a constant in the code may change, nothing else about it
+    #[test]
+    fn values_are_read_where_the_code_found_has_them() {
+        static OFF: AtomicBool = AtomicBool::new(false);
+        // mov ecx, 0x7e0; add rcx, [rax]; mov r8, rbx
+        const WAS: &[u8] = &[0xb9, 0xe0, 0x07, 0, 0, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8];
+        let group = || Group {
+            name: "made up",
+            active: &OFF,
+            evidence: &[(0x1000, WAS)],
+            data: &[],
+            uses: &[],
+            layout: Layout { values: &[0x1000], ..Default::default() },
+            sites: vec![],
+            hook: None,
+        };
+        let differences = |code: &[u8]| {
+            let code = code.to_vec().leak();
+            let bytes = |at: usize, n: usize| code.get(at..at + n).map(|b| &*b);
+            group().differences(&Seen { bytes: &bytes, find: &|r| Some((r - 0x1000, true)) }).len()
+        };
+        let with = |at: usize, b: u8| {
+            let mut code = WAS.to_vec();
+            code[at] = b;
+            differences(&code)
+        };
+        assert_eq!([with(0, 0xb9), with(1, 0x48), with(2, 0x08)], [0, 0, 0]);
+        // Not aligned, too far, another instruction after it
+        assert_eq!([with(1, 0xe1), with(3, 1), with(6, 0x2b)].map(|n| n > 0), [true; 3]);
+        assert_eq!(value(0x1000, 0x7e0), 0x7e0);
+    }
+
+    /// Requests of Evi's own say in their evidence where everything is; quests don't
+    #[test]
+    fn only_quests_wait_for_a_checked_build() {
+        let img = unsafe { Image::current() }.unwrap();
+        let waits: Vec<_> = groups().iter().map(|g| g.name).filter(|n| unchecked(&img, n).is_some()).collect();
+        assert_eq!(waits, ["native_quests"]);
     }
 
     /// A made-up Phoenix: one function that keeps an id in its frame, at another place than before

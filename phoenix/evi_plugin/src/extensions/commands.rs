@@ -92,6 +92,7 @@ pub struct Invocation {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Outcome {
+    /// A message in the chat that only you can see
     Reply(String),
     /// A draft for the user to review before sending.
     Draft(String),

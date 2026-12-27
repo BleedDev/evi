@@ -5,6 +5,7 @@
 //! `busy_timeout(200ms)` so Phoenix's live WAL writer is never blocked or mutated, and no handle
 //! stays open across queries. Missing tables, unknown fields, and non-JSON blobs are tolerated.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,8 +19,8 @@ use serde_json::Value;
 
 use super::{
     merge_guild, merge_user, parse_channel, parse_draft, parse_guild, parse_key_u64, parse_member,
-    parse_presence, parse_read_state, parse_relationship, parse_user, parse_user_guild_setting,
-    parse_user_settings,
+    parse_presence, parse_read_state, parse_relationship, parse_snowflake, parse_u64_lenient,
+    parse_user, parse_user_guild_setting, parse_user_settings,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(200);
@@ -29,6 +30,14 @@ pub(super) const MAX_SQLITE_MEMBERS: usize = 2_048;
 pub(super) const MAX_SQLITE_READ_STATES: usize = 16_384;
 pub(super) const MAX_SQLITE_RELATIONSHIPS: usize = 4_096;
 pub(super) const MAX_SQLITE_GUILD_SETTINGS: usize = 512;
+
+const ADMINISTRATOR: u64 = 1 << 3;
+
+/// What a member may do in a server before any channel's own rules
+struct Access {
+    base: u64,
+    roles: Vec<u64>,
+}
 
 fn pad_id(id: u64) -> String {
     format!("{id:020}")
@@ -96,12 +105,75 @@ impl SqliteStore {
         .ok()?;
         conn.busy_timeout(BUSY_TIMEOUT).ok()?;
         conn.execute_batch("PRAGMA query_only = ON;").ok()?;
-        Some(SqliteReader { conn })
+        Some(SqliteReader { conn, access: Default::default() })
     }
 }
 
 pub(super) struct SqliteReader {
     conn: Connection,
+    /// Kept while this reader is open: a server's entry is large, and channels are asked for in bulk
+    access: RefCell<HashMap<u64, Option<Access>>>,
+}
+
+fn varint(b: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = b.split_first()?;
+        *b = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A field of a protobuf message: its number, or its bytes
+fn field(mut message: &[u8], wanted: u64) -> Option<(u64, &[u8])> {
+    while !message.is_empty() {
+        let key = varint(&mut message)?;
+        let mut value = 0;
+        let len = match key & 7 {
+            0 => {
+                value = varint(&mut message)?;
+                0
+            }
+            1 => 8,
+            2 => usize::try_from(varint(&mut message)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        let bytes = message.get(..len)?;
+        message = &message[len..];
+        if key >> 3 == wanted {
+            return Some((value, bytes));
+        }
+    }
+    None
+}
+
+/// `localization.locale` in Discord's PreloadedUserSettings, a wrapped string
+fn locale(settings: &[u8]) -> Option<String> {
+    let text = field(field(field(settings, 12)?.1, 1)?.1, 1)?.1;
+    let known = (2..=8).contains(&text.len()) && text.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    known.then(|| String::from_utf8_lossy(text).into_owned())
+}
+
+/// `appearance.developer_mode`
+fn developer_mode(settings: &[u8]) -> bool {
+    field(settings, 13).and_then(|(_, appearance)| field(appearance, 2)).is_some_and(|(on, _)| on != 0)
+}
+
+#[test]
+fn reads_discords_packed_settings() {
+    let message = |number: u8, body: &[u8]| [&[number << 3 | 2, body.len() as u8], body].concat();
+    let locale_of = |text: &str| locale(&[b"\x08\x96\x01".to_vec(), message(11, b"\x0a\x05\x0a\x03dnd"), message(12, &message(1, &message(1, text.as_bytes())))].concat());
+    assert_eq!(locale_of("pt-BR").as_deref(), Some("pt-BR"));
+    assert_eq!(locale_of("no/good"), None);
+    assert!(developer_mode(&message(13, &[1 << 3, 1, 2 << 3, 1])) && !developer_mode(&message(13, &[1 << 3, 1])));
+    for broken in [&b"\x62"[..], b"\x62\xff", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", b"\x63"] {
+        assert_eq!(locale(broken), None);
+    }
 }
 
 impl SqliteReader {
@@ -145,7 +217,8 @@ impl SqliteReader {
             .collect()
     }
 
-    pub(super) fn user(&self, user_id: u64) -> Option<UserSummary> {
+    /// `guild`, a server they may be in, is looked in first: looking through every member takes a while
+    pub(super) fn user(&self, user_id: u64, guild: Option<u64>) -> Option<UserSummary> {
         if user_id == 0 {
             return None;
         }
@@ -163,6 +236,12 @@ impl SqliteReader {
             .and_then(|v| v.get("user").and_then(|u| parse_user(u, Some(user_id))))
         {
             return Some(u);
+        }
+        if let Some(guild) = guild {
+            let member = self.kv_get("members", &format!("{}:{padded}", pad_id(guild)), &format!("{guild}:{raw}"));
+            if let Some(u) = member.and_then(|m| parse_user(m.get("user")?, Some(user_id))) {
+                return Some(u);
+            }
         }
         let suffix = format!("%:{padded}");
         self.conn
@@ -195,6 +274,34 @@ impl SqliteReader {
             (Some(g), None) | (None, Some(g)) => Some(g),
             (None, None) => None,
         }
+    }
+
+    /// What a server's badge goes by, its rules, and how many of each thing it has
+    pub(super) fn guild_standing(&self, guild_id: u64) -> Option<serde_json::Map<String, Value>> {
+        const SHOWN: [&str; 10] = [
+            "banner", "description", "vanity_url_code", "features", "premium_tier", "premium_subscription_count",
+            "verification_level", "mfa_level", "explicit_content_filter", "nsfw_level",
+        ];
+        let (padded, raw) = (pad_id(guild_id), guild_id.to_string());
+        let guild = self.kv_get("guilds", &padded, &raw)?;
+        let known = guild.get("properties")?.as_object()?;
+        let mut standing: serde_json::Map<_, _> = SHOWN.into_iter().filter_map(|k| Some((k.to_string(), known.get(k)?.clone()))).collect();
+        let counts = [
+            ("role_count", guild.get("roles").cloned()),
+            ("emoji_count", self.kv_get("guild_emojis", &padded, &raw)),
+            ("sticker_count", self.kv_get("guild_stickers", &padded, &raw)),
+        ];
+        standing.extend(counts.into_iter().filter_map(|(k, list)| Some((k.to_string(), list?.as_array()?.len().into()))));
+        Some(standing)
+    }
+
+    pub(super) fn guild_roles(&self, guild_id: u64) -> Option<Vec<Value>> {
+        let guild = self.kv_get("guilds", &pad_id(guild_id), &guild_id.to_string())?;
+        let shown = |role: &Value| {
+            let kept = ["id", "name", "color", "position", "permissions"].into_iter();
+            Value::Object(kept.filter_map(|k| Some((k.to_string(), role.get(k)?.clone()))).collect())
+        };
+        Some(guild.get("roles")?.as_array()?.iter().map(shown).collect())
     }
 
     pub(super) fn guilds(&self) -> Vec<GuildSummary> {
@@ -261,6 +368,46 @@ impl SqliteReader {
         let v = parse_json_blob(blob)?;
         let (key_guild, key_ch) = Self::channel_key_parts(&k);
         parse_channel(&v, key_ch.or(Some(channel_id)), key_guild)
+    }
+
+    /// What `me` may do in a server's channel, by Discord's rules: the roles' permissions, then the
+    /// channel's own for everyone, for the roles together and for the member. None when any part of
+    /// that isn't saved.
+    pub(super) fn channel_permissions(&self, guild: u64, channel: u64, me: u64) -> Option<u64> {
+        let channel = self.kv_get("channels", &format!("{}:{}", pad_id(guild), pad_id(channel)), &format!("{guild}:{channel}"))?;
+        let mut known = self.access.borrow_mut();
+        let access = known.entry(guild).or_insert_with(|| self.server_access(guild, me)).as_ref()?;
+        if access.base & ADMINISTRATOR != 0 {
+            return Some(u64::MAX);
+        }
+        let own: HashMap<u64, (u64, u64)> = channel
+            .get("permission_overwrites")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| Some((parse_snowflake(o.get("id")?)?, (parse_u64_lenient(o.get("allow")?)?, parse_u64_lenient(o.get("deny")?)?))))
+            .collect();
+        let of = |id: u64| own.get(&id).copied().unwrap_or_default();
+        let roles = access.roles.iter().map(|&r| of(r)).fold((0, 0), |(a, d), (allow, deny)| (a | allow, d | deny));
+        Some([of(guild), roles, of(me)].into_iter().fold(access.base, |p, (allow, deny)| p & !deny | allow))
+    }
+
+    fn server_access(&self, guild: u64, me: u64) -> Option<Access> {
+        let (g, u) = (pad_id(guild), pad_id(me));
+        let server = self.kv_get("guilds", &g, &guild.to_string())?;
+        if server.pointer("/properties/owner_id").and_then(parse_snowflake) == Some(me) {
+            return Some(Access { base: ADMINISTRATOR, roles: Vec::new() });
+        }
+        let member = self.kv_get("members", &format!("{g}:{u}"), &format!("{guild}:{me}"))?;
+        let roles: Vec<u64> = member.get("roles")?.as_array()?.iter().filter_map(parse_snowflake).collect();
+        let base = server
+            .get("roles")?
+            .as_array()?
+            .iter()
+            .filter(|r| r.get("id").and_then(parse_snowflake).is_some_and(|id| id == guild || roles.contains(&id)))
+            .filter_map(|r| parse_u64_lenient(r.get("permissions")?))
+            .fold(0, |all, p| all | p);
+        Some(Access { base, roles })
     }
 
     pub(super) fn channels(&self, guild: Option<u64>, include_threads: bool) -> Vec<ChannelSummary> {
@@ -372,7 +519,7 @@ impl SqliteReader {
         let v = self.kv_get("relationships", &padded, &raw)?;
         let mut rel = parse_relationship(&v, Some(user_id))?;
         if rel.user.is_none() {
-            rel.user = self.user(rel.user_id);
+            rel.user = self.user(rel.user_id, None);
         }
         Some(rel)
     }
@@ -385,9 +532,9 @@ impl SqliteReader {
                 let mut rel = parse_relationship(&v, parse_key_u64(&k))?;
                 if rel.user.is_none() {
                     let uid = rel.user_id;
-                    rel.user = users_cache.entry(uid).or_insert_with(|| self.user(uid)).clone();
+                    rel.user = users_cache.entry(uid).or_insert_with(|| self.user(uid, None)).clone();
                 } else if let Some(u) = rel.user.take() {
-                    let enriched = match users_cache.entry(u.id).or_insert_with(|| self.user(u.id)) {
+                    let enriched = match users_cache.entry(u.id).or_insert_with(|| self.user(u.id, None)) {
                         Some(base) => merge_user(base.clone(), u),
                         None => u,
                     };
@@ -450,6 +597,10 @@ impl SqliteReader {
             .collect()
     }
 
+    pub(super) fn developer_mode(&self) -> bool {
+        self.packed_settings().is_some_and(|s| developer_mode(&s))
+    }
+
     pub(super) fn user_settings(&self) -> Option<UserSettings> {
         // `user_settings_proto` may hold JSON (decoded settings) or raw protobuf bytes.
         // Tolerate both: scan small set of rows and merge any JSON settings objects found.
@@ -463,7 +614,16 @@ impl SqliteReader {
                 });
             }
         }
+        if merged.as_ref().is_none_or(|m| m.locale.is_none()) {
+            if let Some(locale) = self.packed_settings().and_then(|s| locale(&s)) {
+                merged.get_or_insert_with(UserSettings::default).locale = Some(locale);
+            }
+        }
         merged
+    }
+
+    fn packed_settings(&self) -> Option<Vec<u8>> {
+        self.conn.query_row("SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'", [], |r| r.get(0)).optional().ok()?
     }
 
     pub(super) fn user_guild_setting(&self, guild_id: Option<u64>) -> Option<UserGuildSetting> {

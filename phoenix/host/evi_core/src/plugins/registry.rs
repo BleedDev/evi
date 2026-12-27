@@ -3,12 +3,12 @@ use evi_plugin::{
     data::Payload,
     extensions::{
         commands::Invocation,
-        ui::Rendered,
+        ui::{Node, Rendered},
         Answer, Call, Capability, Error, Event, Resource,
     },
     Here,
 };
-use std::{collections::{BTreeMap, HashMap}, mem::discriminant, num::NonZeroU64};
+use std::{collections::{BTreeMap, HashMap}, mem::discriminant, num::NonZeroU64, sync::Arc};
 
 const MAX_RENDERED: usize = 4096;
 const EVICT_BATCH: usize = 1024;
@@ -20,16 +20,34 @@ pub(crate) struct Pending {
     id: NonZeroU64,
     tag: u32,
     item: u64,
+    /// Who wrote it, when `item` is a message
+    author: Option<u64>,
     global_rev: u64,
     entry_rev: u64,
     item_rev: u64,
 }
 
 impl Pending {
-    pub(crate) fn event(&self) -> Event { Event::Render { tag: self.tag, id: self.item } }
+    pub(crate) fn event(&self) -> Event {
+        match self.author {
+            Some(user) => Event::RenderMessage { tag: self.tag, message: self.item, user },
+            None => Event::Render { tag: self.tag, id: self.item },
+        }
+    }
 }
 
-pub(crate) enum Render<'a> { Cached(&'a Rendered), Request(Pending) }
+/// An answer to `Event::Render`: what rows draw, and the tree over it, shared so rows don't copy it
+#[derive(Clone, Default)]
+pub(crate) struct Kept { pub row: Rendered, pub popup: Option<Arc<Node>> }
+
+impl From<Rendered> for Kept {
+    fn from(mut row: Rendered) -> Self {
+        let popup = row.popup.take().map(Arc::new);
+        Self { row, popup }
+    }
+}
+
+pub(crate) enum Render<'a> { Cached(&'a Kept), Request(Pending) }
 
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -37,7 +55,7 @@ pub(crate) struct Registry {
     entries: BTreeMap<NonZeroU64, Entry>,
     global_rev: u64,
     item_rev: HashMap<(NonZeroU64, u64), u64>,
-    rendered: HashMap<(NonZeroU64, u64), (u64, Rendered)>,
+    rendered: HashMap<(NonZeroU64, u64), (u64, Kept)>,
     touch: u64,
 }
 
@@ -139,7 +157,8 @@ impl Registry {
         }
     }
 
-    pub(crate) fn render(&self, id: NonZeroU64, item: u64) -> Result<Render<'_>, Error> {
+    /// `author`: who wrote it, when `item` is a message
+    pub(crate) fn render(&self, id: NonZeroU64, item: u64, author: Option<u64>) -> Result<Render<'_>, Error> {
         let entry = self.entries.get(&id).ok_or(Error::Missing)?;
         if !matches!(entry.resource, Resource::Decorator { .. }) {
             return Err(Error::Invalid("not a decorator".into()));
@@ -151,13 +170,14 @@ impl Registry {
             id,
             tag: entry.tag,
             item,
+            author,
             global_rev: self.global_rev,
             entry_rev: entry.rev,
             item_rev: self.item_rev.get(&(id, item)).copied().unwrap_or(0),
         }))
     }
 
-    pub(crate) fn remember(&mut self, pending: Pending, value: Rendered) -> bool {
+    pub(crate) fn remember(&mut self, pending: Pending, value: Kept) -> bool {
         let Some(entry) = self.entries.get(&pending.id) else { return false };
         if self.global_rev != pending.global_rev
             || entry.rev != pending.entry_rev
@@ -222,15 +242,15 @@ mod tests {
         let mut reg = Registry::default();
         let Answer::Registered(a) = reg.apply(decorator(1, Place::DmList), |_| true) else { panic!() };
         let Answer::Registered(b) = reg.apply(decorator(2, Place::FriendsList), |_| true) else { panic!() };
-        let Render::Request(a1) = reg.render(a, 10).unwrap() else { panic!() };
-        let Render::Request(a2) = reg.render(a, 20).unwrap() else { panic!() };
-        let Render::Request(b1) = reg.render(b, 10).unwrap() else { panic!() };
+        let Render::Request(a1) = reg.render(a, 10, None).unwrap() else { panic!() };
+        let Render::Request(a2) = reg.render(a, 20, None).unwrap() else { panic!() };
+        let Render::Request(b1) = reg.render(b, 10, None).unwrap() else { panic!() };
         assert_eq!(reg.apply(Call::Invalidate { id: a, item: Some(10) }, |_| true), Answer::Ok);
-        assert!(!reg.remember(a1, Rendered::default()));
-        assert!(reg.remember(a2, Rendered::default()));
-        assert!(reg.remember(b1, Rendered::default()));
-        assert!(matches!(reg.render(a, 20).unwrap(), Render::Cached(_)));
-        assert!(matches!(reg.render(b, 10).unwrap(), Render::Cached(_)));
+        assert!(!reg.remember(a1, Kept::default()));
+        assert!(reg.remember(a2, Kept::default()));
+        assert!(reg.remember(b1, Kept::default()));
+        assert!(matches!(reg.render(a, 20, None).unwrap(), Render::Cached(_)));
+        assert!(matches!(reg.render(b, 10, None).unwrap(), Render::Cached(_)));
     }
 
     #[test]
@@ -238,11 +258,11 @@ mod tests {
         let mut reg = Registry::default();
         let Answer::Registered(id) = reg.apply(decorator(1, Place::DmList), |_| true) else { panic!() };
         for item in 1..=(MAX_RENDERED as u64 + 5) {
-            let Render::Request(job) = reg.render(id, item).unwrap() else { panic!() };
-            assert!(reg.remember(job, Rendered::default()));
+            let Render::Request(job) = reg.render(id, item, None).unwrap() else { panic!() };
+            assert!(reg.remember(job, Kept::default()));
         }
         assert!((MAX_RENDERED - EVICT_BATCH..=MAX_RENDERED).contains(&reg.rendered.len()));
-        assert!(matches!(reg.render(id, MAX_RENDERED as u64 + 5).unwrap(), Render::Cached(_)));
-        assert!(matches!(reg.render(id, 1).unwrap(), Render::Request(_)));
+        assert!(matches!(reg.render(id, MAX_RENDERED as u64 + 5, None).unwrap(), Render::Cached(_)));
+        assert!(matches!(reg.render(id, 1, None).unwrap(), Render::Request(_)));
     }
 }

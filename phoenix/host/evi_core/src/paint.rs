@@ -12,11 +12,15 @@ mod d2d;
 #[cfg(not(windows))]
 mod soft;
 mod theme;
+#[cfg(all(test, windows))]
+pub(crate) use d2d::tests;
 #[cfg(windows)]
 pub use d2d::{Bitmap, Canvas, Layout, Painter};
 #[cfg(not(windows))]
 pub use soft::{Bitmap, Canvas, Layout, Painter};
 pub use theme::{appearance, drawn_theme, recolour, stale, theme_drawn, tokens};
+
+pub mod rich;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect {
@@ -66,7 +70,7 @@ impl Colour {
 }
 
 /// Phoenix's colour tokens (Discord's CSS variable names) for the theme in use.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Tokens(HashMap<String, Colour>);
 
 impl Tokens {
@@ -119,6 +123,11 @@ pub const IDENTITY: Transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// `s` times as big, (cx, cy) staying where it is
 pub fn scaled(s: f32, cx: f32, cy: f32) -> Transform {
     [s, 0.0, 0.0, s, cx - s * cx, cy - s * cy]
+}
+
+/// (x, y) further
+pub const fn moved(x: f32, y: f32) -> Transform {
+    [1.0, 0.0, 0.0, 1.0, x, y]
 }
 
 /// Turned clockwise about (cx, cy)

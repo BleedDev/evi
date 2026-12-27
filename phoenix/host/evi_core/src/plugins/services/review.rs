@@ -73,7 +73,7 @@ impl Review {
         let Kind::Action(action) = &self.kind else { return Err(Error::Unsupported) };
         let ok = match action {
             Action::Choose { .. } => return Ok(json!(index)),
-            Action::Copy(text) => crate::sys::set_clipboard(text),
+            Action::Copy(text) => cfg!(test) || crate::sys::set_clipboard(text),
             _ => return Err(Error::Unsupported),
         };
         ok.then_some(Value::Null).ok_or_else(|| Error::Failed("The system declined the request".into()))
@@ -158,6 +158,14 @@ pub(crate) fn confirm(ctx: &Arc<HostCtx>, title: String, body: String, label: &s
     Ok(ConfirmGuard { ctx: Arc::downgrade(ctx), token, rx })
 }
 
+/// The question Evi has about a plugin now, None while that can't be told
+pub(crate) fn pending(plugin: &str) -> Option<Option<u64>> {
+    let loaded = LOADED.try_read().ok()?;
+    let Some(l) = loaded.iter().find(|l| l.id == plugin) else { return Some(None) };
+    let state = l.ctx.people.try_lock().ok()?;
+    Some(state.review.as_ref().filter(|_| state.current()).map(|r| r.token))
+}
+
 #[cfg(test)]
 pub(crate) fn reply(token: u64, yes: bool) {
     CONFIRMS.lock().unwrap().remove(&token).unwrap().try_send(yes).unwrap();
@@ -184,6 +192,18 @@ pub(super) fn queue(ctx: &HostCtx, tag: u32, action: Action) -> Result<(), Error
     }
     crate::render::wake();
     Ok(())
+}
+
+/// At once after your click on something of the plugin's own, as a copy button does
+pub(super) fn copy(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
+    let text = Review::new(ctx, tag, action.clone())?;
+    let ticket = Ticket::capture(ctx)?;
+    if !ctx.take_press() {
+        return queue(ctx, tag, action);
+    }
+    let worker = ctx.clone();
+    let copied = std::thread::Builder::new().name("evi copy".into()).spawn(move || complete(&worker, ticket, tag, text.answer(Some(0))));
+    copied.map(drop).map_err(|e| Error::Failed(e.to_string()))
 }
 
 fn spawn_open(ctx: &Arc<HostCtx>, ticket: Ticket, tag: u32, target: PathBuf, err: &str) -> Option<Result<Value, Error>> {
@@ -257,6 +277,16 @@ mod tests {
         assert!(Review::new(&ctx, 4, Action::Copy("a\0b".into())).is_err());
         let choice = Review::new(&ctx, 5, Action::Choose { title: "Choose".into(), message: "".into(), choices: r.choices }).unwrap();
         assert_eq!(choice.answer(Some(0)), Ok(json!(0)));
+    }
+
+    #[test]
+    fn a_copy_button_copies_once_without_a_question() {
+        let ctx = HostCtx::new("copy-test");
+        let asks = |text: &str| (copy(&ctx, 1, Action::Copy(text.into())), ctx.people.lock().unwrap().review.take().is_some());
+        ctx.pressed();
+        assert_eq!(asks(" "), (Err(Error::Unsupported), false));
+        assert_eq!(asks("123"), (Ok(()), false));
+        assert_eq!(asks("456"), (Ok(()), true), "one press, one copy");
     }
 
     #[test]

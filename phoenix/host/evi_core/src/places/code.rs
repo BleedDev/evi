@@ -359,6 +359,11 @@ pub fn alike_but_moved(a: &Instruction, b: &Instruction) -> bool {
     a.mnemonic() == b.mnemonic() && Step::of(a).shape == Step::of(b).shape && constant(a) == constant(b)
 }
 
+/// The same, but the constant it uses may be another: where a field is, added to an address after
+pub fn alike_but_for_the_constant(a: &Instruction, b: &Instruction) -> bool {
+    a.mnemonic() == b.mnemonic() && Step::of(a).shape == Step::of(b).shape && constant(a).is_some() && constant(b).is_some()
+}
+
 impl Step {
     /// The same work, with the same constants and field offsets
     pub fn alike(&self, other: &Self) -> bool {

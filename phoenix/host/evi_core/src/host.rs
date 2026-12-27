@@ -9,9 +9,9 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evi_plugin::{Bytes, FetchDone, Host, RawRequest, RawResponse, Sink, Str, ABI};
 
@@ -28,6 +28,17 @@ pub struct HostCtx {
     pub(crate) preview_rows: bool,
     pub(crate) people: Mutex<crate::plugins::people::People>,
     pub(crate) uses: Uses,
+    /// When you last pressed one of its own buttons or menu items, until it's used up
+    press: Mutex<Option<Press>>,
+    /// When its buttons among Phoenix's own last came, went or changed in number
+    moved: Mutex<Option<Instant>>,
+    /// When you last ran a command of the plugin's
+    ran: Mutex<Option<Instant>>,
+    /// Questions asked since it started, or since you last pressed something of its (`Consent::bit`)
+    pub(crate) asked: AtomicU8,
+    /// What it may ask you for (`Consent::bit`)
+    pub(crate) may_ask: AtomicU8,
+    pub(crate) rest: crate::plugins::services::rest::State,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
     said_slow: AtomicBool,
@@ -38,6 +49,7 @@ pub struct HostCtx {
 pub(crate) struct Uses {
     stores: AtomicBool,
     friends: AtomicBool,
+    unread: AtomicBool,
 }
 
 impl Uses {
@@ -51,6 +63,11 @@ impl Uses {
             crate::discord::friends::start_use();
         }
     }
+    pub(crate) fn unread(&self) {
+        if !self.unread.swap(true, Ordering::SeqCst) {
+            crate::native_ui::unread::start_use();
+        }
+    }
 }
 
 impl Drop for Uses {
@@ -61,6 +78,9 @@ impl Drop for Uses {
         if *self.friends.get_mut() {
             crate::discord::friends::end_use();
         }
+        if *self.unread.get_mut() {
+            crate::native_ui::unread::end_use();
+        }
     }
 }
 
@@ -70,7 +90,84 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+    }
+}
+
+/// What the thing you pressed was about, as Evi knows it: never by the plugin's word
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Person(u64),
+    Channel(u64),
+}
+
+/// What a plugin starts right after your press goes without a question of its own, within what you
+/// allow it anyway, as long as the press says it all: a small change you see at once, or something
+/// about the press's `Subject`. Otherwise Evi asks, naming what's meant.
+struct Press {
+    at: Instant,
+    about: Option<Subject>,
+}
+
+/// How soon after your press a plugin has to act for it to be what you asked for
+const PRESS_FOR: Duration = Duration::from_secs(1);
+
+impl HostCtx {
+    /// You pressed one of the plugin's own controls. Only Evi's input handling says so: nothing a
+    /// plugin can call leads here.
+    pub(crate) fn pressed(&self) {
+        self.pressed_about(None);
+    }
+
+    pub(crate) fn pressed_about(&self, about: Option<Subject>) {
+        *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
+        self.asked.store(0, Ordering::Release);
+        crate::plugins::services::rest::pressed(self);
+    }
+
+    /// You ran a command of the plugin's. That may open a window you type in, but it's no press: only those
+    /// stand for a yes.
+    pub(crate) fn ran_command(&self) {
+        *self.ran.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.asked.store(0, Ordering::Release);
+        crate::plugins::services::rest::pressed(self);
+    }
+
+    /// Whether you just asked for something, by a press or a command: a window that opens now is yours
+    pub(crate) fn just_asked(&self) -> bool {
+        let ran = *self.ran.lock().unwrap_or_else(|e| e.into_inner());
+        let pressed = self.press.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.at);
+        ran.max(pressed).is_some_and(|at| at.elapsed() < PRESS_FOR)
+    }
+
+    pub(crate) fn moved(&self) {
+        *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Whether its buttons among Phoenix's own were there long enough for a click to be meant for them
+    pub(crate) fn steady(&self) -> bool {
+        self.moved.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+    }
+
+    /// Whether you just did, once for each press
+    pub(crate) fn take_press(&self) -> bool {
+        self.take_press_about().is_some()
+    }
+
+    /// As `take_press`, with what it was about if Evi knows
+    pub(crate) fn take_press_about(&self) -> Option<Option<Subject>> {
+        self.press.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|p| p.at.elapsed() < PRESS_FOR).map(|p| p.about)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_for_tests(&self) {
+        *self.moved.lock().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_press(&self, by: Duration) {
+        let mut press = self.press.lock().unwrap();
+        *press = press.take().and_then(|p| Some(Press { at: p.at.checked_sub(by)?, ..p }));
     }
 }
 
@@ -163,27 +260,36 @@ pub fn has(name: &str) -> bool {
             | "ext.http"
             | "ext.commands"
             | "ext.media"
+            | "ext.voice"
             | "ext.views"
             | "fields_v1"
             | "toasts"
             | "sounds"
+            | "system_notices"
             | "dialogs"
             | "stores"
             | "ext.stores"
             | "history"
             | "ext.history"
             | "inter_plugin"
+            | "row_popups"
     ) {
         return true;
     }
     match name {
         "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "ext.on_screen" => crate::native_ui::entries::able() || able_has(name),
         "discord_ops" | "ext.discord_ops" => {
             crate::native_ui::discord_ops::available()
                 || crate::native_ui::quests::available()
+                || crate::native_ui::client_ops::can_status()
+                || crate::native_ui::rest::available()
                 || able_has(name)
         }
         "identify_properties" => crate::native_ui::identify::available() || able_has(name),
+        // Told for the account shown, which the gateway names
+        "channel_select" | "drafts" | "voice_select" => able_has(name) && able_has("gateway"),
+        "voice" => crate::native_ui::client_ops::available() && able_has("gateway"),
         "messages" => crate::messages::works() || able_has(name),
         "files" => crate::media::port().is_some() || able_has(name),
         _ => able_has(name),
@@ -244,6 +350,26 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
             let Some(name) = parts.next() else { return false };
             !name.is_empty() && crate::plugins::services::sounds::play(&ctx(c).id)
         }
+        Some("system") => {
+            let (Some(title), Some(text)) = (parts.next(), parts.next()) else { return false };
+            crate::notices::system::show(&ctx(c).id, title, text)
+        }
+        Some("status") => {
+            let (Some(tone), Some(ms), Some(text)) = (parts.next(), parts.next(), parts.next()) else { return false };
+            ms.parse().is_ok_and(|ms| crate::notices::status(&ctx(c).id, text, tone, ms))
+        }
+        Some("play") => {
+            let (Some(name), Some(volume)) = (parts.next(), parts.next()) else { return false };
+            crate::sounds::play(&ctx(c).id, name, volume)
+        }
+        Some("person") => {
+            let (Some(user), Some(tag), Some(title), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+            crate::notices::system::person(&ctx(c).id, user, tag, title, text, parts.next() == Some("1"))
+        }
+        Some("only_you") => {
+            let (Some(channel), Some(text)) = (parts.next(), parts.next()) else { return false };
+            channel.parse().is_ok_and(|channel| crate::native_commands::only_you(channel, text).is_ok())
+        }
         _ => false,
     }
 }
@@ -256,14 +382,22 @@ unsafe extern "C" fn h_extension(c: *mut c_void, request: Str, sink: *mut c_void
     let answer = crate::plugins::services::exchange(&Arc::from_raw(ptr), request.get());
     push(sink, Str::new(&answer));
 }
-/// Direct Discord REST requests still have no backend.
-unsafe extern "C" fn h_discord(_: *mut c_void, _req: *const RawRequest, _user: *mut c_void, _done: FetchDone) -> bool {
-    false
+unsafe extern "C" fn h_discord(c: *mut c_void, req: *const RawRequest, user: *mut c_void, done: FetchDone) -> bool {
+    if req.is_null() || !has("discord") {
+        return false;
+    }
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    crate::plugins::services::rest::request(&Arc::from_raw(ptr), &*req, user, done)
 }
 // Evi doesn't mute you or write in the message box yet: both went through Phoenix's accessibility
 // tree, which costs every frame once it's asked for (pages.rs)
-unsafe extern "C" fn h_voice(_: *mut c_void, _line: Str) -> bool {
-    false
+unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
+    use crate::plugins::services::voice;
+    let Some(change) = voice::Change::parse(line.get()) else { return false };
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    voice::request(&Arc::from_raw(ptr), change)
 }
 unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
     false
@@ -278,8 +412,26 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
     if matches!(name, "stores" | "ext.stores" | "lookup") {
         ctx(c).uses.stores();
     }
-    if name == "identify_properties" {
-        crate::native_ui::asked(&ctx(c).id, "native_identify");
+    let looked_for = match name {
+        "identify_properties" => Some("native_identify"),
+        "channel_select" => Some("channel_select"),
+        "drafts" => Some("drafts"),
+        "voice_select" => Some("voice_select"),
+        "voice" => Some("native_voice_ops"),
+        // Its other operations are in by then
+        "discord_ops" | "ext.discord_ops" if !has(name) => Some("native_status_ops"),
+        "discord" | "requests" | "sending" => Some("native_requests"),
+        _ => None,
+    };
+    if let Some(integration) = looked_for {
+        crate::native_ui::asked(&ctx(c).id, integration);
+        // Messages, custom statuses and Spotify need only this one
+        if integration == "native_status_ops" {
+            crate::native_ui::asked(&ctx(c).id, "native_rest");
+        }
+    }
+    if name == "voice" && has(name) {
+        crate::plugins::services::voice::VOICE.may_ask(ctx(c));
     }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }
@@ -497,7 +649,7 @@ struct Answer {
     body: Vec<u8>,
 }
 
-fn agent() -> &'static ureq::Agent {
+pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     // No redirects: a plugin sees the 3xx and its Location, and follows it with another request
     // (which is checked against its sites like the first)

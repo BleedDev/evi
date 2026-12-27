@@ -90,6 +90,7 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         ("row tints, message labels and notes", "tint, labels, notes", rows::check(img)),
         ("right-click menus", "menus", hook("menus: to_leyline", menus::find(img))),
         ("making plugins' menu items", "", menus::find_make(img).map(|f| log(&format!("menus: row new, with_id, subtext, tone {:x?}", f.map(at))))),
+        ("greying out plugins' menu items", "", menus::find_off(img).map(|f| log(&format!("menus: enabled {:#x}", at(f))))),
         ("plugins' menu items", "", menus::find_views(img).and_then(|(c, r)| {
             log(&format!("menus: reserve {:#x}", at(r)));
             hook("menus: views", Ok(c))

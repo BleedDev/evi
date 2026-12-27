@@ -132,7 +132,7 @@ pub(crate) mod kept {
     use super::*;
     use crate::cost;
     use iced_x86::{Mnemonic, OpKind, Register};
-    use std::sync::{atomic::AtomicBool, Arc};
+    use std::sync::atomic::AtomicBool;
 
     pub(crate) static READY: AtomicBool = AtomicBool::new(false);
     const SPECIAL: &str = "message-time-text";
@@ -257,8 +257,9 @@ pub(crate) mod kept {
         style(div)
     }
 
-    pub(crate) unsafe fn append_marks(div_out: &mut Div, urls: &[Arc<str>], member: bool) {
-        if urls.is_empty() || (member && (*div_out).is_null()) || !crate::gpui_abi::memory::available() {
+    /// As Windows' (phoenix.rs), without texts: plugins aren't offered those here
+    pub(crate) unsafe fn append_marks(div_out: &mut Div, icons: &[RowIcon], side: f32, space: Option<Space>) {
+        if icons.is_empty() || (space.is_none() && (*div_out).is_null()) || !crate::gpui_abi::memory::available() {
             return;
         }
         let new: unsafe extern "C" fn() -> Div = std::mem::transmute(at(DIV_NEW));
@@ -267,18 +268,17 @@ pub(crate) mod kept {
         let push: unsafe extern "C" fn(*mut c_void, *const AnyElement) = std::mem::transmute(at(RVA_DIV_PUSH_CHILD));
         let build: unsafe extern "C" fn(*mut [u8; 0xa8], *const [u64; 3], f32, u8) -> *mut c_void = std::mem::transmute(at(RVA_ICON_BUILD));
         let into_any: unsafe extern "C" fn(*mut AnyElement, *mut [u8; 0xa8]) -> *mut c_void = std::mem::transmute(at(RVA_ICON_INTO_ANY));
-        if !member {
+        if let Some(space) = space {
             let before = *div_out;
             let mut row = new();
             let s = style(&mut row);
-            // Beside each other, centred, 3 pixels apart
+            // Beside each other, centred
             *s.add(0x279) = 4;
             *s.add(0x277) = 1;
-            lists::px(s, 0x200, 3.0);
+            lists::px(s, 0x200, space.icon);
             *div_out = if before.is_null() { row } else { append(row, before) };
         }
-        let side = if member { 16.0 } else { 17.0 };
-        for url in urls {
+        for url in icons.iter().filter_map(RowIcon::picture) {
             let mut slot = new();
             let s = style(&mut slot);
             for at in [0x1e8, 0x1f0, 0x1f8] {
@@ -304,7 +304,7 @@ pub(crate) mod kept {
     unsafe extern "C" fn above_message(style: Div, name: Div, before: Div, children: *mut Div, message: u64) -> Div {
         let original: HeaderFn = std::mem::transmute(at(RVA_HEADER_FN));
         if !children.is_null() && READY.load(Ordering::Acquire) {
-            let _ = std::panic::catch_unwind(|| cost::ui(cost::Group::Rows, || header_marks(message, children)));
+            let _ = std::panic::catch_unwind(|| cost::ui(cost::Group::Rows, || marks_in_header(message, children)));
         }
         original(style, name, before, children)
     }

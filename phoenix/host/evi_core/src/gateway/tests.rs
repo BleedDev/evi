@@ -452,3 +452,21 @@ fn the_plugins_get_and_change_what_phoenix_unpacks() {
     let _ = std::fs::remove_dir_all(phoenix);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn events_wait_for_plugins_but_not_forever() {
+    let gate = StartGate::new();
+    std::thread::scope(|s| {
+        let event = s.spawn(|| gate.pass(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!event.is_finished());
+        gate.open();
+    });
+    gate.pass(Duration::from_secs(30));
+
+    let hung = StartGate::new();
+    hung.pass(Duration::from_millis(20));
+    let after = Instant::now();
+    hung.pass(Duration::from_secs(30));
+    assert!(after.elapsed() < Duration::from_secs(5), "one timeout opens it for every later event");
+}

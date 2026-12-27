@@ -9,10 +9,12 @@ pub(crate) struct Entry {
     pub(crate) item: MenuItem,
     pub(crate) children: Vec<Entry>,
     pub(crate) destination: Option<Destination>,
+    /// Only a line between other entries
+    pub(crate) separator: bool,
 }
 impl From<MenuItem> for Entry {
     fn from(item: MenuItem) -> Self {
-        Self { item, children: Vec::new(), destination: None }
+        Self { item, children: Vec::new(), destination: None, separator: false }
     }
 }
 impl Deref for Entry {
@@ -23,6 +25,9 @@ impl Deref for Entry {
 }
 impl Entry {
     pub(crate) fn group(item: MenuItem, children: Vec<Entry>) -> Self {
-        Self { item, children, destination: None }
+        Self { children, ..item.into() }
+    }
+    pub(crate) fn separator() -> Self {
+        Self { separator: true, ..MenuItem::new("", "").into() }
     }
 }

@@ -7,12 +7,18 @@
 //!   settings, the desktop app's own list, so one seen there doesn't show again here.
 //! - A plugin evi.rest turned off on Phoenix (pulls.rs): "{name} was turned off by Evi", once per pull,
 //!   for a plugin that was switched on. Told pulls are `phoenixPullNotices` in settings.
+//! - A plugin that began to hide parts of Discord from streams or recordings (cover.rs): "{name} hides
+//!   parts of Discord", once per plugin. Told ones are `phoenixCoverNotices` in settings.
 //! - New notifications in the account's inbox (tabs/inbox.rs), in the corner for six seconds as they
 //!   arrive, with "Pop up new notifications" (`liveToasts`). What was there when Evi started is old
 //!   news; a batch of more than three is one "N new notifications".
 //!
 //! Corner pop-ups wait while the mouse is on them or Discord isn't the window in front. Only the cards
 //! take the mouse (render.rs), so the chat around them works as ever.
+
+pub(crate) mod pills;
+#[cfg_attr(not(windows), path = "notices/system/absent.rs")]
+pub(crate) mod system;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +31,7 @@ use crate::log;
 use crate::paint::{self, Colour, Rect};
 use crate::tabs::inbox::{kind_icon, parse_notes, Link, Note};
 use crate::ui::{ts, Input, Ui};
+pub(crate) use pills::status;
 
 /// Bumped on each `announcements` event (stream.rs) and when the stream (re)connects
 pub static ANNOUNCEMENTS_CHANGED: AtomicU64 = AtomicU64::new(0);
@@ -190,6 +197,7 @@ pub(crate) fn clear_plugin(id: &str) {
     if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
         queue.retain(|t| t.from != id);
     }
+    pills::clear(Some(id));
     if let Ok(mut cleared) = PLUGIN_CLEARED.lock() {
         if cleared.len() < 64 && !cleared.iter().any(|p| p == id) {
             cleared.push(id.to_owned());
@@ -202,6 +210,7 @@ pub(crate) fn clear_plugin_toasts() {
     if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
         queue.clear();
     }
+    pills::clear(None);
     PLUGIN_CLEAR_GEN.fetch_add(1, Ordering::Release);
     crate::render::wake();
 }
@@ -245,6 +254,7 @@ struct Current {
 pub struct Shown {
     feed_gen: u64,
     pulls_gen: u64,
+    covers_gen: u64,
     plugin_clear_gen: u64,
     current: Option<Current>,
     queue: Vec<Announcement>,
@@ -262,6 +272,7 @@ impl Default for Shown {
         Shown {
             feed_gen: 0,
             pulls_gen: u64::MAX,
+            covers_gen: 0,
             plugin_clear_gen: 0,
             current: None,
             queue: Vec::new(),
@@ -282,6 +293,15 @@ fn ease_out(x: f32) -> f32 {
 
 fn ease_in(x: f32) -> f32 {
     x.clamp(0.0, 1.0).powi(2)
+}
+
+/// Which of the plugins that hide something (without a stream too: true) you weren't told of yet, or
+/// only of what they hide while you stream
+fn covers_due(told: &mut serde_json::Map<String, Value>, hiding: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    let new = |(id, ever): &(String, bool)| told.get(id).is_none_or(|before| *ever && *before != json!(true));
+    let due: Vec<_> = hiding.into_iter().filter(new).collect();
+    told.extend(due.iter().map(|(id, ever)| (id.clone(), json!(ever))));
+    due
 }
 
 impl Ui {
@@ -321,6 +341,7 @@ impl Ui {
             let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
             let sticky = self.data.flag("phoenixPluginSticky",true);
             if !alerts {
+                pills::clear(None);
                 self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
                 self.notices.toasts.retain(|t| !t.key.starts_with("plugin:"));
             }
@@ -361,17 +382,22 @@ impl Ui {
             self.notices.pulls_gen = pg;
             self.sync_pulls();
         }
+        let cg = crate::cover::GEN.load(Ordering::SeqCst);
+        if cg != self.notices.covers_gen {
+            self.notices.covers_gen = cg;
+            self.sync_covers();
+        }
     }
 
     /// Something to draw or about to be: Evi's layer stays up for it
     pub(crate) fn notices_busy(&self) -> bool {
         let n = &self.notices;
-        n.current.is_some() || !n.toasts.is_empty() || !n.waiting.is_empty()
+        n.current.is_some() || !n.toasts.is_empty() || !n.waiting.is_empty() || pills::any()
     }
 
     /// One is on screen (or leaving it)
     pub(crate) fn notices_visible(&self) -> bool {
-        self.notices.current.is_some() || !self.notices.toasts.is_empty()
+        self.notices.current.is_some() || !self.notices.toasts.is_empty() || pills::any()
     }
 
     /// When a pop-up next needs a frame without any input (a corner one's clock running out)
@@ -381,7 +407,7 @@ impl Ui {
             // Waiting for Discord to come to the front
             return Some(Duration::from_millis(500));
         }
-        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).min()
+        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).chain(pills::wait()).min()
     }
 
     fn sync_announcements(&mut self, list: Vec<Announcement>) {
@@ -464,6 +490,20 @@ impl Ui {
         }
     }
 
+    fn sync_covers(&mut self) {
+        let mut told: serde_json::Map<String, Value> = self.data.settings.get("phoenixCoverNotices").and_then(Value::as_object).cloned().unwrap_or_default();
+        let due = covers_due(&mut told, crate::cover::hiding());
+        if due.is_empty() {
+            return;
+        }
+        self.data.save_key("phoenixCoverNotices", Value::Object(told));
+        for (id, ever) in due {
+            log(&format!("notices: told that {id} hides parts of Discord"));
+            let title = format!("{} hides parts of Discord", crate::plugins::services::consent::name(&id));
+            self.notices.waiting.push_back(Toast::new(format!("cover:{id}"), "update", "Evi".into(), title, crate::cover::effect(ever).into(), Open::Plugins));
+        }
+    }
+
     fn announcement_seen(&mut self, id: i64) {
         let mut list: Vec<i64> = vec![id];
         if let Some(a) = self.data.settings.get("announcementsSeen").and_then(Value::as_array) {
@@ -491,6 +531,7 @@ impl Ui {
             rects.push(r);
         }
         rects.extend(self.draw_toasts(window, now, front));
+        self.draw_pill(window, now);
         rects
     }
 
@@ -733,6 +774,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plugin_that_hides_something_is_told_of_once_and_again_when_it_hides_more() {
+        let mut told = serde_json::Map::new();
+        let of = |id: &str, ever| vec![(id.to_string(), ever)];
+        assert_eq!(covers_due(&mut told, of("a", false)), of("a", false));
+        assert!(covers_due(&mut told, of("a", false)).is_empty() && covers_due(&mut told, vec![]).is_empty());
+        assert_eq!(covers_due(&mut told, of("a", true)), of("a", true), "without a stream too now");
+        assert!(covers_due(&mut told, of("a", false)).is_empty() && covers_due(&mut told, of("a", true)).is_empty());
+        assert_eq!(covers_due(&mut told, of("b", true)), of("b", true));
+    }
+
+    #[test]
     fn parses_announcements() {
         let v = json!({ "announcements": [
             { "id": 3, "title": " Hi\u{7} ", "body": "b", "at": 5.0 },
@@ -750,6 +802,13 @@ mod tests {
 }
 
 impl Ui {
+    /// For previews (preview.rs "toast"): Discord's status toast, by tab a plain, a green and a red one
+    pub fn preview_status(&mut self, tab: usize) {
+        self.data.read_only = true;
+        let (text, tone) = [("Robin is online, playing Celeste", "info"), ("Online alerts on for Robin", "success"), ("Robin removed you as a friend, and that is a long line", "failure")][tab.min(2)];
+        pills::preview(text, tone);
+    }
+
     /// For previews (preview.rs "notices"): an announcement with a link and two corner pop-ups,
     /// already in
     pub fn preview_notices(&mut self) {

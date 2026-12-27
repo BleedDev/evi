@@ -101,6 +101,32 @@ impl Arena {
         self.append(parent, child);
     }
 
+    pub(crate) unsafe fn any(&self, div: &mut Div) -> [u64; 4] {
+        let mut element = [0; 4];
+        (self.any_div)(element.as_mut_ptr().cast(), div);
+        element
+    }
+
+    /// Any element into `parent`, which owns it from then on
+    pub(crate) unsafe fn push_any(&self, parent: &mut Div, element: *mut [u64; 4]) {
+        (self.push)((parent as *mut Div).cast(), element.cast());
+    }
+
+    pub(crate) unsafe fn div(&self) -> Div {
+        let mut div = Div([MaybeUninit::uninit(); 0x88]);
+        (self.new)(&mut div);
+        div
+    }
+
+    /// A div whose children stand in a row, centred
+    pub(crate) unsafe fn flex(&self) -> Div {
+        let mut div = self.div();
+        let s = (self.style)(&mut div);
+        *s.add(0x277) = 1;
+        *s.add(0x279) = 4;
+        div
+    }
+
     pub(crate) unsafe fn cell(&self, w: f32, h: f32) -> Div {
         let mut div = Div([MaybeUninit::uninit(); 0x88]);
         (self.new)(&mut div);
@@ -137,14 +163,33 @@ impl Arena {
     }
 
     pub(crate) unsafe fn image_box(&self, parent: *mut u8, uri: &str, size: f32, ml: f32) {
+        self.tagged_box(parent, uri, size, ml, 0);
+    }
+
+    pub(super) unsafe fn tagged_box(&self, parent: *mut u8, uri: &str, size: f32, ml: f32, tag: u32) {
         let mut slot = self.cell(size, size);
         let s = (self.style)(&mut slot);
         px(s, 0x1f8, size);
         if ml != 0.0 {
             px(s, 0x230, ml);
         }
+        if tag != 0 {
+            fill(s, tips::background(tag));
+        }
         self.push_image((&mut slot as *mut Div).cast(), uri);
         self.child(parent, &mut slot);
+    }
+
+    /// A box all over `parent`, out of its layout: every inset 0 and no size of its own
+    pub(crate) unsafe fn cover_box(&self, parent: *mut u8, colour: [f32; 4]) {
+        let mut part = self.div();
+        let style = (self.style)(&mut part);
+        *style.add(0x275) = 1;
+        for edge in 0..4 {
+            px(style, 0x1c8 + 8 * edge, 0.0);
+        }
+        fill(style, colour);
+        self.child(parent, &mut part);
     }
 
     unsafe fn positioned_box(&self, parent: *mut u8, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]) {
@@ -156,8 +201,7 @@ impl Arena {
         for corner in 0..4 {
             px(style, CORNER_RADII + 8 * corner, radius);
         }
-        style.add(0x250).cast::<u32>().write(1);
-        style.add(0x254).cast::<[f32; 4]>().write(color);
+        fill(style, color);
         self.child(parent, &mut part);
     }
 }
@@ -169,6 +213,14 @@ fn rgb_color(rgb: u32) -> [f32; 4] {
 
 /// Where a style keeps its four corner radii. (The border widths are the four before them.)
 pub(crate) const CORNER_RADII: usize = 0x130;
+
+/// A solid background, as GPUI's own setter writes one: solid (0) in sRGB (0), the colour, no gradient.
+/// (+0x250 is the border's colour, which shows nothing without a border's width.)
+pub(crate) unsafe fn fill(style: *mut u8, colour: [f32; 4]) {
+    style.add(0x150).cast::<[u32; 2]>().write([0, 0]);
+    style.add(0x158).cast::<[f32; 4]>().write(colour);
+    style.add(0x168).write_bytes(0, 0x30);
+}
 
 pub(crate) unsafe fn px(style: *mut u8, at: usize, value: f32) {
     style.add(at).cast::<[u32; 2]>().write([0, value.to_bits()]);
@@ -195,23 +247,15 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
     if READY.load(Ordering::Acquire) && !result.is_null() && key != 0 {
         let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let arena = Arena::get();
-            if dm {
-                if let Some(rgb) = crate::native_ui::sidebar::color(key) {
-                    let priority = usize::from(rgb != pin_color(0));
-                    if let Some(url) = pin_url(priority) {
-                        arena.image_box(result, &url, 16.0, 3.0);
-                    }
-                }
-            }
             let (user, place) = if dm {
                 let Some(user) = crate::discord::dm_user(key) else { return };
                 (user, Place::DmList)
             } else {
                 (key, Place::FriendsList)
             };
-            for (_, art) in marks(user, place) {
-                if let Some(url) = art.url() {
-                    arena.image_box(result, &url, 16.0, 3.0);
+            for icon in marks(user, place) {
+                if let Some(url) = icon.picture() {
+                    arena.tagged_box(result, url, 16.0, 3.0, icon.tag);
                 }
             }
         }));

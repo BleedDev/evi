@@ -18,7 +18,10 @@ use crate::hook::call::{self, Redirect};
 use crate::scan::Image;
 
 mod absent;
-pub(crate) use absent::{gifs, quests};
+pub(crate) use absent::{above_composer, client_ops, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
+pub(crate) mod custom_status;
+pub(crate) mod messages;
+pub(crate) mod spotify;
 pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod composer_actions;

@@ -255,6 +255,20 @@ pub fn ready() -> bool {
 /// Phoenix gets the dispatch `name` with `d` (JSON), for `user`'s account (or the one events came
 /// through last), as if Discord had sent it
 pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
+    // Message events go to every account's client: which account a channel is in isn't known
+    // (Phoenix's READY leaves most channels out), and a client without the message ignores them
+    send_to(user, name.starts_with("MESSAGE_"), name, d)
+}
+
+/// The same for `user`'s client alone, for something new that no other account should get
+pub(crate) fn dispatch_to(user: &str, name: &str, d: &str) -> Result<(), String> {
+    if crate::discord::ready_seq_of(user).is_none() {
+        return Err("that account isn't connected".into());
+    }
+    send_to(Some(user), false, name, d)
+}
+
+fn send_to(user: Option<&str>, everyone: bool, name: &str, d: &str) -> Result<(), String> {
     if SEND.get().is_none() {
         return Err("this Phoenix can't take Evi's events".into());
     }
@@ -264,12 +278,10 @@ pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     if serde_json::from_str::<serde_json::Value>(d).map_or(true, |v| !v.is_object()) {
         return Err("the event's data isn't a JSON object".into());
     }
-    // Message events go to every account's client: which account a channel is in isn't known
-    // (Phoenix's READY leaves most channels out), and a client without the message ignores them
     let arcs: Vec<usize> = {
         let g = CHANS.lock().map_err(|_| "busy")?;
         let live = g.iter().filter(|c| c.ready && !c.dead);
-        if name.starts_with("MESSAGE_") {
+        if everyone {
             live.map(|c| c.arc).collect()
         } else {
             let pick = match user.and_then(crate::discord::ready_seq_of) {

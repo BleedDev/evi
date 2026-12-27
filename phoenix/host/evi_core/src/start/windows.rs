@@ -7,7 +7,7 @@ use crate::scan::{self, Image};
 use crate::settings_section::{evi_sections, find_header, find_party_badge, find_subnav, install, locate};
 use crate::{
     backdrop, badges, bars, chain, colours, comp, cost, data, frame, gateway, glass, gpui_text, history, host, in_frame, inject, label, log, log_panics, menus, native_commands, native_ui, notices, page_body, page_element, pages, pulls, redraw, render, scans,
-    stand_in, stream, sys, tint, trace, under, update,
+    sounds, stand_in, stream, sys, tint, trace, under, update,
 };
 
 /// Everything Evi looks for in a Phoenix build, each as found or why not: run on a new build
@@ -42,7 +42,7 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         ("row tints", "tint", tint::check(img)),
         ("themes (Phoenix's colours)", "", colours::check(img)),
         ("message labels and notes", "labels, notes", label::check(img)),
-        ("drawing all of Phoenix's window again", "", redraw::find(img).map(|f| log(&format!("redraw: everything {:#x}", f - img.base)))),
+        ("drawing all of Phoenix's window again", "", redraw::find(img).map(|(f, _)| log(&format!("redraw: everything {:#x}", f - img.base)))),
         ("wallpaper under Phoenix's frames", "", glass::find(img).map(|f| log(&format!("wallpaper: frames drawn at {:#x}", f - img.base)))),
         ("drawing in GPUI's frame", "", frame::find(img).map(|f| log(&format!("frame: {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
         ("sending Phoenix events", "dispatch", inject::find(img).map(|f| log(&format!("inject: send {:#x}", f - img.base)))),
@@ -52,6 +52,8 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         })),
         ("right-click menus", "", menus::find(img).map(|f| log(&format!("menus: to_leyline {:#x}", f - img.base)))),
         ("making plugins' menu items", "", menus::find_make(img).map(|f| log(&format!("menus: row new, with_id, subtext, tone {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
+        ("greying out plugins' menu items", "", menus::find_off(img).map(|f| log(&format!("menus: enabled {:#x}", f - img.base)))),
+        ("Discord's sounds by name", "", sounds::check(img)),
         ("lines under names in the DM list", "under_names", under::find(img).map(|(l, r)| log(&format!("under names: line {:#x}, row {:#x}", l - img.base, r - img.base)))),
         ("plugins' menu items", "", menus::find_views(img).map(|(c, r)| log(&format!("menus: views {:#x}, reserve {:#x}", c - img.base, r - img.base)))),
         ("kept attachments standing in", "", stand_in::find(img).map(|f| log(&format!("stand-in: Request::new {:#x}", f - img.base)))),
@@ -102,6 +104,14 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             // These small, versioned UI call sites include hot text layout paths.
             // Verify and bind them before the launcher lets Phoenix draw a frame.
             unsafe { native_ui::install(&img) };
+            // Before Phoenix makes anything: each row, header and call then has the box covers go by
+            if img.known() {
+                match pulls::hook(&img, "frame", || unsafe { frame::install(&img) }) {
+                    Ok(()) => native_ui::entries::frames_read(true),
+                    Err(e) => log(&format!("pages: no drawing in GPUI's frame: {e}")),
+                }
+                native_ui::covers_settled(false);
+            }
             if let Err(e) = unsafe { comp::hook_imports(&img) } {
                 log(&format!("pages: can't draw in Phoenix's windows: {e}"));
             }
@@ -120,8 +130,6 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             if let Err(e) = unsafe { chain::install() } {
                 log(&format!("starter: can't follow restarts: {e}"));
             }
-            // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
-            // settings starts the ones switched on, then the gateway reaches them
             // Complete deferred native detours and publish capabilities before loading plugins
             // so Feature::NativePersonRows and scanned native_ui::* are accurate in new().
             if let Ok(img) = unsafe { Image::current() } {
@@ -133,6 +141,12 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 if let Some(a) = &answers {
                     let _ = a.recv_timeout(std::time::Duration::from_millis(1500).saturating_sub(started.elapsed()));
                 }
+                // Before the plugins, which loading Evi's settings starts: that can take over a second,
+                // and READY, which says who you are, comes once. The hook holds events until they run
+                let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
+                host::able("gateway", gw_ok);
+                host::able("me", gw_ok);
+                host::able("ext.stream_cover", gw_ok);
                 unsafe { native_ui::install_scanned(&img, true) };
             }
             data::Data::load();
@@ -143,14 +157,12 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             notices::start();
             badges::start();
             if let Ok(img) = unsafe { Image::current() } {
-                let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
-                host::able("gateway", gw_ok);
                 let ok = pulls::hook(&img, "dispatch", || unsafe { inject::install(&img) }).map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
                 host::able("dispatch", ok);
+                gateway::plugins_started();
                 if let Err(e) = pulls::hook(&img, "stand-in", || unsafe { stand_in::install(&img) }) {
                     log(&format!("stand-in: kept attachments can't stand in: {e}"));
                 }
-                host::able("me", gw_ok);
                 // The rest reads all of Phoenix's code (hundreds of MB): after Phoenix's first
                 // frame, so it never holds up the window (on 2026-12-16, with the PC short on
                 // memory, it held the first frame 2.5 s and Phoenix kept its startup size, the rest
@@ -194,7 +206,7 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                     }
                 }
                 // Before the tint: with it, tinted rows carry which message they are (frame.rs)
-                let in_frame = pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
+                let in_frame = frame::on() || !frame::failed() && pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
                 let ok = pulls::hook(&img, "tint", || unsafe { tint::install(&img) }).map_err(|e| log(&format!("pages: deleted messages aren't tinted by Phoenix: {e}"))).is_ok();
                 host::able("tint", ok);
                 let ok = pulls::hook(&img, "labels", || unsafe { label::install(&img) }).map_err(|e| log(&format!("pages: plugins' message labels aren't drawn by Phoenix: {e}"))).is_ok();
@@ -217,6 +229,7 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 let ok = pulls::hook(&img, "menus", || unsafe { menus::install(&img) }).map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
                 host::able("menus", ok);
                 unsafe { native_ui::install_scanned(&img, false) };
+                native_ui::covers_settled(true);
                 if let Err(e) = unsafe { trace::install(&img) } {
                     log(&format!("trace: {e}"));
                 }

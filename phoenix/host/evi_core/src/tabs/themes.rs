@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::data;
 use crate::paint::{self, Colour, Rect, TextStyle};
-use crate::ui::{ts, Ui};
+use crate::ui::{ts, Ui, SWITCH_W};
 
 /// Largest theme Evi downloads (MAX_THEME_BYTES)
 const MAX_THEME_BYTES: usize = 2 * 1024 * 1024;
@@ -553,7 +553,7 @@ impl Ui {
     /// Evi's List of ThemeRows; returns the bottom
     fn themes_list(&mut self, themes: &[ThemeInfo], x: f32, y: f32, w: f32) -> f32 {
         let iw = w - 32.0;
-        let controls = 32.0 + 12.0 + 32.0 + 12.0 + 40.0;
+        let controls = 32.0 + 12.0 + 32.0 + 12.0 + SWITCH_W;
         let tw = iw - controls - 16.0;
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         // Each row's height first: the group's border goes around all of them
@@ -632,7 +632,7 @@ impl Ui {
 
         // Controls: edit, delete, the switch
         let cy = r.y + 12.0 + head_h / 2.0;
-        let sx = ix + iw - 40.0;
+        let sx = ix + iw - SWITCH_W;
         if self.switch(&format!("th:{}", t.file), on, sx, cy - 12.0) {
             self.themes_set_enabled(&t.file, !on);
         }
@@ -828,13 +828,13 @@ impl Ui {
 
     /// Evi's SwitchRow: label and description, the switch at the right. Returns (height, clicked).
     pub(crate) fn themes_switch_row(&mut self, id: &str, label: &str, description: &str, on: bool, x: f32, y: f32, w: f32) -> (f32, bool) {
-        let tw = w - 40.0 - 16.0;
+        let tw = w - SWITCH_W - 16.0;
         let mut h = self.p.text(label, x, y, tw, &ts(16.0, 500, self.c.strong, 20.0), true).1;
         if !description.is_empty() {
             h += 4.0;
             h += self.p.text(description, x, y + h, tw, &ts(14.0, 400, self.c.subtle, 18.0), true).1;
         }
-        let clicked = self.switch(id, on, x + w - 40.0, y + (h - 24.0) / 2.0);
+        let clicked = self.switch(id, on, x + w - SWITCH_W, y + (h - 24.0) / 2.0);
         (h, clicked)
     }
 

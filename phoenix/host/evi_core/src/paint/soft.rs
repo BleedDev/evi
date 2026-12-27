@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
 use swash::scale::image::Content;
@@ -19,6 +20,7 @@ use shape::{between, over, pack, times, Area, Mask, Paint, Part, Pixels, Round, 
 mod emoji;
 mod fonts;
 mod picture;
+pub mod rich;
 mod shape;
 mod text;
 
@@ -50,8 +52,8 @@ enum Drawn {
     Picture { left: i32, top: i32, w: u32, h: u32, px: Vec<u32> },
 }
 
-/// A glyph's face, number, size in pixels and part of a pixel (in quarters)
-type GlyphKey = (usize, u16, u32, u8);
+/// A glyph's face, number, size in pixels, part of a pixel (in quarters) and whether it's slanted
+type GlyphKey = (usize, u16, u32, u8, bool);
 /// A path, how it's filled, its scale and turn, and its part of a pixel (in sixteenths)
 type PathKey = (u64, bool, [u32; 4], u8, u8);
 
@@ -68,6 +70,8 @@ struct Layer {
 enum How {
     Opacity(u32),
     Shape(Shape),
+    /// Where the mask is, at this opacity
+    Cut(Mask, u32),
     /// Only a clip
     Plain,
 }
@@ -90,6 +94,8 @@ pub struct Painter {
     glyphs: RefCell<HashMap<GlyphKey, Option<Rc<Drawn>>>>,
     paths: RefCell<HashMap<PathKey, Rc<Mask>>>,
     levels: RefCell<HashMap<u32, Rc<[u8; 256]>>>,
+    shadows: RefCell<Vec<(rich::Cast, Rc<Mask>)>>,
+    shapes: RefCell<HashMap<String, Option<Rc<rich::Shape>>>>,
 }
 
 /// A picture to draw onto in place of the window: there are none here
@@ -111,7 +117,7 @@ impl Painter {
         Ok(Painter::with(&own))
     }
 
-    fn with(own: &[&'static [u8]]) -> Painter {
+    pub(crate) fn with(own: &[&'static [u8]]) -> Painter {
         Painter {
             base: Cell::new(IDENTITY),
             transform: Cell::new(IDENTITY),
@@ -126,6 +132,8 @@ impl Painter {
             glyphs: RefCell::default(),
             paths: RefCell::default(),
             levels: RefCell::default(),
+            shadows: RefCell::default(),
+            shapes: RefCell::default(),
         }
     }
 
@@ -205,9 +213,13 @@ impl Painter {
     }
 
     pub fn draw_layout(&self, layout: &Layout, x: f32, y: f32, c: Colour) {
-        let m = self.device.get();
         let (w, h) = layout.room();
-        let clip = self.visible().cut(&self.device_area(&Rect::new(x, y, w, h)));
+        self.draw_within(layout, x, y, c, &[], &self.visible().cut(&self.device_area(&Rect::new(x, y, w, h))));
+    }
+
+    /// `parts` are drawn in colours of their own
+    fn draw_within(&self, layout: &Layout, x: f32, y: f32, c: Colour, parts: &[(Range<u32>, Colour)], clip: &Area) {
+        let (m, clip) = (self.device.get(), *clip);
         if clip.empty() {
             return;
         }
@@ -225,7 +237,8 @@ impl Painter {
             // (Accents reach out of their line)
             |top, bottom| y_of(top) - size < clip.b as f32 && y_of(bottom) + size > clip.t as f32,
             |run| {
-                let tint = run.tint.map(|c| (pack(c.0), self.levels(c)));
+                let own_colour = run.start.and_then(|at| parts.iter().find(|(r, _)| r.contains(&at))).map(|p| p.1);
+                let tint = own_colour.or(run.tint).map(|c| (pack(c.0), self.levels(c)));
                 let (colour, levels) = tint.as_ref().unwrap_or(&own);
                 let baseline = y_of(run.baseline).round();
                 for g in run.glyphs {
@@ -236,7 +249,7 @@ impl Painter {
                     let quarter = (gx * 4.0).round() as i64;
                     let (px, part) = (quarter.div_euclid(4) as i32, quarter.rem_euclid(4) as u8);
                     let py = (baseline + g.y * sy).round() as i32;
-                    let Some(glyph) = self.glyph(&fonts, run.face, g.id, size, part) else { continue };
+                    let Some(glyph) = self.glyph(&fonts, run.face, g.id, run.size * sy, part, run.slanted) else { continue };
                     match &*glyph {
                         Drawn::Mask(mask) => target.mask(mask, px, py, *colour, &clip, Some(levels)),
                         Drawn::Picture { left, top, w, h, px: own } => {
@@ -260,8 +273,8 @@ impl Painter {
     }
 
     /// A glyph as it's drawn at `size` pixels, `part` quarters of a pixel to the right
-    fn glyph(&self, fonts: &Fonts, face: usize, id: u16, size: f32, part: u8) -> Option<Rc<Drawn>> {
-        let key = (face, id, size.to_bits(), part);
+    fn glyph(&self, fonts: &Fonts, face: usize, id: u16, size: f32, part: u8, slanted: bool) -> Option<Rc<Drawn>> {
+        let key = (face, id, size.to_bits(), part, slanted);
         if let Some(g) = self.glyphs.borrow().get(&key) {
             return g.clone();
         }
@@ -274,6 +287,10 @@ impl Painter {
             let mut scaler = context.builder(f.font).size(size).hint(true).variations(f.settings()).build();
             let mut render = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
             render.offset(zeno::Vector::new(part as f32 / 4.0, 0.0));
+            if slanted {
+                // As far as DirectWrite leans a font that has no italic
+                render.transform(Some(zeno::Transform::skew(zeno::Angle::from_degrees(20.0), zeno::Angle::ZERO)));
+            }
             if f.bolder {
                 render.embolden(size / 48.0);
             }
@@ -446,14 +463,15 @@ impl Painter {
     }
 
     /// A path as a mask
-    fn drawn_path(&self, path: impl zeno::PathData, fill: zeno::Fill, m: &Transform) -> Mask {
+    fn drawn_path<'a>(&self, path: impl zeno::PathData, style: impl Into<zeno::Style<'a>>, m: &Transform) -> Mask {
+        let style = style.into();
         let at = zeno::Transform::new(m[0], m[1], m[2], m[3], m[4], m[5]);
-        let area = zeno::bounds(&path, fill, Some(at));
+        let area = zeno::bounds(&path, style, Some(at));
         // Nothing of a path is worth more memory than a large screen
         if !(area.width() * area.height() < 64_000_000.0) || !area.min.x.is_finite() {
             return Mask::default();
         }
-        let (cover, p) = zeno::Mask::new(&path).style(fill).transform(Some(at)).render();
+        let (cover, p) = zeno::Mask::new(&path).style(style).transform(Some(at)).render();
         Mask { left: p.left, top: p.top, w: p.width, h: p.height, cover }
     }
 
@@ -543,6 +561,13 @@ impl Painter {
                 for y in l.area.t..l.area.b {
                     for (d, b) in t.row(y, l.area.l, l.area.r).iter_mut().zip(old(y)) {
                         *d = between(*b, *d, o);
+                    }
+                }
+            }
+            How::Cut(mask, o) => {
+                for y in l.area.t..l.area.b {
+                    for ((x, d), b) in (l.area.l..).zip(t.row(y, l.area.l, l.area.r)).zip(old(y)) {
+                        *d = between(*b, *d, (mask.at(x, y) as u32 * o + 127) / 255);
                     }
                 }
             }
@@ -884,7 +909,7 @@ mod tests {
     #[test]
     fn glyphs_are_forgotten_when_there_are_too_many() {
         let p = painter(10, 10, 1.0);
-        p.glyphs.borrow_mut().extend((0..=KEPT).map(|i| ((i, 0, 0, 0), None)));
+        p.glyphs.borrow_mut().extend((0..=KEPT).map(|i| ((i, 0, 0, 0, false), None)));
         p.icon("heart", 0.0, 0.0, 10.0, WHITE);
         p.begin(10, 10, 1.0);
         assert!(p.glyphs.borrow().is_empty() && p.paths.borrow().is_empty());

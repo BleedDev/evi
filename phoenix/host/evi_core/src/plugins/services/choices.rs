@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 static PENDING: AtomicBool = AtomicBool::new(false);
-static ALERTS: AtomicU8 = AtomicU8::new(0);
+static ALERTS: AtomicU8 = AtomicU8::new(SHOW_ALERTS);
 static WRITE: Mutex<Vec<(Weak<HostCtx>, Ticket, u8, u8)>> = Mutex::new(Vec::new());
 
 const FLAGS: [(&str, &str, bool); 3] = [
@@ -15,7 +15,10 @@ const FLAGS: [(&str, &str, bool); 3] = [
     ("phoenixPluginSticky", "Keep persistent alerts", true),
     ("phoenixPluginChime", "Play plugin chimes", false),
 ];
+const SHOW_ALERTS: u8 = 1;
 const CAN_EDIT: u8 = 1 << 7;
+
+pub(crate) fn alerts_on() -> bool { ALERTS.load(Ordering::Acquire) & SHOW_ALERTS != 0 }
 
 pub(super) fn enabled() -> bool { cfg!(test) || crate::native_ui::menu::available() }
 

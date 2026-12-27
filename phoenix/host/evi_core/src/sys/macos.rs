@@ -9,6 +9,7 @@ use evi_plugin::extensions::Error;
 
 use super::Usage;
 
+pub(crate) use super::dates::{day_name, first_day, month_name, region};
 pub(crate) use super::pictures::decode_image;
 
 /// Not yet, so what's only seen or heard in the window is refused. (Tests go through it as if it worked)
@@ -147,6 +148,16 @@ pub(crate) fn protect(_plain: &[u8]) -> Option<Vec<u8>> {
 
 pub(crate) fn unprotect(_sealed: &[u8]) -> Option<Vec<u8>> {
     None
+}
+
+/// Whether the person asked for less motion: not known here
+pub(crate) fn reduced_motion() -> bool {
+    false
+}
+
+/// The longest between a double click's two presses, as desktops come with it
+pub(crate) fn double_click_time() -> std::time::Duration {
+    std::time::Duration::from_millis(500)
 }
 
 pub(crate) fn thread_id() -> u32 {

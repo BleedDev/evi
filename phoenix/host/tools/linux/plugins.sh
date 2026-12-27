@@ -1,11 +1,13 @@
 #!/bin/bash
 # Builds plugins' Phoenix parts for Linux in WSL, as evi.rest builds them for Windows (its workspace,
 # phoenix/store-build, and wrapper): ~/evi-linux/out/phoenix-plugins/<id>/{manifest.json,<id>.so}, a
-# folder Evi loads plugins from. The checkout they're in is only read.
+# folder Evi loads plugins from ($OUT: another folder). The checkout they're in is only read. With
+# EVI_SYSROOT and RUSTFLAGS as ci.sh sets them they run on the oldest system Phoenix does.
 #   plugins.sh message-logger last-seen silent-typing
 D=$(cd "$(dirname "$0")/../../../.." && pwd)
-W=$HOME/evi-linux; B=$W/plugin-build; OUT=$W/out/phoenix-plugins
-export CARGO_TARGET_DIR=$W/target RUSTFLAGS="--cfg evi_store_build --check-cfg cfg(evi_store_build)"
+W=$HOME/evi-linux; B=$W/plugin-build; OUT=${OUT:-$W/out/phoenix-plugins}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$W/target} RUSTFLAGS="$RUSTFLAGS --cfg evi_store_build --check-cfg cfg(evi_store_build)"
+[ -z "$EVI_SYSROOT" ] || RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$B=evi -C strip=symbols -C link-arg=--sysroot=$EVI_SYSROOT -C link-arg=-B$EVI_SYSROOT/usr/lib/x86_64-linux-gnu"
 rm -rf "$B"; mkdir -p "$B/evi_plugin" "$OUT"
 cp -r "$D"/phoenix/store-build/{Cargo.toml,Cargo.lock,plugin,wrapper} "$B/" || exit 1
 cp -r "$D"/phoenix/evi_plugin/{Cargo.toml,src} "$B/evi_plugin/" || exit 1

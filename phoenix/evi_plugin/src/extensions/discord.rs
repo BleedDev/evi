@@ -45,6 +45,18 @@ impl CustomStatusInput {
     }
 }
 
+/// The status beside your name, as in Discord's own status menu: what you can set. What Discord
+/// reports of a person is `stores::Presence::status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Status {
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+}
+
 /// Typed, policy-gated Discord actions executed as the confirmed account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,11 +70,20 @@ pub enum DiscordOp {
         #[serde(default)]
         mention_replied_user: Option<bool>,
     },
+    /// Replace the text of one of your messages. The host holds it to the same rules as a request
+    /// made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
+    /// `PATCH /channels/*/messages/*`, and the person must have said yes to that list (Evi asks once).
+    /// A message over an hour old also needs a recent press of something of the plugin's, as
+    /// `Evi::discord` describes for what can't be undone; a newer one doesn't.
     EditMessage {
         channel: NonZeroU64,
         message: NonZeroU64,
         content: String,
     },
+    /// Delete a message: yours, or another's where you may. The host holds it to the same rules as a
+    /// request made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
+    /// `DELETE /channels/*/messages/*`, the person must have said yes to that list (Evi asks once), and
+    /// it always needs a recent press of something of the plugin's, however new the message is.
     DeleteMessage {
         channel: NonZeroU64,
         message: NonZeroU64,
@@ -91,9 +112,21 @@ pub enum DiscordOp {
         #[serde(default)]
         message: Option<NonZeroU64>,
     },
+    /// Evi asks the person first, once for each plugin, together with [`DiscordOp::SetStatus`].
     SetCustomStatus(CustomStatusInput),
+    /// Asks as [`DiscordOp::SetCustomStatus`] does.
     ClearCustomStatus,
-    /// Restore the custom status snapshot the host captured before this plugin changed it.
+    /// Set your status. With `expires_at_ms` (Unix milliseconds) the end is kept in your account's
+    /// settings, so it ends on every device, and you're `Online` again. Evi asks the person first, once
+    /// for each plugin.
+    SetStatus {
+        status: Status,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
+    },
+    /// Restore the custom status snapshot the host captured before this plugin changed it. The host
+    /// keeps the snapshot across restarts, leaves a status the user set meanwhile alone, and also
+    /// restores by itself when the plugin is turned off.
     RestoreCustomStatus,
     /// Trigger Phoenix's native quest list refresh (`GET /quests/@me`).
     RefreshQuests,
@@ -120,6 +153,12 @@ pub enum DiscordOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<u16>,
     },
+    /// Mark every channel of every server read, and with `dms` your conversations too. Answers with
+    /// [`super::stores::UnreadCounts`]: what was unread just before (`dms` 0 unless they were asked for).
+    MarkAllRead {
+        #[serde(default)]
+        dms: bool,
+    },
     /// Claim a completed quest's reward (`platform` defaults to `0`, `location` defaults to `11`).
     ClaimQuestReward {
         quest_id: NonZeroU64,
@@ -128,6 +167,22 @@ pub enum DiscordOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<u16>,
     },
+    /// Read what the user's Spotify is playing now, on any device, through the Spotify account
+    /// connected to Discord. Evi asks the person for access to their Spotify first, once for each
+    /// plugin; without a yes it's refused. The plugin never gets a Spotify or Discord token.
+    ///
+    /// The result is an object that always has these fields:
+    /// - `connected` (bool): whether a Spotify account is connected to Discord
+    /// - `is_playing` (bool): false while paused, with nothing on, or when not connected
+    /// - `progress_ms` (integer): how far into it Spotify was when it measured, 0 with nothing on
+    /// - `age_ms` (integer): about how long before the result that was, so while `is_playing` the
+    ///   position is `progress_ms + age_ms`. 0 with nothing on or when not connected
+    /// - `track` (object or null): null when not connected, with nothing on, or for what isn't a track
+    ///   (a podcast episode, an ad)
+    ///
+    /// A `track` always has `id` (string, or null for a local file), `name` (string), `artists` (array
+    /// of strings), `album` (string, may be empty), `duration_ms` (integer) and `explicit` (bool).
+    SpotifyPlayer,
 }
 
 fn valid_message_content(content: &str) -> bool {
@@ -175,11 +230,14 @@ impl DiscordOp {
             | Self::PinMessage { .. }
             | Self::UnpinMessage { .. }
             | Self::MarkRead { .. }
+            | Self::MarkAllRead { .. }
             | Self::ClearCustomStatus
+            | Self::SetStatus { .. }
             | Self::RestoreCustomStatus
             | Self::RefreshQuests
             | Self::EnrollQuest { .. }
-            | Self::ClaimQuestReward { .. } => {}
+            | Self::ClaimQuestReward { .. }
+            | Self::SpotifyPlayer => {}
         }
         Ok(())
     }

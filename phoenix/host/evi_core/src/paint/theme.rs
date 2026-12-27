@@ -92,7 +92,7 @@ pub(super) unsafe fn fonts(img: &Image) -> Vec<&'static [u8]> {
     let sfnt = |o: u64| img.bytes_at(base.wrapping_add(o as usize), 4).is_some_and(|h| h == [0, 1, 0, 0] || h == b"OTTO");
     let found = crate::scans::get(
         img.id,
-        "fonts1",
+        "fonts2",
         |v| v.len() % 2 == 0 && v.chunks(2).all(|c| sfnt(c[0]) && c[1] > 0 && c[1] < img.size() as u64 && img.contains(base + (c[0] + c[1]) as usize - 1)),
         || {
             let mut out = Vec::new();

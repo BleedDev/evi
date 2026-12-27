@@ -13,7 +13,7 @@ use swash::text::{Codepoint, Script};
 use unicode_bidi::{BidiInfo, Level};
 
 use super::fonts::Fonts;
-use crate::paint::{Colour, Font, Hit, Line, TextStyle};
+use crate::paint::{rich, Colour, Font, Hit, Line, TextStyle};
 
 /// What makes a picture of a digit in front of it
 const KEYCAP: char = '\u{20e3}';
@@ -32,7 +32,15 @@ struct Asked {
     max_w: f32,
     max_h: f32,
     wrap: bool,
-    centre: bool,
+    /// Where lines are in the width: 0 at its start, 0.5 in the middle, 1 at its end
+    along: f32,
+    /// How far down in a line the letters stand, for lines of a height of their own; None is centred
+    baseline: Option<f32>,
+    /// Digits are all as wide as each other
+    tabular: bool,
+    italic: bool,
+    /// Parts that look different from the rest
+    parts: Vec<(Range<u32>, Part)>,
     /// Discord's code font, whatever font was chosen
     code: bool,
     /// How wide a tab is
@@ -40,6 +48,24 @@ struct Asked {
     weights: Vec<(Range<u32>, u16)>,
     /// What is added behind each character
     spacing: Vec<(Range<u32>, f32)>,
+}
+
+/// How a part of a text differs from the rest of it
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Part {
+    pub weight: Option<u16>,
+    pub size: Option<f32>,
+    pub mono: bool,
+    pub italic: bool,
+}
+
+/// What a letter is drawn as
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    font: Font,
+    weight: u16,
+    size: f32,
+    slanted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -61,6 +87,8 @@ struct Cluster {
     breaks: bool,
     level: Level,
     face: usize,
+    size: f32,
+    slanted: bool,
     glyphs: Range<u32>,
     advance: f32,
     /// From the layout's left
@@ -109,7 +137,11 @@ struct Laid {
 
 /// Glyphs to draw in one go
 pub(super) struct Run<'a> {
+    /// The unit of the text it begins with; None for the ellipsis
+    pub start: Option<u32>,
     pub face: usize,
+    pub size: f32,
+    pub slanted: bool,
     pub glyphs: &'a [Glyph],
     pub x: f32,
     pub baseline: f32,
@@ -171,7 +203,11 @@ impl Engine {
             max_w: max_w.max(1.0),
             max_h: max_h.max(1.0),
             wrap,
-            centre: false,
+            along: 0.0,
+            baseline: None,
+            tabular: false,
+            italic: false,
+            parts: Vec::new(),
             code: false,
             tab: s.size * 4.0,
             weights: Vec::new(),
@@ -180,6 +216,31 @@ impl Engine {
         let laid = Rc::new(self.lay(asked));
         self.kept.borrow_mut().insert(key, (laid.clone(), now));
         Layout { laid: RefCell::new(laid), engine: self.clone() }
+    }
+
+    /// A text of a plugin's design, which keeps its own layouts. Its letters stand `baseline` down in each line
+    pub fn paragraph(self: &Rc<Self>, text: &str, t: &rich::Type, baseline: f32, parts: Vec<(Range<u32>, Part)>) -> Layout {
+        let all = 0..u32::MAX;
+        let asked = Asked {
+            text: text.into(),
+            size: t.size,
+            weight: t.weight,
+            font: if t.mono { Font::Mono } else { Font::Sans },
+            line: t.line,
+            max_w: f32::from(u16::MAX),
+            max_h: f32::from(u16::MAX),
+            wrap: false,
+            along: 0.0,
+            baseline: Some(baseline),
+            tabular: t.tabular,
+            italic: t.italic,
+            parts,
+            code: false,
+            tab: t.size * 4.0,
+            weights: Vec::new(),
+            spacing: if t.spacing != 0.0 { vec![(all, t.spacing)] } else { Vec::new() },
+        };
+        Layout { laid: RefCell::new(Rc::new(self.lay(asked))), engine: self.clone() }
     }
 
     fn lay(&self, asked: Asked) -> Laid {
@@ -210,7 +271,15 @@ impl Engine {
             text.char_indices().map(|(i, _)| info.levels.get(i).copied().unwrap_or(Level::ltr())).collect::<Vec<_>>()
         });
         let level = |i: usize| levels.as_ref().and_then(|l| l.get(i).copied()).unwrap_or(Level::ltr());
-        let weight = |t: &Token| asked.weights.iter().rev().find(|(r, _)| r.contains(&t.offset)).map_or(asked.weight, |w| w.1);
+        let look = |t: &Token| {
+            let part = asked.parts.iter().find(|(r, _)| r.contains(&t.offset)).map_or(Part::default(), |p| p.1);
+            Look {
+                font: if part.mono { Font::Mono } else { asked.font },
+                weight: asked.weights.iter().rev().find(|(r, _)| r.contains(&t.offset)).map(|w| w.1).or(part.weight).unwrap_or(asked.weight),
+                size: part.size.unwrap_or(asked.size),
+                slanted: asked.italic || part.italic,
+            }
+        };
         let fonts = self.fonts.borrow();
         let mut shapes = self.shapes.borrow_mut();
         let mut i = 0;
@@ -219,18 +288,19 @@ impl Engine {
             if matches!(kind, Kind::Tab | Kind::Newline) {
                 let two = first.ch == '\r' && chars.get(i + 1).is_some_and(|t| t.ch == '\n');
                 let breaks = first.info.boundary() >= Boundary::Line;
-                out.push(Cluster { start: first.offset, length: 1 + two as u32, kind, breaks, level: Level::ltr(), face: 0, glyphs: 0..0, advance: 0.0, x: 0.0 });
+                out.push(Cluster { start: first.offset, length: 1 + two as u32, kind, breaks, level: Level::ltr(), face: 0, size: asked.size, slanted: false, glyphs: 0..0, advance: 0.0, x: 0.0 });
                 i += 1 + two as usize;
                 continue;
             }
-            // As far as it's one script, one direction and one weight
-            let (way, bold) = (level(i), weight(&first));
+            // As far as it's one script, one direction and one look
+            let (way, its_look) = (level(i), look(&first));
+            let bold = its_look.weight;
             let mut script = Script::Common;
             let mut n = 0;
             for t in &chars[i..] {
                 let its = t.ch.script();
                 let any = matches!(its, Script::Common | Script::Inherited | Script::Unknown);
-                if n > 0 && (matches!(self::kind(t.ch), Kind::Tab | Kind::Newline) || level(i + n) != way || weight(t) != bold || !any && script != Script::Common && its != script) {
+                if n > 0 && (matches!(self::kind(t.ch), Kind::Tab | Kind::Newline) || level(i + n) != way || look(t) != its_look || !any && script != Script::Common && its != script) {
                     break;
                 }
                 if !any {
@@ -240,7 +310,7 @@ impl Engine {
             }
             let run = &chars[i..i + n];
             i += n;
-            let Some(style) = fonts.style(asked.font, bold, asked.code) else { continue };
+            let Some(style) = fonts.style(its_look.font, bold, asked.code) else { continue };
             let from = out.len();
             // A digit in a keycap has a sign in between that fonts join them without
             let keycap = |&(i, t): &(usize, &Token)| t.ch == '\u{fe0f}' && run.get(i + 1).is_some_and(|n| n.ch == KEYCAP);
@@ -253,7 +323,7 @@ impl Engine {
                 let at = its;
                 let Some(face) = fonts.face(at) else { break };
                 let way = if way.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
-                let mut shaper = shapes.builder(face.font).script(script).direction(way).size(asked.size).variations(face.settings()).build();
+                let mut shaper = shapes.builder(face.font).script(script).direction(way).size(its_look.size).variations(face.settings()).features(asked.tabular.then_some(("tnum", 1))).build();
                 loop {
                     shaper.add_cluster(&cluster);
                     more = parser.next(&mut cluster);
@@ -283,6 +353,8 @@ impl Engine {
                             breaks: k == 0 && token.is_some_and(|t| t.info.boundary() >= Boundary::Line),
                             level: level(c.data as usize),
                             face: at,
+                            size: its_look.size,
+                            slanted: its_look.slanted,
                             glyphs: if k == 0 { first..glyphs.len() as u32 } else { 0..0 },
                             advance: pen / parts as f32,
                             x: 0.0,
@@ -349,7 +421,7 @@ impl Engine {
             let (mut up, mut down) = measures(own);
             if asked.line > 0.0 {
                 let height = up + down;
-                up += (asked.line - height) / 2.0;
+                up = asked.baseline.unwrap_or(up + (asked.line - height) / 2.0);
                 down = asked.line - up;
             } else {
                 for c in clusters[r.clone()].iter().filter(|c| c.kind != Kind::Newline && c.kind != Kind::Tab) {
@@ -387,7 +459,7 @@ impl Engine {
         rows.truncate(fits);
         let wide = rows.iter().position(|r| r.ink > asked.max_w + 0.01);
         if let Some(at) = if cut_short { Some(fits - 1) } else { wide } {
-            let dots = Asked { text: "\u{2026}".into(), weights: Vec::new(), spacing: Vec::new(), ..asked.clone() };
+            let dots = Asked { text: "\u{2026}".into(), weights: Vec::new(), spacing: Vec::new(), parts: Vec::new(), ..asked.clone() };
             let (dot, its_glyphs, _) = self.shape(&dots);
             let width: f32 = dot.iter().map(|c| c.advance).sum();
             // Every row that's too wide ends in one, but only one of them is drawn: texts that don't
@@ -407,8 +479,8 @@ impl Engine {
         }
 
         for (n, row) in rows.iter_mut().enumerate() {
-            if asked.centre {
-                row.left = ((asked.max_w - row.ink) / 2.0).max(0.0);
+            if asked.along > 0.0 {
+                row.left = ((asked.max_w - row.ink) * asked.along).max(0.0);
             }
             let mut x = row.left;
             let run = &mut clusters[row.drawn.clone()];
@@ -510,11 +582,11 @@ impl Laid {
                 let glyphs = &self.glyphs[c.glyphs.start as usize..c.glyphs.end as usize];
                 if !glyphs.is_empty() && c.kind == Kind::Glyphs {
                     let tint = self.tints.iter().rev().find(|(r, _)| r.contains(&c.start)).map(|t| t.1);
-                    each(Run { face: c.face, glyphs, x: c.x, baseline, tint });
+                    each(Run { start: Some(c.start), face: c.face, size: c.size, slanted: c.slanted, glyphs, x: c.x, baseline, tint });
                 }
             }
             if let Some((_, x, face, glyphs)) = self.sign.as_ref().filter(|s| s.0 == n) {
-                each(Run { face: *face, glyphs, x: *x, baseline, tint: None });
+                each(Run { start: None, face: *face, size: self.asked.size, slanted: self.asked.italic, glyphs, x: *x, baseline, tint: None });
             }
         }
     }
@@ -539,8 +611,49 @@ impl Layout {
         self.laid().runs(shown, each);
     }
 
+    /// The size of its largest letters
     pub(super) fn size_of_font(&self) -> f32 {
-        self.laid.borrow().asked.size
+        let laid = self.laid.borrow();
+        laid.asked.parts.iter().filter_map(|p| p.1.size).fold(laid.asked.size, f32::max)
+    }
+
+    /// Breaks it into lines again, in another room: the letters stay as they are
+    pub(super) fn fit(&self, max_w: f32, max_h: f32, wrap: bool, along: f32) {
+        let mut laid = self.laid.borrow_mut();
+        let laid = Rc::make_mut(&mut laid);
+        (laid.asked.max_w, laid.asked.max_h, laid.asked.wrap, laid.asked.along) = (max_w, max_h, wrap, along);
+        laid.rows.clear();
+        laid.sign = None;
+        self.engine.place(laid);
+    }
+
+    /// How many lines it has, and the width of the widest without the spaces at its end
+    pub(super) fn shown(&self) -> (usize, f32) {
+        let laid = self.laid.borrow();
+        (laid.rows.len(), laid.rows.iter().map(|r| r.ink).fold(0.0, f32::max))
+    }
+
+    /// The width of its longest word: what stays together when lines break
+    pub(super) fn longest_word(&self) -> f32 {
+        let laid = self.laid.borrow();
+        let (mut longest, mut x, mut ink) = (0.0f32, 0.0, 0.0);
+        for c in &laid.clusters {
+            if c.breaks || c.kind == Kind::Newline {
+                longest = longest.max(ink);
+                (x, ink) = (0.0, 0.0);
+            }
+            x += c.advance;
+            if !matches!(c.kind, Kind::Space | Kind::Newline) {
+                ink = x;
+            }
+        }
+        longest.max(ink)
+    }
+
+    pub(super) fn clusters(&self) -> Vec<rich::Cluster> {
+        let laid = self.laid.borrow();
+        let next = laid.clusters.iter().skip(1).map(|c| c.breaks).chain([true]);
+        laid.clusters.iter().zip(next).map(|(c, wraps)| rich::Cluster { width: c.advance, length: c.length as usize, space: matches!(c.kind, Kind::Space | Kind::Newline), wraps }).collect()
     }
 
     /// (max width, max height)
@@ -635,7 +748,7 @@ impl Layout {
 
     /// Lines are centred in the layout's width
     pub fn centre(&self) {
-        self.change(|a| a.centre = true);
+        self.change(|a| a.along = 0.5);
     }
 
     /// How wide a tab is

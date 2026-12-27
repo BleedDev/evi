@@ -21,6 +21,7 @@ mod shortcuts;
 mod sound;
 mod x11;
 
+pub(crate) use super::dates::{day_name, first_day, month_name, region};
 pub(crate) use super::pictures::decode_image;
 pub(crate) use clipboard::{read_clipboard, write_clipboard};
 pub(crate) use dialogs::{pick_backup, pick_open, pick_save_path, pick_wav};
@@ -278,6 +279,16 @@ pub(crate) fn readable(p: usize, n: usize) -> bool {
         }
     }
     true
+}
+
+/// Whether the person asked for less motion: not known here
+pub(crate) fn reduced_motion() -> bool {
+    false
+}
+
+/// The longest between a double click's two presses, as desktops come with it
+pub(crate) fn double_click_time() -> std::time::Duration {
+    std::time::Duration::from_millis(400)
 }
 
 pub(crate) fn thread_id() -> u32 {

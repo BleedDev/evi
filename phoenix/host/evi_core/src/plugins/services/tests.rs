@@ -40,6 +40,111 @@ fn header_accepts_only_local_icons() {
 }
 
 #[test]
+fn only_a_button_that_changed_draws_phoenix_again() {
+    let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
+    let mut now = crate::plugins::registry::Registry::default();
+    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList, Mount::UserPanel, Mount::ServerList] {
+        assert!(redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(at.clone(), "Eye") }));
+        let Answer::Registered(id) = now.apply(Call::Register { tag: 1, resource: view(at.clone(), "Eye") }, |_| true) else { panic!("{at:?}") };
+        assert!(redraws_phoenix(&now, &Call::Update { id, resource: view(at.clone(), "Star") }), "{at:?}");
+        assert!(!redraws_phoenix(&now, &Call::Update { id, resource: view(at, "Eye") }), "the same again");
+        assert!(redraws_phoenix(&now, &Call::Release(id)));
+    }
+    assert!(!redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(Mount::SettingsPage, "Eye") }), "Evi draws that itself");
+}
+
+#[test]
+fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
+    let button = |tag, label: &str| Node::new(tag, Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Secondary, active: false, disabled: false, active_rgb: None });
+    let row = |horizontal, children| Node { children, ..Node::new(1, Widget::Stack { horizontal, gap: 8, align: Align::Center, wrap: false }) };
+    let accepts = |root: Node| supported(&Resource::View { at: Mount::AboveComposer, root });
+    assert!(accepts(button(1, "17:30, short")) && accepts(row(true, vec![])));
+    assert!(accepts(Node::new(1, Widget::Icon(Image::Named("Clock".into())))));
+    let four = row(true, (2..6).map(|t| button(t, "x")).collect());
+    assert_eq!(bar(&four).unwrap().iter().map(|b| b.0).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    assert!(accepts(four));
+    assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
+    assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
+    for label in ["", "two\nlines", "bidi\u{202e}", &"x".repeat(41)] { assert!(!accepts(button(1, label)), "{label:?}"); }
+}
+
+#[test]
+fn a_button_in_the_server_list_is_an_icon_with_a_tooltip() {
+    let accepts = |root: Node| supported(&Resource::View { at: Mount::ServerList, root });
+    let icon = || Node::icon(1, Image::Named("Check".into())).press().tip("Mark 3 channels as read");
+    let nothing = Node::new(1, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false });
+    assert!(accepts(nothing.clone()) && accepts(Node::row(1)) && accepts(icon()));
+    assert_eq!((drawn(&nothing), drawn(&icon())), (0, 1));
+
+    let green = Paint::from(0xff23_a55a);
+    let whole = icon().background(0xff01_0203).colour(green.clone()).hover(Change::fill(green.clone()).colour(0xffff_ffff));
+    assert_eq!(list_button(&whole).unwrap().2, [0xff01_0203.into(), green.clone(), green, 0xffff_ffff.into()]);
+    // Without a look under the mouse it stays as it is
+    let [back, ink, back_hovered, ink_hovered] = list_button(&icon()).unwrap().2;
+    assert!(back == back_hovered && ink == ink_hovered && back != ink);
+
+    for bad in [
+        Node::icon(1, Image::Named("Check".into())).press(),
+        Node::icon(1, Image::Named("Check".into())).tip("It does nothing"),
+        Node::icon(1, Image::Url("https://example.org/x.png".into())).press().tip("x"),
+        icon().tip("two\nlines"),
+        icon().tip("x".repeat(101)),
+        icon().opacity(0.5),
+        icon().hover(Change::new().scale(1.1)),
+        Node::new(1, Widget::Icon(Image::Named("Check".into()))),
+        Node::text(1, "text"),
+    ] {
+        assert!(!accepts(bad.clone()), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_line_holds_short_text_local_pictures_and_buttons() {
+    let text = |tag, value: &str| Node::text(tag, value);
+    let button = |label: &str, icon| {
+        Node::new(9, Widget::Button { label: label.into(), icon, style: ButtonStyle::Icon, active: false, disabled: false, active_rgb: None })
+    };
+    let row = |children| Node { children, ..Node::new(0, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false }) };
+    let accepts = |root: Node| [Mount::MemberList, Mount::UserPanel].map(|at| supported(&Resource::View { at, root: root.clone() }));
+    let clock = || Image::Named("Clock".into());
+
+    for good in [
+        text(1, "1,234 members"),
+        row(vec![]),
+        row(vec![Node::new(1, Widget::Icon(clock())), text(2, "56 online"), button("", Some(clock())), button("Mute", None)]),
+    ] {
+        assert_eq!(accepts(good.clone()), [true; 2], "{good:?}");
+    }
+    for bad in [
+        text(1, "two\nlines"),
+        text(1, &"x".repeat(121)),
+        button(" ", None),
+        row(vec![Node::new(1, Widget::Icon(Image::Url("https://example.org/x.png".into())))]),
+        row(vec![row(vec![text(1, "nested")])]),
+        row((0..9).map(|i| text(i, "x")).collect()),
+        Node { children: vec![text(1, "down")], ..Node::new(0, Widget::Stack { horizontal: false, gap: 0, align: Align::Start, wrap: false }) },
+    ] {
+        assert_eq!(accepts(bad.clone()), [false; 2], "{bad:?}");
+    }
+}
+
+#[test]
+fn panels_and_dialogs_show_pictures_from_permitted_sites() {
+    let ctx = HostCtx::new("pictures");
+    ctx.hosts.set(vec!["img.example.org".into()]).unwrap();
+    let ask = |at: Mount, url: &str| -> Answer {
+        let root = Node::new(1, Widget::Image { image: Image::Url(url.into()), width: 40, height: 40 });
+        serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&Call::Probe(Resource::View { at, root })).unwrap())).unwrap()
+    };
+    for at in [Mount::SettingsPage, Mount::Dialog { id: "who".into() }] {
+        assert_eq!(ask(at.clone(), "https://cdn.discordapp.com/avatars/1/a.png?size=64"), Answer::Ok);
+        assert_eq!(ask(at.clone(), "https://img.example.org/a.png"), Answer::Ok);
+        assert_eq!(ask(at, "https://example.com/a.png"), Answer::Error(Error::Refused));
+    }
+    assert_eq!(ask(Mount::HeaderActions, "https://cdn.discordapp.com/icons/1/a.png"), Answer::Error(Error::Unsupported));
+}
+
+#[test]
 #[ignore = "set EVI_PLUGIN to a DLL with a channel toolbar icon and a panel"]
 fn toolbar_through_plugin_dll() {
     let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,6 +243,39 @@ fn voice_join_is_scoped_and_deduplicated() {
 }
 
 #[test]
+fn a_design_of_its_own_goes_where_windows_do() {
+    use evi_plugin::extensions::ui::Corner;
+    let ctx = HostCtx::new("designs");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let probe = |at: Mount, root: Node| ask(Call::Probe(Resource::View { at, root }));
+    let (dialog, popout) = (|| Mount::Dialog { id: "a".into() }, || Mount::Popout { id: "a".into() });
+    let own = || Node::column(1).child(Node::row(2).press().tip("Go")).child(Node::check(3, "", true)).child(Node::button(4, "Done", ButtonStyle::Primary));
+    let no = Answer::Error(Error::Unsupported);
+    for at in [dialog(), popout(), Mount::SettingsPage, Mount::Card { id: "a".into(), corner: Corner::TopLeft, ms: 5000 }] {
+        assert_eq!(probe(at.clone(), own()), Answer::Ok, "{at:?}");
+    }
+    assert_eq!(probe(dialog(), Node::column(1).child(Node::field(2, "", "")).child(Node::date(3, "", None, None, None))), Answer::Ok);
+    assert_eq!(probe(popout(), Node::text(1, "no design")), no);
+    assert_eq!(probe(Mount::HeaderActions, own()), no);
+    assert_eq!(probe(dialog(), Node::column(1).child(Node::button(2, "", ButtonStyle::Primary))), no, "what dialogs don't draw isn't drawn in a design either");
+
+    let long = Node::column(1).children((0..4000).map(|_| Node::text(0, "a".repeat(200)).pad(4.0)));
+    assert!(serde_json::to_string(&long).unwrap().len() > 1 << 20);
+    assert_eq!(probe(dialog(), long), Answer::Ok);
+    assert!(parse_call(&serde_json::to_string(&Call::Perform { tag: 0, action: Action::Copy("a".repeat(MAX_EXCHANGE_BYTES)) }).unwrap()).is_none(), "only views and files are that long");
+}
+
+#[test]
+fn a_command_asks_for_a_window_but_says_no_yes() {
+    let ctx = HostCtx::new("asked");
+    assert!(!ctx.just_asked());
+    ctx.ran_command();
+    assert!(ctx.just_asked() && !ctx.take_press());
+    ctx.pressed();
+    assert!(ctx.just_asked() && ctx.take_press());
+}
+
+#[test]
 fn action_and_query_probes_never_queue_work() {
     let _alone = crate::discord::fixture_alone();
     use evi_plugin::extensions::Voice;
@@ -145,9 +283,13 @@ fn action_and_query_probes_never_queue_work() {
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
     for action in [
         Action::Copy("no write".into()), Action::RecordShortcut,
-        Action::Voice(Voice::ToggleMute), Action::Voice(Voice::Leave), Action::ImportSound("plugin-alert".into()),
+        Action::ImportSound("plugin-alert".into()),
     ] {
         assert_eq!(ask(Call::ProbeAction(action)), Answer::Ok);
+    }
+    for action in [Action::Voice(Voice::ToggleMute), Action::Voice(Voice::Leave), Action::OpenSharePicker, Action::InsertComposer("x".into())] {
+        assert_eq!(ask(Call::ProbeAction(action.clone())), Answer::Error(Error::Unsupported));
+        assert_eq!(ask(Call::Perform { tag: 1, action }), Answer::Error(Error::Unsupported));
     }
     assert_eq!(ask(Call::ProbeQuery(Query::KeysHeld)), Answer::Ok);
     assert_eq!(ask(Call::ProbeQuery(Query::FavoriteGifs)), Answer::Error(Error::Unsupported));
@@ -219,7 +361,7 @@ fn counter_through_sample_dll() {
         UiItem::Widget { scope, key, node, .. } => Some((*scope, *key, *node)),
         _ => None,
     }).unwrap();
-    input(id, scope, key, node, Input::Press);
+    window_input(id, scope, key, node, Input::Press, true);
     assert_eq!(count(), Outcome::Reply("Count: 0".into()));
     assert!(reset());
     plugins::unload(id);
@@ -371,15 +513,10 @@ fn stage2c_features_probes_and_exchange_limits() {
     assert_eq!(ask(Call::ProbeAction(Action::HistoryFetch(HistoryRequest::latest(nz(10), 20)))), Answer::Ok);
     assert_eq!(ask(Call::ProbeAction(Action::HistorySearch(SearchQuery::new(SearchScope::AllLocal, 20)))), Answer::Ok);
     assert_eq!(ask(Call::ProbeAction(Action::HistoryCancel { tag: 1 })), Answer::Ok);
-    assert_eq!(
-        ask(Call::ProbeAction(Action::Navigate(evi_plugin::links::Destination {
-            guild: None,
-            channel: nz(10),
-            message: None,
-        }))),
-        Answer::Error(Error::Unsupported)
-    );
-    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Error(Error::Unsupported));
+    let open = Action::Navigate(evi_plugin::links::Destination { guild: None, channel: nz(10), message: None });
+    assert_eq!(ask(Call::ProbeAction(open.clone())), Answer::Ok);
+    assert_eq!(ask(Call::Perform { tag: 1, action: open }), Answer::Error(Error::Refused), "it takes your click");
+    assert_eq!(ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))), Answer::Ok);
 
     // PluginEnabled reads live loaded state and validates IDs.
     assert_eq!(ask(Call::Read(Query::PluginEnabled("not-loaded".into()))), Answer::Data(json!(false)));
@@ -486,7 +623,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
     };
     assert_eq!(ask(Call::Release(key)), Answer::Ok);
 
-    // DiscordOp::MarkRead probes Ok (in test/native mode) while other variants stay Unsupported.
+    // DiscordOp::MarkRead and custom statuses probe Ok (in test/native mode) while other variants stay Unsupported.
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::MarkRead { channel: nz(10), message: None }))),
         Answer::Ok
@@ -497,14 +634,14 @@ fn wave3_composer_actions_and_mark_read_probes() {
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::ClearCustomStatus))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SetCustomStatus(CustomStatusInput {
             text: Some("busy".into()),
             ..Default::default()
         })))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
     assert_eq!(
         ask(Call::ProbeAction(Action::DiscordOp(DiscordOp::SendMessage {
@@ -599,6 +736,29 @@ fn wave4_identify_properties_and_quest_ops_probes() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn formats_and_the_region_are_answered() {
+    use evi_plugin::extensions::intl::{Format, Unit};
+    let ctx = HostCtx::new("formats");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let format = |language: Option<&str>| Query::Format { language: language.map(Into::into), formats: vec![Format::ago(-1, Unit::Day)] };
+    for query in [Query::Region, format(None), format(Some("de"))] {
+        assert_eq!(ask(Call::ProbeQuery(query)), Answer::Ok);
+    }
+    assert_eq!(ask(Call::Read(format(Some("de")))), Answer::Data(json!(["gestern"])));
+    let sort = |language: &str, texts: usize| Query::SortKeys { language: Some(language.into()), texts: vec!["a".into(); texts] };
+    assert_eq!(ask(Call::ProbeQuery(sort("de", 1))), Answer::Ok);
+    assert!(matches!(ask(Call::Read(sort("de", 2))), Answer::Data(keys) if keys[0] == keys[1] && keys[0].is_string()));
+    assert!(matches!(ask(Call::Read(sort("de", 257))), Answer::Error(Error::Invalid(_))) && matches!(ask(Call::Read(sort("../de", 1))), Answer::Error(Error::Invalid(_))));
+    for call in [Call::ProbeQuery, Call::Read] {
+        assert!(matches!(ask(call(format(Some("../de")))), Answer::Error(Error::Invalid(_))));
+    }
+    let region = crate::sys::region().unwrap();
+    assert!(region.len() >= 2 && region.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)), "{region}");
+    assert_eq!(ask(Call::Read(Query::Region)), Answer::Data(json!(region)));
+}
+
 #[test]
 fn only_store_calls_keep_the_store() {
     use evi_plugin::extensions::stores::*;
@@ -606,6 +766,11 @@ fn only_store_calls_keep_the_store() {
     assert!(!uses_stores(&Call::Read(Query::OnlineFriends)));
     assert!(!uses_stores(&Call::Probe(Resource::VoiceJoin)));
     assert!(uses_stores(&Call::Read(Query::StoreSnapshot(StoreKind::Guilds))));
+    let unread = [
+        Call::Read(Query::StoreSnapshot(StoreKind::Unread)),
+        Call::Register { tag: 1, resource: Resource::StoreSubscribe { store: StoreDomain::Unread, filter: StoreFilter::default() } },
+    ];
+    assert!(unread.iter().all(|c| uses_unread(c) && !uses_stores(c)), "Evi counts that itself");
     assert!(uses_stores(&Call::Register {
         tag: 1,
         resource: Resource::StoreSubscribe { store: StoreDomain::Presences, filter: StoreFilter::default() },
@@ -667,4 +832,142 @@ fn silent_typing_through_its_dll() {
     }
     plugins::unload(id);
     assert!(!hides_typing(), "a plugin that's off hides nothing");
+}
+
+/// The six ported from desktop, together: each loads, shows its panel, and does its own thing
+#[test]
+#[ignore = "set EVI_PLUGINS to a folder with their DLLs"]
+fn ported_plugins_through_their_dlls() {
+    use evi_plugin::Place;
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let before = std::env::var_os("APPDATA");
+    let tmp = std::env::temp_dir().join(format!("evi-ports-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::env::set_var("APPDATA", &tmp);
+    let dir = std::path::PathBuf::from(std::env::var_os("EVI_PLUGINS").unwrap());
+    let ids = ["read-all", "platform-indicators", "timezones", "friend-online-alerts", "relationship-notifier", "dm-categories"];
+    let _unload = UnloadGuard::new(ids);
+    // Nothing is turned on: plugins start before some of Evi's hooks are in
+    crate::discord::fixture_accounts();
+    for id in ids {
+        plugins::load(id, &dir.join(format!("{}.dll", id.replace('-', "_")))).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        plugins::sync_preview(id, "{}");
+    }
+    plugins::gateway(&mut br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"guilds":[],"friends":[{"user_id":"42","status":"online","client_status":{"desktop":"online"},"activities":[]}]}}}"#.to_vec());
+    // (read-all has only its settings, as on desktop)
+    for id in ids.into_iter().filter(|id| *id != "read-all") {
+        let ui = plugins::ui(id);
+        assert!(!ui.is_empty(), "{id} has a panel");
+    }
+
+    let commands = local_commands().unwrap();
+    let mut names: Vec<&str> = commands.iter().map(|c| c.command.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["readall", "relationships"]);
+
+    // Whether they're a bot is asked first, off the drawing thread
+    for place in [Place::ChatHeader, Place::MemberList, Place::Profile] {
+        let since = std::time::Instant::now();
+        while crate::native_rows::count(42, place) != 1 {
+            assert!(since.elapsed().as_secs() < 5, "no device icon in {place:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(crate::native_rows::count(43, place), 0, "offline");
+    }
+    let menu = |line: &[&str]| -> Vec<String> { plugins::menu_items(&evi_plugin::ui_line(line)).into_iter().map(|(id, i)| format!("{id}:{}", i.id)).collect() };
+    assert_eq!(menu(&["user", "", "", "42"]), ["timezones:set", "friend-online-alerts:toggle"]);
+    assert_eq!(menu(&["guild", "", "", "", "12"]), [""; 0], "nothing is known to be unread");
+
+    ids.iter().for_each(|id| plugins::unload(id));
+    assert!(local_commands().unwrap().is_empty());
+    if let Some(v) = before { std::env::set_var("APPDATA", v); }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set EVI_PLUGIN to the read-all DLL"]
+fn read_all_shows_only_while_something_is_unread() {
+    use crate::native_ui::unread::pretend;
+    use evi_plugin::extensions::stores::UnreadCounts;
+    // (The test above loads it too)
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "read-all";
+    let _unload = UnloadGuard::new([id]);
+    crate::discord::fixture_accounts();
+    // Events reach a plugin from their own thread
+    let button = |want: Option<&str>| {
+        let since = std::time::Instant::now();
+        loop {
+            let there = server_list().map(|all| all.into_iter().map(|b| b.label).collect::<Vec<_>>());
+            if there.as_deref().is_some_and(|all| all.iter().map(|l| &**l).eq(want)) {
+                return;
+            }
+            assert!(since.elapsed().as_secs() < 5, "{want:?} wanted, {there:?} there");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let in_menu = || plugins::menu_items(&evi_plugin::ui_line(&["guild", "", "", "", "12"])).len();
+
+    let unread = |channels, servers, dms| pretend(Some(UnreadCounts { channels, servers, dms }));
+    unread(3, 2, 4);
+    plugins::load(id, Path::new(&dll)).unwrap();
+    plugins::sync_preview(id, "{}");
+    button(Some("Mark 3 channels as read"));
+    assert_eq!(in_menu(), 1);
+    let icon = server_list().unwrap().remove(0).image;
+    let picture = |argb| crate::native_rows::glyph_url(&evi_plugin::extensions::ui::Glyph { image: icon.clone(), argb: Some(argb), fallback: None }, 20.0);
+    assert!(picture(0xff23_a55a).is_some() && picture(0xffff_ffff).is_some(), "drawn in both colours");
+    unread(1, 1, 4);
+    button(Some("Mark 1 channel as read"));
+    plugins::sync_preview(id, r#"{"includeDms":true,"contextMenu":false}"#);
+    button(Some("Mark 5 channels as read"));
+    assert_eq!(in_menu(), 0, "switched off");
+    plugins::sync_preview(id, r#"{"showButton":false}"#);
+    button(None);
+    assert_eq!(in_menu(), 1);
+    plugins::sync_preview(id, "{}");
+    button(Some("Mark 1 channel as read"));
+    unread(0, 0, 4);
+    button(None);
+    assert_eq!(in_menu(), 0);
+
+    unread(2, 1, 0);
+    button(Some("Mark 2 channels as read"));
+    plugins::unload(id);
+    button(None);
+    pretend(None);
+}
+
+#[test]
+fn a_button_that_just_appeared_takes_no_press() {
+    let ctx = HostCtx::new("steady");
+    let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+    let button = |label: &str| Node::new(9, Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Secondary, active: false, disabled: false, active_rgb: None });
+    let hidden = Node::new(0, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false });
+    let view = |root| Resource::View { at: Mount::MemberList, root };
+    assert!(ctx.steady());
+    let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: view(hidden) }) else { panic!("not registered") };
+    assert!(!ctx.steady());
+    ctx.settle_for_tests();
+    ask(Call::Update { id, resource: view(button("Go")) });
+    assert!(!ctx.steady(), "an empty line became a button");
+    ctx.settle_for_tests();
+    ask(Call::Update { id, resource: view(button("Stop")) });
+    assert!(ctx.steady(), "nothing moved");
+    ask(Call::Release(id));
+    assert!(!ctx.steady());
+}
+
+#[test]
+fn a_long_dm_list_fits_and_nothing_else_does() {
+    let list = |channels| evi_plugin::extensions::ui::DmList {
+        sections: vec![evi_plugin::extensions::ui::DmSection { id: "a".into(), name: "a".into(), channels, ..Default::default() }],
+        ..Default::default()
+    };
+    let call = |channels: Vec<u64>| serde_json::to_string(&Call::Probe(Resource::DmList(list(channels)))).unwrap();
+    let long = call((0..5000).map(|n| 1_000_000_000_000_000_000 + n).collect());
+    assert!(long.len() > MAX_EXCHANGE_BYTES && parse_call(&long).is_some());
+    assert!(parse_call(&call((0..60_000).map(|n| 1_000_000_000_000_000_000 + n).collect())).is_none());
 }

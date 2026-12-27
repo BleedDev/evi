@@ -4,7 +4,10 @@
 use evi_plugin::extensions::Call;
 
 mod absent;
-pub(crate) use absent::{gifs, quests};
+pub(crate) use absent::{above_composer, client_ops, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
+pub(crate) mod custom_status;
+pub(crate) mod messages;
+pub(crate) mod spotify;
 pub(crate) mod typing;
 
 pub(crate) fn asked(_plugin: &str, _integration: &'static str) {}
@@ -54,18 +57,13 @@ pub(crate) mod fonts {
 }
 
 pub(crate) mod history_ops {
-    pub(crate) enum FetchTrigger {
-        Latest,
-        Around(u64),
-    }
-
     pub(crate) fn has_client() -> bool {
         false
     }
 
     pub(crate) fn reset() {}
 
-    pub(crate) fn trigger_fetch(_channel: u64, _trigger: FetchTrigger) -> bool {
+    pub(crate) fn trigger_fetch(_channel: u64) -> bool {
         false
     }
 }

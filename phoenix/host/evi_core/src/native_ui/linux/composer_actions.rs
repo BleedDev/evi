@@ -1,5 +1,7 @@
 use super::*;
 
+/// `Div::child(parent, child)`, in Windows' 2.0.101989
+const DIV_CHILD_FN: usize = 0x0cf3_e800;
 const COMPOSER: &str = "src/chat/composer.rs";
 
 pub(in crate::native_ui) fn group() -> Group {
@@ -22,5 +24,20 @@ fn find(r: &Reader) -> Result<Found, String> {
         }
     }
     let site = one(found, || "the composer's buttons".into())?;
-    Ok(Found { places: vec![(DIV_CHILD_FN, child)], offsets: vec![], sites: vec![Site::new(site, child, detour as *const ())] })
+    Ok(Found { places: vec![(DIV_CHILD_FN, child)], offsets: vec![], sites: vec![Site::new(site, child, strip as *const ())] })
+}
+
+type DivChildFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Div) -> *mut Div;
+
+/// The strip of buttons goes into the composer: Evi's are its last
+unsafe extern "C" fn strip(out: *mut Div, parent: *mut Div, buttons: *mut Div) -> *mut Div {
+    if available() && !buttons.is_null() {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
+            if let Some(icons) = services::composer_icons() {
+                append_icon_buttons(buttons, IconMount::ComposerActions, icons);
+            }
+        })));
+    }
+    let orig: DivChildFn = transmute(at(DIV_CHILD_FN));
+    orig(out, parent, buttons)
 }

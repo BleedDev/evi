@@ -18,7 +18,7 @@ pub enum Clip {
 }
 
 /// A unique command key identifies an operation, even if two labels match.
-/// A tree can have 32 siblings per level and 192 rows total. Keep it shallow.
+/// A tree can have 64 siblings per level and 192 rows total. Keep it shallow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -35,9 +35,14 @@ pub enum Row {
     AlertSettings,
     /// Show a declared switch or select option as Phoenix checkable rows.
     Setting { tag: u32, key: String },
+    /// A line between the rows before it and those after
+    Separator,
+    /// A row that can't be chosen now
+    Disabled { label: String, detail: Option<String> },
 }
 
 impl Row {
+    pub fn disabled(label: impl Into<String>) -> Self { Self::Disabled { label: label.into(), detail: None } }
     pub fn setting(tag: u32, key: impl Into<String>) -> Self { Self::Setting { tag, key: key.into() } }
     pub fn command(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::Command { key: key.into(), label: label.into(), detail: None, danger: false, checked: None }
@@ -46,7 +51,7 @@ impl Row {
         Self::Group { label: label.into(), detail: None, children }
     }
     pub fn detail(mut self, s: impl Into<String>) -> Self {
-        if let Self::Command { detail, .. } | Self::Group { detail, .. } = &mut self { *detail = Some(s.into()); }
+        if let Self::Command { detail, .. } | Self::Group { detail, .. } | Self::Disabled { detail, .. } = &mut self { *detail = Some(s.into()); }
         self
     }
     pub fn danger(mut self) -> Self {

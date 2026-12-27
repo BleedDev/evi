@@ -145,6 +145,11 @@ pub(crate) fn unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
     run(unprotect_raw, sealed)
 }
 
+/// The longest between a double click's two presses
+pub(crate) fn double_click_time() -> std::time::Duration {
+    std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.into())
+}
+
 pub(crate) fn thread_id() -> u32 {
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
 }
@@ -622,6 +627,37 @@ pub(crate) fn local_day(ms: f64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
+/// What Windows has for a language: LOCALE_... in `GetLocaleInfoEx`
+fn locale(language: &str, what: u32) -> Option<String> {
+    let mut text = [0u16; 80];
+    let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(&windows::core::HSTRING::from(language), what, Some(&mut text)) };
+    (n > 1).then(|| String::from_utf16_lossy(&text[..n as usize - 1]))
+}
+
+/// January is 0
+pub(crate) fn month_name(language: &str, month: u32) -> Option<String> {
+    locale(language, windows::Win32::Globalization::LOCALE_SMONTHNAME1 + month)
+}
+
+/// Its shortest name; Sunday is 0
+pub(crate) fn day_name(language: &str, day: u32) -> Option<String> {
+    // Windows counts its days from Monday
+    locale(language, windows::Win32::Globalization::LOCALE_SSHORTESTDAYNAME1 + (day + 6) % 7)
+}
+
+/// The day weeks begin with; Sunday is 0
+pub(crate) fn first_day(language: &str) -> u32 {
+    locale(language, windows::Win32::Globalization::LOCALE_IFIRSTDAYOFWEEK).and_then(|d| d.parse::<u32>().ok()).map_or(0, |d| (d + 1) % 7)
+}
+
+/// Whether the person asked for less motion
+pub(crate) fn reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut moves = windows::Win32::Foundation::BOOL(1);
+    let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut moves).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    asked.is_ok() && !moves.as_bool()
+}
+
 /// Whether Ctrl, Alt and Shift are held now
 pub(crate) fn held_modifiers() -> (bool, bool, bool) {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -684,4 +720,15 @@ impl Hotkey {
 /// 128 random bits
 pub(crate) fn random_id() -> Option<u128> {
     unsafe { windows::Win32::System::Com::CoCreateGuid() }.ok().map(|g| g.to_u128())
+}
+
+/// The language and country dates are written in, as "de-DE"
+pub(crate) fn region() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+    }
+    let mut name = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&name[..len as usize - 1]))
 }

@@ -4,10 +4,15 @@
 //! asynchronous cancellable jobs (`Action::HistoryFetch`, `Action::HistorySearch`,
 //! `Action::HistoryCancel`) over Phoenix's read-only WAL `cache.sqlite` (`messages`,
 //! `message_windows`, `messages_fts`, `channels`, `pins`) plus live `LOAD_MESSAGES_SUCCESS`
-//! arrivals and optional exact-build `native_ui::history_ops::trigger_fetch` backfill.
-use super::{send, Ticket, LOADED};
+//! arrivals.
+//!
+//! Your yes to `chats::SAVED` is for what's on this PC. What a job asks Discord for (`backfill`,
+//! `search_discord`) also takes the route in the plugin's `API` list and your yes to that, as if the
+//! plugin asked itself (`rest::Permit`). Without them it stays with the cache, or is refused when
+//! it's `FetchPolicy::NetworkOnly`.
+use super::{rest::{self, Permit}, send, Ticket, LOADED};
 use crate::host::HostCtx;
-use crate::native_ui::history_ops::{self, FetchTrigger};
+use crate::native_ui::{history_ops, messages, rest::HttpError};
 use evi_plugin::{
     data::JsonExt,
     extensions::{history::*, Error, Event},
@@ -172,7 +177,6 @@ pub(crate) fn on_loaded_page(channel: u64, messages: &[Value]) {
 }
 
 /// Records deleted message IDs for `channel` so stale `cache.sqlite` rows are never resurrected.
-#[allow(dead_code)]
 pub(crate) fn record_deleted(channel: u64, ids: &[u64]) {
     if channel == 0 || ids.is_empty() {
         return;
@@ -271,7 +275,7 @@ pub(super) fn refuse(ctx: &HostCtx, ticket: Ticket, tag: u32, error: Error) {
 }
 
 fn run_fetch_job(
-    ctx: &HostCtx,
+    ctx: &Arc<HostCtx>,
     ticket: Ticket,
     account: u64,
     tag: u32,
@@ -328,42 +332,31 @@ fn run_fetch_job(
         }
     }
 
-    // Attempt optional native network backfill when requested and local cache is incomplete.
     if req.policy != FetchPolicy::CacheOnly && !page.complete && !cancel.load(Ordering::Acquire) {
-        let trigger = match req.mode {
-            HistoryMode::Latest { .. } => Some(FetchTrigger::Latest),
-            HistoryMode::Before { id, .. }
-            | HistoryMode::After { id, .. }
-            | HistoryMode::Around { id, .. }
-            | HistoryMode::Single { id } => Some(FetchTrigger::Around(id.get())),
-            HistoryMode::Range { from, to, .. } => Some(FetchTrigger::Around(from.get().max(to.get()))),
-            HistoryMode::Pins => None,
-            _ => None,
+        let channel = req.channel.get();
+        let http = messages::available();
+        // Phoenix's own loading of a chat's latest messages, where Evi can't ask Discord
+        let native = !http && matches!(req.mode, HistoryMode::Latest { .. }) && history_ops::has_client();
+        let load = |permit: &Permit, slice, asked| {
+            if http {
+                return messages::fetch(channel, slice, asked, |r| permit.ask(r, |r| messages::send(account, r))).map(Loaded::Whole);
+            }
+            fetch_via_native(ctx, ticket, channel, cancel)
+                .map(Loaded::Some)
+                .ok_or_else(|| HttpError::new("Phoenix loaded nothing"))
         };
-
-        if let Some(trig) = trigger {
-            if let Some(network_msgs) = fetch_via_native(ctx, ticket, req.channel.get(), trig, cancel) {
-                let deleted = snapshot_deleted_for_channel(req.channel.get());
-                let filtered = filter_messages_for_mode(network_msgs, &req, &deleted);
-                let mut net_page = HistoryPage {
-                    messages: filtered,
-                    complete: false,
-                    partial_reason: None,
-                    source: HistorySource::Network,
-                    ..Default::default()
-                };
-                net_page.normalize(oldest_first);
+        let added = match (http || native, req.policy) {
+            (true, _) => backfill(ctx, &req, &mut page, cancel, load),
+            (false, FetchPolicy::NetworkOnly) => Err(Error::Unsupported),
+            (false, _) => Ok(None),
+        };
+        match added {
+            Ok(None) => {}
+            Ok(Some(net_page)) => {
                 pages_fetched = pages_fetched.saturating_add(1);
-
                 if !net_page.messages.is_empty() {
-                    let _ = emit(ctx, ticket, &Event::HistoryPage { tag, page: net_page.clone() });
+                    let _ = emit(ctx, ticket, &Event::HistoryPage { tag, page: net_page });
                 }
-                if req.policy == FetchPolicy::NetworkOnly {
-                    page = net_page;
-                } else {
-                    page.merge(net_page, oldest_first);
-                }
-                trim_page_to_mode_limit(&mut page, &req.mode, oldest_first);
                 let _ = emit(ctx, ticket, &Event::HistoryProgress {
                     tag,
                     progress: HistoryProgress {
@@ -372,6 +365,12 @@ fn run_fetch_job(
                         source: page.source,
                     },
                 });
+            }
+            // Cancelled: that's how it ends, below
+            Err(_) if cancel.load(Ordering::Acquire) => {}
+            Err(e) => {
+                let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
+                return;
             }
         }
 
@@ -398,7 +397,7 @@ fn run_fetch_job(
 }
 
 fn run_search_job(
-    ctx: &HostCtx,
+    ctx: &Arc<HostCtx>,
     ticket: Ticket,
     account: u64,
     tag: u32,
@@ -418,11 +417,15 @@ fn run_search_job(
         return;
     }
 
-    let mut page = match search_for_account(account, &query, None) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
-            return;
+    let mut page = if query.policy == FetchPolicy::NetworkOnly {
+        HistoryPage { source: HistorySource::Network, ..Default::default() }
+    } else {
+        match search_for_account(account, &query, None) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
+                return;
+            }
         }
     };
 
@@ -430,8 +433,25 @@ fn run_search_job(
         return;
     }
 
-    if query.policy != FetchPolicy::CacheOnly && !page.complete && page.partial_reason.is_none() {
-        page.partial_reason = Some(PartialReason::CacheOnly);
+    if query.policy != FetchPolicy::CacheOnly && !cancel.load(Ordering::Acquire) {
+        let searched = match (messages::available(), query.policy) {
+            (true, _) => search_discord(ctx, &query, server_of(query.scope), &mut page, cancel, |r| messages::send(account, r)),
+            (false, FetchPolicy::NetworkOnly) => Err(Error::Unsupported),
+            (false, _) => Ok(()),
+        };
+        match searched {
+            Err(e) if !cancel.load(Ordering::Acquire) => {
+                let _ = emit(ctx, ticket, &Event::HistoryDone { tag, result: Err(e) });
+                return;
+            }
+            _ => {}
+        }
+        if !ticket.valid(ctx) {
+            return;
+        }
+        if !page.complete && page.partial_reason.is_none() {
+            page.partial_reason = Some(PartialReason::CacheOnly);
+        }
     }
 
     let mut pages_fetched = 0u32;
@@ -445,6 +465,7 @@ fn run_search_job(
             messages: chunk.to_vec(),
             complete: false,
             partial_reason: page.partial_reason,
+            retry_after_ms: page.retry_after_ms,
             oldest_id: chunk.iter().filter_map(|m| m["id"].snowflake()).min(),
             newest_id: chunk.iter().filter_map(|m| m["id"].snowflake()).max(),
             total_results: page.total_results,
@@ -478,11 +499,322 @@ fn run_search_job(
     });
 }
 
+/// Messages a job got from Discord
+enum Loaded {
+    /// All that Discord has of what was asked for
+    Whole(Vec<Value>),
+    /// What Phoenix chose to load
+    Some(Vec<Value>),
+}
+
+/// The messages Discord is asked for, and how many: at most 100 at once. A range goes on from its old
+/// end, as a page over its limit keeps the oldest. `None`: there's no route for it here.
+fn slice_of(mode: &HistoryMode) -> Option<(messages::Page, u16)> {
+    let (slice, limit) = match *mode {
+        HistoryMode::Latest { limit } => (messages::Page::Latest, limit),
+        HistoryMode::Before { id, limit } => (messages::Page::Before(id.get()), limit),
+        HistoryMode::After { id, limit } => (messages::Page::After(id.get()), limit),
+        HistoryMode::Around { id, limit } => (messages::Page::Around(id.get()), limit),
+        HistoryMode::Single { id } => (messages::Page::Around(id.get()), 1),
+        HistoryMode::Range { from, to, max_messages } => (messages::Page::After((from.min(to).get() - 1).max(1)), max_messages),
+        _ => return None,
+    };
+    Some((slice, limit.min(100) as u16))
+}
+
+/// Whether Discord's answer to `slice_of` is all that was wanted
+fn covers(mode: &HistoryMode, found: &[Value], asked: u16) -> bool {
+    let all = found.len() < usize::from(asked);
+    let ids = || found.iter().filter_map(|m| m["id"].snowflake());
+    match *mode {
+        HistoryMode::Latest { limit } | HistoryMode::Before { limit, .. } | HistoryMode::After { limit, .. } => all || limit <= u32::from(asked),
+        HistoryMode::Around { limit, .. } => limit <= u32::from(asked),
+        HistoryMode::Single { id } => ids().any(|i| i == id.get()),
+        HistoryMode::Range { from, to, .. } => all || ids().any(|i| i >= from.max(to).get()),
+        _ => false,
+    }
+}
+
+/// Why a page has only the cache's messages, when Discord's error says it
+fn partial(e: &HttpError) -> Option<PartialReason> {
+    match e.status {
+        Some(403) => Some(PartialReason::PermissionDenied),
+        Some(429) => Some(PartialReason::RateLimited),
+        _ => None,
+    }
+}
+
+/// `page` stays with the cache's messages because of `e`
+fn left_with(page: &mut HistoryPage, e: &HttpError) {
+    page.partial_reason = partial(e).or(page.partial_reason);
+    page.retry_after_ms = e.retry_after_ms.filter(|_| e.status == Some(429));
+}
+
+/// Adds Discord's messages to `page`: what was added, `None` when it stays with the cache. `load` only
+/// runs with a permit, which it's to ask Discord through.
+fn backfill(
+    ctx: &Arc<HostCtx>,
+    req: &HistoryRequest,
+    page: &mut HistoryPage,
+    cancel: &AtomicBool,
+    load: impl FnOnce(&Permit, messages::Page, u16) -> Result<Loaded, HttpError>,
+) -> Result<Option<HistoryPage>, Error> {
+    let only = req.policy == FetchPolicy::NetworkOnly;
+    let channel = req.channel.get();
+    let Some((slice, asked)) = slice_of(&req.mode) else { return if only { Err(Error::Unsupported) } else { Ok(None) } };
+    let request = messages::page_request(channel, slice, asked).map_err(|e| Error::Invalid(e.to_string()))?;
+    let loaded = match Permit::wait(ctx, &request, || cancel.load(Ordering::Acquire)) {
+        Ok(permit) => load(&permit, slice, asked),
+        Err(why) => return if only { Err(rest::refused(ctx, &request, why)) } else { Ok(None) },
+    };
+    let (found, whole) = match loaded {
+        Ok(Loaded::Whole(found)) => (found, true),
+        Ok(Loaded::Some(found)) => (found, false),
+        // An empty page would read as "no messages"
+        Err(e) if only => return Err(Error::Failed(e.to_string())),
+        Err(e) => {
+            left_with(page, &e);
+            return Ok(None);
+        }
+    };
+    let covered = whole && covers(&req.mode, &found, asked);
+    let more = found.len() >= usize::from(asked);
+    if covered {
+        // Between Discord's messages and the cache's beyond them there may be some neither has. The
+        // deleted ones count here: Discord's page reached that far. What it left out among its own is
+        // gone, except an answer only you see, which it never gives.
+        let has: HashSet<u64> = found.iter().filter_map(|m| m["id"].snowflake()).collect();
+        let (oldest, newest) = (has.iter().min().copied(), has.iter().max().copied());
+        // Up to now: what's newer came since Discord answered
+        let up_to_now = match req.mode {
+            HistoryMode::Latest { .. } => true,
+            HistoryMode::After { .. } | HistoryMode::Range { .. } => !more,
+            _ => false,
+        };
+        let there = |m: &Value, id| has.contains(&id) || (up_to_now && newest.is_some_and(|newest| newest < id)) || m["flags"].as_u64().unwrap_or(0) & 64 != 0;
+        let from_oldest = |id| oldest.is_some_and(|oldest| oldest <= id);
+        let to_newest = |id| newest.is_some_and(|newest| id <= newest);
+        page.messages.retain(|m| {
+            m["id"].snowflake().is_some_and(|id| there(m, id) && match req.mode {
+                HistoryMode::Latest { .. } | HistoryMode::Before { .. } => !more || from_oldest(id),
+                HistoryMode::After { .. } => !more || to_newest(id),
+                HistoryMode::Around { .. } => from_oldest(id) && to_newest(id),
+                _ => true,
+            })
+        });
+    }
+    let oldest_first = matches!(req.mode, HistoryMode::After { .. } | HistoryMode::Range { .. });
+    let mut net = HistoryPage {
+        messages: filter_messages_for_mode(found, req, &snapshot_deleted_for_channel(channel)),
+        source: HistorySource::Network,
+        ..Default::default()
+    };
+    net.normalize(oldest_first);
+    if only {
+        *page = net.clone();
+    } else {
+        page.merge(net.clone(), oldest_first);
+    }
+    // What the limit cuts off is more to load, also when Discord has none beyond its own
+    let trimmed = mode_target_limit(&req.mode).is_some_and(|limit| page.messages.len() > limit as usize);
+    trim_page_to_mode_limit(page, &req.mode, oldest_first);
+    if whole {
+        // Not all of it when one of Discord's had to make room for one of the cache's
+        let kept: HashSet<u64> = page.messages.iter().filter_map(|m| m["id"].snowflake()).collect();
+        let covered = covered && net.messages.iter().filter_map(|m| m["id"].snowflake()).all(|id| kept.contains(&id));
+        match req.mode {
+            HistoryMode::Latest { .. } | HistoryMode::Before { .. } => page.has_more_before = more || trimmed,
+            HistoryMode::After { .. } => page.has_more_after = more || trimmed,
+            HistoryMode::Range { .. } => page.has_more_after |= !covered || trimmed,
+            _ => {}
+        }
+        page.complete = covered;
+        page.partial_reason = if covered { None } else { page.partial_reason.or(Some(PartialReason::Truncated)) };
+    }
+    Ok(Some(net))
+}
+
+/// Puts found messages in the order asked for, each once. Discord's own order is its relevance.
+fn arrange(page: &mut HistoryPage, sort: SearchSort) {
+    if sort != SearchSort::Relevance {
+        return page.normalize(sort == SearchSort::Oldest);
+    }
+    let mut seen = HashSet::new();
+    page.messages.retain(|m| m["id"].snowflake().is_some_and(|id| seen.insert(id)));
+    (page.oldest_id, page.newest_id) = (seen.iter().min().copied(), seen.iter().max().copied());
+}
+
+/// The server of the channel a search is in. `None`: a DM, or no channel.
+fn server_of(scope: SearchScope) -> Option<u64> {
+    let SearchScope::Channel(channel) = scope else { return None };
+    crate::discord::guild_of(&channel.to_string())?.parse().ok().filter(|id| *id != 0)
+}
+
+/// Where Discord is to search. Its channel route is for DMs only: a server's channel (`server`) is
+/// searched through its server.
+fn search_place(scope: SearchScope, server: Option<u64>) -> Option<messages::SearchIn> {
+    match (scope, server) {
+        (SearchScope::Channel(_), Some(server)) => Some(messages::SearchIn::Guild(server)),
+        (SearchScope::Channel(c), None) => Some(messages::SearchIn::Channel(c.get())),
+        (SearchScope::Guild(g), _) => Some(messages::SearchIn::Guild(g.get())),
+        _ => None,
+    }
+}
+
+/// Adds what Discord finds to `page`, or leaves it with the cache's. `server`: `server_of` the
+/// query's scope. `send` makes a request the permit let through.
+fn search_discord(
+    ctx: &Arc<HostCtx>,
+    query: &SearchQuery,
+    server: Option<u64>,
+    page: &mut HistoryPage,
+    cancel: &AtomicBool,
+    mut send: impl FnMut(rest::Request) -> Result<rest::Answer, HttpError>,
+) -> Result<(), Error> {
+    let only = query.policy == FetchPolicy::NetworkOnly;
+    let Some(place) = search_place(query.scope, server) else { return if only { Err(Error::Unsupported) } else { Ok(()) } };
+    let pairs = build_http_search_query(query, place);
+    let request = messages::search_request(place, &pairs).map_err(|e| Error::Invalid(e.to_string()))?;
+    let cancelled = || cancel.load(Ordering::Acquire);
+    let permit = match Permit::wait(ctx, &request, cancelled) {
+        Ok(permit) => permit,
+        Err(why) => return if only { Err(rest::refused(ctx, &request, why)) } else { Ok(()) },
+    };
+    // The channel searched isn't among those wanted, or its first id is after its last (an id and a
+    // time can disagree): nothing can match, as in the cache's search
+    let elsewhere = matches!(query.scope, SearchScope::Channel(c) if !query.channel_ids.is_empty() && !query.channel_ids.contains(&c));
+    if elsewhere || matches!(id_bounds(query), (Some(from), Some(to)) if from > to) {
+        *page = HistoryPage { complete: true, total_results: Some(0), source: page.source, ..Default::default() };
+        return Ok(());
+    }
+    let ask = |r| if cancelled() { Err(HttpError::new("cancelled")) } else { permit.ask(r, &mut send) };
+    let sleep = |time| {
+        let until = Instant::now() + time;
+        while !cancelled() && Instant::now() < until {
+            std::thread::sleep(NETWORK_POLL_STEP.min(until.saturating_duration_since(Instant::now())));
+        }
+    };
+    let found = match messages::search(place, &pairs, ask, sleep) {
+        Ok(found) => found,
+        // An empty page would read as "no matches"
+        Err(e) if only => return Err(Error::Failed(e.to_string())),
+        Err(e) => {
+            left_with(page, &e);
+            return Ok(());
+        }
+    };
+    if found.indexing_retry_after_ms.is_some() {
+        page.complete = false;
+        page.partial_reason = Some(PartialReason::Indexing);
+        return Ok(());
+    }
+    let deleted = snapshot_all_deleted();
+    let count = found.messages.len() as u64;
+    let hits = found.messages.into_iter().filter(|m| {
+        let id = |key: &str| m[key].snowflake().unwrap_or(0);
+        !deleted.contains(&(id("channel_id"), id("id")))
+    });
+    let cached = std::mem::take(&mut page.messages);
+    // By relevance the first of two copies stays, else the last: Discord's either way
+    if query.sort == SearchSort::Relevance {
+        page.messages = hits.chain(cached).collect();
+    } else {
+        page.messages = cached;
+        page.messages.extend(hits);
+    }
+    arrange(page, query.sort);
+    page.source = if only { HistorySource::Network } else { HistorySource::Merged };
+    page.total_results = found.total_results.or(page.total_results);
+    let cap = query.limit as usize;
+    let mut whole = found.total_results.is_some_and(|total| total <= count);
+    if page.messages.len() > cap {
+        page.messages.truncate(cap);
+        arrange(page, query.sort);
+        whole = false;
+    }
+    page.complete = whole;
+    page.partial_reason = (!whole).then_some(PartialReason::Truncated);
+    Ok(())
+}
+
+/// The first and the last id a search may find, both included, as `matches_search_filters` has it: the
+/// narrower of its ids and its times
+fn id_bounds(query: &SearchQuery) -> (Option<u64>, Option<u64>) {
+    const LAST_MS: u64 = u64::MAX >> 22;
+    let first = |ms: u64| ms.saturating_sub(DISCORD_EPOCH_MS).min(LAST_MS) << 22;
+    let last = |ms: u64| match ms.checked_sub(DISCORD_EPOCH_MS) {
+        Some(ms) => (ms.min(LAST_MS) << 22) | 0x3f_ffff,
+        None => 0,
+    };
+    let from = query.min_id.map(|id| id.get()).max(query.after_ms.map(first));
+    let to = [query.max_id.map(|id| id.get()), query.before_ms.map(last)].into_iter().flatten().min();
+    (from, to)
+}
+
+/// A search as Discord takes it in `place`. The values are as they are: Phoenix encodes them.
+fn build_http_search_query(query: &SearchQuery, place: messages::SearchIn) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut add = |name: &str, value: String| pairs.push((name.to_string(), value));
+    if let Some(author) = query.author_id {
+        add("author_id", author.to_string());
+    }
+    if let Some(mentions) = query.mentions {
+        add("mentions", mentions.to_string());
+    }
+    if let Some(text) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        add("content", text.into());
+    }
+    // Several channels are "any of these", so a search in one channel names no other
+    let channels = match (&query.scope, place) {
+        (SearchScope::Channel(c), messages::SearchIn::Guild(_)) => std::slice::from_ref(c),
+        (SearchScope::Channel(_), _) => &[],
+        _ => &query.channel_ids[..],
+    };
+    for channel in channels {
+        add("channel_id", channel.to_string());
+    }
+    for has in &query.has {
+        let name = match has {
+            SearchHas::Link => "link",
+            SearchHas::Embed => "embed",
+            SearchHas::File => "file",
+            SearchHas::Image => "image",
+            SearchHas::Video => "video",
+            SearchHas::Sound => "sound",
+            SearchHas::Sticker => "sticker",
+            SearchHas::Poll => "poll",
+            _ => continue,
+        };
+        add("has", name.into());
+    }
+    // Discord's are the ids just outside: "after this one" and "before this one"
+    let (from, to) = id_bounds(query);
+    if let Some(after) = from.map(|id| id.saturating_sub(1)).filter(|id| *id > 0) {
+        add("min_id", after.to_string());
+    }
+    if let Some(before) = to.and_then(|id| id.checked_add(1)) {
+        add("max_id", before.to_string());
+    }
+    if let Some(pinned) = query.pinned {
+        add("pinned", pinned.to_string());
+    }
+    if query.include_nsfw {
+        add("include_nsfw", "true".into());
+    }
+    let (by, order) = match query.sort {
+        SearchSort::Oldest => ("timestamp", "asc"),
+        SearchSort::Relevance => ("relevance", "desc"),
+        _ => ("timestamp", "desc"),
+    };
+    add("sort_by", by.into());
+    add("sort_order", order.into());
+    pairs
+}
+
 fn fetch_via_native(
     ctx: &HostCtx,
     ticket: Ticket,
     channel: u64,
-    trigger: FetchTrigger,
     cancel: &AtomicBool,
 ) -> Option<Vec<Value>> {
     if !history_ops::has_client() {
@@ -505,7 +837,7 @@ fn fetch_via_native(
     }
     let _guard = WaiterGuard(waiter_id);
 
-    if !history_ops::trigger_fetch(channel, trigger) {
+    if !history_ops::trigger_fetch(channel) {
         return None;
     }
 
@@ -673,6 +1005,9 @@ fn trim_page_to_mode_limit(page: &mut HistoryPage, mode: &HistoryMode, oldest_fi
     let Some(limit) = mode_target_limit(mode) else { return };
     let cap = limit as usize;
     if page.messages.len() > cap {
+        if let HistoryMode::Around { id: middle, .. } = mode {
+            page.messages.sort_by_key(|m| m["id"].snowflake().map_or(u64::MAX, |id| id.abs_diff(middle.get())));
+        }
         page.messages.truncate(cap);
         page.normalize(oldest_first);
         page.complete = false;
@@ -1752,6 +2087,7 @@ fn search_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::services::consent;
     use serde_json::json;
     use std::num::NonZeroU64;
 
@@ -2124,5 +2460,464 @@ mod tests {
 
         unregister_job(k1);
         unregister_job(k2);
+    }
+
+    fn kept_apart(name: &str, test: impl FnOnce()) {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        test();
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A plugin with this `API` list, and your answer to it
+    fn plugin(api: &str, yes: bool) -> Arc<HostCtx> {
+        let ctx = HostCtx::new("history-net-test");
+        ctx.rest.declare(&ctx.id, api);
+        rest::REQUESTS.set(&ctx, yes);
+        ctx
+    }
+
+    fn ids(page: &HistoryPage) -> Vec<u64> {
+        page.messages.iter().filter_map(|m| m["id"].snowflake()).collect()
+    }
+
+    fn cached(ids: &[u64]) -> HistoryPage {
+        let mut page = HistoryPage { messages: ids.iter().map(|&id| sample_msg(90, id, 1, "cached")).collect(), partial_reason: Some(PartialReason::CacheOnly), ..Default::default() };
+        page.normalize(false);
+        page
+    }
+
+    fn answer(status: u16, body: Value) -> Result<rest::Answer, HttpError> {
+        Ok(rest::Answer { status, headers: Vec::new(), body: body.to_string().into_bytes() })
+    }
+
+    const MESSAGES: &str = "GET /channels/*/messages";
+    const SEARCHES: &str = "GET /channels/*/messages/search,GET /guilds/*/messages/search";
+
+    #[test]
+    fn only_what_you_allowed_goes_to_discord() {
+        kept_apart("history-gate", || {
+            let go = AtomicBool::new(false);
+            // Not on its list (nor by the other's route), or you said no
+            for (api, yes) in [("", true), ("DELETE /channels/*/messages/*", true), (MESSAGES, false), (SEARCHES, false)] {
+                let ctx = plugin(api, yes);
+                let mut page = cached(&[10, 9]);
+                let before = page.clone();
+                let req = HistoryRequest::latest(nz(90), 50);
+                assert_eq!(backfill(&ctx, &req, &mut page, &go, |_, _, _| panic!("asked")), Ok(None));
+                let q = SearchQuery::new(SearchScope::Channel(nz(90)), 25);
+                assert_eq!(search_discord(&ctx, &q, None, &mut page, &go, |_| panic!("asked")), Ok(()));
+                assert_eq!(page, before, "the cache's answer as it was");
+
+                assert_eq!(backfill(&ctx, &req.policy(FetchPolicy::NetworkOnly), &mut page, &go, |_, _, _| panic!("asked")), Err(Error::Refused));
+                for scope in [SearchScope::Channel(nz(90)), SearchScope::Guild(nz(91))] {
+                    let q = SearchQuery { policy: FetchPolicy::NetworkOnly, ..SearchQuery::new(scope, 25) };
+                    assert_eq!(search_discord(&ctx, &q, None, &mut page, &go, |_| panic!("asked")), Err(Error::Refused));
+                }
+            }
+            // One route isn't the other
+            let ctx = plugin(MESSAGES, true);
+            let q = SearchQuery { policy: FetchPolicy::NetworkOnly, ..SearchQuery::new(SearchScope::Channel(nz(90)), 25) };
+            assert_eq!(search_discord(&ctx, &q, None, &mut cached(&[]), &go, |_| panic!("asked")), Err(Error::Refused));
+            // Another request of the plugin's is out
+            let req = HistoryRequest::latest(nz(90), 50);
+            let request = messages::page_request(90, messages::Page::Latest, 50).unwrap();
+            let out = Permit::take(&ctx, &request).unwrap();
+            // Cancelled while it waits for that one
+            let stop = AtomicBool::new(true);
+            assert_eq!(backfill(&ctx, &req, &mut cached(&[]), &stop, |_, _, _| panic!("asked")), Ok(None));
+            assert_eq!(backfill(&ctx, &req.clone().policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &stop, |_, _, _| panic!("asked")), Err(Error::Refused));
+            drop(out);
+            for no in [false, true] {
+                let over = AtomicBool::new(false);
+                let out = Permit::take(&ctx, &request).unwrap();
+                let went = std::thread::scope(|s| {
+                    let job = s.spawn(|| {
+                        backfill(&ctx, &req.clone().policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &go, |_, _, _| {
+                            assert!(over.load(Ordering::Acquire), "one at a time");
+                            Ok(Loaded::Whole(Vec::new()))
+                        })
+                    });
+                    std::thread::sleep(Duration::from_millis(120));
+                    assert!(!job.is_finished());
+                    over.store(true, Ordering::Release);
+                    // You may change your mind meanwhile
+                    rest::REQUESTS.set(&ctx, !no);
+                    drop(out);
+                    job.join().unwrap()
+                });
+                assert_eq!(went.map(|net| net.is_some()), if no { Err(Error::Refused) } else { Ok(true) });
+            }
+            rest::REQUESTS.set(&ctx, true);
+            assert!(backfill(&ctx, &req, &mut cached(&[]), &go, |_, _, _| Ok(Loaded::Whole(Vec::new()))).unwrap().is_some());
+            assert!(Permit::take(&ctx, &request).is_ok(), "given back");
+            // There's no route for these
+            let pins = HistoryRequest::pins(nz(90));
+            assert_eq!(backfill(&ctx, &pins, &mut cached(&[]), &go, |_, _, _| panic!("asked")), Ok(None));
+            assert_eq!(backfill(&ctx, &pins.policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &go, |_, _, _| panic!("asked")), Err(Error::Unsupported));
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn a_job_waits_for_your_yes_to_the_routes() {
+        kept_apart("history-ask", || {
+            for yes in [true, false] {
+                let ctx = HostCtx::new("history-ask-test");
+                ctx.rest.declare(&ctx.id, MESSAGES);
+                let worker = {
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let req = HistoryRequest::latest(nz(90), 50).policy(FetchPolicy::NetworkOnly);
+                        backfill(&ctx, &req, &mut cached(&[]), &AtomicBool::new(false), |_, _, _| Ok(Loaded::Whole(Vec::new()))).map(|net| net.is_some())
+                    })
+                };
+                let token = loop {
+                    if let Some(r) = &ctx.people.lock().unwrap().review {
+                        assert_eq!(r.title, "Let history-ask-test use Discord as you?");
+                        break r.token;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                crate::plugins::services::review::reply(token, yes);
+                assert_eq!(worker.join().unwrap(), if yes { Ok(true) } else { Err(Error::Refused) });
+                while consent::ASKING.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                consent::forget(&ctx.id);
+            }
+        });
+    }
+
+    #[test]
+    fn discords_messages_join_the_caches() {
+        kept_apart("history-merge", || {
+            let ctx = plugin(MESSAGES, true);
+            let go = AtomicBool::new(false);
+            record_deleted(90, &[12]);
+            let fresh = |list: &[u64]| Value::Array(list.iter().map(|&id| sample_msg(90, id, 1, "fresh")).collect());
+            let run = |req: &HistoryRequest, page: &mut HistoryPage, status, body: Value, wanted: &str| {
+                backfill(&ctx, req, page, &go, |permit, slice, asked| {
+                    messages::fetch(90, slice, asked, |r| permit.ask(r, |r| {
+                        assert_eq!(r.path, "/channels/90/messages");
+                        assert_eq!(r.query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"), wanted);
+                        answer(status, body)
+                    })).map(Loaded::Whole)
+                })
+            };
+            let mut page = cached(&[10, 9]);
+            let latest = HistoryRequest::latest(nz(90), 3);
+            let net = run(&latest, &mut page, 200, fresh(&[12, 11, 10]), "limit=3").unwrap().unwrap();
+            assert_eq!((ids(&net), net.source), (vec![11, 10], HistorySource::Network), "a deleted one stays away");
+            assert_eq!((ids(&page), page.source, page.complete, page.partial_reason), (vec![11, 10], HistorySource::Merged, true, None));
+            assert_eq!((page.messages[1]["content"].as_str(), page.has_more_before), (Some("fresh"), true));
+
+            // A deleted one leaves room, but not for one of the cache's from beyond a gap (9 to 4)
+            let mut page = cached(&[10, 3]);
+            run(&latest, &mut page, 200, fresh(&[12, 11, 10]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![11, 10], true, true));
+            let mut page = cached(&[10, 3]);
+            run(&HistoryRequest::before(nz(90), nz(13), 3), &mut page, 200, fresh(&[12, 11, 10]), "limit=3&before=13").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![11, 10], true, true));
+            // One that just came is no gap, and there's none where Discord has no more
+            let mut page = cached(&[13, 3]);
+            run(&latest, &mut page, 200, fresh(&[12, 11, 10]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![13, 11, 10], true));
+            // Deleted while Phoenix was off: Discord has no 11 and no 3, whether or not it has more
+            let mut page = cached(&[12, 11, 10]);
+            run(&HistoryRequest::latest(nz(90), 4), &mut page, 200, fresh(&[13, 10, 9, 8]), "limit=4").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![13, 10, 9, 8], true, true));
+            let mut page = cached(&[3]);
+            run(&latest, &mut page, 200, fresh(&[13, 11]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![13, 11], true, false));
+            let mut page = cached(&[3]);
+            run(&latest, &mut page, 200, fresh(&[]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![], true));
+            // Only you see that one, so Discord never gives it
+            let mut page = cached(&[10, 9]);
+            page.messages[0]["flags"] = json!(64);
+            let mine = HistoryRequest { include_ephemeral: true, ..HistoryRequest::latest(nz(90), 3) };
+            run(&mine, &mut page, 200, fresh(&[11, 8]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![11, 10, 8], true));
+
+            let mut page = cached(&[]);
+            let only = |req: HistoryRequest| req.policy(FetchPolicy::NetworkOnly);
+            run(&only(HistoryRequest::before(nz(90), nz(9), 500)), &mut page, 200, fresh(&[8, 7]), "limit=100&before=9").unwrap();
+            assert_eq!((ids(&page), page.source, page.complete, page.has_more_before), (vec![8, 7], HistorySource::Network, true, false));
+            run(&only(HistoryRequest::single(nz(90), nz(8))), &mut page, 200, fresh(&[8]), "limit=1&around=8").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![8], true));
+            run(&only(HistoryRequest::single(nz(90), nz(8))), &mut page, 200, fresh(&[7]), "limit=1&around=8").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![], false));
+            run(&only(HistoryRequest::after(nz(90), nz(5), 2)), &mut page, 200, fresh(&[7, 6]), "limit=2&after=5").unwrap();
+            assert_eq!((ids(&page), page.has_more_after), (vec![6, 7], true));
+            // Either way round, from the old end; the end wasn't reached
+            run(&only(HistoryRequest::range(nz(90), nz(9), nz(5), 2)), &mut page, 200, fresh(&[6, 5]), "limit=2&after=4").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![5, 6], false, Some(PartialReason::Truncated)));
+            assert!(page.has_more_after, "7 to 9 weren't loaded");
+            run(&only(HistoryRequest::range(nz(90), nz(5), nz(6), 3)), &mut page, 200, fresh(&[7, 6, 5]), "limit=3&after=4").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_after), (vec![5, 6], true, false));
+
+            // Discord has no more, but the limit cut some of its own off: there's more to load
+            let mut page = cached(&[4, 3]);
+            run(&latest, &mut page, 200, fresh(&[2, 1]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_before), (vec![4, 3, 2], false, Some(PartialReason::Truncated), true));
+            let mut page = cached(&[4, 3]);
+            run(&HistoryRequest::before(nz(90), nz(5), 3), &mut page, 200, fresh(&[2, 1]), "limit=3&before=5").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_before), (vec![2, 1], true, None, false), "nothing just came before 5");
+            // 51 and 52 are gone, 55 and 56 just came
+            let mut page = cached(&[56, 55, 52, 51]);
+            run(&HistoryRequest::after(nz(90), nz(50), 3), &mut page, 200, fresh(&[54, 53]), "limit=3&after=50").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![53, 54, 55], true, None, true));
+            let mut page = cached(&[55, 52, 51]);
+            run(&HistoryRequest::range(nz(90), nz(51), nz(55), 3), &mut page, 200, fresh(&[54, 53]), "limit=3&after=50").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![53, 54, 55], true, None, false));
+
+            // Around: those nearest stay
+            let mut page = cached(&[30, 29, 20]);
+            run(&HistoryRequest::around(nz(90), nz(20), 3), &mut page, 200, fresh(&[21, 20, 19]), "limit=3&around=20").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![21, 20, 19], true));
+            // 17 is nearer than 100, but 18 may be between it and 19: the cache's only count among Discord's
+            let mut page = cached(&[17]);
+            run(&HistoryRequest::around(nz(90), nz(20), 3), &mut page, 200, fresh(&[100, 20, 19]), "limit=3&around=20").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![100, 20, 19], true, None));
+            // 50 would be among Discord's if it were still there
+            let mut page = cached(&[50, 17]);
+            run(&HistoryRequest::around(nz(90), nz(20), 3), &mut page, 200, fresh(&[100, 20, 19]), "limit=3&around=20").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![100, 20, 19], true, None));
+
+            // After: nothing of the cache's from beyond a gap (9 to 19) either
+            record_deleted(90, &[7]);
+            let mut page = cached(&[20, 6]);
+            run(&HistoryRequest::after(nz(90), nz(5), 3), &mut page, 200, fresh(&[8, 7, 6]), "limit=3&after=5").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_after), (vec![6, 8], true, true));
+
+            // An error leaves the cache's page, and is the answer when there's nothing else
+            for (status, why) in [(403, PartialReason::PermissionDenied), (429, PartialReason::RateLimited), (500, PartialReason::CacheOnly)] {
+                let mut page = cached(&[10]);
+                let body = json!({ "message": "No" });
+                assert_eq!(run(&latest, &mut page, status, body.clone(), "limit=3"), Ok(None));
+                assert_eq!((ids(&page), page.partial_reason), (vec![10], Some(why)));
+                assert_eq!(run(&only(latest.clone()), &mut page, status, body, "limit=3"), Err(Error::Failed(format!("HTTP {status}: No"))));
+                assert_eq!(page.retry_after_ms, None);
+            }
+            let mut page = cached(&[10]);
+            assert_eq!(run(&latest, &mut page, 429, json!({ "retry_after": 2.5 }), "limit=3"), Ok(None));
+            assert_eq!((page.partial_reason, page.retry_after_ms), (Some(PartialReason::RateLimited), Some(2_500)));
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn a_search_asks_discord_and_says_what_went_wrong() {
+        kept_apart("history-search", || {
+            let ctx = plugin(SEARCHES, true);
+            let go = AtomicBool::new(false);
+            record_deleted(90, &[42]);
+            let groups = |list: &[u64], total: u64| json!({ "total_results": total, "messages": list.iter().map(|&id| json!([sample_msg(90, id, 1, "fresh")])).collect::<Vec<_>>() });
+            let q = SearchQuery::new(SearchScope::Channel(nz(90)), 3);
+            let only = SearchQuery { policy: FetchPolicy::NetworkOnly, ..q.clone() };
+
+            let mut page = cached(&[41, 40]);
+            search_discord(&ctx, &q, None, &mut page, &go, |r| {
+                assert_eq!((r.method, r.path.as_str()), ("GET", "/channels/90/messages/search"));
+                answer(200, groups(&[43, 42, 41], 3))
+            }).unwrap();
+            assert_eq!((ids(&page), page.source, page.complete, page.total_results), (vec![43, 41, 40], HistorySource::Merged, true, Some(3)));
+            assert_eq!(page.messages[1]["content"], "fresh");
+
+            // Discord's order by relevance is kept, and more hits than came aren't all of them
+            let best = SearchQuery { sort: SearchSort::Relevance, scope: SearchScope::Guild(nz(91)), ..only.clone() };
+            let mut page = cached(&[]);
+            search_discord(&ctx, &best, None, &mut page, &go, |r| {
+                assert_eq!(r.path, "/guilds/91/messages/search");
+                answer(200, groups(&[50, 70, 60], 80))
+            }).unwrap();
+            assert_eq!((ids(&page), page.oldest_id, page.newest_id), (vec![50, 70, 60], Some(50), Some(70)));
+            assert_eq!((page.complete, page.partial_reason, page.total_results), (false, Some(PartialReason::Truncated), Some(80)));
+
+            for (status, why) in [(403, PartialReason::PermissionDenied), (429, PartialReason::RateLimited), (500, PartialReason::CacheOnly)] {
+                let mut page = cached(&[10]);
+                let no = |_| answer(status, json!({ "message": "No" }));
+                assert_eq!(search_discord(&ctx, &q, None, &mut page, &go, no), Ok(()));
+                assert_eq!((ids(&page), page.partial_reason), (vec![10], Some(why)));
+                assert_eq!(search_discord(&ctx, &only, None, &mut page, &go, no), Err(Error::Failed(format!("HTTP {status}: No"))));
+            }
+            // Cancelled while Discord is indexing: it isn't asked again
+            let mut asked = 0;
+            let r = search_discord(&ctx, &only, None, &mut cached(&[]), &go, |_| {
+                asked += 1;
+                go.store(true, Ordering::Release);
+                answer(202, json!({ "retry_after": 5 }))
+            });
+            assert!(r.is_err() && asked == 1);
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn a_servers_channel_is_searched_through_its_server() {
+        kept_apart("history-place", || {
+            let go = AtomicBool::new(false);
+            const IN_DMS: &str = "GET /channels/*/messages/search";
+            const IN_SERVERS: &str = "GET /guilds/*/messages/search";
+            let q = SearchQuery { policy: FetchPolicy::NetworkOnly, ..SearchQuery::new(SearchScope::Channel(nz(90)), 3) };
+            let sorted = "sort_by=timestamp&sort_order=desc";
+            for (server, needs, other, path, wanted) in [
+                (Some(7), IN_SERVERS, IN_DMS, "/guilds/7/messages/search", format!("channel_id=90&{sorted}")),
+                (None, IN_DMS, IN_SERVERS, "/channels/90/messages/search", sorted.to_string()),
+            ] {
+                let ctx = plugin(other, true);
+                assert_eq!(search_discord(&ctx, &q, server, &mut cached(&[]), &go, |_| panic!("asked")), Err(Error::Refused), "{path}");
+                let ctx = plugin(needs, true);
+                // Its own channel among those wanted changes nothing, and the others aren't searched
+                for wants in [vec![], vec![nz(90), nz(91)]] {
+                    let q = SearchQuery { channel_ids: wants, ..q.clone() };
+                    let mut page = cached(&[]);
+                    search_discord(&ctx, &q, server, &mut page, &go, |r| {
+                        assert_eq!((r.method, r.path.as_str()), ("GET", path));
+                        assert_eq!(r.query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"), wanted);
+                        answer(200, json!({ "total_results": 1, "messages": [[sample_msg(90, 5, 1, "fresh")]] }))
+                    }).unwrap();
+                    assert_eq!((ids(&page), page.complete), (vec![5], true));
+                }
+                let q = SearchQuery { channel_ids: vec![nz(91)], ..q.clone() };
+                let mut page = cached(&[]);
+                assert_eq!(search_discord(&ctx, &q, server, &mut page, &go, |_| panic!("asked")), Ok(()));
+                assert_eq!((ids(&page), page.complete, page.total_results), (vec![], true, Some(0)));
+                consent::forget(&ctx.id);
+            }
+            // A server's own search stays there
+            assert_eq!(search_place(SearchScope::Guild(nz(8)), None), Some(messages::SearchIn::Guild(8)));
+            assert_eq!(search_place(SearchScope::Dms, None), None);
+        });
+    }
+
+    #[test]
+    fn a_search_whose_ends_cross_finds_nothing() {
+        kept_apart("history-crossed", || {
+            let go = AtomicBool::new(false);
+            // Each is fine by itself: the id is of the third millisecond, the time is the second's
+            let q = SearchQuery {
+                min_id: Some(nz(2 << 22)),
+                before_ms: Some(DISCORD_EPOCH_MS + 1),
+                policy: FetchPolicy::NetworkOnly,
+                ..SearchQuery::new(SearchScope::Channel(nz(90)), 3)
+            };
+            assert_eq!(q.validate(), Ok(()));
+            // Your yes comes first
+            for (api, yes) in [("", true), (SEARCHES, false)] {
+                let ctx = plugin(api, yes);
+                assert_eq!(search_discord(&ctx, &q, None, &mut cached(&[]), &go, |_| panic!("asked")), Err(Error::Refused));
+            }
+            let ctx = plugin(SEARCHES, true);
+            for policy in [FetchPolicy::NetworkOnly, FetchPolicy::CacheThenNetwork] {
+                let mut page = cached(&[]);
+                assert_eq!(search_discord(&ctx, &SearchQuery { policy, ..q.clone() }, None, &mut page, &go, |_| panic!("asked")), Ok(()));
+                assert_eq!((ids(&page), page.complete, page.partial_reason, page.total_results), (vec![], true, None, Some(0)));
+            }
+            // Ends that meet are asked for
+            let q = SearchQuery { max_id: Some(nz(2 << 22)), before_ms: Some(DISCORD_EPOCH_MS + 2), ..q };
+            let mut asked = 0;
+            search_discord(&ctx, &q, None, &mut cached(&[]), &go, |_| {
+                asked += 1;
+                answer(200, json!({ "total_results": 0, "messages": [] }))
+            }).unwrap();
+            assert_eq!(asked, 1);
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn a_searchs_ends_are_included() {
+        let bounds = |min: Option<u64>, max: Option<u64>, after_ms, before_ms| {
+            let q = SearchQuery { min_id: min.map(nz), max_id: max.map(nz), after_ms, before_ms, ..SearchQuery::new(SearchScope::Guild(nz(1)), 25) };
+            let pairs = build_http_search_query(&q, messages::SearchIn::Guild(1));
+            let of = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.parse::<u64>().unwrap());
+            // What Discord finds between them is what the cache's search does
+            for id in [1, 2, 4_999, 5_000, 5_001, (1 << 22) - 1, 1 << 22, (2 << 22) - 1, 2 << 22, (3 << 22) - 1, 3 << 22] {
+                let discord = of("min_id").is_none_or(|min| id > min) && of("max_id").is_none_or(|max| id < max);
+                let msg = json!({ "id": id.to_string(), "channel_id": "2", "guild_id": "1" });
+                let here = matches_search_filters(&msg, &q, &HashSet::new(), &ChannelMeta::default(), &HashSet::new(), None);
+                assert_eq!(discord, here, "{id} in {q:?}");
+            }
+            (of("min_id"), of("max_id"))
+        };
+        assert_eq!(bounds(Some(5_000), Some(5_000), None, None), (Some(4_999), Some(5_001)), "just that message");
+        assert_eq!(bounds(Some(1), None, None, None), (None, None), "after 0 is no bound");
+        assert_eq!(bounds(Some(2), Some(u64::MAX), None, None), (Some(1), None));
+        // One whole millisecond, both its ends
+        let ms = |n| Some(DISCORD_EPOCH_MS + n);
+        assert_eq!(bounds(None, None, ms(1), ms(1)), (Some((1 << 22) - 1), Some(2 << 22)));
+        assert_eq!(bounds(None, None, ms(0), ms(0)), (None, Some(1 << 22)));
+        // The narrower of an id and a time, at either end
+        assert_eq!(bounds(Some(5), Some(3 << 22), ms(1), ms(1)), (Some((1 << 22) - 1), Some(2 << 22)));
+        assert_eq!(bounds(Some((1 << 22) + 1), Some(2 << 22), ms(1), ms(2)), (Some(1 << 22), Some((2 << 22) + 1)));
+        // Before Discord there was nothing; and no time is too late
+        assert_eq!(bounds(None, None, Some(0), Some(DISCORD_EPOCH_MS - 1)), (None, Some(1)));
+        assert_eq!(bounds(None, None, None, Some(u64::MAX)), (None, None));
+    }
+
+    #[test]
+    fn a_search_has_every_filter_as_it_is() {
+        let text = |q: &SearchQuery| build_http_search_query(q, messages::SearchIn::Guild(1)).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        let mut q = SearchQuery::new(SearchScope::Guild(nz(1)), 25);
+        assert_eq!(text(&q), ["sort_by=timestamp", "sort_order=desc"]);
+        q.query = Some(" a&b=c d%20#\u{e9} ".into());
+        q.author_id = Some(nz(2));
+        q.mentions = Some(nz(3));
+        q.channel_ids = vec![nz(4), nz(5)];
+        q.has = vec![SearchHas::Link, SearchHas::Embed, SearchHas::File, SearchHas::Image, SearchHas::Video, SearchHas::Sound, SearchHas::Sticker, SearchHas::Poll];
+        (q.min_id, q.max_id) = (Some(nz(6)), Some(nz(7)));
+        q.pinned = Some(false);
+        q.include_nsfw = true;
+        q.sort = SearchSort::Oldest;
+        assert_eq!(text(&q), [
+            "author_id=2", "mentions=3", "content=a&b=c d%20#\u{e9}", "channel_id=4", "channel_id=5",
+            "has=link", "has=embed", "has=file", "has=image", "has=video", "has=sound", "has=sticker", "has=poll",
+            "min_id=5", "max_id=8", "pinned=false", "include_nsfw=true", "sort_by=timestamp", "sort_order=asc",
+        ]);
+        // Times are ids too: the whole of the last millisecond, and the narrower of two bounds
+        let mut q = SearchQuery::new(SearchScope::Guild(nz(1)), 25);
+        q.sort = SearchSort::Relevance;
+        (q.after_ms, q.before_ms) = (Some(DISCORD_EPOCH_MS + 1), Some(DISCORD_EPOCH_MS + 1));
+        q.min_id = Some(nz(5));
+        assert_eq!(text(&q), ["min_id=4194303", "max_id=8388608", "sort_by=relevance", "sort_order=desc"]);
+        (q.after_ms, q.before_ms, q.min_id) = (Some(0), Some(u64::MAX), None);
+        assert_eq!(text(&q).len(), 2, "before Discord is no bound, nor is after the last id");
+    }
+
+    struct Quiet;
+    impl evi_plugin::Plugin for Quiet {
+        fn new(_: evi_plugin::Evi) -> Self {
+            Quiet
+        }
+    }
+
+    #[test]
+    fn turning_off_requests_ends_a_job() {
+        kept_apart("history-off", || {
+            let id = "history-off-test";
+            let ctx = HostCtx::new(id);
+            let table = crate::host::table(&ctx);
+            let vt = unsafe { evi_plugin::__export::<Quiet>(&*table) };
+            LOADED.write().unwrap().push(crate::plugins::Loaded {
+                id: id.into(), dll: Default::default(), module: Default::default(), vt, events: Vec::new(), settings: Mutex::default(), _host: table, ctx: ctx.clone(),
+            });
+            rest::REQUESTS.set(&ctx, false);
+            let (key, cancel) = register_job(&ctx, 1).unwrap();
+            assert!(consent::pressed(id, rest::REQUESTS.row));
+            assert_eq!((rest::REQUESTS.answer(&ctx), cancel.load(Ordering::Acquire)), (Some(true), false));
+            assert!(consent::pressed(id, rest::REQUESTS.row));
+            assert_eq!((rest::REQUESTS.answer(&ctx), cancel.load(Ordering::Acquire)), (Some(false), true));
+
+            unregister_job(key);
+            LOADED.write().unwrap().retain(|l| l.id != id);
+            unsafe { ((*vt).stop)((*vt).state) };
+            consent::forget(id);
+        });
     }
 }

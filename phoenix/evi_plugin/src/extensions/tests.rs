@@ -262,7 +262,11 @@ fn resource_and_image_validation_enforces_invariants() {
     for r in bad_resources { assert!(r.validate().is_err(), "{r:?}"); }
     assert!(Image::Url("https://cdn.example.com/a.png".into()).valid());
     assert!(Image::Url("data:image/png;base64,iVBOR".into()).valid());
-    for bad in ["https://", "https://example.com/a b", "data:image/svg+xml,<svg/>"] {
+    assert!(Image::Url("http://127.0.0.1:50123/evi/sample/face_1.png".into()).valid());
+    for bad in [
+        "https://", "https://example.com/a b", "data:image/svg+xml,<svg/>", "http://127.0.0.1/evi/sample/a.png",
+        "http://127.0.0.1:50123/other/sample/a.png", "http://127.0.0.1:50123/evi/sample", "http://127.0.0.1:50123/evi/a/b/c",
+    ] {
         assert!(!Image::Url(bad.into()).valid(), "{bad}");
     }
 }
@@ -321,7 +325,7 @@ fn nested_commands_require_valid_arguments_and_number_choices() {
 
 #[test]
 fn stale_dm_drags_leave_the_channel_in_place() {
-    let section = |name: &str, channels| DmSection { id: name.into(), name: name.into(), rgb: None, channels, collapsed: false, recent_first: false };
+    let section = |name: &str, channels| DmSection { id: name.into(), name: name.into(), channels, ..Default::default() };
     let mut list = DmList { sections: vec![section("a", vec![1, 2]), section("b", vec![3])], collapsible: true, collapsed: false };
     let drag = |id, target| DmEvent::MoveChannel { id, section: Some("b".into()), target: Some(target), after: true };
     assert!(!list.apply(&drag(1, 4)));
@@ -333,6 +337,24 @@ fn stale_dm_drags_leave_the_channel_in_place() {
     assert!(list.apply(&DmEvent::MoveSection { id: "a".into(), target: "b".into(), after: true }));
     assert_eq!(list.sections[0].id, "b");
     assert!(list.valid());
+}
+
+#[test]
+fn dm_headers_are_new_and_the_old_lists_still_read() {
+    let old = r#"{"id":"a","name":"A","rgb":null,"channels":[1],"collapsed":false,"recent_first":true}"#;
+    let section: DmSection = serde_json::from_str(old).unwrap();
+    assert!(section.header.is_none());
+    assert_eq!(serde_json::to_string(&section).unwrap(), old, "an older Evi reads it too");
+    let mut row = menus::Row::disabled("Move Up");
+    assert_eq!(serde_json::to_string(&menus::Row::Separator).unwrap(), r#""separator""#);
+    row = row.detail("First");
+    let section = DmSection { header: Some(ui::DmHeader { count: true, menu: vec![row, menus::Row::Separator] }), ..section };
+    assert_eq!(serde_json::from_str::<DmSection>(&serde_json::to_string(&section).unwrap()).unwrap(), section);
+    let mut list = DmList { sections: vec![section], ..Default::default() };
+    let chosen = DmEvent::Chosen { section: "a".into(), key: "rename".into() };
+    assert!(!list.apply(&chosen), "a choice is the plugin's to act on");
+    let menu = r#"{"menu":{"tag":1,"target":"user","event":"visible","id":2,"message":null}}"#;
+    assert!(matches!(serde_json::from_str(menu), Ok(Event::Menu { dm: None, .. })));
 }
 
 #[test]
@@ -349,6 +371,22 @@ fn rich_marks_respect_the_same_reserved_names_as_plain_marks() {
     row.insert(Slot::AfterName, &mut room, 16., 4., |x| visible.push(x.clone()));
     assert_eq!(visible, ["Clock"]);
     assert_eq!(room, 80.);
+}
+
+#[test]
+fn a_popup_is_small_and_takes_no_typing() {
+    let popup = |node: Node| Rendered { popup: Some(node), ..Default::default() }.validate();
+    let list = |n: usize| Node::column(0).children((0..n).map(|_| Node::text(0, "Robin")));
+    assert!(popup(list(MAX_POPUP_NODES - 1)).is_ok() && popup(list(MAX_POPUP_NODES)).is_err());
+    assert!(popup(Node::row(1).beside(Side::Right, list(MAX_POPUP_NODES - 1))).is_err(), "its cards count");
+    let day = Node::date(1, "From", None, None, None);
+    for field in [Node::field(1, "", ""), day] {
+        assert!(popup(Node::row(0).child(field.clone())).is_err());
+        assert!(popup(Node::row(0).beside(Side::Right, field)).is_err());
+    }
+    assert!(popup(Node::row(1).child(Node::text(1, "").press())).is_err(), "as any other tree");
+    let old: Rendered = serde_json::from_str(r#"{"pieces":[],"tint":null}"#).unwrap();
+    assert_eq!(old, Rendered::default());
 }
 
 #[test]
@@ -510,6 +548,12 @@ fn history_search_validation_dedup_and_merge() {
     assert_eq!(p1.partial_reason, Some(PartialReason::GapDetected));
     assert_eq!(p1.source, HistorySource::Merged);
 
+    // Told only when Discord said it, and an older Evi never does
+    assert!(!serde_json::to_string(&p1).unwrap().contains("retry_after_ms"));
+    assert_eq!(serde_json::from_str::<HistoryPage>(r#"{"partial_reason":"rate_limited"}"#).unwrap().retry_after_ms, None);
+    p1.merge(HistoryPage { retry_after_ms: Some(2_500), ..Default::default() }, true);
+    assert_eq!(p1.retry_after_ms, Some(2_500));
+
     let done = Event::HistoryDone {
         tag: 9,
         result: Ok(HistoryResult { page: p1, pages_fetched: 2, cancelled: false }),
@@ -531,7 +575,10 @@ fn discord_ops_mounts_outcomes_and_validation() {
         DiscordOp::MarkRead { channel: nz(1), message: Some(nz(2)) },
         DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Listening".into()), emoji_name: Some("🎵".into()), ..Default::default() }),
         DiscordOp::ClearCustomStatus,
+        DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: Some(1_800_000_000_000) },
         DiscordOp::RestoreCustomStatus,
+        DiscordOp::MarkAllRead { dms: true },
+        DiscordOp::SpotifyPlayer,
     ];
     for op in &ops {
         op.validate().unwrap();
@@ -560,6 +607,9 @@ fn discord_ops_mounts_outcomes_and_validation() {
         Mount::MessageActions,
         Mount::Dialog { id: "review".into() },
         Mount::Popout { id: "quick".into() },
+        Mount::MemberList,
+        Mount::UserPanel,
+        Mount::ServerList,
     ] {
         Resource::View { at: mount, root: Node::text(1, "ok") }.validate().unwrap();
     }
@@ -584,6 +634,30 @@ fn discord_ops_mounts_outcomes_and_validation() {
     assert_eq!(evi.discord_op(1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));
     assert_eq!(evi.history_cancel(1), Err(Error::Unsupported));
     assert_eq!(evi.store_snapshot::<Vec<stores::GuildSummary>>(stores::StoreKind::Guilds), Err(Error::Unsupported));
+}
+
+#[test]
+fn a_button_in_the_server_list_and_how_much_is_unread() {
+    use stores::*;
+
+    let icon = Node::icon(1, Image::Svg("<svg/>".into()))
+        .press()
+        .background(Paint::token("background-surface-high", 0xff24_2429))
+        .colour(0xff23_a55a)
+        .hover(Change::fill(0xff23_a55a).colour(0xffff_ffff))
+        .tip("Mark 3 channels as read");
+    let button = Resource::View { at: Mount::ServerList, root: icon };
+    button.validate().unwrap();
+    assert_eq!(serde_json::from_str::<Resource>(&serde_json::to_string(&button).unwrap()).unwrap(), button);
+
+    let changes = Resource::StoreSubscribe { store: StoreDomain::Unread, filter: StoreFilter::default() };
+    changes.validate().unwrap();
+    assert_eq!(serde_json::to_value(&changes).unwrap()["store_subscribe"]["store"], "unread");
+    assert_eq!(serde_json::to_value(StoreKind::Unread).unwrap(), "unread");
+    // One from a later Evi may say more
+    let counts: UnreadCounts = serde_json::from_str(r#"{"channels":3,"servers":2,"later":1}"#).unwrap();
+    assert_eq!(counts, UnreadCounts { channels: 3, servers: 2, dms: 0 });
+    assert_eq!(serde_json::from_str::<Option<UnreadCounts>>("null").unwrap(), None);
 }
 
 #[test]
@@ -691,4 +765,176 @@ fn hide_typing_wire_name() {
     assert_eq!(serde_json::from_str::<Resource>(r#""hide_typing""#).unwrap(), Resource::HideTyping);
     assert_eq!(Resource::HideTyping.capability(), Capability::Gateway);
     Resource::HideTyping.validate().unwrap();
+}
+
+#[test]
+fn a_cover_of_some_chats_takes_what_belongs_to_a_chat() {
+    use cover::*;
+
+    let of = |channels: std::ops::RangeInclusive<u64>, areas: &[Area]| Resource::StreamCover { areas: areas.to_vec(), channels: channels.map(nz).collect() };
+    let one = of(80..=81, &[Area::Chat, Area::SidePanel]);
+    one.validate().unwrap();
+    assert_eq!(one.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&one).unwrap(), r#"{"stream_cover":{"areas":["chat","side_panel"],"channels":[80,81]}}"#);
+    of(1..=MAX_CHATS as u64, &[Area::MessageBox]).validate().unwrap();
+    let rows = of(80..=81, &[Area::Chat, Area::SidePanel, Area::Entry]);
+    rows.validate().unwrap();
+    assert_eq!(serde_json::to_string(&rows).unwrap(), r#"{"stream_cover":{"areas":["chat","side_panel","entry"],"channels":[80,81]}}"#);
+    of(1..=1, &[Area::Entry]).validate().unwrap();
+    assert!(Resource::StreamCover { areas: vec![Area::Entry], channels: vec![] }.validate().is_err(), "whose rows?");
+    let twice = Resource::StreamCover { areas: vec![Area::Chat], channels: vec![nz(80), nz(80)] };
+    for bad in [of(1..=MAX_CHATS as u64 + 1, &[Area::Chat]), of(1..=1, &[]), of(1..=1, &[Area::DmList]), of(1..=1, &[Area::Chat, Area::Window]), twice] {
+        assert!(bad.validate().is_err());
+    }
+}
+
+#[test]
+fn stream_cover_takes_distinct_areas() {
+    use cover::*;
+
+    let always = |areas: Vec<Area>| Resource::StreamCover { areas, channels: vec![] };
+    let areas = always(vec![Area::Chat, Area::DmList, Area::SidePanel, Area::MessageBox, Area::ServerBar, Area::Window]);
+    areas.validate().unwrap();
+    assert_eq!(areas.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&areas).unwrap(), r#"{"stream_cover":{"areas":["chat","dm_list","side_panel","message_box","server_bar","window"]}}"#);
+    assert!(Resource::StreamCover { areas: vec![Area::ServerBar], channels: vec![std::num::NonZeroU64::MIN] }.validate().is_err(), "it isn't one chat's");
+    for bad in [vec![], vec![Area::Chat, Area::DmList, Area::Chat]] {
+        assert!(always(bad).validate().is_err());
+    }
+    let told: Event = serde_json::from_str(r#"{"stream_cover":{"tag":3,"state":{"sharing":"discord_window","covered":"window"}}}"#).unwrap();
+    assert_eq!(told, Event::StreamCover { tag: 3, state: CoverState { sharing: Sharing::DiscordWindow, covered: Covered::Window } });
+}
+
+#[test]
+fn a_cover_for_any_capture_is_a_resource_an_older_evi_refuses() {
+    use cover::*;
+
+    // A field it doesn't know, an older Evi would drop, and cover on streams alone
+    let always = Resource::CaptureCover { areas: vec![Area::Chat, Area::Entry], channels: vec![nz(80)] };
+    always.validate().unwrap();
+    assert_eq!(always.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&always).unwrap(), r#"{"capture_cover":{"areas":["chat","entry"],"channels":[80]}}"#);
+    for (areas, channels) in [(vec![], vec![]), (vec![Area::Entry], vec![]), (vec![Area::Window], vec![nz(80)])] {
+        assert!(Resource::CaptureCover { areas, channels }.validate().is_err());
+    }
+}
+
+#[test]
+fn parts_on_the_screen_are_asked_for_and_told() {
+    use on_screen::*;
+
+    let of = |parts: &[Part], channels: std::ops::Range<u64>| Resource::OnScreen { parts: parts.to_vec(), channels: channels.map(nz).collect() };
+    let rows = of(&[Part::DmRow, Part::DmPicture], 80..82);
+    rows.validate().unwrap();
+    assert_eq!(rows.capability().name(), "ext.on_screen");
+    assert_eq!(serde_json::to_string(&rows).unwrap(), r#"{"on_screen":{"parts":["dm_row","dm_picture"],"channels":[80,81]}}"#);
+    assert_eq!(serde_json::to_string(&of(&[Part::DmCall], 0..0)).unwrap(), r#"{"on_screen":{"parts":["dm_call"]}}"#);
+    of(&[Part::ChatHeader], 1..MAX_CHATS as u64 + 1).validate().unwrap();
+    for bad in [of(&[], 0..0), of(&[Part::DmRow, Part::DmRow], 0..0), of(&[Part::DmRow], 1..MAX_CHATS as u64 + 2), Resource::OnScreen { parts: vec![Part::DmRow], channels: vec![nz(80); 2] }] {
+        assert!(bad.validate().is_err());
+    }
+    let told: Event = serde_json::from_str(r#"{"on_screen":{"tag":3,"shown":[{"channel":80,"part":"dm_row","rect":{"x":72.0,"y":300.5,"w":352.0,"h":44.0}}]}}"#).unwrap();
+    assert_eq!(told, Event::OnScreen { tag: 3, shown: vec![Shown { channel: nz(80), part: Part::DmRow, rect: crate::Rect::new(72.0, 300.5, 352.0, 44.0) }] });
+}
+
+#[test]
+fn formats_are_asked_for_within_limits() {
+    use intl::*;
+
+    let ok = |language: Option<&str>, formats: Vec<Format>| Query::Format { language: language.map(Into::into), formats }.validate().is_ok();
+    let day = || Format::date(0, Width::Medium).time(Width::Short);
+    assert!(ok(None, vec![day(); MAX_FORMATS]) && ok(Some("es-419"), vec![Format::ago(-1, Unit::Day), Format::number(1.5)]));
+    assert!(!ok(None, vec![day(); MAX_FORMATS + 1]) && !ok(Some("../de"), vec![]) && !ok(Some(""), vec![]));
+    let fields = |skeleton: &str| Format::Fields { at_ms: 0, skeleton: skeleton.into() };
+    assert!(ok(None, vec![fields("MMMdjm")]) && !ok(None, vec![fields("d 'x'")]));
+    for bad in [Format::Date { at_ms: 0, date: None, time: None }, Format::ago(1, Unit::Megabyte), Format::number(f64::NAN)] {
+        assert!(!ok(None, vec![bad]));
+    }
+}
+
+#[test]
+fn a_time_zone_has_its_offset_at_each_moment() {
+    let zone = intl::TimeZone::new("Europe/Berlin", vec![(100, 60), (200, 120), (300, 60)]);
+    assert_eq!([0, 100, 199, 200, 299, 300, 900].map(|at| zone.offset(at)), [60, 60, 60, 120, 120, 60, 60]);
+    let ok = |id: Option<&str>| Query::TimeZone { id: id.map(Into::into), since_ms: 0 }.validate().is_ok();
+    assert!(ok(None) && ok(Some("America/Argentina/Buenos_Aires")) && ok(Some("Etc/GMT+3")) && !ok(Some("")) && !ok(Some("Europe/Berlin?")));
+    let json = serde_json::to_string(&Query::TimeZone { id: None, since_ms: 5 }).unwrap();
+    assert_eq!(json, r#"{"time_zone":{"id":null,"since_ms":5}}"#);
+}
+
+#[test]
+fn spotify_card_and_text_style_wire_names() {
+    use discord::DiscordOp;
+
+    fn same<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, wire: &str) {
+        assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<T>(wire).unwrap(), value);
+    }
+    same(DiscordOp::SpotifyPlayer, r#""spotify_player""#);
+    same(Action::DiscordOp(DiscordOp::SpotifyPlayer), r#"{"discord_op":"spotify_player"}"#);
+    same(Widget::Card { gap: 8 }, r#"{"card":{"gap":8}}"#);
+    same(TextStyle::Title, r#""title""#);
+    same(TextStyle::Caption, r#""caption""#);
+
+    DiscordOp::SpotifyPlayer.validate().unwrap();
+    assert!(!DiscordOp::SpotifyPlayer.requires_confirmation());
+}
+
+#[test]
+fn unknown_variants_are_refused() {
+    use discord::DiscordOp;
+
+    for bad in [r#""spotify_players""#, r#""SpotifyPlayer""#, r#"{"spotify_pause":{}}"#] {
+        assert!(serde_json::from_str::<DiscordOp>(bad).is_err(), "{bad}");
+    }
+    for bad in [r#"{"cards":{"gap":8}}"#, r#"{"Card":{"gap":8}}"#, r#""card""#, r#"{"card":{}}"#, r#"{"card":{"gap":-1}}"#] {
+        assert!(serde_json::from_str::<Widget>(bad).is_err(), "{bad}");
+    }
+    for bad in [r#""subtitle""#, r#""Title""#, r#""CAPTION""#] {
+        assert!(serde_json::from_str::<TextStyle>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn cards_hold_children_and_other_widgets_do_not() {
+    let text = |style| Node::new(0, Widget::Text { value: "Song".into(), style, rgb: None });
+    let button = |tag| Node::button(tag, "Play", ButtonStyle::Primary);
+    let card = |tag| Node::new(tag, Widget::Card { gap: 8 }).child(text(TextStyle::Title)).child(text(TextStyle::Caption));
+    let list = |children: Vec<Node>| Node::new(1, Widget::Stack { horizontal: false, gap: 8, align: Align::Stretch, wrap: false }).children(children);
+
+    card(1).child(button(2)).validate().unwrap();
+    card(0).child(card(0)).validate().unwrap();
+    let cards = list(vec![card(0).child(button(2)), card(0).child(button(3)), card(0)]);
+    cards.validate().unwrap();
+    assert_eq!(serde_json::from_str::<Node>(&serde_json::to_string(&cards).unwrap()).unwrap(), cards);
+    Resource::View { at: Mount::SettingsPage, root: cards }.validate().unwrap();
+
+    // What's in a card is checked as anything else
+    assert!(list(vec![card(2), card(2)]).validate().is_err(), "a tag twice");
+    assert!(list(vec![card(0).child(button(2)), card(0).child(button(2))]).validate().is_err(), "a tag twice, in two cards");
+    assert!(card(1).child(Node::new(2, Widget::Progress { value: 2.0, label: String::new() })).validate().is_err());
+
+    for widget in [text(TextStyle::Title).widget, Widget::Divider, button(0).widget, Widget::Badge { text: "New".into(), rgb: None }] {
+        let parent = Node::new(2, widget);
+        parent.validate().unwrap();
+        let holding = parent.child(Node::text(3, "in it"));
+        assert_eq!(holding.validate(), Err("2 cannot contain children".into()), "{:?}", holding.widget);
+        assert!(card(1).child(holding).validate().is_err(), "in a card too");
+    }
+}
+
+#[test]
+fn cards_take_no_style() {
+    let card = || Node::new(2, Widget::Card { gap: 8 });
+    let styled = || Node::new(2, Widget::Styled { style: Box::default(), widget: Box::new(Widget::Card { gap: 8 }) });
+    for refused in [styled(), styled().child(Node::text(3, "Song"))] {
+        assert_eq!(refused.validate(), Err("invalid widget 2".into()));
+        assert_eq!(Node::column(1).child(refused.clone()).validate(), Err("invalid widget 2".into()), "in a box");
+        assert_eq!(Node::new(1, Widget::Card { gap: 8 }).child(refused).validate(), Err("invalid widget 2".into()), "in a card");
+    }
+
+    card().child(Node::text(3, "Song")).validate().unwrap();
+    let boxed = Node::column(1).child(card().child(Node::text(3, "Song")));
+    assert!(boxed.widget.style().is_some());
+    boxed.validate().unwrap();
 }

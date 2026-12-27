@@ -8,32 +8,57 @@
 //! Evi asks the person before a plugin's first read of saved chats (this module, and drafts in
 //! [`super::stores`]) and keeps the answer. Until then a query is `Error::Refused`; a fetch or search
 //! waits for the answer, and ends in `HistoryDone` with `Error::Refused` when it's no. They can
-//! change the answer in the plugin's settings, so be ready for `Refused` at any time.
+//! change the answer in the plugin's settings, so be ready for `Refused` at any time. Every fetch and
+//! search needs this yes, whatever its [`FetchPolicy`].
+//!
+//! Asking Discord for messages, as [`FetchPolicy::CacheThenNetwork`] and [`FetchPolicy::NetworkOnly`]
+//! do, takes more. The host holds it to the same rules as a request made with [`crate::Evi::discord`]:
+//! the plugin's [`crate::Plugin::API`] must list the route, and the person must have said yes to that
+//! list (Evi asks once, apart from the question about saved chats). The routes are:
+//!
+//! - `GET /channels/*/messages` to fetch a channel's history
+//! - `GET /channels/*/messages/search` to search a DM or another private channel
+//! - `GET /guilds/*/messages/search` to search a server, or one channel of a server
+//!
+//! Without the route or the yes, `CacheThenNetwork` gives what's saved and `NetworkOnly` ends in
+//! `Error::Refused`; neither asks Discord. `CacheOnly` never does, so it needs no route.
+//!
+//! One job loads at most one page from Discord: up to 100 messages for a fetch, up to 25 for a search,
+//! however high its limit. For more, start another job from where the last one ended.
 use crate::data::JsonExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
-/// Maximum messages requested in a single page fetch (`Latest`, `Before`, `After`, `Around`).
+/// Maximum messages requested in a single page fetch (`Latest`, `Before`, `After`, `Around`). Only the
+/// cache can give that many: one job loads up to 100 from Discord.
 pub const MAX_PAGE_LIMIT: u32 = 1_000;
-/// Maximum messages requested in a multi-page range fetch or search.
+/// Maximum messages requested in a range fetch or search. Only the cache can give that many: one job
+/// loads up to 100 from Discord for a range, up to 25 for a search.
 pub const MAX_RANGE_LIMIT: u32 = 10_000;
 /// Maximum channel filters in a [`SearchQuery`].
 pub const MAX_SEARCH_CHANNELS: usize = 64;
 /// Maximum search query string length in UTF-8 bytes.
 pub const MAX_QUERY_BYTES: usize = 512;
 
-/// Where the host may satisfy a history or search request.
+/// Where the host may satisfy a history or search request. All of them need the person's yes to
+/// reading saved chats; asking Discord also needs the route in [`crate::Plugin::API`] and their yes to
+/// that list (see the [module docs](self)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FetchPolicy {
-    /// Local account cache (`cache.sqlite` / FTS5 / live memory) only; zero network traffic.
+    /// Local account cache (`cache.sqlite` / FTS5 / live memory) only; zero network traffic. Needs no
+    /// route in `API`, and no yes to it.
     CacheOnly,
-    /// Use local cache first, then backfill missing ranges via Phoenix's native client.
+    /// Use local cache first, then ask Discord for one page of what's missing, via Phoenix's native
+    /// client. Without the route or the person's yes to it, Discord isn't asked: the job still
+    /// succeeds, with the cached messages only.
     #[default]
     CacheThenNetwork,
-    /// Fetch fresh results via Phoenix's native client (still respecting rate limits and permissions).
+    /// Fetch one page of fresh results via Phoenix's native client (still respecting rate limits and
+    /// permissions). Without the route or the person's yes to it, the job ends in `Error::Refused` and
+    /// Discord isn't asked.
     NetworkOnly,
 }
 
@@ -75,6 +100,10 @@ impl HistoryMode {
 }
 
 /// Request for channel message history, a single message, or channel pins.
+///
+/// Unless its policy is [`FetchPolicy::CacheOnly`], asking Discord needs `GET /channels/*/messages` in
+/// [`crate::Plugin::API`] and the person's yes to that list. One job loads up to 100 messages from
+/// Discord, however high the limit. Pins only come from the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryRequest {
     pub channel: NonZeroU64,
@@ -123,13 +152,19 @@ impl HistoryRequest {
     }
 }
 
-/// Scope for [`SearchQuery`].
+/// Scope for [`SearchQuery`], which also decides the route a search needs in [`crate::Plugin::API`] to
+/// ask Discord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SearchScope {
+    /// One channel. In a server the host searches the server for that `channel_id`, which needs
+    /// `GET /guilds/*/messages/search`. A DM or another private channel, or a channel whose server the
+    /// host doesn't know, needs `GET /channels/*/messages/search`. List both to search any channel.
     Channel(NonZeroU64),
+    /// A whole server. Needs `GET /guilds/*/messages/search`.
     Guild(NonZeroU64),
+    /// All DMs, from the cache only. To ask Discord, search one DM with `Channel`.
     Dms,
     /// Local FTS5 cache across all channels for the confirmed account (`FetchPolicy::CacheOnly` only).
     AllLocal,
@@ -162,6 +197,10 @@ pub enum SearchSort {
 }
 
 /// Structured message search query across channels, guilds, DMs, or local cache.
+///
+/// Unless its policy is [`FetchPolicy::CacheOnly`], asking Discord needs the route its [`SearchScope`]
+/// names in [`crate::Plugin::API`] and the person's yes to that list. One job loads up to 25 messages
+/// from Discord, however high `limit` is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchQuery {
     pub scope: SearchScope,
@@ -175,8 +214,10 @@ pub struct SearchQuery {
     pub channel_ids: Vec<NonZeroU64>,
     #[serde(default)]
     pub has: Vec<SearchHas>,
+    /// Inclusive lower bound: the message with this id can be found too.
     #[serde(default)]
     pub min_id: Option<NonZeroU64>,
+    /// Inclusive upper bound: the message with this id can be found too.
     #[serde(default)]
     pub max_id: Option<NonZeroU64>,
     /// Inclusive lower bound in Unix milliseconds.

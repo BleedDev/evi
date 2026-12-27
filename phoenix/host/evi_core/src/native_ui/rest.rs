@@ -5,22 +5,29 @@
 //! Phoenix's own requests do. Evi builds that future with Phoenix's constructor, runs it with
 //! `Client::spawn`, and reads the answer where the network hands it over (`listen`), so an error
 //! has its status, rate limits and body too. Evi never sees your token: `execute` adds it.
+//!
+//! `start` answers through a callback; `ask` waits for the answer, for Evi's own worker threads.
 use super::*;
 use crate::{
     gpui_abi::PhxString,
     plugins::services::rest::{Answer, Done, Request},
 };
-use quests::{KeptClient, PhxLocation, BOX_FUTURE_DROP_FN, CLIENT_SPAWN_FN, EVI_LOCATION, FIELDS};
+use quests::{KeptClient, PhxLocation, BOX_FUTURE_DROP_FN, CLIENT_SPAWN_FN, EVI_LOCATION};
 use requests::{Pair, PhxBytes, METHODS};
+use serde_json::Value;
 use std::{
     cell::Cell,
+    fmt,
     mem::{transmute, MaybeUninit},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
 
+/// A quest heartbeat's call: `mov ecx, 0x7e0; add rcx, [client]`, where a client has its `HttpClient`
+pub(super) const CLIENT_HTTP: usize = 0x10bc_7520;
 const NEW_EXECUTE_FN: usize = 0x0d4f_4818;
 const DROP_RESPONSE_FN: usize = 0x0d52_5a0f;
 const DROP_ERROR_FN: usize = 0x0d51_fa9f;
@@ -65,16 +72,27 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && history_ops::available() && requests::available()
 }
 
+/// Where a client has its `HttpClient`, once this Phoenix's code has shown it
+pub(crate) fn client_http() -> Option<usize> {
+    READY.load(Ordering::Acquire).then(|| value(CLIENT_HTTP, 0x7e0))
+}
+
 pub(super) fn group() -> Group {
     Group {
         name: "native_rest",
         active: &READY,
-        layout: Layout { moves: &[&[EXECUTE_SIZE.0, NEW_EXECUTE_FN + 0x33, 0x0d62_624f], DEFAULTS, &[0x0d61_f2e1], &[NO_CHALLENGES.0]], ..Default::default() },
+        layout: Layout {
+            moves: &[&[EXECUTE_SIZE.0, NEW_EXECUTE_FN + 0x33, 0x0d62_624f], DEFAULTS, &[0x0d61_f2e1], &[NO_CHALLENGES.0]],
+            values: &[CLIENT_HTTP],
+            ..Default::default()
+        },
         uses: &[NEW_EXECUTE_FN, DROP_RESPONSE_FN, DROP_ERROR_FN, DROP_JOIN_HANDLE_FN, HEADER_GET_FN, HEADER_TEXT_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN],
         sites: vec![],
-        hook: Some(quests::ready),
+        hook: None,
         data: &[],
         evidence: &[
+            // Where a client has its `HttpClient`: `mov ecx, 0x7e0; add rcx, [rax]`, `mov r8, rbx`
+            (CLIENT_HTTP, &[0xb9, 0xe0, 0x07, 0, 0, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8]),
             // Boxes a future of 0x1f10 bytes and returns it with `execute`'s vtable
             (NEW_EXECUTE_FN, &[0x55, 0x56, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7, 0x45, 0xf8, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xcf, 0xe8, 0xfc, 0xd3, 0xb0, 0xf2, 0xb9, 0x10, 0x1f, 0, 0, 0xba, 8, 0, 0, 0, 0xe8, 0x7d, 0xb9, 0x49, 0xf9, 0x48, 0x85, 0xc0, 0x74, 0x26, 0x48, 0x89, 0xc6, 0x41, 0xb8, 0x10, 0x1f, 0, 0, 0x48, 0x89, 0xc1, 0x48, 0x89, 0xfa, 0xe8, 0x94, 0x8c, 0x73, 6, 0x48, 0x8d, 0x15, 0xed, 0x4c, 0xb9, 0xa, 0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x30, 0x5f, 0x5e, 0x5d, 0xc3]),
             // A route filling one in: client +0x18, method +0, path +0x20, json +0x38, options +0x30, state +0x1f08
@@ -348,27 +366,172 @@ type SpawnFn = unsafe extern "C" fn(*const *const u8, u64, *mut u8, *const Vtabl
 /// Makes the request as the confirmed account. `done` hears the answer once, on a thread of
 /// Phoenix's; it comes back when the request can't be made.
 pub(crate) fn start(request: Request, done: Done) -> Result<(), Done> {
-    let http = match FIELDS.get() {
-        Some(&(_, http)) if !cfg!(test) && available() => http,
+    let http = match client_http() {
+        Some(http) if !cfg!(test) && available() => http,
         _ => return Err(done),
     };
     let mut done = Some(done);
-    history_ops::with_pinned_client(|client| unsafe {
-        let body = match &request.body {
-            Some(json) => match requests::bytes(json) {
-                Some(bytes) => Some(bytes),
-                None => return,
-            },
-            None => None,
-        };
-        let mut job = Box::new(Job::new(client.read() as usize, http, request, body));
-        job.done = done.take();
-        let spawn: SpawnFn = transmute(at(CLIENT_SPAWN_FN));
-        let handle = spawn(client, 0, Box::into_raw(job).cast(), &JOB, 0, &EVI_LOCATION);
-        let detach: unsafe fn(*const usize) = transmute(at(DROP_JOIN_HANDLE_FN));
-        detach(&handle);
-    });
+    history_ops::with_pinned_client(|client| unsafe { spawn(client, http, request, &mut done) });
     done.map_or(Ok(()), Err)
+}
+
+/// Gives the request to Phoenix's runtime, made by `client`, which is pinned right now. Takes `done`
+/// only when it does.
+unsafe fn spawn(client: *const *const u8, http: usize, request: Request, done: &mut Option<Done>) {
+    let body = match &request.body {
+        Some(json) => match requests::bytes(json) {
+            Some(bytes) => Some(bytes),
+            None => return,
+        },
+        None => None,
+    };
+    let mut job = Box::new(Job::new(client.read() as usize, http, request, body));
+    job.done = done.take();
+    let spawn: SpawnFn = transmute(at(CLIENT_SPAWN_FN));
+    let handle = spawn(client, 0, Box::into_raw(job).cast(), &JOB, 0, &EVI_LOCATION);
+    let detach: unsafe fn(*const usize) = transmute(at(DROP_JOIN_HANDLE_FN));
+    detach(&handle);
+}
+
+/// How much of the time a request has may go by before a client is there to make it
+const CLIENT_WAIT: Duration = Duration::from_secs(5);
+
+/// Makes the request as `account` (or as the account that's shown) and waits for the answer, at most
+/// `within`. Only for a worker thread. Any status but a 2xx is an error; no other account's client
+/// ever makes it. After a timeout Discord may still have done it.
+pub(crate) fn ask(account: Option<u64>, request: Request, within: Duration) -> Result<Answer, HttpError> {
+    ask_raw(account, request, within).and_then(accepted)
+}
+
+/// `ask` for Discord's answer whatever its status: an error only when there was none
+pub(crate) fn ask_raw(account: Option<u64>, request: Request, within: Duration) -> Result<Answer, HttpError> {
+    let what = format!("{} {}", request.method, shape(&request.path));
+    let answer = wait_for(account, request, within);
+    let refused = |e: &HttpError| match e.status {
+        // Without Discord's words
+        Some(status) => format!("{status}, code {:?}, wait {:?}", e.code, e.retry_after_ms),
+        None => e.message.clone(),
+    };
+    let said = match &answer {
+        Ok(a) if fine(a) => format!("{}, {} bytes", a.status, a.body.len()),
+        Ok(a) => refused(&HttpError::said(a)),
+        Err(e) => refused(e),
+    };
+    crate::log(&format!("rest: {what}: {said}"));
+    answer
+}
+
+/// `ask` for an answer that's JSON
+pub(crate) fn ask_json(account: Option<u64>, request: Request, within: Duration) -> Result<Value, HttpError> {
+    json(&ask(account, request, within)?)
+}
+
+pub(super) fn json(answer: &Answer) -> Result<Value, HttpError> {
+    // Without the parser's words: they can quote the answer
+    serde_json::from_slice(&answer.body).map_err(|_| HttpError::new("Discord's answer couldn't be read"))
+}
+
+fn wait_for(account: Option<u64>, request: Request, within: Duration) -> Result<Answer, HttpError> {
+    let http = match client_http() {
+        Some(http) if !cfg!(test) && available() => http,
+        _ => return Err(HttpError::new("Evi can't ask Discord in this Phoenix")),
+    };
+    let start = Instant::now();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut done: Option<Done> = Some(Box::new(move |answer| drop(tx.send(answer))));
+    let made = history_ops::with_client_within(account, within.min(CLIENT_WAIT), |client| unsafe { spawn(client, http, request, &mut done) });
+    match made {
+        Ok(Some(())) if done.is_none() => {}
+        Ok(_) => return Err(HttpError::new("the request couldn't be made")),
+        Err(why) => return Err(HttpError::not_sent(why)),
+    }
+    match rx.recv_timeout(within.saturating_sub(start.elapsed())) {
+        Ok(answer) => answer.map_err(|why| HttpError::new(&why)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(HttpError::new("Discord didn't answer in time")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(HttpError::new("Phoenix dropped the request")),
+    }
+}
+
+/// Why a request got nothing: Discord's answer (`status`), or what kept it from one
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpError {
+    pub(crate) status: Option<u16>,
+    /// Discord's own number for it
+    pub(crate) code: Option<i64>,
+    pub(crate) retry_after_ms: Option<u64>,
+    pub(crate) message: String,
+}
+
+impl HttpError {
+    pub(crate) fn new(message: &str) -> Self {
+        Self { status: None, code: None, retry_after_ms: None, message: message.into() }
+    }
+
+    fn not_sent(why: history_ops::NoClient) -> Self {
+        use history_ops::NoClient::*;
+        match why {
+            // The same request can be made again in a moment
+            Busy | Unseen => Self { status: Some(503), code: None, retry_after_ms: Some(2_000), message: format!("Discord isn't ready, nothing was sent: {}", why.why()) },
+            Off | Account => Self::new(&format!("nothing was sent: {}", why.why())),
+        }
+    }
+
+    /// What Discord says in an answer that isn't a 2xx
+    fn said(answer: &Answer) -> Self {
+        let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+        let message: String = body["message"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(256).collect();
+        let message = match (message.trim(), answer.status) {
+            ("", 429) => "rate limited".into(),
+            ("", status) => format!("HTTP {status}"),
+            (said, _) => said.into(),
+        };
+        Self { status: Some(answer.status), code: body["code"].as_i64().filter(|c| *c != 0), retry_after_ms: retry_after_ms(answer), message }
+    }
+}
+
+/// As plugins are told: they look for `HTTP <status>`, `code=` and `retry_after_ms=` in it
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(status) = self.status.map(|s| format!("HTTP {s}")).filter(|s| !self.message.starts_with(s)) {
+            write!(f, "{status}: ")?;
+        }
+        f.write_str(&self.message)?;
+        if let Some(code) = self.code {
+            write!(f, " (code={code})")?;
+        }
+        if let Some(ms) = self.retry_after_ms {
+            write!(f, " (retry_after_ms={ms})")?;
+        }
+        Ok(())
+    }
+}
+
+fn fine(answer: &Answer) -> bool {
+    (200..300).contains(&answer.status)
+}
+
+/// Any status but a 2xx is an error
+pub(crate) fn accepted(answer: Answer) -> Result<Answer, HttpError> {
+    if fine(&answer) { Ok(answer) } else { Err(HttpError::said(&answer)) }
+}
+
+/// A wait in seconds as whole milliseconds, rounded up. `None` for what's no wait, or over a day.
+pub(super) fn wait_ms(seconds: f64) -> Option<u64> {
+    (seconds > 0.0 && seconds <= 86_400.0).then(|| (seconds * 1_000.0).ceil() as u64)
+}
+
+/// How long Discord asks to wait: in the body, which is exact, else in the header
+pub(super) fn retry_after_ms(answer: &Answer) -> Option<u64> {
+    let body = || serde_json::from_slice::<Value>(&answer.body).ok()?["retry_after"].as_f64();
+    let header = || answer.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))?.1.trim().parse().ok();
+    body().and_then(wait_ms).or_else(|| header().and_then(wait_ms))
+}
+
+/// A path as the log shows it: only the words Evi knows, as an id can be an account's name elsewhere
+fn shape(path: &str) -> String {
+    const WORDS: [&str; 12] = ["", "users", "@me", "channels", "guilds", "messages", "search", "settings-proto", "connections", "spotify", "access-token", "profile"];
+    let path = path.split('?').next().unwrap_or("");
+    path.split('/').map(|part| if WORDS.contains(&part) { part } else { "#" }).collect::<Vec<_>>().join("/")
 }
 
 #[cfg(test)]
@@ -406,5 +569,87 @@ mod tests {
         assert!(polling().is_none());
         assert!(!available());
         assert_eq!((LISTENER.size, JOB.size), (0, 0), "Phoenix would free Evi's memory");
+    }
+
+    fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Answer {
+        Answer { status, headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: body.into() }
+    }
+
+    #[test]
+    fn a_wait_is_whole_milliseconds() {
+        assert_eq!([0.0001, 0.25, 1.0, 1.2345, 86_400.0].map(wait_ms), [Some(1), Some(250), Some(1_000), Some(1_235), Some(86_400_000)]);
+        for none in [0.0, -0.0, -1.0, 86_400.1, 1e300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(wait_ms(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn the_wait_is_the_bodys_then_the_headers() {
+        let wait = |headers: &[(&str, &str)], body: &str| retry_after_ms(&answer(429, headers, body));
+        assert_eq!(wait(&[("retry-after", "2")], r#"{"retry_after": 1.2345}"#), Some(1_235));
+        assert_eq!(wait(&[("Retry-After", " 2 ")], "<html>"), Some(2_000));
+        assert_eq!(wait(&[("RETRY-AFTER", "0.5")], r#"{"message": "slow down"}"#), Some(500));
+        assert_eq!(wait(&[("x-ratelimit-reset-after", "2")], "{}"), None);
+        assert_eq!(wait(&[], ""), None);
+        // What's no wait in the body leaves it to the header
+        for body in [r#"{"retry_after": 0}"#, r#"{"retry_after": -1}"#, r#"{"retry_after": 90000}"#, r#"{"retry_after": "1"}"#, r#"{"retry_after": null}"#] {
+            assert_eq!(wait(&[("retry-after", "3")], body), Some(3_000), "{body}");
+        }
+        for header in ["NaN", "inf", "-inf", "0", "-5", "90000", "Wed, 21 Oct 2026 07:28:00 GMT", ""] {
+            assert_eq!(wait(&[("retry-after", header)], "{}"), None, "{header}");
+        }
+    }
+
+    #[test]
+    fn an_error_is_what_discord_says() {
+        let e = accepted(answer(403, &[], r#"{"message": "Missing Access", "code": 50001}"#)).unwrap_err();
+        assert_eq!((e.status, e.code, e.retry_after_ms, e.message.as_str()), (Some(403), Some(50_001), None, "Missing Access"));
+        // 0 is Discord's code for "nothing more to say"
+        let e = accepted(answer(404, &[], r#"{"message": "404: Not Found", "code": 0}"#)).unwrap_err();
+        assert_eq!((e.code, e.to_string().as_str()), (None, "HTTP 404: 404: Not Found"));
+        // An answer that isn't Discord's isn't quoted
+        assert_eq!(accepted(answer(502, &[], "<html>secret</html>")).unwrap_err().to_string(), "HTTP 502");
+        assert_eq!(accepted(answer(429, &[("retry-after", "1")], "")).unwrap_err().to_string(), "HTTP 429: rate limited (retry_after_ms=1000)");
+        assert_eq!(accepted(answer(400, &[], r#"{"message": "a\nb"}"#)).unwrap_err().message, "ab");
+        assert!(accepted(answer(302, &[], "")).is_err());
+        for fine in [200, 202, 204] {
+            assert!(accepted(answer(fine, &[], "")).is_ok());
+        }
+    }
+
+    #[test]
+    fn errors_read_as_plugins_expect() {
+        let e = |status, code, retry_after_ms, message: &str| HttpError { status, code, retry_after_ms, message: message.into() }.to_string();
+        assert_eq!(e(Some(403), Some(50_001), None, "Missing Access"), "HTTP 403: Missing Access (code=50001)");
+        assert_eq!(e(Some(429), Some(20_028), Some(1_500), "rate limited"), "HTTP 429: rate limited (code=20028) (retry_after_ms=1500)");
+        assert_eq!(e(Some(500), None, None, "HTTP 500"), "HTTP 500");
+        assert_eq!(e(None, None, None, "Discord didn't answer in time"), "Discord didn't answer in time");
+        use history_ops::NoClient::*;
+        assert_eq!(HttpError::not_sent(Busy).to_string(), "HTTP 503: Discord isn't ready, nothing was sent: Phoenix's cache stayed busy (retry_after_ms=2000)");
+        // Another account's request isn't one to try again
+        assert_eq!(HttpError::not_sent(Account).to_string(), "nothing was sent: Phoenix shows another account");
+    }
+
+    #[test]
+    fn the_log_names_no_ids() {
+        assert_eq!(shape("/users/@me/connections/spotify/someone/access-token"), "/users/@me/connections/spotify/#/access-token");
+        assert_eq!(shape("/channels/123/messages/456?around=7"), "/channels/#/messages/#");
+        assert_eq!(shape("/something/else"), "/#/#");
+    }
+
+    #[test]
+    fn nothing_is_asked_without_phoenix() {
+        let request = Request { method: "GET", path: "/users/@me".into(), query: Vec::new(), body: None, reason: None };
+        let e = ask(Some(1), request, Duration::from_secs(60)).unwrap_err();
+        assert_eq!((e.status, e.retry_after_ms), (None, None));
+        assert_eq!(client_http(), None);
+        assert!(json(&answer(200, &[], "secret")).is_err_and(|e| !e.message.contains("secret")));
+    }
+
+    #[test]
+    fn requests_need_no_quests() {
+        let g = group();
+        assert!(g.hook.is_none());
+        assert_eq!(g.layout.values, [CLIENT_HTTP]);
     }
 }

@@ -721,12 +721,19 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
     }
 }
 
+/// Whether the plugin runs and has your yes to changing your status, for what it left to be done later
+pub(crate) fn may_change_status(id: &str) -> bool {
+    let ctx = LOADED.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx));
+    ctx.is_some_and(|ctx| ctx.alive.read().is_ok_and(|alive| *alive) && discord_ops::STATUS.answer(&ctx) == Some(true))
+}
+
 pub(crate) fn panel_changed() {
     super::changed();
     crate::under::refresh();
     crate::native_ui::history_ops::reset();
     crate::native_ui::unread::reset();
     crate::native_ui::custom_status::reset();
+    crate::native_ui::spotify::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();
     history::cancel_all();

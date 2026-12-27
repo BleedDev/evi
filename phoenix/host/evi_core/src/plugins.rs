@@ -636,6 +636,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     if event == "LOGOUT" {
         crate::native_ui::history_ops::reset();
         crate::native_ui::custom_status::reset();
+        crate::native_ui::spotify::reset();
     }
     crate::native_ui::unread::seen(&event);
     if event == "USER_SETTINGS_PROTO_UPDATE" && !crate::stores::is_anothers(connection) {

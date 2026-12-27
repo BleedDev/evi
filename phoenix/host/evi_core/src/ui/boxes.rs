@@ -40,6 +40,8 @@ pub(crate) fn supported(node: &Node) -> bool {
     }
     match node.widget.plain() {
         Widget::Stack { .. } => node.parts().all(supported),
+        // Only a `Stack`'s children are laid out here: a card with a style would be drawn without its own
+        Widget::Card { .. } => false,
         _ if node.parts().any(|card| !supported(card)) => false,
         Widget::Runs(_) | Widget::Bar(_) | Widget::Date { .. } => true,
         old => crate::plugins::services::dialog_supported(&Node::new(node.tag, old.clone())),
@@ -1603,6 +1605,26 @@ fn stops_in<'n>(node: &'n Node, i: usize, cells: &[Cell], out: &mut Vec<(&'n Nod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_with_a_style_is_refused_and_one_without_is_not() {
+        let card = || Node::new(0, Widget::Card { gap: 8 });
+        let styled = || Node::new(0, Widget::Styled { style: Box::default(), widget: Box::new(Widget::Card { gap: 8 }) });
+        let text = || Node::text(0, "Song");
+        for refused in [styled(), styled().child(text())] {
+            assert!(!supported(&refused), "as the root");
+            assert!(!supported(&Node::column(1).child(refused.clone())), "in a box");
+            assert!(!supported(&card().child(refused.clone())), "in a card");
+            assert!(!supported(&Node::column(1).child(card().child(refused))), "in a card in a box");
+        }
+
+        assert!(supported(&card().child(text())));
+        assert!(supported(&Node::column(1).child(card())));
+        assert!(supported(&Node::column(1).child(card().child(text()).child(card().child(text())))));
+        // `dialogs.rs` draws what's in a card, and has no `Bar`
+        let bar = Node::new(0, Widget::Bar(None));
+        assert!(!supported(&Node::column(1).child(card().child(text()).child(bar))));
+    }
 
     /// 16px letters are 21 high. Where they start in Chromium 159, by the field's height and line height
     #[test]

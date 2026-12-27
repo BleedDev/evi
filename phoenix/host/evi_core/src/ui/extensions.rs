@@ -3,7 +3,7 @@ use super::{ts, Colour, Rect, Ui};
 use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{
     settings::{Control, Field},
-    ui::{ButtonStyle, Image, Scale, Shortcut, TextStyle, Widget},
+    ui::{Image, Scale, Shortcut, Widget},
     Input,
 };
 use serde_json::{json, Value};
@@ -156,13 +156,16 @@ impl Ui {
             UiItem::Viewer(v) => if v.pixels.is_some() { 328. } else { 68. },
             UiItem::Review(p) => heading(&p.title, &p.body) + (p.choices.len() + 1) as f32 * 40.,
             UiItem::Widget { widget, .. } => match widget {
-                Widget::Text { value, .. } => self.p.layout(value, &ts(16., 600, self.c.strong, 20.), w, true).2,
+                Widget::Text { value, style, .. } => self.text_node_h(value, *style, w),
+                Widget::Picker { style, choices, .. } => self.picker_height(*style, choices, w),
                 Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => self.switch_row_h(label, "", w),
                 Widget::Input { multiline: true, .. } => 100.,
                 Widget::Image { height, .. } => (*height).min(128) as f32,
                 Widget::Range { .. } => 88.,
                 _ => 40.,
             },
+            // A card or a row of Evi's own controls; a design has `panel_height`
+            UiItem::Styled { root, .. } => self.node_height(root, w),
             _ => 0.,
         }
     }
@@ -187,6 +190,12 @@ impl Ui {
                 let fid = format!("ext:{id}:{key}:{node}");
                 let meant = self.settled.is(&fid, r, Instant::now());
                 if let Some(input) = self.widget(id, &fid, widget, r) { services::window_input(id, *scope, *key, *node, input, meant); }
+            }
+            UiItem::Styled { key, scope, root } => {
+                // The view is in its controls' ids: another one of the plugin's can have the same tags
+                if let Some((node, input, meant)) = self.draw_node(id, &format!("settings:{key}"), root, r) {
+                    services::window_input(id, *scope, *key, node, input, meant);
+                }
             }
             UiItem::Viewer(v) => {
                 let y = if let Some(px) = &v.pixels {
@@ -338,9 +347,7 @@ impl Ui {
                 }
             }
             Widget::Text { value, style, rgb } => {
-                let col = if *style == TextStyle::Muted { self.c.subtle } else { self.c.strong };
-                let weight = if *style == TextStyle::Heading { 600 } else { 400 };
-                self.p.text(value, r.x, r.y, r.w, &ts(16., weight, colour(*rgb, col), 20.), true);
+                self.draw_text_node(value, *style, *rgb, r);
             }
             Widget::Badge { text, rgb } => {
                 let style = ts(14., 600, self.c.strong, 18.);
@@ -348,10 +355,9 @@ impl Ui {
                 self.p.fill(Rect::new(r.x, r.y, w, 26.), 6., colour(*rgb, self.c.emphasis));
                 self.p.text(text, r.x + 8., r.y + 4., w - 16., &style, false);
             }
-            Widget::Button { style, label, disabled, active, .. } => {
-                let hit = if *style == ButtonStyle::Danger && !disabled { self.danger_button(id, label, r.x, r.y) }
-                    else { self.button(id, label, None, r.x, r.y, *active || *style == ButtonStyle::Primary, *disabled) };
-                return hit.then_some(Input::Press);
+            Widget::Button { style, label, icon, disabled, active, .. } => {
+                let place = Rect::new(r.x, r.y, r.w, 34.);
+                return self.dialog_button(id, label, icon.as_ref(), *style, place, *active, *disabled).then_some(Input::Press);
             }
             Widget::Input { value, placeholder, multiline, .. } => {
                 let next = self.edit_value(id, value, placeholder, *multiline, r);
@@ -365,10 +371,8 @@ impl Ui {
                 return self.general_switch_row(id, label, "", *on, r.x, r.y, r.w).1.then_some(Input::Toggled(!on));
             }
             Widget::Divider => self.p.fill(Rect::new(r.x, r.y + 18., r.w, 1.), 0., self.c.divider),
-            Widget::Picker { choices, selected, .. } => {
-                let sel = choices.iter().position(|(k, _)| selected.as_ref() == Some(k)).unwrap_or(0);
-                let index = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel, r)?;
-                return Some(Input::Selected(choices.get(index)?.0.clone()));
+            Widget::Picker { style, choices, selected } => {
+                return self.draw_picker(id, *style, choices, selected.as_ref(), r).map(Input::Selected);
             }
             Widget::Progress { value, label } => {
                 self.p.text(label, r.x, r.y, r.w, &ts(14., 500, self.c.strong, 20.), false);
@@ -384,5 +388,58 @@ impl Ui {
             _ => (),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::window_tests::bare;
+    use evi_plugin::extensions::ui::{Node, TextStyle};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_text_in_settings_is_as_high_as_in_a_card() {
+        let Some((_canvas, ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+        let text = |style, value: &str| Widget::Text { value: value.into(), style, rgb: None };
+        let height = |widget: Widget, w| ui.extension_height(&UiItem::Widget { key: NonZeroU64::MIN, scope: 1, node: 1, widget }, w);
+        let long = "Words that take more than one line where there is this little room for them";
+        assert_eq!(height(text(TextStyle::Title, "Title"), 400.), 20.);
+        assert_eq!(height(text(TextStyle::Title, long), 100.), 20., "one line, cut off");
+        assert_eq!(height(text(TextStyle::Caption, "Caption"), 400.), 18.);
+        let wrapped = height(text(TextStyle::Caption, long), 100.);
+        assert!(wrapped >= 36. && wrapped % 18. == 0., "{wrapped}");
+        assert_eq!(height(text(TextStyle::Heading, "Heading"), 400.), 22.);
+        for style in [TextStyle::Body, TextStyle::Muted, TextStyle::Heading, TextStyle::Label, TextStyle::Code, TextStyle::Title, TextStyle::Caption] {
+            assert_eq!(height(text(style, long), 150.), ui.node_height(&Node::new(1, text(style, long)), 150.), "{style:?}");
+        }
+    }
+
+    #[test]
+    fn views_with_the_same_tags_have_controls_of_their_own() {
+        let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+        let input = Node::new(3, Widget::Input { value: String::new(), placeholder: String::new(), search: false, multiline: false });
+        let select = Node::new(4, Widget::Picker {
+            style: evi_plugin::extensions::ui::Picker::Select, choices: vec![("a".into(), "A".into()), ("b".into(), "B".into())], selected: None,
+        });
+        let root = Arc::new(Node { children: vec![input, select], ..Node::new(0, Widget::Card { gap: 8 }) });
+        let item = |key| UiItem::Styled { key: NonZeroU64::new(key).unwrap(), scope: 1, root: root.clone() };
+        let place = |n: usize| Rect::new(0., 200. * n as f32, 300., 112.);
+        let mut click = |x: f32, y: f32| {
+            unsafe { ui.painter().begin_surface(&canvas.surface, 96.).unwrap() };
+            ui.view = Rect::new(0., 0., 800., 600.);
+            (ui.mouse, ui.press_at, ui.released) = (Some((x, y)), (x, y), true);
+            for n in 0..2 { ui.extension_item("p", &item(n as u64 + 1), place(n)); }
+            unsafe { ui.painter().end().unwrap() };
+            (ui.focus.clone(), ui.menu.as_ref().map(|m| (m.id.clone(), m.anchor.y)))
+        };
+        let first = click(50., 30.).0.expect("the first view's field");
+        let second = click(50., 230.).0.expect("the second view's field");
+        assert_ne!(first, second);
+        let (one, y) = click(50., 80.).1.expect("the first view's list");
+        assert_eq!(y, 60., "only the first view's list is open");
+        let (two, y) = click(50., 280.).1.expect("the second view's list");
+        assert!(one != two && y == 260.);
     }
 }

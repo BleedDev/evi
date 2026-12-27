@@ -54,6 +54,7 @@ mod native_commands;
 mod native_rows;
 mod native_ui;
 mod notices;
+mod on_screen;
 mod badges;
 mod history;
 mod hook;

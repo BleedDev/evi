@@ -337,6 +337,7 @@ fn join(loaded: Loaded) -> Option<Loaded> {
     }
     // What it registered as it was made was asked for before it was here
     crate::cover::refresh();
+    crate::on_screen::refresh();
     None
 }
 
@@ -431,6 +432,7 @@ fn unload_locked(id: &str, by_you: bool) {
     services::native_menu::clear_plugin(id);
     services::history::cancel_plugin(id);
     crate::cover::refresh();
+    crate::on_screen::refresh();
     crate::ui::dialogs::clear_plugin(id);
     crate::notices::clear_plugin(id);
     if had_sheet {
@@ -1665,5 +1667,60 @@ mod followers {
         start();
         unload_locked(id, true);
         assert!(!crate::cover::keeps(id));
+    }
+
+    type Lists = Vec<(u32, Vec<evi_plugin::extensions::on_screen::Shown>)>;
+    static TOLD: Mutex<Lists> = Mutex::new(Vec::new());
+    struct Follower(#[allow(dead_code)] Vec<evi_plugin::extensions::Handle>);
+    impl evi_plugin::Plugin for Follower {
+        fn new(evi: evi_plugin::Evi) -> Self {
+            use evi_plugin::extensions::{on_screen::Part, Resource};
+            let rows = Resource::OnScreen { parts: vec![Part::DmRow], channels: vec![] };
+            let one = Resource::OnScreen { parts: vec![Part::DmRow, Part::ChatHeader], channels: vec![80.try_into().unwrap()] };
+            Follower([(1, rows), (2, one)].into_iter().map(|(tag, r)| evi.register(tag, r).unwrap()).collect())
+        }
+        fn extension(&self, event: evi_plugin::extensions::Event) -> evi_plugin::extensions::Reply {
+            if let evi_plugin::extensions::Event::OnScreen { tag, shown } = event {
+                TOLD.lock().unwrap().push((tag, shown));
+            }
+            evi_plugin::extensions::Reply::Pass
+        }
+    }
+
+    #[test]
+    fn a_plugin_hears_where_its_chats_are_once_for_each_change() {
+        use crate::cover::{Kind, Mark};
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::host::able("ext.on_screen", true);
+        let id = "on-screen-test";
+        let ctx = HostCtx::new(id);
+        let host = crate::host::table(&ctx);
+        let vt = unsafe { evi_plugin::__export::<Follower>(&*host) };
+        assert!(crate::on_screen::take_changed(), "it registered as it was made");
+        let mut told = Default::default();
+        assert!(services::tell_on_screen(&[], &mut told) && told.is_empty(), "but isn't among the loaded ones yet");
+        assert!(join(Loaded { id: id.into(), dll: PathBuf::new(), module: HMODULE::default(), vt, events: Vec::new(), settings: Default::default(), _host: host, ctx }).is_none());
+        assert!(crate::on_screen::take_changed(), "so it's looked at again");
+        let mark = |channel, kind, top| Mark { channel, kind, rect: [72, top, 424, top + 44], clip: [0, 0, 1000, 1000] };
+        let mut hears = |marks: &[Mark]| {
+            for _ in 0..200 {
+                if services::tell_on_screen(&crate::on_screen::shown(marks, 1.0), &mut told) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut heard = std::mem::take(&mut *TOLD.lock().unwrap());
+            heard.sort_by_key(|h| h.0);
+            heard.into_iter().map(|(tag, shown)| (tag, shown.iter().map(|s| (s.channel.get(), s.rect.y as i32)).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let marks = [mark(80, Kind::Header, 32), mark(81, Kind::Row, 344), mark(80, Kind::Row, 300)];
+        assert_eq!(hears(&[]), [(1, vec![]), (2, vec![])], "at once, also that there's nothing");
+        assert_eq!(hears(&marks), [(1, vec![(80, 300), (81, 344)]), (2, vec![(80, 300), (80, 32)])]);
+        assert_eq!(hears(&marks), [], "nothing moved");
+        assert_eq!(hears(&[marks[0], mark(81, Kind::Row, 388), marks[2]]), [(1, vec![(80, 300), (81, 388)])], "not one of the other's chats");
+
+        unload_locked(id, true);
+        assert_eq!(hears(&[]), []);
+        crate::host::able("ext.on_screen", false);
     }
 }

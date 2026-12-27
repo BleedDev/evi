@@ -892,6 +892,12 @@ pub(crate) fn listed(listed: Listed) {
         }
         s.cover.listed(listed, window, Instant::now())
     });
+    crate::on_screen::drawn();
+}
+
+/// What the main window's last frame has boxed, and its scale. Nothing when it couldn't be read
+pub(crate) fn last_drawn() -> (Vec<Mark>, f32) {
+    with(|s| s.cover.listed.as_ref().filter(|_| !s.cover.blind && !s.cover.lost).map_or_else(Default::default, |l| (l.marks.clone(), l.scale)))
 }
 
 /// A frame of the main window couldn't be read
@@ -900,6 +906,7 @@ pub(crate) fn blind() {
         s.cover.blind = true;
         true
     });
+    crate::on_screen::drawn();
 }
 
 /// On Phoenix's thread as a frame of its own has gone out (comp.rs)

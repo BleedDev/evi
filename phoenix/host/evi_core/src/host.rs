@@ -258,6 +258,7 @@ pub fn has(name: &str) -> bool {
     }
     match name {
         "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "ext.on_screen" => crate::native_ui::entries::able() || able_has(name),
         "discord_ops" | "ext.discord_ops" => {
             crate::native_ui::discord_ops::available()
                 || crate::native_ui::quests::available()

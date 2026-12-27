@@ -135,7 +135,7 @@ impl People {
             Capability::Decorations | Capability::Menus | Capability::Gateway | Capability::Commands
             | Capability::Messages | Capability::Shortcuts | Capability::GlobalShortcuts | Capability::Sounds
             | Capability::Voice | Capability::Views | Capability::Dms | Capability::Media | Capability::Appearance
-            | Capability::History | Capability::Stores | Capability::StreamCover => true,
+            | Capability::History | Capability::Stores | Capability::StreamCover | Capability::OnScreen => true,
             _ => false,
         });
         if !matches!(answer, Answer::Error(_)) {

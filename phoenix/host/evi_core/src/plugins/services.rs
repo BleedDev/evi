@@ -3,7 +3,7 @@ use super::{people::send, Loaded, LOADED};
 use crate::host::HostCtx;
 use evi_plugin::{
     data::Payload,
-    extensions::{ui::*, Action, Answer, Call, Error, Event, MenuEvent, Query, Reply, Resource},
+    extensions::{on_screen, ui::*, Action, Answer, Call, Error, Event, MenuEvent, Query, Reply, Resource},
     MenuItem, MenuKind, MenuTarget, Str, Vtable,
 };
 use serde_json::{json, Value};
@@ -78,6 +78,7 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
         Resource::StoreSubscribe { .. } => true,
+        Resource::OnScreen { .. } => crate::native_ui::entries::able() || cfg!(test),
         Resource::StreamCover { areas, .. } | Resource::CaptureCover { areas, .. } => {
             areas.iter().all(|a| *a == evi_plugin::extensions::cover::Area::Window) || crate::native_ui::entries::able() || cfg!(test)
         }
@@ -405,10 +406,11 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let mut redraws = false;
-                let covers = match &call {
-                    Call::Register { resource, .. } | Call::Update { resource, .. } => is_cover(resource),
+                let touches = |is: fn(&Resource) -> bool| match &call {
+                    Call::Register { resource, .. } | Call::Update { resource, .. } => is(resource),
                     call => matches!(call, Call::Release(_)),
                 };
+                let (covers, follows) = (touches(is_cover), touches(|r| matches!(r, Resource::OnScreen { .. })));
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
                     if shifts(&state.registry, &call) {
@@ -442,6 +444,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     }
                     if covers {
                         crate::cover::refresh();
+                    }
+                    if follows {
+                        crate::on_screen::refresh();
                     }
                 }
                 ans
@@ -797,6 +802,45 @@ pub(crate) fn cover_changed(state: evi_plugin::extensions::cover::CoverState) {
         });
         for tag in tags { unsafe { send(l.vt, &Event::StreamCover { tag, state }) }; }
     }
+}
+
+/// What each registration was told last, by plugin and key
+pub(crate) type Told = std::collections::HashMap<(String, NonZeroU64), Vec<on_screen::Shown>>;
+
+/// Tells each plugin what of its parts and chats is on the screen, if that's new to it. False when
+/// one was busy or is changing accounts
+pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> bool {
+    let Ok(loaded) = LOADED.read() else { return true };
+    let mut all = true;
+    let mut still = std::collections::HashSet::new();
+    for l in loaded.iter() {
+        let Ok(state) = l.ctx.people.try_lock() else {
+            still.extend(told.keys().filter(|k| k.0 == l.id).cloned());
+            all = false;
+            continue;
+        };
+        let current = state.current();
+        let asked: Vec<_> = state.registry.entries().filter_map(|(key, tag, r)| match r {
+            Resource::OnScreen { parts, channels } => {
+                let of = |s: &&on_screen::Shown| parts.contains(&s.part) && (channels.is_empty() || channels.contains(&s.channel));
+                Some((key, tag, shown.iter().filter(of).copied().collect::<Vec<_>>()))
+            }
+            _ => None,
+        }).collect();
+        drop(state);
+        for (key, tag, its) in asked {
+            let key = (l.id.clone(), key);
+            still.insert(key.clone());
+            if !current {
+                all = false;
+            } else if told.get(&key) != Some(&its) {
+                told.insert(key, its.clone());
+                unsafe { send(l.vt, &Event::OnScreen { tag, shown: its }) };
+            }
+        }
+    }
+    told.retain(|k, _| still.contains(k));
+    all
 }
 
 /// First active plugin's outbound `IDENTIFY` property overrides (`browser`, `os`, `device`).

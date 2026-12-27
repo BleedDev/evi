@@ -654,7 +654,7 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
         Resource::IdentifyProperties { .. } => Some("native_identify"),
         Resource::Look(Look::PhoenixFonts { .. }) => Some("native_font_families"),
         Resource::Sound { name, .. } if name == "message1" => Some("native_message_sound"),
-        Resource::StreamCover { .. } | Resource::CaptureCover { .. } => Some(COVERS),
+        Resource::StreamCover { .. } | Resource::CaptureCover { .. } | Resource::OnScreen { .. } => Some(COVERS),
         _ => None,
     }
 }
@@ -697,8 +697,8 @@ fn start_again(now_in: &[&str]) {
     }
 }
 
-/// What `StreamCover` and `CaptureCover` can't do without: frames that can be read, with everything
-/// in them made with its box
+/// What `StreamCover`, `CaptureCover` and `OnScreen` can't do without: frames that can be read, with
+/// everything in them made with its box
 const COVERS: &str = "covers";
 
 /// Once frames can be read, or never will be. `late`: plugins may have been told no
@@ -811,7 +811,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_dm_list" => "native_dm_list",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
-            "native_stream_entries" => "single rows in ext.stream_cover",
+            "native_stream_entries" => "single rows in ext.stream_cover, and ext.on_screen",
             "native_composer_actions" => "native_composer_actions",
             "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
             "native_member_line" => "native_member_line",

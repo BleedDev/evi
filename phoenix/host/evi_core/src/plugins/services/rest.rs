@@ -13,7 +13,7 @@ use super::{consent::{self, Consent}, deliver, listens, Ticket};
 use crate::{
     host::{self, HostCtx},
     log,
-    native_ui::rest::{accepted, HttpError},
+    native_ui::rest::{self, accepted, HttpError},
     plugins::{called, Loaded, LOADED},
 };
 use evi_plugin::{extensions::Error, Bytes, FetchDone, RawRequest, RawResponse, Str};
@@ -455,7 +455,7 @@ fn allowed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'
 /// Whether you said yes: false when you haven't answered
 fn agreed(ctx: &HostCtx) -> Result<bool, &'static str> {
     if ctx.rest.stopped.load(Ordering::Acquire) {
-        return Err("Discord wants you, not a plugin, so its requests were stopped");
+        return Err(STOPPED);
     }
     match REQUESTS.answer(ctx) {
         Some(false) => Err("you didn't allow it"),
@@ -543,9 +543,13 @@ fn without_challenge(body: &[u8]) -> Vec<u8> {
     kept.to_string().into_bytes()
 }
 
+const STOPPED: &str = "Discord wants you, not a plugin, so its requests were stopped";
+
 /// No more requests for the plugin, and you hear why
 fn stop(ctx: &HostCtx, why: &str) {
-    ctx.rest.stopped.store(true, Ordering::Release);
+    if ctx.rest.stopped.swap(true, Ordering::AcqRel) {
+        return;
+    }
     log(&format!("plugins: {}: no more requests to Discord: {why}", ctx.id));
     let name = consent::name(&ctx.id);
     crate::notices::plugin(&ctx.id, &format!("{name} stopped using Discord as you"), why, "danger", false);
@@ -587,8 +591,26 @@ pub(super) fn refused(ctx: &HostCtx, request: &Request, why: &str) -> Error {
 
 /// What a request Evi makes for a plugin goes through. None of the plugin's others is out meanwhile.
 pub(super) struct Permit {
-    busy: Busy,
+    /// Also held by a request nobody waits for any more, until it's over
+    busy: Arc<Busy>,
     ticket: Ticket,
+}
+
+/// `answer` is to a request made for the plugin
+fn check(ctx: &HostCtx, ticket: Ticket, answer: &Answer) {
+    if let Some(why) = wants_you(answer).filter(|_| ticket.valid(ctx)) {
+        stop(ctx, why);
+    }
+}
+
+/// Runs `ask`, whose requests are Evi's own and need no permit. One that wants you stops the plugin
+/// it's for all the same, and a stopped plugin gets none.
+pub(super) fn on_behalf<T>(ctx: &Arc<HostCtx>, ticket: Ticket, ask: impl FnOnce() -> Result<T, HttpError>) -> Result<T, HttpError> {
+    if ctx.rest.stopped.load(Ordering::Acquire) {
+        return Err(HttpError::new(STOPPED));
+    }
+    let hears = ctx.clone();
+    rest::heard_by(Arc::new(move |answer| check(&hears, ticket, answer)), ask)
 }
 
 impl Permit {
@@ -597,10 +619,11 @@ impl Permit {
             return Err("you haven't allowed it");
         }
         let ticket = Ticket::capture(ctx).map_err(|_| "no account is showing")?;
-        Ok(Self { busy: Busy::take(ctx)?, ticket })
+        Ok(Self { busy: Arc::new(Busy::take(ctx)?), ticket })
     }
 
-    /// `take`, once you answered. Only for a worker thread: it waits for you, until `cancelled`.
+    /// `take`, once you answered and the plugin's other request is over. Only for a worker thread: it
+    /// waits for both, until `cancelled`.
     pub(super) fn wait(ctx: &Arc<HostCtx>, request: &Request, cancelled: impl Fn() -> bool) -> Result<Self, &'static str> {
         if !may_make(ctx, request)? {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -615,7 +638,19 @@ impl Permit {
                 }
             }
         }
-        Self::take(ctx, request)
+        let busy = loop {
+            match Busy::take(ctx) {
+                Ok(busy) => break busy,
+                Err(why) if cancelled() => return Err(why),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        // It may have taken a while
+        if !may_make(ctx, request)? {
+            return Err("you haven't allowed it");
+        }
+        let ticket = Ticket::capture(ctx).map_err(|_| "no account is showing")?;
+        Ok(Self { busy: Arc::new(busy), ticket })
     }
 
     /// Makes a request with `send`, which gives Discord's answer whatever its status. Every one is
@@ -634,11 +669,10 @@ impl Permit {
         if carries_on {
             ctx.rest.carry_on();
         }
-        let answer = send(request)?;
+        let (busy, ticket) = (self.busy.clone(), self.ticket);
+        let answer = rest::heard_by(Arc::new(move |answer| check(&busy.0, ticket, answer)), || send(request))?;
         here()?;
-        if let Some(why) = wants_you(&answer) {
-            stop(ctx, why);
-        }
+        check(ctx, self.ticket, &answer);
         if carries_on {
             ctx.rest.carry_on();
         }
@@ -1196,6 +1230,73 @@ mod tests {
             assert!(begin(&ctx, page, 0, heard, |_, done| Err(done)).is_err());
             assert!(!ctx.rest.busy.load(Ordering::Acquire));
             consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn a_late_answer_still_counts() {
+        kept_apart("rest-late", || {
+            let ctx = HostCtx::new("rest-late-test");
+            ctx.rest.declare(&ctx.id, "GET /channels/*/messages");
+            REQUESTS.set(&ctx, true);
+            let page = || messages::page_request(5, messages::Page::Latest, 50).unwrap();
+            let gave_up = || {
+                let permit = Permit::take(&ctx, &page()).unwrap();
+                let mut late = None;
+                let e = permit.ask(page(), |_| {
+                    late = Some(rest::waited_for().0);
+                    Err(HttpError::new("Discord didn't answer in time"))
+                });
+                assert!(e.is_err());
+                late.unwrap()
+            };
+            let said = |status, body: &str| Ok(Answer { status, headers: Vec::new(), body: body.into() });
+
+            // Nobody waits any more, but it's still out until Phoenix is done with it
+            for over in [said(200, "[]"), Err("Phoenix dropped the request".into())] {
+                let late = gave_up();
+                assert!(Permit::take(&ctx, &page()).is_err(), "one at a time");
+                late(over);
+                assert!(Permit::take(&ctx, &page()).is_ok());
+            }
+            drop(gave_up());
+            assert!(Permit::take(&ctx, &page()).is_ok(), "never made");
+            assert!(!ctx.rest.stopped.load(Ordering::Acquire));
+            gave_up()(said(401, r#"{"message":"401: Unauthorized","code":0}"#));
+            assert!(ctx.rest.stopped.load(Ordering::Acquire), "Discord wanted you all the same");
+            assert!(Permit::take(&ctx, &page()).is_err());
+
+            // One that's waited for is over before its answer is there
+            let ctx = HostCtx::new("rest-late-test");
+            ctx.rest.declare(&ctx.id, "GET /channels/*/messages");
+            let permit = Permit::take(&ctx, &page()).unwrap();
+            permit.ask(page(), |_| {
+                let (done, rx) = rest::waited_for();
+                std::thread::spawn(move || done(said(200, "[]")));
+                rx.recv().unwrap().map_err(|e| HttpError::new(&e))
+            }).unwrap();
+            assert_eq!(Arc::strong_count(&permit.busy), 1);
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn evis_own_requests_stop_a_plugin_too() {
+        kept_apart("rest-behalf", || {
+            let ctx = HostCtx::new("rest-behalf-test");
+            let ticket = Ticket::capture(&ctx).unwrap();
+            let ask = |status| {
+                on_behalf(&ctx, ticket, || {
+                    let (done, rx) = rest::waited_for();
+                    done(Ok(Answer { status, headers: Vec::new(), body: br#"{"code":0}"#.to_vec() }));
+                    rx.recv().unwrap().map_err(|e| HttpError::new(&e))
+                })
+            };
+            assert_eq!(ask(200).unwrap().status, 200);
+            assert_eq!(ask(500).unwrap().status, 500);
+            assert!(!ctx.rest.stopped.load(Ordering::Acquire));
+            assert_eq!(ask(401).unwrap().status, 401);
+            assert_eq!(ask(200), Err(HttpError::new(STOPPED)), "Discord isn't asked again");
         });
     }
 

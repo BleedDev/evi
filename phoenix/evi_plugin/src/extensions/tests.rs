@@ -325,7 +325,7 @@ fn nested_commands_require_valid_arguments_and_number_choices() {
 
 #[test]
 fn stale_dm_drags_leave_the_channel_in_place() {
-    let section = |name: &str, channels| DmSection { id: name.into(), name: name.into(), rgb: None, channels, collapsed: false, recent_first: false };
+    let section = |name: &str, channels| DmSection { id: name.into(), name: name.into(), channels, ..Default::default() };
     let mut list = DmList { sections: vec![section("a", vec![1, 2]), section("b", vec![3])], collapsible: true, collapsed: false };
     let drag = |id, target| DmEvent::MoveChannel { id, section: Some("b".into()), target: Some(target), after: true };
     assert!(!list.apply(&drag(1, 4)));
@@ -337,6 +337,24 @@ fn stale_dm_drags_leave_the_channel_in_place() {
     assert!(list.apply(&DmEvent::MoveSection { id: "a".into(), target: "b".into(), after: true }));
     assert_eq!(list.sections[0].id, "b");
     assert!(list.valid());
+}
+
+#[test]
+fn dm_headers_are_new_and_the_old_lists_still_read() {
+    let old = r#"{"id":"a","name":"A","rgb":null,"channels":[1],"collapsed":false,"recent_first":true}"#;
+    let section: DmSection = serde_json::from_str(old).unwrap();
+    assert!(section.header.is_none());
+    assert_eq!(serde_json::to_string(&section).unwrap(), old, "an older Evi reads it too");
+    let mut row = menus::Row::disabled("Move Up");
+    assert_eq!(serde_json::to_string(&menus::Row::Separator).unwrap(), r#""separator""#);
+    row = row.detail("First");
+    let section = DmSection { header: Some(ui::DmHeader { count: true, menu: vec![row, menus::Row::Separator] }), ..section };
+    assert_eq!(serde_json::from_str::<DmSection>(&serde_json::to_string(&section).unwrap()).unwrap(), section);
+    let mut list = DmList { sections: vec![section], ..Default::default() };
+    let chosen = DmEvent::Chosen { section: "a".into(), key: "rename".into() };
+    assert!(!list.apply(&chosen), "a choice is the plugin's to act on");
+    let menu = r#"{"menu":{"tag":1,"target":"user","event":"visible","id":2,"message":null}}"#;
+    assert!(matches!(serde_json::from_str(menu), Ok(Event::Menu { dm: None, .. })));
 }
 
 #[test]

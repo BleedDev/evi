@@ -47,11 +47,14 @@ pub enum Paint {
     Faded { colour: Box<Paint>, part: f32 },
     /// `color-mix(in srgb, colour part, with)`
     Mix { colour: Box<Paint>, part: f32, with: Box<Paint> },
+    /// `light-dark(light, dark)`: another colour in a light theme
+    LightDark { light: Box<Paint>, dark: Box<Paint> },
 }
 
 impl Paint {
     /// By its name in Discord's stylesheet (`"text-strong"`), or one of the crate's `Token`s
     pub fn token(name: impl Into<String>, or: impl Into<Paint>) -> Self { Self::Token { name: name.into(), or: Box::new(or.into()) } }
+    pub fn light_dark(light: impl Into<Paint>, dark: impl Into<Paint>) -> Self { Self::LightDark { light: Box::new(light.into()), dark: Box::new(dark.into()) } }
     pub fn faded(self, part: f32) -> Self { Self::Faded { colour: Box::new(self), part } }
     pub fn mixed(self, part: f32, with: impl Into<Paint>) -> Self { Self::Mix { colour: Box::new(self), part, with: Box::new(with.into()) } }
 
@@ -62,6 +65,7 @@ impl Paint {
             Self::Token { name, or } => name.len() <= 64 && crate::Token::valid(name) && below(or),
             Self::Faded { colour, part } => (0.0..=1.0).contains(part) && below(colour),
             Self::Mix { colour, part, with } => (0.0..=1.0).contains(part) && below(colour) && below(with),
+            Self::LightDark { light, dark } => below(light) && below(dark),
         }
     }
 }
@@ -347,6 +351,10 @@ sparse! {
         motion: Option<Motion>,
         /// `Input::Size` says how much room is inside it when the window opens and each time that changes
         tell_size: bool,
+        /// How many characters a text field takes, as JavaScript counts them (`maxlength`); 0 is no limit
+        limit: u16,
+        /// The ring around it while it has the focus, otherwise in Discord's `border-focus`
+        ring: Option<Paint>,
     }
 }
 
@@ -400,6 +408,7 @@ impl Style {
             && font.line.is_none_or(|l| (1.0..=256.0).contains(&l))
             && font.colour.as_ref().is_none_or(|c| c.valid(0))
             && font.spacing.is_none_or(|s| s.abs() <= 16.0)
+            && self.ring.as_ref().is_none_or(|c| c.valid(0))
             && [&self.hover, &self.down].into_iter().flatten().all(Change::valid)
             && self.tip.as_ref().is_none_or(|t| t.len() <= MAX_TIP && !t.trim().is_empty())
             && self.person != Some(0)
@@ -633,8 +642,13 @@ impl Node {
     pub fn key(self, key: Key) -> Self { self.with(|s| s.key = Some(key)) }
     /// This text field has the focus when its dialog opens. Only in a `Mount::Dialog`, one for a view, and only
     /// if the user's press opened it: a window that comes up by itself doesn't take what they're typing. What's
-    /// in it is selected, so typing replaces it. An update doesn't move the focus.
+    /// in it is selected, so typing replaces it. An update doesn't move the focus; `Evi::show` again gives it back,
+    /// with the caret where it was.
     pub fn focused(self) -> Self { self.with(|s| s.focused = true) }
+    /// No more characters than this fit in this text field: `maxlength`
+    pub fn limit(self, characters: u16) -> Self { self.with(|s| s.limit = characters) }
+    /// `outline-color`: of the ring around it while it has the focus, a field's while you type
+    pub fn ring(self, colour: impl Into<Paint>) -> Self { self.with(|s| s.ring = Some(colour.into())) }
     /// A card of your own that opens while this is pointed at, and stays while the mouse is on either. It
     /// closes 150 ms after. What's in it is a part of this view: its tags are too.
     pub fn beside(self, side: Side, card: Node) -> Self { self.with(|s| s.beside = Some(Box::new(Beside { side, node: card }))) }

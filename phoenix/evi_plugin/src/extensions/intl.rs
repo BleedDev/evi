@@ -78,7 +78,14 @@ impl Format {
     }
 }
 
+fn known(language: Option<&str>) -> bool {
+    language.is_none_or(|l| (2..=35).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+pub(super) fn sortable(language: Option<&str>, texts: &[String]) -> bool {
+    known(language) && texts.len() <= MAX_FORMATS && texts.iter().all(|t| t.len() <= MAX_TEXT)
+}
+
 pub(super) fn valid(language: Option<&str>, formats: &[Format]) -> bool {
-    let known = |l: &str| (2..=35).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    language.is_none_or(known) && formats.len() <= MAX_FORMATS && formats.iter().all(Format::valid)
+    known(language) && formats.len() <= MAX_FORMATS && formats.iter().all(Format::valid)
 }

@@ -15,13 +15,13 @@ use std::sync::{
 };
 
 use evi_plugin::extensions::{
-    ui::{ButtonStyle, Glyph, Image, Mount, Node, Scale, TextStyle as UiTextStyle, Widget},
+    ui::{Align, ButtonStyle, Glyph, Image, Mount, Node, Picker, Scale, TextStyle as UiTextStyle, Widget},
     Input as ExtInput,
 };
 use evi_plugin::{covers, Str, Vtable, LABEL_SEP};
 use windows::Foundation::Numerics::Matrix3x2;
 
-use super::{ts, Colour, Rect, Ui};
+use super::{ts, Colour, Rect, Resp, Ui};
 
 const MAX_DIALOG_ID: usize = 64;
 const MAX_TITLE_LEN: usize = 256;
@@ -29,6 +29,8 @@ const MAX_LEGACY_LINES: usize = 256;
 const MAX_LEGACY_LINE_BYTES: usize = 16 * 1024;
 const MAX_LEGACY_ITEMS: usize = 128;
 const MAX_LEGACY_BUTTONS: usize = 8;
+/// Between a `Widget::Card`'s edge and what's in it
+const CARD_PAD: f32 = 12.0;
 
 /// One parsed item in a legacy `Plugin::dialog` modal.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +129,31 @@ fn valid_dialog_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_DIALOG_ID && !id.chars().any(char::is_control)
 }
 
+/// A name for a dialog that has none of its own, from its id: "export-messages" is "Export Messages"
+fn humanize_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_uppercase()) {
+        return trimmed.to_string();
+    }
+    let parts: Vec<String> = trimmed
+        .split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        trimmed.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The plugin's own title as it wrote it, else one from `fallback`, an id
 fn sanitize_title(raw: &str, fallback: &str) -> String {
     let clean: String = raw
         .chars()
@@ -135,10 +162,15 @@ fn sanitize_title(raw: &str, fallback: &str) -> String {
         .collect();
     let trimmed = clean.trim();
     if trimmed.is_empty() {
-        fallback.to_string()
+        humanize_title(fallback)
     } else {
         trimmed.to_string()
     }
+}
+
+/// The title of a dialog whose plugin gives it none
+fn title_from_id(dialog_id: &str, plugin_id: &str) -> String {
+    sanitize_title("", if dialog_id.trim().is_empty() { plugin_id } else { dialog_id })
 }
 
 /// Whether any plugin modal dialog is currently active.
@@ -229,7 +261,7 @@ pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     *guard = Some(DialogState {
         plugin_id: plugin_id.to_string(),
         dialog_id: dialog_id.to_string(),
-        title: sanitize_title(dialog_id, plugin_id),
+        title: title_from_id(dialog_id, plugin_id),
         kind: DialogKind::Pending,
     });
     bump_generation();
@@ -580,7 +612,7 @@ fn resolve_pending(pending: &DialogState, expected_gen: u64) -> Option<DialogSta
             Some(DialogState {
                 plugin_id: pending.plugin_id.clone(),
                 dialog_id: pending.dialog_id.clone(),
-                title: sanitize_title(&pending.dialog_id, &pending.plugin_id),
+                title: title_from_id(&pending.dialog_id, &pending.plugin_id),
                 kind: DialogKind::Node {
                     root,
                     mount: Some((scope, key)),
@@ -658,26 +690,6 @@ fn scale_snap(scale: &Scale, t: f32) -> f64 {
     (scale.min + (raw / scale.step).round() * scale.step).clamp(scale.min, scale.max)
 }
 
-/// The lines of a horizontal stack, as its children's widths: those with a width of their own keep
-/// it, the others share what's left of their line
-fn lines(own: &[Option<f32>], w: f32, gap: f32) -> Vec<Vec<f32>> {
-    const LEAST: f32 = 40.0;
-    let taken = |line: &[Option<f32>]| line.iter().map(|c| c.unwrap_or(LEAST)).sum::<f32>() + gap * line.len() as f32;
-    let mut lines: Vec<Vec<Option<f32>>> = Vec::new();
-    for &child in own {
-        match lines.last_mut().filter(|line| taken(line) + child.unwrap_or(LEAST) <= w) {
-            Some(line) => line.push(child),
-            None => lines.push(vec![child]),
-        }
-    }
-    let widths = |line: Vec<Option<f32>>| {
-        let sharing = line.iter().filter(|c| c.is_none()).count();
-        let left = w - line.iter().flatten().sum::<f32>() - gap * (line.len() - 1) as f32;
-        line.into_iter().map(|c| c.unwrap_or((left / sharing as f32).max(LEAST))).collect()
-    };
-    lines.into_iter().map(widths).collect()
-}
-
 enum PendingAction {
     Close,
     /// `pressed`: one of the dialog's buttons was clicked, which had been there long enough
@@ -700,6 +712,15 @@ impl Ui {
                 return false;
             };
             state = resolved;
+        }
+
+        // Not its title, which can change while someone types in it
+        let key = (state.plugin_id.clone(), state.dialog_id.clone());
+        if self.plugin_dialog_key.as_ref() != Some(&key) {
+            self.plugin_dialog_key = Some(key);
+            self.anim.insert("dialog:scroll".into(), 0.0);
+            self.focus = None;
+            self.menu = None;
         }
 
         let w = 520.0_f32.min(window.w - 32.0).max(240.0);
@@ -756,7 +777,7 @@ impl Ui {
         let body = Rect::new(x, y + head, w, body_h);
         let max_scroll = (content_h + 24.0 - body_h).max(0.0);
         let mut scroll = *self.anim.get("dialog:scroll").unwrap_or(&0.0);
-        if self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
+        if self.menu.is_none() && self.menu_mouse.is_none() && self.mouse.is_some_and(|(mx, my)| body.contains(mx, my)) {
             scroll -= self.input.wheel / 120.0 * 60.0;
         }
         scroll = scroll.clamp(0.0, max_scroll);
@@ -793,6 +814,8 @@ impl Ui {
         self.p.unclip();
         self.view = saved_view;
         self.mouse = saved_mouse;
+
+        self.body_scrollbar(body, scroll, max_scroll);
 
         // Footer buttons
         let fy = y + h - 16.0 - 34.0;
@@ -882,7 +905,10 @@ impl Ui {
 
     fn cleanup_plugin_dialog_state(&mut self) {
         self.text.retain(|k, _| !k.starts_with("pd:") && !k.starts_with("lines:pd:"));
-        self.anim.retain(|k, _| !k.starts_with("pd:"));
+        self.anim.retain(|k, _| !k.starts_with("pd:") && k != "dialog:scroll");
+        self.plugin_dialog_key = None;
+        self.focus = None;
+        self.menu = None;
     }
 
     // ---- Legacy layout & draw -------------------------------------------------------------------
@@ -1058,31 +1084,124 @@ impl Ui {
 
     fn node_text_style(&self, style: UiTextStyle, rgb: Option<u32>) -> crate::paint::TextStyle {
         let base_col = match style {
-            UiTextStyle::Muted | UiTextStyle::Label => self.c.subtle,
+            UiTextStyle::Muted | UiTextStyle::Label | UiTextStyle::Caption => self.c.subtle,
             _ => self.c.strong,
         };
         let col = rgb.map_or(base_col, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match style {
             UiTextStyle::Heading => ts(18.0, 600, col, 22.0),
             UiTextStyle::Label => ts(12.0, 600, col, 16.0),
+            UiTextStyle::Title => ts(15.0, 600, col, 20.0),
+            UiTextStyle::Caption => ts(13.0, 400, col, 18.0),
             UiTextStyle::Code | UiTextStyle::HighlightedCode => ts(13.0, 400, col, 18.0).mono(),
             UiTextStyle::Muted => ts(14.0, 400, col, 18.0),
             _ => ts(14.0, 400, col, 20.0),
         }
     }
 
-    /// Where a horizontal stack's children go, and how tall it is. A button is as wide as its text.
-    fn side_by_side(&self, children: &[Node], w: f32, gap: f32) -> (Vec<Rect>, f32) {
-        let own = |c: &Node| if let Widget::Button { label, .. } = &c.widget { Some(self.button_w(label, None)) } else { None };
-        let (mut places, mut rest, mut bottom) = (Vec::new(), children.iter(), 0.0_f32);
-        for line in lines(&children.iter().map(own).collect::<Vec<_>>(), w, gap) {
-            let (mut x, y) = (0.0, if places.is_empty() { 0.0 } else { bottom + gap });
-            for (cw, child) in line.into_iter().zip(rest.by_ref()) {
-                let place = Rect::new(x, y, cw, self.node_height(child, cw));
-                bottom = bottom.max(place.bottom());
-                x += cw + gap;
-                places.push(place);
+    fn text_w(&self, value: &str, style: UiTextStyle) -> f32 {
+        self.p.measure(value, &self.node_text_style(style, None)).ceil() + 1.0
+    }
+
+    /// How high `draw_text_node` draws it
+    pub(super) fn text_node_h(&self, value: &str, style: UiTextStyle, w: f32) -> f32 {
+        let st = self.node_text_style(style, None);
+        if style == UiTextStyle::Title { st.line } else { self.p.layout(value, &st, w, true).2.max(18.0) }
+    }
+
+    pub(super) fn draw_text_node(&self, value: &str, style: UiTextStyle, rgb: Option<u32>, r: Rect) {
+        self.p.text(value, r.x, r.y, r.w, &self.node_text_style(style, rgb), style != UiTextStyle::Title);
+    }
+
+    fn dialog_button_w(&self, style: ButtonStyle, label: &str, icon: Option<&Image>) -> f32 {
+        if style == ButtonStyle::Icon && label.is_empty() {
+            return 32.0;
+        }
+        let text_w = self.p.measure(label, &ts(14.0, 500, self.c.strong, 18.0)).ceil();
+        let icon_w = if button_mark(icon, Colour([1.0; 4])).is_some() { BUTTON_ICON } else { 0.0 };
+        (2.0 * button_pad(style) + text_w + icon_w).max(32.0)
+    }
+
+    /// The rows a picker's choices take in `w`, and how wide each choice is
+    fn picker_rows(&self, style: Picker, choices: &[(String, String)], w: f32) -> (Vec<f32>, Vec<Vec<usize>>) {
+        let (size, pad, w) = match style {
+            Picker::Tabs => (14.0, 20.0, w),
+            _ => (13.0, 24.0, w - 2.0 * SEGMENTED_PAD),
+        };
+        let w = w.max(24.0);
+        // As wide as in bold, which the selected one is: choosing one doesn't move the others
+        let style = ts(size, 600, self.c.strong, 18.0);
+        let widths: Vec<f32> = choices.iter().map(|(_, label)| (self.p.measure(label, &style).ceil() + pad).min(w)).collect();
+        let rows = pack_rows(&widths, 4.0, w);
+        (widths, rows)
+    }
+
+    pub(super) fn picker_height(&self, style: Picker, choices: &[(String, String)], w: f32) -> f32 {
+        match style {
+            Picker::Radio => (choices.len() as f32 * 32.0 - 4.0).max(0.0),
+            Picker::Segmented => {
+                let rows = self.picker_rows(style, choices, w).1.len().max(1) as f32;
+                2.0 * SEGMENTED_PAD + rows * 34.0 - 4.0
             }
+            Picker::Tabs => self.picker_rows(style, choices, w).1.len().max(1) as f32 * 34.0,
+            _ => 40.0,
+        }
+    }
+
+    /// The least a widget takes of a row, and whether it also takes a share of what's left there
+    fn width_in_row(&self, node: &Node, max_w: f32) -> (f32, bool) {
+        let (w, grows) = match &node.widget {
+            Widget::Picker { style: Picker::Radio, .. } => (max_w, true),
+            Widget::Picker { style: style @ (Picker::Segmented | Picker::Tabs), choices, .. } => {
+                let widths = self.picker_rows(*style, choices, max_w).0;
+                let around = if *style == Picker::Segmented { 2.0 * SEGMENTED_PAD } else { 0.0 };
+                (widths.iter().sum::<f32>() + 4.0 * widths.len().saturating_sub(1) as f32 + around, false)
+            }
+            Widget::Text { value, style, .. } => {
+                let natural = self.text_w(value, *style);
+                if natural <= max_w * 0.55 && !value.contains('\n') { (natural, false) } else { (120.0, true) }
+            }
+            Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => {
+                // What `switch_row_h` leaves the label
+                let natural = self.p.measure(label, &ts(16.0, 500, self.c.strong, 20.0)).ceil() + 1.0 + 16.0 + super::SWITCH_W;
+                if natural <= max_w * 0.6 { (natural, false) } else { (160.0, true) }
+            }
+            // Buttons under each other are as wide as the widest of them
+            Widget::Stack { horizontal: false, .. }
+                if !node.children.is_empty() && node.children.iter().all(|c| matches!(c.widget, Widget::Button { .. })) =>
+            {
+                (node.children.iter().map(|c| self.width_in_row(c, max_w).0).fold(0.0, f32::max), false)
+            }
+            Widget::Picker { .. } | Widget::Input { .. } | Widget::Stack { .. } => (140.0, true),
+            widget => self.own_w(widget).map_or((120.0, true), |w| (w, false)),
+        };
+        (w.min(max_w), grows)
+    }
+
+    /// Where a horizontal stack's children go, and how tall it is. What doesn't fit goes under the others.
+    fn hstack_layout(&self, children: &[Node], gap: f32, max_w: f32, align: Align) -> (Vec<Rect>, f32) {
+        let max_w = max_w.max(0.0);
+        let items: Vec<(f32, bool)> = children.iter().map(|c| self.width_in_row(c, max_w)).collect();
+        let mut places = Vec::with_capacity(children.len());
+        let mut bottom = 0.0_f32;
+        for row in pack_rows(&items.iter().map(|i| i.0).collect::<Vec<_>>(), gap, max_w) {
+            let y = if places.is_empty() { 0.0 } else { bottom + gap };
+            let row = row[0]..row[0] + row.len();
+            let widths = share_row(&items[row.clone()], gap, max_w);
+            let heights: Vec<f32> = children[row].iter().zip(&widths).map(|(c, &w)| self.node_height(c, w)).collect();
+            let row_h = heights.iter().copied().fold(0.0_f32, f32::max);
+            let mut x = 0.0_f32;
+            for (w, h) in widths.into_iter().zip(heights) {
+                let (down, h) = match align {
+                    Align::Center => ((row_h - h) * 0.5, h),
+                    Align::End => (row_h - h, h),
+                    Align::Stretch => (0.0, row_h),
+                    _ => (0.0, h),
+                };
+                places.push(Rect::new(x, y + down, w, h));
+                x += w + gap;
+            }
+            bottom = y + row_h;
         }
         (places, bottom)
     }
@@ -1090,7 +1209,7 @@ impl Ui {
     /// How wide a widget without a style is by itself, None for one that takes what there is
     pub(super) fn own_w(&self, widget: &Widget) -> Option<f32> {
         match widget {
-            Widget::Button { label, .. } => Some(self.button_w(label, None)),
+            Widget::Button { style, label, icon, .. } => Some(self.dialog_button_w(*style, label, icon.as_ref())),
             Widget::Badge { text, .. } => Some(self.p.measure(text, &ts(13.0, 600, self.c.strong, 18.0)).ceil() + 16.0),
             Widget::Image { width, .. } => Some((*width).clamp(16, 160) as f32),
             Widget::Icon(_) => Some(24.0),
@@ -1105,14 +1224,20 @@ impl Ui {
                 let sum: f32 = node.children.iter().map(|c| self.node_height(c, w)).sum();
                 sum + g * node.children.len().saturating_sub(1) as f32
             }
-            Widget::Stack { horizontal: true, gap, .. } => self.side_by_side(&node.children, w, f32::from(*gap).min(48.0)).1,
-            Widget::Text { value, style, rgb } => {
-                let st = self.node_text_style(*style, *rgb);
-                self.p.layout(value, &st, w, true).2.max(18.0)
+            Widget::Stack { horizontal: true, gap, align, .. } => {
+                let g = f32::from(*gap).min(48.0);
+                self.hstack_layout(&node.children, g, w, *align).1
             }
+            Widget::Card { gap } => {
+                let inner = (w - 2.0 * CARD_PAD).max(0.0);
+                let sum: f32 = node.children.iter().map(|c| self.node_height(c, inner)).sum();
+                sum + f32::from(*gap).min(48.0) * node.children.len().saturating_sub(1) as f32 + 2.0 * CARD_PAD
+            }
+            Widget::Text { value, style, .. } => self.text_node_h(value, *style, w),
             Widget::Toggle { label, .. } | Widget::Checkbox { label, .. } => self.switch_row_h(label, "", w).max(32.0),
             Widget::Input { multiline: true, .. } => 100.0,
-            Widget::Input { multiline: false, .. } | Widget::Picker { .. } => 40.0,
+            Widget::Input { multiline: false, .. } => 40.0,
+            Widget::Picker { style, choices, .. } => self.picker_height(*style, choices, w),
             Widget::Image { height, .. } => (*height).clamp(16, 160) as f32,
             Widget::Icon(_) => 28.0,
             Widget::Badge { .. } => 26.0,
@@ -1124,29 +1249,62 @@ impl Ui {
         }
     }
 
+    /// Where a vertical stack's child goes in its line `r`: one with a width of its own as the stack says,
+    /// the others fill it anyway
+    fn across(&self, child: &Node, align: Align, r: Rect) -> Rect {
+        let part = match align {
+            Align::Center => 0.5,
+            Align::End => 1.0,
+            _ => return r,
+        };
+        let own = match &child.widget {
+            Widget::Text { value, style, .. } if !value.contains('\n') => self.text_w(value, *style),
+            _ => match self.width_in_row(child, r.w) {
+                (w, false) => w,
+                _ => r.w,
+            },
+        }
+        .min(r.w);
+        Rect::new(r.x + (r.w - own) * part, r.y, own, r.h)
+    }
+
     /// `true` with an input when the button had been there long enough for a click to be meant for it
     pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput, bool)> {
         let mut out: Option<(u32, ExtInput, bool)> = None;
         match &node.widget {
-            Widget::Stack { horizontal: false, gap, .. } => {
+            Widget::Stack { horizontal: false, gap, align, .. } => {
                 let g = f32::from(*gap).min(48.0);
                 let mut y = r.y;
                 for child in &node.children {
                     let h = self.node_height(child, r.w);
-                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x, y, r.w, h));
+                    let place = self.across(child, *align, Rect::new(r.x, y, r.w, h));
+                    let ev = self.draw_node(plugin_id, dialog_id, child, place);
                     if out.is_none() {
                         out = ev;
                     }
                     y += h + g;
                 }
             }
-            Widget::Stack { horizontal: true, gap, .. } => {
-                let (places, _) = self.side_by_side(&node.children, r.w, f32::from(*gap).min(48.0));
-                for (child, at) in node.children.iter().zip(places) {
-                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x + at.x, r.y + at.y, at.w, at.h));
+            Widget::Stack { horizontal: true, gap, align, .. } => {
+                let g = f32::from(*gap).min(48.0);
+                let (layout, _) = self.hstack_layout(&node.children, g, r.w, *align);
+                for (child, rel) in node.children.iter().zip(layout) {
+                    let cr = Rect::new(r.x + rel.x, r.y + rel.y, rel.w, rel.h);
+                    let ev = self.draw_node(plugin_id, dialog_id, child, cr);
                     if out.is_none() {
                         out = ev;
                     }
+                }
+            }
+            Widget::Card { gap } => {
+                self.p.fill(r, 8.0, self.c.hover);
+                let mut y = r.y + CARD_PAD;
+                let w = (r.w - 2.0 * CARD_PAD).max(0.0);
+                for child in &node.children {
+                    let h = self.node_height(child, w);
+                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x + CARD_PAD, y, w, h));
+                    out = out.or(ev);
+                    y += h + f32::from(*gap).min(48.0);
                 }
             }
             _ => {
@@ -1158,6 +1316,192 @@ impl Ui {
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dialog_button(&mut self, id: &str, label: &str, icon: Option<&Image>, style: ButtonStyle, r: Rect, active: bool, disabled: bool) -> bool {
+        let bw = self.dialog_button_w(style, label, icon).min(r.w);
+        let bh = if style == ButtonStyle::Icon && label.is_empty() { 32.0 } else { 34.0 };
+        let br = Rect::new(r.x, r.y + (r.h - bh).max(0.0) * 0.5, bw, bh);
+        let resp = if disabled { Resp::default() } else { self.hit(br) };
+        let hover = self.ease(&format!("{id}:h"), resp.hover as u8 as f32, 0.15);
+        let press = self.ease(&format!("{id}:p"), resp.down as u8 as f32, 0.2);
+        let s = 0.03 * press * 0.5;
+        let dr = br.inset(br.w * s, br.h * s);
+        let alpha = if disabled { 0.5 } else { 1.0 };
+        let radius = match style {
+            ButtonStyle::Pill => bh * 0.5,
+            _ => 8.0,
+        };
+        let (bg, border, fg) = match style {
+            ButtonStyle::Danger => (
+                Some(self.c.danger.mix(Colour([0.0, 0.0, 0.0, 1.0]), 1.0 - 0.12 * hover)),
+                None,
+                Colour::hex("#ffffff"),
+            ),
+            ButtonStyle::Primary => (
+                Some(self.c.brand.mix(Colour([1.0, 1.0, 1.0, 1.0]), 1.0 - 0.08 * hover)),
+                None,
+                self.c.on_accent,
+            ),
+            ButtonStyle::Ghost => {
+                if active {
+                    (Some(self.c.brand.alpha(0.18 + 0.08 * hover)), None, self.c.brand)
+                } else {
+                    (
+                        (hover > 0.01).then_some(self.c.hover.alpha(hover)),
+                        None,
+                        if resp.hover { self.c.strong } else { self.c.interactive },
+                    )
+                }
+            }
+            ButtonStyle::Icon => {
+                if active {
+                    (Some(self.c.brand.alpha(0.22 + 0.08 * hover)), None, self.c.brand)
+                } else {
+                    (
+                        (hover > 0.01).then_some(self.c.hover.alpha(hover)),
+                        None,
+                        if resp.hover { self.c.interactive_hover } else { self.c.interactive },
+                    )
+                }
+            }
+            ButtonStyle::Pill => {
+                if active {
+                    (Some(self.c.brand), None, self.c.on_accent)
+                } else {
+                    (
+                        Some(self.c.emphasis.mix(self.c.hover, hover)),
+                        Some(self.c.control),
+                        self.c.strong,
+                    )
+                }
+            }
+            _ => {
+                if active {
+                    (Some(self.c.brand), None, self.c.on_accent)
+                } else {
+                    (
+                        Some(self.c.hover.mix(self.c.emphasis, hover)),
+                        Some(self.c.control),
+                        self.c.strong,
+                    )
+                }
+            }
+        };
+        if let Some(bg) = bg {
+            self.p.fill(dr, radius, bg.alpha(alpha));
+        }
+        if let Some(border) = border {
+            self.p.stroke(dr, radius, 1.0, border.alpha(alpha));
+        }
+        self.p.clip(br);
+        let mut tx = br.x + if label.is_empty() { (bw - 16.0) * 0.5 } else { button_pad(style) };
+        if let Some(mark) = button_mark(icon, fg.alpha(alpha)) {
+            let _ = super::people::draw_icon(self, &mark, Rect::new(tx, br.y + (bh - 16.0) * 0.5, 16.0, 16.0));
+            tx += BUTTON_ICON;
+        }
+        self.p.text(label, tx, br.y + (bh - 18.0) * 0.5, (br.right() - 8.0 - tx).max(0.0), &ts(14.0, 500, fg.alpha(alpha), 18.0), false);
+        self.p.unclip();
+        resp.clicked
+    }
+
+    pub(super) fn draw_picker(&mut self, id: &str, style: Picker, choices: &[(String, String)], selected: Option<&String>, r: Rect) -> Option<String> {
+        let sel = choices.iter().position(|(k, _)| selected == Some(k));
+        match style {
+            Picker::Segmented => {
+                let (widths, rows) = self.picker_rows(style, choices, r.w);
+                self.p.fill(r, 8.0, self.c.input);
+                self.p.stroke(r, 8.0, 1.0, self.c.control);
+                let mut picked = None;
+                let mut ry = r.y + SEGMENTED_PAD;
+                for row in rows {
+                    let mut rx = r.x + SEGMENTED_PAD;
+                    for i in row {
+                        let cw = widths[i];
+                        let sr = Rect::new(rx, ry, cw, 30.0);
+                        let active = sel == Some(i);
+                        let resp = self.hit(sr);
+                        if active {
+                            self.p.fill(sr, 6.0, self.c.brand);
+                        } else if resp.hover {
+                            self.p.fill(sr, 6.0, self.c.hover);
+                        }
+                        let fg = if active { self.c.on_accent } else if resp.hover { self.c.strong } else { self.c.default };
+                        let st = ts(13.0, if active { 600 } else { 500 }, fg, 18.0);
+                        let tw = self.p.measure(&choices[i].1, &st).min(cw - 8.0);
+                        self.p.clip(sr);
+                        self.p.text(&choices[i].1, sr.x + (sr.w - tw) * 0.5, sr.y + 6.0, tw, &st, false);
+                        self.p.unclip();
+                        if resp.clicked && picked.is_none() {
+                            picked = Some(choices[i].0.clone());
+                        }
+                        rx += cw + 4.0;
+                    }
+                    ry += 34.0;
+                }
+                picked
+            }
+            Picker::Tabs => {
+                let (widths, rows) = self.picker_rows(style, choices, r.w);
+                let mut picked = None;
+                let mut ry = r.y;
+                for row in rows {
+                    self.p.fill(Rect::new(r.x, ry + 33.0, r.w, 1.0), 0.0, self.c.divider);
+                    let mut rx = r.x;
+                    for i in row {
+                        let cw = widths[i];
+                        let tr = Rect::new(rx, ry, cw, 34.0);
+                        let active = sel == Some(i);
+                        let resp = self.hit(tr);
+                        let fg = if active { self.c.strong } else if resp.hover { self.c.interactive_hover } else { self.c.subtle };
+                        let st = ts(14.0, if active { 600 } else { 500 }, fg, 18.0);
+                        let tw = self.p.measure(&choices[i].1, &st).min(cw - 8.0);
+                        self.p.clip(tr);
+                        self.p.text(&choices[i].1, tr.x + (tr.w - tw) * 0.5, tr.y + 7.0, tw, &st, false);
+                        self.p.unclip();
+                        if active {
+                            self.p.fill(Rect::new(tr.x + 4.0, tr.bottom() - 2.0, (tr.w - 8.0).max(8.0), 2.0), 1.0, self.c.brand);
+                        }
+                        if resp.clicked && picked.is_none() {
+                            picked = Some(choices[i].0.clone());
+                        }
+                        rx += cw + 4.0;
+                    }
+                    ry += 34.0;
+                }
+                picked
+            }
+            Picker::Radio => {
+                let mut picked = None;
+                let mut ry = r.y;
+                for (i, (key, label)) in choices.iter().enumerate() {
+                    let rr = Rect::new(r.x, ry, r.w, 28.0);
+                    let active = sel == Some(i);
+                    let resp = self.hit(rr);
+                    if resp.hover {
+                        self.p.fill(rr, 6.0, self.c.hover);
+                    }
+                    let (cx, cy) = (rr.x + 12.0, rr.y + 14.0);
+                    let ring = Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0);
+                    self.p.stroke(ring, 8.0, 1.5, if active { self.c.brand } else { self.c.control });
+                    if active {
+                        self.p.circle(cx, cy, 4.0, self.c.brand);
+                    }
+                    let fg = if active || resp.hover { self.c.strong } else { self.c.default };
+                    self.p.text(label, rr.x + 28.0, rr.y + 5.0, (rr.w - 34.0).max(0.0), &ts(14.0, if active { 500 } else { 400 }, fg, 18.0), false);
+                    if resp.clicked && picked.is_none() {
+                        picked = Some(key.clone());
+                    }
+                    ry += 32.0;
+                }
+                picked
+            }
+            _ => {
+                let idx = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel.unwrap_or(0), r)?;
+                Some(choices.get(idx)?.0.clone())
+            }
+        }
     }
 
     fn draw_dialog_widget(&mut self, plugin_id: &str, id: &str, widget: &Widget, r: Rect) -> Option<ExtInput> {
@@ -1194,8 +1538,7 @@ impl Ui {
                 }
             }
             Widget::Text { value, style, rgb } => {
-                let st = self.node_text_style(*style, *rgb);
-                self.p.text(value, r.x, r.y, r.w, &st, true);
+                self.draw_text_node(value, *style, *rgb, r);
             }
             Widget::Badge { text, rgb } => {
                 let style = ts(13.0, 600, self.c.strong, 18.0);
@@ -1203,13 +1546,10 @@ impl Ui {
                 self.p.fill(Rect::new(r.x, r.y, w, 26.0), 6.0, colour(*rgb, self.c.emphasis));
                 self.p.text(text, r.x + 8.0, r.y + 4.0, (w - 16.0).max(0.0), &style, false);
             }
-            Widget::Button { style, label, disabled, active, .. } => {
-                let hit = if *style == ButtonStyle::Danger && !disabled {
-                    self.danger_button(id, label, r.x, r.y)
-                } else {
-                    self.button(id, label, None, r.x, r.y, *active || *style == ButtonStyle::Primary, *disabled)
-                };
-                return hit.then_some(ExtInput::Press);
+            Widget::Button { style, label, icon, disabled, active, .. } => {
+                return self
+                    .dialog_button(id, label, icon.as_ref(), *style, r, *active, *disabled)
+                    .then_some(ExtInput::Press);
             }
             Widget::Input { value, placeholder, search, multiline } => {
                 let fid = if *multiline { format!("lines:{id}") } else { id.to_owned() };
@@ -1252,10 +1592,10 @@ impl Ui {
             Widget::Divider => {
                 self.p.fill(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0), 0.0, self.c.divider);
             }
-            Widget::Picker { choices, selected, .. } => {
-                let sel = choices.iter().position(|(k, _)| selected.as_ref() == Some(k)).unwrap_or(0);
-                let idx = self.dropdown(id, choices.iter().map(|(_, label)| label.clone()).collect(), sel, r)?;
-                return Some(ExtInput::Selected(choices.get(idx)?.0.clone()));
+            Widget::Picker { style, choices, selected } => {
+                return self
+                    .draw_picker(id, *style, choices, selected.as_ref(), r)
+                    .map(ExtInput::Selected);
             }
             Widget::Progress { value, label } => {
                 self.p.text(label, r.x, r.y, r.w, &ts(14.0, 500, self.c.strong, 20.0), false);
@@ -1301,6 +1641,71 @@ impl Ui {
     }
 }
 
+/// Around the choices of `Picker::Segmented`
+const SEGMENTED_PAD: f32 = 3.0;
+/// What a button's icon takes, with the space after it
+const BUTTON_ICON: f32 = 20.0;
+
+/// Between a button's edge and what's in it
+fn button_pad(style: ButtonStyle) -> f32 {
+    match style {
+        ButtonStyle::Icon => 8.0,
+        ButtonStyle::Ghost => 10.0,
+        ButtonStyle::Pill => 12.0,
+        _ => 13.0,
+    }
+}
+
+/// A button's icon: one of the SDK's by name (`panel::supported`), None for a name Evi doesn't have
+fn button_mark(icon: Option<&Image>, colour: Colour) -> Option<crate::plugins::people::Mark> {
+    let image = icon.filter(|i| matches!(i, Image::Named(_)))?.clone();
+    let [r, g, b, a] = colour.0.map(|v| (v * 255.0).round() as u8);
+    crate::plugins::people::Mark::glyph(&Glyph { image, argb: Some(u32::from_be_bytes([a, r, g, b])), fallback: None }, "")
+}
+
+/// Which of `widths` go in each row of `max_w`, in order. One that's too wide has a row of its own.
+fn pack_rows(widths: &[f32], gap: f32, max_w: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut taken = 0.0_f32;
+    for (i, &w) in widths.iter().enumerate() {
+        match rows.last_mut().filter(|_| taken + gap + w <= max_w + 0.01) {
+            Some(row) => {
+                row.push(i);
+                taken += gap + w;
+            }
+            None => {
+                rows.push(vec![i]);
+                taken = w;
+            }
+        }
+    }
+    rows
+}
+
+/// The widths of one row's children, (least, grows), which with their gaps are never wider than `w`: those
+/// that grow become equally wide as far as their least widths allow
+fn share_row(items: &[(f32, bool)], gap: f32, w: f32) -> Vec<f32> {
+    let room = (w - gap * items.len().saturating_sub(1) as f32).max(0.0);
+    let mut widths: Vec<f32> = items.iter().map(|i| i.0).collect();
+    let least: f32 = widths.iter().sum();
+    if least > room {
+        widths.iter_mut().for_each(|w| *w *= room / least);
+        return widths;
+    }
+    let mut left = room - items.iter().filter(|i| !i.1).map(|i| i.0).sum::<f32>();
+    let mut growing: Vec<usize> = (0..items.len()).filter(|&i| items[i].1).collect();
+    while !growing.is_empty() {
+        let share = left / growing.len() as f32;
+        // One that needs more than its share keeps what it needs, and the others share the rest
+        let Some(at) = growing.iter().position(|&i| items[i].0 > share) else {
+            growing.iter().for_each(|&i| widths[i] = share);
+            break;
+        };
+        left -= items[growing.remove(at)].0;
+    }
+    widths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,18 +1734,12 @@ mod tests {
 
     #[test]
     fn buttons_side_by_side_are_as_wide_as_their_text() {
-        assert_eq!(lines(&[None, None], 408.0, 8.0), [[200.0, 200.0]]);
-        assert_eq!(lines(&[Some(40.0), Some(70.0), None], 400.0, 8.0), [[40.0, 70.0, 274.0]]);
-        assert_eq!(lines(&[Some(250.0), None, Some(200.0)], 488.0, 8.0), [vec![250.0, 230.0], vec![200.0]], "what doesn't fit goes under them");
-        assert_eq!(lines(&[Some(600.0), Some(80.0)], 488.0, 8.0), [[600.0], [80.0]]);
-        assert!(lines(&[], 488.0, 8.0).is_empty());
-
         let ui = bare();
         let button = |label: &str| Node::new(1, Widget::Button { style: ButtonStyle::Secondary, label: label.into(), icon: None, disabled: false, active: false, active_rgb: None });
         let labels = ["Copy", "Open where it was sent", "Everything they said there", "Close"];
-        let (places, h) = ui.side_by_side(&labels.map(button), 488.0, 8.0);
+        let (places, h) = ui.hstack_layout(&labels.map(button), 8.0, 488.0, Align::Center);
         for (i, (a, label)) in places.iter().zip(labels).enumerate() {
-            assert!(a.w == ui.button_w(label, None) && a.right() <= 488.0 && a.bottom() <= h);
+            assert!(a.w == ui.dialog_button_w(ButtonStyle::Secondary, label, None) && a.right() <= 488.0 && a.bottom() <= h);
             assert!(places[..i].iter().all(|b| b.right() + 8.0 <= a.x || b.bottom() + 8.0 <= a.y));
         }
 
@@ -1547,5 +1946,189 @@ mod tests {
 
             (vt.stop)(vt.state);
         }
+    }
+
+    const WINDOW: Rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+
+    /// Draws one frame with the mouse there; `click` lets go of it there
+    fn frame<R>(canvas: &crate::preview::Canvas, ui: &mut Ui, mouse: Option<(f32, f32)>, click: bool, draw: impl FnOnce(&mut Ui) -> R) -> R {
+        unsafe { ui.painter().begin_surface(&canvas.surface, 96.0).unwrap() };
+        (ui.view, ui.window_rect) = (WINDOW, WINDOW);
+        (ui.mouse, ui.press_at, ui.released) = (mouse, mouse.unwrap_or_default(), click);
+        let out = draw(ui);
+        unsafe { ui.painter().end().unwrap() };
+        out
+    }
+
+    fn choices(labels: &[&str]) -> Vec<(String, String)> {
+        labels.iter().map(|l| (l.to_lowercase(), l.to_string())).collect()
+    }
+
+    fn picker(style: Picker, labels: &[&str]) -> Widget {
+        Widget::Picker { style, choices: choices(labels), selected: None }
+    }
+
+    #[test]
+    fn a_plugins_title_stays_as_it_wrote_it() {
+        for title in ["readme.md", "my-notes", "snake_case", "Export Messages"] {
+            assert_eq!(sanitize_title(title, "some-id"), title);
+        }
+        assert_eq!(sanitize_title("  readme.md\n", "some-id"), "readme.md");
+        assert_eq!(sanitize_title("", "export-messages"), "Export Messages");
+        assert_eq!(sanitize_title(" \u{7} ", "catch_up_bar"), "Catch Up Bar");
+        assert_eq!(title_from_id("questify", "p"), "Questify");
+        assert_eq!(title_from_id("  ", "my-plugin"), "My Plugin");
+        assert_eq!((humanize_title("myDialog"), humanize_title("--")), ("myDialog".into(), "--".into()));
+    }
+
+    #[test]
+    fn a_dialogs_new_title_keeps_its_focus_and_scroll() {
+        let Some((canvas, mut ui)) = (unsafe { crate::ui::window_tests::bare() }) else { return eprintln!("no graphics here") };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_all();
+        let mut root = Node::new(1, Widget::Stack { horizontal: false, gap: 8, align: Align::Start, wrap: false });
+        root.children.push(Node::new(2, Widget::Input { value: "a".into(), placeholder: String::new(), search: false, multiline: false }));
+        root.children.extend((3..60).map(|n| Node::text(n, "A line")));
+        let open = |id: &str, title: &str| open_mount("p", id, title.into(), 1, NonZeroU64::MIN, root.clone()).unwrap();
+        let draw = |ui: &mut Ui| assert!(frame(&canvas, ui, None, false, |ui| ui.plugin_dialog(WINDOW, 1.0)));
+        open("d", "One");
+        draw(&mut ui);
+        ui.focus = Some("pd:p:d:n:2".into());
+        ui.anim.insert("dialog:scroll".into(), 40.0);
+        open("d", "Two");
+        draw(&mut ui);
+        assert_eq!((ui.focus.as_deref(), ui.anim["dialog:scroll"]), (Some("pd:p:d:n:2"), 40.0));
+        open("other", "Two");
+        draw(&mut ui);
+        assert_eq!((ui.focus.as_deref(), ui.anim["dialog:scroll"]), (None, 0.0), "another dialog");
+        clear_all();
+    }
+
+    #[test]
+    fn pack_rows_wraps_what_does_not_fit() {
+        assert_eq!(pack_rows(&[140.0, 160.0, 150.0, 120.0], 8.0, 360.0), [[0, 1], [2, 3]]);
+        assert_eq!(pack_rows(&[400.0, 100.0], 8.0, 300.0), [[0], [1]]);
+        assert!(pack_rows(&[], 8.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn a_row_is_never_wider_than_its_place() {
+        let total = |items: &[(f32, bool)], gap: f32, w: f32| {
+            let widths = share_row(items, gap, w);
+            assert!(widths.iter().all(|w| *w >= 0.0));
+            widths.iter().sum::<f32>() + gap * items.len().saturating_sub(1) as f32
+        };
+        let three = [(200.0, false), (160.0, true), (120.0, true)];
+        for (gap, w) in [(16.0, 488.0), (8.0, 488.0), (4.0, 488.0), (0.0, 488.0), (16.0, 700.0), (48.0, 90.0), (16.0, 0.0)] {
+            assert!(total(&three, gap, w) <= w.max(2.0 * gap) + 0.01, "{gap} in {w}");
+        }
+        assert_eq!(share_row(&[(0.0, true), (0.0, true)], 8.0, 408.0), [200.0, 200.0]);
+        assert_eq!(share_row(&three, 4.0, 488.0), [200.0, 160.0, 120.0]);
+        assert_eq!(share_row(&three, 0.0, 500.0), [200.0, 160.0, 140.0], "one that needs more than its share");
+        assert_eq!(share_row(&[(40.0, false), (70.0, false)], 8.0, 400.0), [40.0, 70.0]);
+        assert!(share_row(&[], 8.0, 400.0).is_empty());
+
+        let ui = bare();
+        let input = Widget::Input { value: String::new(), placeholder: String::new(), search: false, multiline: false };
+        let long = "Something long enough to share its row with the others instead of keeping its own width";
+        let row = [
+            Node::new(1, Widget::Image { image: Image::Named("Clock".into()), width: 160, height: 40 }),
+            Node::new(2, Widget::Toggle { label: long.into(), on: false }),
+            Node::text(3, long),
+            Node::new(4, input),
+            Node::new(5, picker(Picker::Segmented, &["Day", "Week", "Month"])),
+            Node::new(6, picker(Picker::Radio, &["Day", "Week"])),
+        ];
+        for n in 1..=row.len() {
+            for w in [0.0, 10.0, 100.0, 300.0, 488.0, 1000.0] {
+                for gap in [0.0, 16.0, 48.0] {
+                    let (places, h) = ui.hstack_layout(&row[..n], gap, w, Align::Center);
+                    assert_eq!(places.len(), n);
+                    assert!(places.iter().all(|p| p.right() <= w + 0.05 && p.bottom() <= h + 0.05), "{n} in {w}: {places:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_as_high_as_what_is_in_it_and_its_padding() {
+        let ui = bare();
+        let text = |tag, style| Node::new(tag, Widget::Text { value: "Some text".into(), style, rgb: None });
+        let mut card = Node::new(0, Widget::Card { gap: 6 });
+        assert_eq!(ui.node_height(&card, 400.0), 24.0);
+        card.children = vec![text(1, UiTextStyle::Title), text(2, UiTextStyle::Caption), Node::new(3, picker(Picker::Select, &["A"]))];
+        let children: f32 = card.children.iter().map(|c| ui.node_height(c, 376.0)).sum();
+        assert_eq!(children, 20.0 + 18.0 + 40.0);
+        assert_eq!(ui.node_height(&card, 400.0), children + 2.0 * 6.0 + 24.0);
+    }
+
+    #[test]
+    fn a_stack_puts_what_has_a_width_where_it_says() {
+        let ui = bare();
+        let line = Rect::new(10.0, 0.0, 400.0, 34.0);
+        let icon = Node::new(1, Widget::Icon(Image::Named("Clock".into())));
+        let at = |align| ui.across(&icon, align, line);
+        assert_eq!((at(Align::Start), at(Align::Center).x, at(Align::End).right()), (line, 10.0 + 188.0, 410.0));
+        assert_eq!(ui.across(&Node::new(1, picker(Picker::Select, &["A"])), Align::End, line), line);
+    }
+
+    #[test]
+    fn pickers_are_as_high_as_their_rows() {
+        let ui = bare();
+        let labels = ["Every message", "Only mentions", "Nothing at all"];
+        let height = |style, w| ui.node_height(&Node::new(1, picker(style, &labels)), w);
+        assert_eq!((height(Picker::Select, 488.0), height(Picker::Select, 60.0)), (40.0, 40.0));
+        assert_eq!((height(Picker::Radio, 488.0), height(Picker::Radio, 60.0)), (92.0, 92.0));
+        assert_eq!((height(Picker::Segmented, 1000.0), height(Picker::Segmented, 60.0)), (36.0, 104.0), "one under the other");
+        assert_eq!((height(Picker::Tabs, 1000.0), height(Picker::Tabs, 60.0)), (34.0, 102.0));
+    }
+
+    #[test]
+    fn a_click_on_a_choice_picks_it() {
+        let Some((canvas, mut ui)) = (unsafe { crate::ui::window_tests::bare() }) else { return eprintln!("no graphics here") };
+        let options = choices(&["Day", "Week", "Month"]);
+        for style in [Picker::Segmented, Picker::Tabs, Picker::Radio] {
+            // Side by side, and under each other
+            for w in [488.0, 40.0] {
+                let r = Rect::new(20.0, 20.0, w, ui.picker_height(style, &options, w));
+                let second = match style {
+                    Picker::Radio => (r.x + 14.0, r.y + 32.0 + 14.0),
+                    _ if w == 40.0 => (r.x + 10.0, r.y + 34.0 + 15.0),
+                    _ => (r.x + SEGMENTED_PAD + ui.picker_rows(style, &options, w).0[0] + 12.0, r.y + 15.0),
+                };
+                for selected in [None, Some("day".to_string())] {
+                    let mut at = |mouse, click| frame(&canvas, &mut ui, mouse, click, |ui| ui.draw_picker("p", style, &options, selected.as_ref(), r));
+                    assert_eq!((at(None, false), at(Some(second), false)), (None, None), "{style:?}: nobody clicked");
+                    assert_eq!(at(Some(second), true).as_deref(), Some("week"), "{style:?} in {w}");
+                    assert_eq!(at(Some((r.right() + 5.0, r.bottom() + 5.0)), true), None);
+                }
+            }
+        }
+
+        let r = Rect::new(20.0, 20.0, 200.0, 40.0);
+        let mut at = |mouse, click| frame(&canvas, &mut ui, mouse, click, |ui| (ui.draw_picker("s", Picker::Select, &options, None, r), ui.menu.is_some()));
+        assert_eq!(at(None, false), (None, false));
+        assert_eq!(at(Some((30.0, 30.0)), true), (None, true), "a click opens its list");
+        ui.menu = None;
+        ui.menu_pick = Some(("s".into(), 2));
+        assert_eq!(frame(&canvas, &mut ui, None, false, |ui| ui.draw_picker("s", Picker::Select, &options, None, r)).as_deref(), Some("month"));
+    }
+
+    #[test]
+    fn a_button_has_room_for_an_icon_it_can_draw() {
+        let Some((canvas, mut ui)) = (unsafe { crate::ui::window_tests::bare() }) else { return eprintln!("no graphics here") };
+        let named = |name: &str| Some(Image::Named(name.into()));
+        for style in [ButtonStyle::Primary, ButtonStyle::Secondary, ButtonStyle::Ghost, ButtonStyle::Pill, ButtonStyle::Icon, ButtonStyle::Danger] {
+            let w = |icon: Option<Image>| ui.dialog_button_w(style, "Remind me", icon.as_ref());
+            assert_eq!(w(named("Clock")), w(None) + BUTTON_ICON);
+            assert_eq!(w(named("NoSuchIcon")), w(None), "no gap for one Evi doesn't have");
+            assert_eq!(w(Some(Image::Svg("<svg/>".into()))), w(None));
+        }
+        let mut inked = |icon: Option<Image>| {
+            let r = Rect::new(20.0, 20.0, 100.0, 34.0);
+            frame(&canvas, &mut ui, None, false, |ui| ui.dialog_button("b", "", icon.as_ref(), ButtonStyle::Icon, r, false, false));
+            unsafe { canvas.pixels() }.unwrap().iter().any(|&b| b != 0)
+        };
+        assert!(inked(named("Clock")) && !inked(None));
     }
 }

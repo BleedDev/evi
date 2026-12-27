@@ -563,7 +563,14 @@ fn lists_options(line: &str, cursor: usize) -> bool {
     }
     // Only names are given so far: what isn't one is a value, and could be this word's too
     let given: Option<Vec<&str>> = words.skip(1).filter(|w| !w.is_empty()).map(|w| named(params, w).map(|(p, _)| p.name.as_str())).collect();
-    given.is_some_and(|given| params.iter().any(|p| p.name.starts_with(word) && !given.contains(&p.name.as_str())))
+    let Some(given) = given else { return false };
+    if !params.iter().any(|p| p.name.starts_with(word) && !given.contains(&p.name.as_str())) {
+        return false;
+    }
+    // It could also be the next option's value. A whole choice is. Free text could still become a name:
+    // the option can be picked, and with a space after the word Enter runs the command.
+    let free = params.get(given.len()).is_none_or(|p| p.choices.is_empty() && matches!(p.kind, Kind::Text { .. }));
+    free || !finished(line, cursor)
 }
 
 unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, cursor: usize) -> *mut usize {
@@ -1355,6 +1362,23 @@ mod tests {
         ] {
             assert!(!lists_options(line, line.len()), "{line}");
         }
+    }
+
+    #[test]
+    fn a_whole_choice_isnt_an_options_name() {
+        let mut quiet = text_option("quiet", &[]);
+        quiet.kind = Kind::Boolean;
+        let switch = named_command("switch_all", Shape::Options(vec![text_option("state", &[("on", "on"), ("off", "off")]), quiet, text_option("only", &[]), text_option("true_name", &[])]));
+        assert!(reserve(&switch).is_some());
+        let lists = |line: &str| lists_options(line, line.len());
+        assert!(finished("/switch_all on", 14) && !lists("/switch_all on"), "Enter runs it");
+        assert!(finished("/switch_all state:on true", 25) && !lists("/switch_all state:on true"));
+        assert!(lists("/switch_all o") && lists("/switch_all onl"), "no value yet");
+        // Of free text it can't be known; a space ends it
+        let say = named_command("say_all", Shape::Options(vec![text_option("note", &[])]));
+        assert!(reserve(&say).is_some());
+        assert!(finished("/say_all n", 10) && lists("/say_all n"));
+        assert!(!lists("/say_all nn") && finished("/say_all n ", 11));
     }
 
     #[test]

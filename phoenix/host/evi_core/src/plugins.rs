@@ -712,7 +712,9 @@ pub(crate) fn local(event: &str, data: &Value) {
         }
         told = true;
     }
-    if told {
+    // What's typed comes several times a second, and says nothing about rows: a plugin that shows
+    // something for it says so itself
+    if told && event != crate::composer::TYPED {
         changed();
     }
 }

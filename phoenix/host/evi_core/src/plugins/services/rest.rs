@@ -20,7 +20,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -150,7 +150,7 @@ pub(super) static REQUESTS: Consent = Consent {
         format!("Without asking each time, it can {}.{deletes}", words(api).join("; "))
     },
     refused: "It can't use Discord as you.",
-    scope: |ctx| ctx.rest.api(),
+    scope: |ctx| ctx.rest.opened.get().map_or("", String::as_str),
     bit: 8,
     answers: Mutex::new(None),
 };
@@ -159,6 +159,8 @@ pub(super) static REQUESTS: Consent = Consent {
 #[derive(Default)]
 pub(crate) struct State {
     api: OnceLock<String>,
+    /// What of it Evi has routes for: a yes covers these, and not one a later Evi opens
+    opened: OnceLock<String>,
     busy: AtomicBool,
     /// Discord wanted you rather than a plugin: no more requests until it's started again
     stopped: AtomicBool,
@@ -188,6 +190,10 @@ impl State {
         if !api.trim().is_empty() {
             log(&format!("plugins: {id} may ask to make {api}"));
         }
+        let mut opened: Vec<String> = declared(api).filter(|(m, p)| ROUTES.iter().any(|r| meant(r, m, p))).map(|(m, p)| format!("{m} {p}")).collect();
+        opened.sort();
+        opened.dedup();
+        let _ = self.opened.set(opened.join(", "));
         let _ = self.api.set(api.trim().to_owned());
     }
 
@@ -336,11 +342,46 @@ pub(crate) fn outgoing(method: &str, url: &str, body: Option<&[u8]>, by_shown: i
     let route = open(method, path)?;
     let changed = match (route.methods, route.path) {
         // Your yes is the shown account's; the other one's message leaves as it is
-        ("POST", "/channels/#/messages") if by_shown() => body.and_then(|b| sent(b, |content| change(path.split('/').nth(2)?, content))),
+        ("POST", "/channels/#/messages") if by_shown() => body.and_then(|b| sent(b, |content| change_in_time(path.split('/').nth(2)?, content))),
         _ => None,
     };
-    each(REQUEST, |l, legacy| tell(l, legacy, REQUEST, &mut event(REQUEST, json!({ "method": method, "path": path }))));
+    if crate::plugins::wanted(REQUEST) {
+        tell_later(method, path);
+    }
     changed
+}
+
+/// Phoenix's request doesn't wait for the plugins that hear of it
+fn tell_later(method: &str, path: &str) {
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<(String, String)>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(String, String)>(256);
+        let hear = move || {
+            for (method, path) in rx {
+                each(REQUEST, |l, legacy| tell(l, legacy, REQUEST, &mut event(REQUEST, json!({ "method": method, "path": path }))));
+            }
+        };
+        std::thread::Builder::new().name("evi requests".into()).spawn(hear).ok().map(|_| tx)
+    });
+    if let Some(queue) = queue {
+        let _ = queue.try_send((method.into(), path.into()));
+    }
+}
+
+/// How long a message waits for the plugins that may change it. Past that it goes as you wrote it
+const MESSAGE_WAITS: Duration = Duration::from_secs(1);
+
+fn change_in_time(channel: &str, content: &str) -> Option<String> {
+    if !crate::plugins::wanted(SEND) {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (channel, content) = (channel.to_owned(), content.to_owned());
+    std::thread::Builder::new().name("evi message".into()).spawn(move || tx.send(change(&channel, &content))).ok()?;
+    rx.recv_timeout(MESSAGE_WAITS).unwrap_or_else(|_| {
+        log("plugins: a message went as you wrote it: a plugin took too long over it");
+        None
+    })
 }
 
 /// What plugins made of messages already on their way, by nonce. Phoenix sends a message again after
@@ -529,7 +570,10 @@ impl Reply {
     /// On a thread of its own: a plugin may take its time, and Phoenix's threads can't
     fn give(self, answer: Result<Answer, String>) {
         let name = format!("evi discord {}", self.ctx.id);
-        let _ = std::thread::Builder::new().name(name).spawn(move || self.give_now(answer));
+        let ctx = self.ctx.clone();
+        if std::thread::Builder::new().name(name).spawn(move || self.give_now(answer)).is_err() {
+            ctx.rest.busy.store(false, Ordering::Release);
+        }
     }
 
     fn give_now(self, answer: Result<Answer, String>) {
@@ -567,7 +611,7 @@ pub(crate) unsafe fn request(ctx: &Arc<HostCtx>, raw: &RawRequest, user: *mut c_
         Ok(()) => true,
         Err(why) => {
             let path = raw.url.get().split('?').next().unwrap_or("");
-            log(&format!("{}: didn't ask Discord {} {}: {why}", ctx.id, raw.method.get(), path.escape_debug()));
+            log(&format!("{}: didn't ask Discord {} {}: {why}", ctx.id, raw.method.get().escape_debug(), path.escape_debug()));
             false
         }
     }
@@ -618,7 +662,14 @@ fn begin(ctx: &Arc<HostCtx>, request: Request, user: usize, done: FetchDone, sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+
+    #[test]
+    fn a_yes_is_for_the_routes_evi_has() {
+        let state = State::default();
+        state.declare("a", " post /channels/*/messages, GET /auth/mfa/totp,GET /channels/*, GET /channels/*");
+        assert_eq!(state.opened.get().unwrap(), "GET /channels/*, POST /channels/*/messages");
+        assert!(state.api().contains("/auth/mfa"));
+    }
 
     fn json(v: &[u8]) -> Value {
         serde_json::from_slice(v).unwrap()
@@ -866,29 +917,37 @@ mod tests {
         let vt = unsafe { evi_plugin::__export::<Shouts>(&*table) };
         let events = vec![SEND.to_string(), REQUEST.to_string()];
         LOADED.write().unwrap().push(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx: ctx.clone() });
-        let heard = || std::mem::take(&mut *HEARD.lock().unwrap());
+        // Requests are told on a thread of their own
+        let heard = |n: usize| {
+            let since = Instant::now();
+            while HEARD.lock().unwrap().len() < n && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::mem::take(&mut *HEARD.lock().unwrap())
+        };
         let post_as = |nonce: &str, shown| outgoing("POST", "https://discord.com/api/v9/channels/5/messages", Some(format!(r#"{{"content":"hi","nonce":"{nonce}"}}"#).as_bytes()), || shown);
         let post = |nonce: &str| post_as(nonce, true);
 
         // Not allowed: the message goes as it is, unheard
         SENDING.set(&ctx, false);
         assert!(post("rest-4").is_none());
-        assert_eq!(heard(), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+        assert_eq!(heard(1), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
 
         SENDING.set(&ctx, true);
         assert_eq!(json(&post("rest-5").unwrap()), json!({ "content": "HI", "nonce": "rest-5" }));
-        assert_eq!(heard(), [r#"MESSAGE_SEND {"channel_id":"5","content":"hi"}"#, r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+        assert_eq!(heard(2), [r#"MESSAGE_SEND {"channel_id":"5","content":"hi"}"#, r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
 
         // The other signed-in account's message, still on its way: it never said yes
         assert!(post_as("rest-6", false).is_none());
-        assert_eq!(heard(), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
+        assert_eq!(heard(1), [r#"API_REQUEST {"method":"POST","path":"/channels/5/messages"}"#]);
 
         assert!(outgoing("DELETE", "https://discord.com/api/v9/users/@me/relationships/7", None, || true).is_none());
-        assert_eq!(heard(), [r#"API_REQUEST {"method":"DELETE","path":"/users/@me/relationships/7"}"#]);
+        assert_eq!(heard(1), [r#"API_REQUEST {"method":"DELETE","path":"/users/@me/relationships/7"}"#]);
         for url in ["https://discord.com/api/v9/auth/login", "https://discord.com/api/v9/users/@me", "https://api.spotify.com/v1/me/player"] {
             assert!(outgoing("POST", url, Some(b"{}"), || true).is_none());
         }
-        assert!(heard().is_empty(), "refused routes stay unsaid");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(heard(0).is_empty(), "refused routes stay unsaid");
 
         LOADED.write().unwrap().retain(|l| l.id != id);
         unsafe { ((*vt).stop)((*vt).state) };

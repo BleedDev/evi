@@ -21,7 +21,7 @@ use std::{
 const STATUS_FIELD: u32 = 11;
 const CUSTOM_FIELD: u32 = 2;
 /// How long Discord's last answer is trusted without an event saying otherwise
-const FRESH: Duration = Duration::from_secs(60);
+const FRESH: Duration = Duration::from_secs(10);
 /// How many of a plugin's last texts are known as its own
 const REMEMBERED: usize = 32;
 

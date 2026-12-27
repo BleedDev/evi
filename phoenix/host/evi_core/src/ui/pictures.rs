@@ -100,6 +100,13 @@ impl Cache {
 
 /// The picture if it's here. Otherwise None, and the renderer is woken once it is.
 pub(crate) fn get(plugin: &str, url: &str) -> Option<Arc<Pixmap>> {
+    // One written out in its address, asked for in every frame: not copied again
+    if url.starts_with("data:") {
+        if let Some(Entry { state: State::Ready(px), used }) = cache().entries.get_mut(url) {
+            *used = Instant::now();
+            return Some(px.clone());
+        }
+    }
     let source = source(plugin, &[], url).or_else(|| source(plugin, crate::plugins::ctx_of(plugin)?.hosts.get()?, url))?;
     let key = match &source {
         Source::File(path) => path.to_string_lossy().into_owned(),

@@ -717,6 +717,76 @@ fn hide_typing_wire_name() {
 }
 
 #[test]
+fn a_cover_of_some_chats_takes_what_belongs_to_a_chat() {
+    use cover::*;
+
+    let of = |channels: std::ops::RangeInclusive<u64>, areas: &[Area]| Resource::StreamCover { areas: areas.to_vec(), channels: channels.map(nz).collect() };
+    let one = of(80..=81, &[Area::Chat, Area::SidePanel]);
+    one.validate().unwrap();
+    assert_eq!(one.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&one).unwrap(), r#"{"stream_cover":{"areas":["chat","side_panel"],"channels":[80,81]}}"#);
+    of(1..=MAX_CHATS as u64, &[Area::MessageBox]).validate().unwrap();
+    let rows = of(80..=81, &[Area::Chat, Area::SidePanel, Area::Entry]);
+    rows.validate().unwrap();
+    assert_eq!(serde_json::to_string(&rows).unwrap(), r#"{"stream_cover":{"areas":["chat","side_panel","entry"],"channels":[80,81]}}"#);
+    of(1..=1, &[Area::Entry]).validate().unwrap();
+    assert!(Resource::StreamCover { areas: vec![Area::Entry], channels: vec![] }.validate().is_err(), "whose rows?");
+    let twice = Resource::StreamCover { areas: vec![Area::Chat], channels: vec![nz(80), nz(80)] };
+    for bad in [of(1..=MAX_CHATS as u64 + 1, &[Area::Chat]), of(1..=1, &[]), of(1..=1, &[Area::DmList]), of(1..=1, &[Area::Chat, Area::Window]), twice] {
+        assert!(bad.validate().is_err());
+    }
+}
+
+#[test]
+fn stream_cover_takes_distinct_areas() {
+    use cover::*;
+
+    let always = |areas: Vec<Area>| Resource::StreamCover { areas, channels: vec![] };
+    let areas = always(vec![Area::Chat, Area::DmList, Area::SidePanel, Area::MessageBox, Area::ServerBar, Area::Window]);
+    areas.validate().unwrap();
+    assert_eq!(areas.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&areas).unwrap(), r#"{"stream_cover":{"areas":["chat","dm_list","side_panel","message_box","server_bar","window"]}}"#);
+    assert!(Resource::StreamCover { areas: vec![Area::ServerBar], channels: vec![std::num::NonZeroU64::MIN] }.validate().is_err(), "it isn't one chat's");
+    for bad in [vec![], vec![Area::Chat, Area::DmList, Area::Chat]] {
+        assert!(always(bad).validate().is_err());
+    }
+    let told: Event = serde_json::from_str(r#"{"stream_cover":{"tag":3,"state":{"sharing":"discord_window","covered":"window"}}}"#).unwrap();
+    assert_eq!(told, Event::StreamCover { tag: 3, state: CoverState { sharing: Sharing::DiscordWindow, covered: Covered::Window } });
+}
+
+#[test]
+fn a_cover_for_any_capture_is_a_resource_an_older_evi_refuses() {
+    use cover::*;
+
+    // A field it doesn't know, an older Evi would drop, and cover on streams alone
+    let always = Resource::CaptureCover { areas: vec![Area::Chat, Area::Entry], channels: vec![nz(80)] };
+    always.validate().unwrap();
+    assert_eq!(always.capability(), Capability::StreamCover);
+    assert_eq!(serde_json::to_string(&always).unwrap(), r#"{"capture_cover":{"areas":["chat","entry"],"channels":[80]}}"#);
+    for (areas, channels) in [(vec![], vec![]), (vec![Area::Entry], vec![]), (vec![Area::Window], vec![nz(80)])] {
+        assert!(Resource::CaptureCover { areas, channels }.validate().is_err());
+    }
+}
+
+#[test]
+fn parts_on_the_screen_are_asked_for_and_told() {
+    use on_screen::*;
+
+    let of = |parts: &[Part], channels: std::ops::Range<u64>| Resource::OnScreen { parts: parts.to_vec(), channels: channels.map(nz).collect() };
+    let rows = of(&[Part::DmRow, Part::DmPicture], 80..82);
+    rows.validate().unwrap();
+    assert_eq!(rows.capability().name(), "ext.on_screen");
+    assert_eq!(serde_json::to_string(&rows).unwrap(), r#"{"on_screen":{"parts":["dm_row","dm_picture"],"channels":[80,81]}}"#);
+    assert_eq!(serde_json::to_string(&of(&[Part::DmCall], 0..0)).unwrap(), r#"{"on_screen":{"parts":["dm_call"]}}"#);
+    of(&[Part::ChatHeader], 1..MAX_CHATS as u64 + 1).validate().unwrap();
+    for bad in [of(&[], 0..0), of(&[Part::DmRow, Part::DmRow], 0..0), of(&[Part::DmRow], 1..MAX_CHATS as u64 + 2), Resource::OnScreen { parts: vec![Part::DmRow], channels: vec![nz(80); 2] }] {
+        assert!(bad.validate().is_err());
+    }
+    let told: Event = serde_json::from_str(r#"{"on_screen":{"tag":3,"shown":[{"channel":80,"part":"dm_row","rect":{"x":72.0,"y":300.5,"w":352.0,"h":44.0}}]}}"#).unwrap();
+    assert_eq!(told, Event::OnScreen { tag: 3, shown: vec![Shown { channel: nz(80), part: Part::DmRow, rect: crate::Rect::new(72.0, 300.5, 352.0, 44.0) }] });
+}
+
+#[test]
 fn formats_are_asked_for_within_limits() {
     use intl::*;
 

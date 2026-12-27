@@ -119,7 +119,7 @@ impl Str {
 
 /// In Phoenix's window, in CSS px (Evi's zoom and DPI already applied)
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,

@@ -1965,8 +1965,8 @@ pub enum Notice {
     Play { sound: Sound, volume: u8 },
     /// A Windows notification about someone, in front or not: their picture beside it, and a click
     /// opens your DM with them (their profile when you have none). A new one takes the place of your
-    /// last with the same `tag`. Silent. False on Do Not Disturb.
-    Person { user: String, tag: String, title: String, text: String },
+    /// last with the same `tag`. Silent. False on Do Not Disturb, unless `busy_too`.
+    Person { user: String, tag: String, title: String, text: String, busy_too: bool },
 }
 
 impl Notice {
@@ -1983,7 +1983,14 @@ impl Notice {
         Notice::Play { sound, volume }
     }
     pub fn person(user: &str, tag: &str, title: &str, text: &str) -> Notice {
-        Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into() }
+        Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into(), busy_too: false }
+    }
+    /// On Do Not Disturb too, for one about someone: only for people who asked for that in your settings
+    pub fn busy_too(mut self, on: bool) -> Notice {
+        if let Notice::Person { busy_too, .. } = &mut self {
+            *busy_too = on;
+        }
+        self
     }
     /// A toast's icon; nothing for other notices
     pub fn icon(mut self, with: Icon) -> Notice {
@@ -2000,7 +2007,7 @@ impl Notice {
             Notice::Sound(s) => ui_line(&["sound", s.name()]),
             Notice::Status { text, tone, ms } => ui_line(&["status", tone.name(), &ms.to_string(), text]),
             Notice::Play { sound, volume } => ui_line(&["play", sound.name(), &volume.to_string()]),
-            Notice::Person { user, tag, title, text } => ui_line(&["person", user, tag, title, text]),
+            Notice::Person { user, tag, title, text, busy_too } => ui_line(&["person", user, tag, title, text, if *busy_too { "1" } else { "" }]),
         }
     }
 }
@@ -2675,8 +2682,9 @@ mod tests {
         evi.notice(Notice::status(&format!("Five{LABEL_SEP}is online"), Tone::Info, 5000));
         evi.notice(Notice::play(Sound::MESSAGE, 40));
         evi.notice(Notice::person("5", "online", "Five", "is online"));
+        evi.notice(Notice::person("5", "game", "Five", "is playing").busy_too(true));
         let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
-        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["person", "5", "online", "Five", "is online"]]);
+        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["person", "5", "online", "Five", "is online", ""], vec!["person", "5", "game", "Five", "is playing", "1"]]);
         assert_eq!(Sound::named("stream_started").map(Sound::name), Some("stream_started"));
         assert_eq!(Sound::named("../x.mp3"), None);
     }

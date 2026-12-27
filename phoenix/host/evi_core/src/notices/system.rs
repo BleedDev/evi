@@ -3,8 +3,8 @@
 //! and a click goes to Phoenix, which comes forward. It's silent like Discord's, and says which
 //! plugin it's from.
 //!
-//! `Notice::Person` is one about someone, as desktop plugins make with Discord's own notifications:
-//! their picture, in front or not (Discord's don't look at that either), one per tag, and a click
+//! `Notice::Person` is one about someone, as desktop plugins make with Discord's own notifications
+//! and looking like those: their picture, in front or not (Discord's don't look at that either), one per tag, and a click
 //! that opens your DM: a `discord://` link, which Windows hands to Discord's launcher and that to the
 //! Phoenix that's open, as with any link you click.
 
@@ -21,16 +21,18 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
 
 const LAYOUT: &str = r#"<toast><visual><binding template="ToastGeneric"><text/><text/><text placement="attribution"/></binding></visual><audio silent="true"/></toast>"#;
-const PERSON: &str = r#"<toast activationType="protocol"><visual><binding template="ToastGeneric"><image placement="appLogoOverride" hint-crop="circle"/><text/><text/><text placement="attribution"/></binding></visual><audio silent="true"/></toast>"#;
+const PERSON: &str = r#"<toast activationType="protocol"><visual><binding template="ToastGeneric"><image placement="appLogoOverride" hint-crop="circle"/><text/><text/></binding></visual><audio silent="true"/></toast>"#;
 /// Windows refuses a notification over 5 KB
 const MAX_TITLE: usize = 100;
 const MAX_TEXT: usize = 400;
 const BURST: usize = 3;
+/// About people: each is another person or thing, and replaces its own last one
+const BURST_OF_PEOPLE: usize = 20;
 const BURST_WITHIN: Duration = Duration::from_secs(30);
 
-fn within_limit(shown: &mut Vec<(String, Instant)>, id: &str, now: Instant) -> bool {
+fn within_limit(shown: &mut Vec<(String, Instant)>, id: &str, most: usize, now: Instant) -> bool {
     shown.retain(|(_, at)| now.duration_since(*at) < BURST_WITHIN);
-    let ok = shown.iter().filter(|(by, _)| by == id).count() < BURST;
+    let ok = shown.iter().filter(|(by, _)| by == id).count() < most;
     if ok {
         shown.push((id.into(), now));
     }
@@ -73,7 +75,7 @@ fn document(title: &str, text: &str, from: &str, about: Option<&About>) -> windo
         }
     }
     let lines = doc.GetElementsByTagName(&HSTRING::from("text"))?;
-    for (i, line) in [title, text, from].into_iter().enumerate() {
+    for (i, line) in [title, text, from].into_iter().take(if about.is_some() { 2 } else { 3 }).enumerate() {
         lines.Item(i as u32)?.AppendChild(&doc.CreateTextNode(&HSTRING::from(line))?)?;
     }
     Ok(doc)
@@ -116,17 +118,17 @@ fn post(title: &str, text: &str, from: &str, about: Option<&About>) -> Result<()
 /// False when it isn't shown: Phoenix is in front, you're on Do Not Disturb or turned plugin
 /// alerts off, or it's a burst
 pub(crate) fn show(id: &str, title: &str, text: &str) -> bool {
-    !phoenix_in_front() && send(id, title, text, None)
+    !phoenix_in_front() && send(id, title, text, None, false)
 }
 
 /// Windows' own limit on a tag and a group
 const MAX_TAG: usize = 64;
 
-/// `Notice::Person`: false on Do Not Disturb, with plugin alerts off, or in a burst
-pub(crate) fn person(id: &str, user: &str, tag: &str, title: &str, text: &str) -> bool {
+/// `Notice::Person`: false with plugin alerts off, in a burst, or on Do Not Disturb unless `busy_too`
+pub(crate) fn person(id: &str, user: &str, tag: &str, title: &str, text: &str, busy_too: bool) -> bool {
     let Some(user) = user.parse().ok().filter(|u: &NonZeroU64| u.to_string() == user) else { return false };
     let tag = plain(&format!("{user}-{tag}"), MAX_TAG);
-    send(id, title, text, Some((user, tag)))
+    send(id, title, text, Some((user, tag)), busy_too)
 }
 
 /// Your DM with them, or their profile when you have none (a link can't start one)
@@ -192,14 +194,14 @@ fn about(id: &str, user: NonZeroU64, tag: String) -> About {
     About { link: way_to(user), face: face.map(|f| file_url(&f)), tag, group: plain(&format!("evi-{id}"), MAX_TAG) }
 }
 
-fn send(id: &str, title: &str, text: &str, who: Option<(NonZeroU64, String)>) -> bool {
+fn send(id: &str, title: &str, text: &str, who: Option<(NonZeroU64, String)>, busy_too: bool) -> bool {
     let (title, text) = (plain(title, MAX_TITLE), plain(text, MAX_TEXT));
     let quiet = || crate::discord::me().and_then(|me| crate::discord::id(&me)).is_some_and(crate::stores::do_not_disturb);
-    if title.is_empty() || !crate::plugins::services::alerts_on() || quiet() {
+    if title.is_empty() || !crate::plugins::services::alerts_on() || (!busy_too && quiet()) {
         return false;
     }
     static SHOWN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-    if !within_limit(&mut SHOWN.lock().unwrap_or_else(|e| e.into_inner()), id, Instant::now()) {
+    if !within_limit(&mut SHOWN.lock().unwrap_or_else(|e| e.into_inner()), id, if who.is_some() { BURST_OF_PEOPLE } else { BURST }, Instant::now()) {
         return false;
     }
     let id = id.to_string();
@@ -249,6 +251,7 @@ mod tests {
         for part in [r#"activationType="protocol""#, r#"launch="discord://-/channels/@me/45""#, r#"src="file:///C:/a%20b/7-x.png""#, r#"hint-crop="circle""#, "<text>Five</text><text>is online</text>", r#"silent="true""#] {
             assert!(said.contains(part), "{part} in {said}");
         }
+        assert!(!said.contains("A Plugin"), "it looks like Discord's own");
         about.face = None;
         assert!(!xml(&about).contains("<image"));
     }
@@ -263,16 +266,16 @@ mod tests {
     #[test]
     fn a_person_is_a_number() {
         for user in ["", "0", "x", "7/8", "+7", "007"] {
-            assert!(!person("a", user, "online", "Five", "is online"), "{user}");
+            assert!(!person("a", user, "online", "Five", "is online", false), "{user}");
         }
     }
 
     #[test]
     fn a_burst_is_each_plugins_own() {
         let (mut shown, start) = (Vec::new(), Instant::now());
-        assert!((0..BURST).all(|_| within_limit(&mut shown, "a", start)));
-        assert!(!within_limit(&mut shown, "a", start));
-        assert!(within_limit(&mut shown, "b", start));
-        assert!(within_limit(&mut shown, "a", start + BURST_WITHIN));
+        assert!((0..BURST).all(|_| within_limit(&mut shown, "a", BURST, start)));
+        assert!(!within_limit(&mut shown, "a", BURST, start));
+        assert!(within_limit(&mut shown, "b", BURST, start));
+        assert!(within_limit(&mut shown, "a", BURST, start + BURST_WITHIN));
     }
 }

@@ -1780,7 +1780,7 @@ impl Ui {
     fn switch_row_h(&self, label: &str, desc: &str, w: f32) -> f32 {
         let tw = w - 16.0 - SWITCH_W;
         let lh = self.p.layout(label, &ts(16.0, 500, self.c.strong, 20.0), tw, true).2.max(20.0);
-        lh + 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2
+        lh + if desc.is_empty() { 0.0 } else { 4.0 + self.p.layout(desc, &ts(14.0, 400, self.c.subtle, 18.0), tw, true).2 }
     }
 
     pub(crate) fn danger_button(&mut self, id: &str, label: &str, x: f32, y: f32) -> bool {

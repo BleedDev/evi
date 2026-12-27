@@ -238,13 +238,13 @@ impl FriendOnlineAlerts {
         if g.dnd && !g.config.in_dnd {
             return;
         }
-        let Config { toast, desktop, sound, volume, .. } = g.config;
+        let Config { toast, desktop, sound, volume, in_dnd, .. } = g.config;
         drop(g);
         if toast {
             self.evi.notice(Notice::status(&text, Tone::Info, TOAST_MS));
         }
         if desktop {
-            self.evi.notice(Notice::person(&alert.user.to_string(), alert.kind.name(), name, &body));
+            self.evi.notice(Notice::person(&alert.user.to_string(), alert.kind.name(), name, &body).busy_too(in_dnd));
         }
         if let Some(sound) = Sound::named(sound).filter(|_| sound != "none") {
             self.evi.notice(Notice::play(sound, volume));

@@ -355,7 +355,7 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
         }
         Some("person") => {
             let (Some(user), Some(tag), Some(title), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-            crate::notices::system::person(&ctx(c).id, user, tag, title, text)
+            crate::notices::system::person(&ctx(c).id, user, tag, title, text, parts.next() == Some("1"))
         }
         _ => false,
     }

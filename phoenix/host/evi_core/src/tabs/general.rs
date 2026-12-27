@@ -1345,11 +1345,12 @@ impl Ui {
         let label_s = ts(16.0, 500, self.c.strong, 20.0);
         let desc_s = ts(14.0, 400, self.c.subtle, 18.0);
         let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
-        let dh = self.p.layout(desc, &desc_s, tw, true).2;
-        let h = lh + 4.0 + dh;
+        let h = lh + if desc.is_empty() { 0.0 } else { 4.0 + self.p.layout(desc, &desc_s, tw, true).2 };
         if y + h >= self.view.y && y <= self.view.bottom() {
             self.p.text(label, x, y, tw, &label_s, true);
-            self.p.text(desc, x, y + lh + 4.0, tw, &desc_s, true);
+            if !desc.is_empty() {
+                self.p.text(desc, x, y + lh + 4.0, tw, &desc_s, true);
+            }
         }
         let clicked = self.switch(id, on, x + w - SWITCH_W, y + (h - 24.0) / 2.0);
         (h, clicked)

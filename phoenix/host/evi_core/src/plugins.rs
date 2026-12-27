@@ -328,6 +328,7 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
 
 /// Puts it among the loaded ones; given back when it's there already
 fn join(loaded: Loaded) -> Option<Loaded> {
+    let ctx = loaded.ctx.clone();
     {
         let mut g = LOADED.write().unwrap();
         if g.iter().any(|l| l.id == loaded.id) {
@@ -336,8 +337,7 @@ fn join(loaded: Loaded) -> Option<Loaded> {
         g.push(loaded);
     }
     // What it registered as it was made was asked for before it was here
-    crate::cover::refresh();
-    crate::on_screen::refresh();
+    services::refresh_frames(services::reads_frames(&ctx));
     None
 }
 
@@ -437,8 +437,7 @@ fn unload_locked(id: &str, by_you: bool) {
     services::invalidate_layout();
     services::native_menu::clear_plugin(id);
     services::history::cancel_plugin(id);
-    crate::cover::refresh();
-    crate::on_screen::refresh();
+    services::refresh_frames(services::reads_frames(&l.ctx));
     crate::ui::dialogs::clear_plugin(id);
     crate::notices::clear_plugin(id);
     if had_sheet {
@@ -1682,6 +1681,32 @@ mod followers {
         start();
         unload_locked(id, true);
         assert!(!crate::cover::keeps(id));
+    }
+
+    struct Joins(Mutex<Option<evi_plugin::extensions::Handle>>);
+    impl evi_plugin::Plugin for Joins {
+        fn new(evi: evi_plugin::Evi) -> Self {
+            Joins(Mutex::new(evi.register(1, evi_plugin::extensions::Resource::VoiceJoin).ok()))
+        }
+        fn pressed(&self, _: &str) {
+            drop(self.0.lock().unwrap().take());
+        }
+    }
+
+    #[test]
+    fn a_plugin_without_covers_starts_and_stops_unasked() {
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "no-cover-test";
+        let ctx = HostCtx::new(id);
+        let host = crate::host::table(&ctx);
+        let vt = unsafe { evi_plugin::__export::<Joins>(&*host) };
+        crate::on_screen::take_changed();
+        assert!(join(Loaded { id: id.into(), dll: PathBuf::new(), module: HMODULE::default(), vt, events: Vec::new(), settings: Default::default(), _host: host, ctx: ctx.clone() }).is_none());
+        assert_eq!(ctx.people.lock().unwrap().registry.entries().count(), 1);
+        unsafe { ((*vt).pressed)((*vt).state, evi_plugin::Str::new("x")) };
+        assert_eq!(ctx.people.lock().unwrap().registry.entries().count(), 0, "released");
+        unload_locked(id, true);
+        assert!(!crate::on_screen::take_changed());
     }
 
     type Lists = Vec<(u32, Vec<evi_plugin::extensions::on_screen::Shown>)>;

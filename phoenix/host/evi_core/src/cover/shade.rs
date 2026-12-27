@@ -257,19 +257,24 @@ pub(super) fn mouse() -> Option<(i32, i32)> {
 
 /// The region window, 0 when there's none, and what its region is to be (screen pixels)
 static REGION: AtomicIsize = AtomicIsize::new(0);
-static TARGET: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
+static TARGET: Mutex<(u64, Vec<Rect>)> = Mutex::new((0, Vec::new()));
 const SHAPE: u32 = WM_APP + 1;
 /// Asks the region window's thread for another window
 const MAKE: u32 = WM_APP + 2;
 
-/// Has the region window shaped before this returns. Its thread takes the newest region, so two
-/// callers can't leave an old one behind
-pub(super) fn region(rects: &[Rect]) -> bool {
+/// Has the region window shaped before this returns. `nth` goes up with each region that's decided on:
+/// a caller that was held up doesn't put an older one back over a newer
+pub(super) fn region(rects: &[Rect], nth: u64) -> bool {
     let h = REGION.load(Ordering::SeqCst);
     if h == 0 {
         return false;
     }
-    rects.clone_into(&mut TARGET.lock().unwrap_or_else(|e| e.into_inner()));
+    {
+        let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if nth >= target.0 {
+            *target = (nth, rects.to_vec());
+        }
+    }
     let mut took = 0;
     // SMTO_BLOCK: nothing sent to this thread runs inside Phoenix's frame meanwhile
     let sent = unsafe { SendMessageTimeoutW(HWND(h as _), SHAPE, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, 100, Some(&mut took)) };
@@ -277,7 +282,7 @@ pub(super) fn region(rects: &[Rect]) -> bool {
 }
 
 unsafe fn shape(h: HWND) -> bool {
-    let rects = TARGET.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rects = TARGET.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
     let mut at = RECT::default();
     if GetWindowRect(h, &mut at).is_err() {
         return false;
@@ -712,6 +717,47 @@ mod tests {
         curtain || in_region(watch, OFF + 1, y)
     }
 
+    #[test]
+    fn a_region_thats_late_doesnt_replace_a_newer_one() {
+        use super::super::next_region;
+        let _alone = alone();
+        let (main, _ask) = phoenix(w!("Zed::Window"), OFF, true);
+        let watch = Watch { shades: Shades::new(main), ..Default::default() };
+        let (old, new) = (next_region(), next_region());
+        assert!(region(&[[OFF, 0, OFF + SIDE, 2], [OFF, 4, OFF + SIDE, 6]], new));
+        assert!(region(&[[OFF, 0, OFF + SIDE, 2]], old));
+        assert!(in_region(&watch, OFF + 1, 0) && in_region(&watch, OFF + 1, 5));
+        assert!(region(&[], next_region()));
+        assert!(!in_region(&watch, OFF + 1, 5));
+    }
+
+    #[test]
+    fn a_window_that_moved_between_two_streams_is_covered_where_it_is() {
+        use super::super::with;
+        let _alone = alone();
+        let (main, ask) = phoenix(w!("Zed::Window"), OFF, true);
+        with(|s| {
+            s.cover.share(Sharing::Screen);
+            s.kept.insert("test".into(), (want([Resource::StreamCover { channels: vec![80.try_into().unwrap()], areas: vec![Area::Entry] }]), std::time::Instant::now()));
+            s.want(std::time::Instant::now());
+        });
+        listed_row(0);
+        let mut watch = Watch::default();
+        rest(&mut watch, main);
+        with(|s| s.cover.share(Sharing::No));
+        assert!(!watch.look(Some(main)));
+        on(&ask, |h| unsafe { SetWindowPos(h, None, OFF, 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap() });
+        with(|s| s.cover.share(Sharing::Screen));
+        for _ in 0..40 {
+            assert!(watch.look(Some(main)));
+            assert!(affinity(HWND(main as _)) == WDA_MONITOR.0 || black(&watch, 100), "never uncovered with the row's cover elsewhere");
+            super::super::shade::composition();
+        }
+        assert!(affinity(HWND(main as _)) == WDA_NONE.0 && black(&watch, 100));
+        with(|s| s.cover.share(Sharing::No));
+        assert!(!watch.look(Some(main)));
+    }
+
     fn rest(watch: &mut Watch, main: isize) {
         for _ in 0..40 {
             assert!(watch.look(Some(main)));
@@ -932,7 +978,7 @@ mod tests {
                         break;
                     }
                     let from = std::time::Instant::now();
-                    let took = region(&[[OFF, i % 50, OFF + 100, 100]]);
+                    let took = region(&[[OFF, i % 50, OFF + 100, 100]], super::super::next_region());
                     let mut s = slowest.lock().unwrap();
                     *s = (*s).max(from.elapsed());
                     drop(s);
@@ -1045,7 +1091,7 @@ mod tests {
 
         // One area: the left half
         let mut shades = Shades::new(main).unwrap();
-        assert!(region(&[[0, 0, SIDE / 2, SIDE]]));
+        assert!(region(&[[0, 0, SIDE / 2, SIDE]], super::super::next_region()));
         uncover(main);
         settle();
         assert_eq!(pixels.seen(), (0, WHITE));
@@ -1061,7 +1107,7 @@ mod tests {
         // A curtain over the right half: down it barely tints, up it's black, at once
         let near_white = |c: u32| [0, 8, 16].iter().all(|b| (c >> b) & 0xff >= 0xfd);
         let windows = shades.hang(&[[SIDE / 2, 0, SIDE, SIDE]]).unwrap();
-        assert!(region(&[]));
+        assert!(region(&[], super::super::next_region()));
         cover_windows(false);
         settle();
         assert!(raise(windows[0].1, false));

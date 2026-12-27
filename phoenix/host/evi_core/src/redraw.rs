@@ -66,6 +66,11 @@ pub fn seen(scene: *const u8, size: [f32; 2]) {
     }
 }
 
+/// Whether `everything` does something in this Phoenix
+pub fn ready() -> bool {
+    CALL.load(Ordering::Acquire) != 0
+}
+
 /// The whole window with its next frame (any thread, never waits)
 pub fn everything() {
     if CALL.load(Ordering::Acquire) != 0 {

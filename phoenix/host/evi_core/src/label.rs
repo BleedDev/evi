@@ -103,9 +103,9 @@ const SETTER_HEAD: [u8; 29] = [
 const FLEX: u8 = 1;
 const COLUMN: u8 = 1;
 
-/// The most lines one old version of a message takes, the "…" of a longer one among them: each is
-/// an element Phoenix makes again every time it draws the message
-const MOST_LINES: usize = 16;
+/// The most lines one old version of a message is broken into: Phoenix goes through them every time it
+/// draws the message
+const MOST_LINES: usize = 200;
 
 /// What patch C hands Phoenix for one message: its pair (two Rust Strings: cap, ptr, len) and the
 /// label as a SmolStr
@@ -241,7 +241,8 @@ pub fn set(labels: Vec<(u64, String, String)>) {
 }
 
 /// A note's text as it's shown. A plain note is one line. A formatted one (an old version's text)
-/// keeps its lines and their indentation, without blank lines around them, up to MOST_LINES.
+/// keeps its lines and their indentation, without blank lines around them; past MOST_LINES the last
+/// one goes on with the rest.
 fn note_text(text: &str, formatted: bool) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     if !formatted {
@@ -255,7 +256,9 @@ fn note_text(text: &str, formatted: bool) -> String {
     if lines.len() <= MOST_LINES {
         return lines.join("\n");
     }
-    format!("{}\n…", lines[..MOST_LINES - 1].join("\n"))
+    let (kept, rest) = lines.split_at(MOST_LINES - 1);
+    let rest: Vec<&str> = rest.iter().map(|l| l.trim_start()).filter(|l| !l.is_empty()).collect();
+    format!("{}\n{}", kept.join("\n"), rest.join(" "))
 }
 
 /// The notes plugins want now: (message id, text, tooltip, formatted), each message's in order
@@ -377,10 +380,9 @@ unsafe fn styled(c: &Calls, l: &NoteLook, parent: usize, lines: &[Shown], ctx: u
     let column = || (c.column)((c.flex)((c.div)()));
     // An empty line of `px`: the space between things
     let gap = |px: f32| text("\u{a0}", 1.0, px);
-    // What a version said, line by line
-    let said = |body: &'static str| {
-        body.split('\n').fold((l.hidden)(column()), |el, part| (c.child)(el, text(if part.is_empty() { "\u{a0}" } else { part }, 14.0, 20.0)))
-    };
+    // What a version said. One element, however long: GPUI's shape_text breaks it at its line breaks
+    // and keeps the lines it shaped.
+    let said = |body: &'static str| (c.child)((l.hidden)(column()), text(body, 14.0, 20.0));
 
     let mut list = column();
     for (n, line) in lines.iter().enumerate() {
@@ -1193,12 +1195,14 @@ mod tests {
     }
 
     #[test]
-    fn long_versions_are_capped() {
+    fn long_versions_are_whole() {
         let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
         assert_eq!(super::note_text(&lines(super::MOST_LINES), true), lines(super::MOST_LINES));
-        let long = super::note_text(&lines(4000), true);
-        assert_eq!(long, format!("{}\n…", lines(super::MOST_LINES - 1)));
+        // The rest goes on in the last line: nothing is left out
+        let long = super::note_text(&lines(4000).replace("\n300\n", "\n\n  300\n"), true);
         assert_eq!(long.split('\n').count(), super::MOST_LINES);
+        assert_eq!(long.split_whitespace().collect::<Vec<_>>().join("\n"), lines(4000));
+        assert!(long.contains("299 300 301"));
     }
 
     #[test]

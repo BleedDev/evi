@@ -34,14 +34,27 @@ impl CachedToken {
     }
 }
 
+/// The last answer was an error: nobody is asked again before `until`
+struct Failed {
+    error: HttpError,
+    until: Instant,
+    in_a_row: u32,
+}
+
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// Of a wait Discord or Spotify asked for
+const MOST_ASKED: Duration = Duration::from_secs(86_400);
+
 struct Access {
     /// Goes up with every `reset`: what was asked for before one isn't kept after it
     gen: u64,
     cached: Option<CachedToken>,
+    failed: Option<Failed>,
 }
 
 /// Held for moments only, never while something is asked for
-static ACCESS: Mutex<Access> = Mutex::new(Access { gen: 0, cached: None });
+static ACCESS: Mutex<Access> = Mutex::new(Access { gen: 0, cached: None, failed: None });
 
 fn lock(access: &Mutex<Access>) -> MutexGuard<'_, Access> {
     access.lock().unwrap_or_else(|e| e.into_inner())
@@ -51,6 +64,7 @@ fn forget(access: &Mutex<Access>) {
     let mut a = lock(access);
     a.gen += 1;
     a.cached = None;
+    a.failed = None;
 }
 
 /// Another account, or none
@@ -205,11 +219,48 @@ fn with_renewal(
     }
 }
 
+fn waits(mut error: HttpError, wait: Duration) -> HttpError {
+    error.retry_after_ms = Some((wait.as_millis() as u64).max(1));
+    error
+}
+
+/// `ask`, but not before the wait an error asked for is over, whichever plugin it was for: until then
+/// that error is the answer. Without one, the waits get longer with every error in a row.
+fn paced(access: &Mutex<Access>, now: impl Fn() -> Instant, ask: impl FnOnce() -> Result<Value, HttpError>) -> Result<Value, HttpError> {
+    let gen = {
+        let a = lock(access);
+        if let Some(f) = &a.failed {
+            let left = f.until.saturating_duration_since(now());
+            if !left.is_zero() {
+                return Err(waits(f.error.clone(), left));
+            }
+        }
+        a.gen
+    };
+    let said = ask();
+    let mut a = lock(access);
+    if a.gen != gen {
+        return said;
+    }
+    match said {
+        Ok(playing) => {
+            a.failed = None;
+            Ok(playing)
+        }
+        Err(error) => {
+            let in_a_row = a.failed.as_ref().map_or(0, |f| f.in_a_row);
+            let wait = error.retry_after_ms.map_or_else(|| FIRST_WAIT.saturating_mul(1 << in_a_row.min(16)).min(LONGEST_WAIT), |ms| Duration::from_millis(ms).min(MOST_ASKED));
+            a.failed = Some(Failed { error: error.clone(), until: now() + wait, in_a_row: in_a_row.saturating_add(1) });
+            Err(waits(error, wait))
+        }
+    }
+}
+
 /// What `account`'s Spotify is playing, as the SDK's `DiscordOp::SpotifyPlayer` describes it. Only for
 /// a worker thread.
 pub(crate) fn player(account: u64) -> Result<Value, HttpError> {
     let shown = || crate::discord::confirmed() == Some(account);
-    with_renewal(|refused| token(&ACCESS, account, refused, fetch, shown), ask_spotify)
+    paced(&ACCESS, Instant::now, || with_renewal(|refused| token(&ACCESS, account, refused, fetch, shown), ask_spotify))
 }
 
 #[cfg(test)]
@@ -218,7 +269,7 @@ mod tests {
     use std::cell::Cell;
 
     fn empty() -> Mutex<Access> {
-        Mutex::new(Access { gen: 0, cached: None })
+        Mutex::new(Access { gen: 0, cached: None, failed: None })
     }
 
     fn new(name: &str) -> Result<Option<String>, HttpError> {
@@ -285,6 +336,47 @@ mod tests {
         assert_eq!(asked, 1);
         // Disconnected since
         assert_eq!(with_renewal(|refused| Ok(refused.is_none().then(|| "first".into())), |_| heard(401, None, || None)), Ok(not_connected()));
+    }
+
+    #[test]
+    fn nobody_is_asked_again_before_the_wait_is_over() {
+        let (access, now) = (empty(), Cell::new(Instant::now()));
+        let ask = |said: Result<Value, HttpError>| {
+            let asked = Cell::new(false);
+            let out = paced(&access, || now.get(), || {
+                asked.set(true);
+                said
+            });
+            (asked.get(), out.map_err(|e| (e.status, e.retry_after_ms)))
+        };
+        let later = |ms| now.set(now.get() + Duration::from_millis(ms));
+        let fails = |status, wait| Err(error(Some(status), wait, "no"));
+        let on = playing(&Value::Null, 0);
+
+        // Discord's or Spotify's own wait
+        assert_eq!(ask(fails(429, Some(7_000))), (true, Err((Some(429), Some(7_000)))));
+        later(3_000);
+        assert_eq!(ask(Ok(on.clone())), (false, Err((Some(429), Some(4_000)))), "another plugin's turn, too soon");
+        later(4_000);
+        assert_eq!(ask(Ok(on.clone())), (true, Ok(on.clone())));
+        // An error that names none: longer each time
+        for wait in [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000] {
+            assert_eq!(ask(fails(401, None)), (true, Err((Some(401), Some(wait)))));
+            later(wait - 1);
+            assert!(!ask(Ok(on.clone())).0);
+            later(1);
+        }
+        assert!(ask(Ok(on.clone())).1.is_ok());
+        assert_eq!(ask(fails(500, None)).1, Err((Some(500), Some(5_000))), "it starts over");
+        // Another account has none of it, nor of what was asked for before
+        forget(&access);
+        assert_eq!(ask(Ok(on.clone())), (true, Ok(on.clone())));
+        let old = paced(&access, || now.get(), || {
+            forget(&access);
+            fails(429, Some(9_000))
+        });
+        assert!(old.is_err());
+        assert_eq!(ask(Ok(on.clone())), (true, Ok(on)));
     }
 
     #[test]

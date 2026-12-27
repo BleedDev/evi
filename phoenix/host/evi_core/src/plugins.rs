@@ -645,6 +645,10 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     // Keep live store mirror updated even if no plugin currently subscribes.
     let store_deltas = crate::stores::observe_gateway(connection, &event, buf);
     crate::cover::gateway(&event, buf);
+    // A new session: what changed while there was none wasn't said. (By now it's known whose it is.)
+    if event == "READY" && !crate::stores::is_anothers(connection) {
+        crate::native_ui::custom_status::forget();
+    }
     // Before the event it's read from, so a plugin knows which channels you picked
     if event == "VOICE_STATE_UPDATE" {
         if let Some(picked) = crate::stores::voice_picked(connection, buf) {

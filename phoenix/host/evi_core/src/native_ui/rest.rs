@@ -16,7 +16,7 @@ use quests::{KeptClient, PhxLocation, BOX_FUTURE_DROP_FN, CLIENT_SPAWN_FN, EVI_L
 use requests::{Pair, PhxBytes, METHODS};
 use serde_json::Value;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt,
     mem::{transmute, MaybeUninit},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -431,14 +431,47 @@ pub(super) fn json(answer: &Answer) -> Result<Value, HttpError> {
     serde_json::from_slice(&answer.body).map_err(|_| HttpError::new("Discord's answer couldn't be read"))
 }
 
+/// Hears Discord's answer, also one that comes when nobody waits for it any more, and is kept until the
+/// request is over
+pub(crate) type Hears = Arc<dyn Fn(&Answer) + Send + Sync>;
+
+thread_local!(static HEARS: RefCell<Option<Hears>> = const { RefCell::new(None) });
+
+/// Runs `ask`: `hears` gets the answers to the requests it makes and waits for on this thread
+pub(crate) fn heard_by<T>(hears: Hears, ask: impl FnOnce() -> T) -> T {
+    struct Before(Option<Hears>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            HEARS.set(self.0.take());
+        }
+    }
+    let _before = Before(HEARS.replace(Some(hears)));
+    ask()
+}
+
+/// What takes a request's answer, and where it's waited for
+pub(crate) fn waited_for() -> (Done, mpsc::Receiver<Result<Answer, String>>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let hears = HEARS.with_borrow(Clone::clone);
+    let done = move |answer: Result<Answer, String>| {
+        if let (Some(hears), Ok(answer)) = (&hears, &answer) {
+            hears(answer);
+        }
+        // The request is over before anyone goes on
+        drop(hears);
+        let _ = tx.send(answer);
+    };
+    (Box::new(done), rx)
+}
+
 fn wait_for(account: Option<u64>, request: Request, within: Duration) -> Result<Answer, HttpError> {
     let http = match client_http() {
         Some(http) if !cfg!(test) && available() => http,
         _ => return Err(HttpError::new("Evi can't ask Discord in this Phoenix")),
     };
     let start = Instant::now();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let mut done: Option<Done> = Some(Box::new(move |answer| drop(tx.send(answer))));
+    let (done, rx) = waited_for();
+    let mut done = Some(done);
     let made = history_ops::with_client_within(account, within.min(CLIENT_WAIT), |client| unsafe { spawn(client, http, request, &mut done) });
     match made {
         Ok(Some(())) if done.is_none() => {}

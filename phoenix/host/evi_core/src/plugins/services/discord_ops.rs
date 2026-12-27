@@ -375,7 +375,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                         let permit = permit.as_ref().ok_or(Error::Refused)?;
                         change_message(op, |request| permit.ask(request, |r| messages::send(account, r)))
                     }
-                    DiscordOp::SpotifyPlayer => spotify::player(account).map_err(|e| Error::Failed(e.to_string())),
+                    DiscordOp::SpotifyPlayer => rest::on_behalf(&worker_ctx, ticket, || spotify::player(account)).map_err(|e| Error::Failed(e.to_string())),
                     DiscordOp::MarkRead { channel, message } => {
                         let outcome = crate::native_ui::discord_ops::mark_read(
                             channel.get(),

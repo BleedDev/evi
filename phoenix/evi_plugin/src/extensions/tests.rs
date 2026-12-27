@@ -548,6 +548,12 @@ fn history_search_validation_dedup_and_merge() {
     assert_eq!(p1.partial_reason, Some(PartialReason::GapDetected));
     assert_eq!(p1.source, HistorySource::Merged);
 
+    // Told only when Discord said it, and an older Evi never does
+    assert!(!serde_json::to_string(&p1).unwrap().contains("retry_after_ms"));
+    assert_eq!(serde_json::from_str::<HistoryPage>(r#"{"partial_reason":"rate_limited"}"#).unwrap().retry_after_ms, None);
+    p1.merge(HistoryPage { retry_after_ms: Some(2_500), ..Default::default() }, true);
+    assert_eq!(p1.retry_after_ms, Some(2_500));
+
     let done = Event::HistoryDone {
         tag: 9,
         result: Ok(HistoryResult { page: p1, pages_fetched: 2, cancelled: false }),

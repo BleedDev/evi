@@ -465,6 +465,7 @@ fn run_search_job(
             messages: chunk.to_vec(),
             complete: false,
             partial_reason: page.partial_reason,
+            retry_after_ms: page.retry_after_ms,
             oldest_id: chunk.iter().filter_map(|m| m["id"].snowflake()).min(),
             newest_id: chunk.iter().filter_map(|m| m["id"].snowflake()).max(),
             total_results: page.total_results,
@@ -543,6 +544,12 @@ fn partial(e: &HttpError) -> Option<PartialReason> {
     }
 }
 
+/// `page` stays with the cache's messages because of `e`
+fn left_with(page: &mut HistoryPage, e: &HttpError) {
+    page.partial_reason = partial(e).or(page.partial_reason);
+    page.retry_after_ms = e.retry_after_ms.filter(|_| e.status == Some(429));
+}
+
 /// Adds Discord's messages to `page`: what was added, `None` when it stays with the cache. `load` only
 /// runs with a permit, which it's to ask Discord through.
 fn backfill(
@@ -566,7 +573,7 @@ fn backfill(
         // An empty page would read as "no messages"
         Err(e) if only => return Err(Error::Failed(e.to_string())),
         Err(e) => {
-            page.partial_reason = partial(&e).or(page.partial_reason);
+            left_with(page, &e);
             return Ok(None);
         }
     };
@@ -574,14 +581,21 @@ fn backfill(
     let more = found.len() >= usize::from(asked);
     if covered {
         // Between Discord's messages and the cache's beyond them there may be some neither has. The
-        // deleted ones count here: Discord's page reached that far.
-        let span = || found.iter().filter_map(|m| m["id"].snowflake());
-        let (oldest, newest) = (span().min(), span().max());
+        // deleted ones count here: Discord's page reached that far. What it left out among its own is
+        // gone, except an answer only you see, which it never gives.
+        let has: HashSet<u64> = found.iter().filter_map(|m| m["id"].snowflake()).collect();
+        let (oldest, newest) = (has.iter().min().copied(), has.iter().max().copied());
+        // Up to now: what's newer came since Discord answered
+        let up_to_now = match req.mode {
+            HistoryMode::Latest { .. } => true,
+            HistoryMode::After { .. } | HistoryMode::Range { .. } => !more,
+            _ => false,
+        };
+        let there = |m: &Value, id| has.contains(&id) || (up_to_now && newest.is_some_and(|newest| newest < id)) || m["flags"].as_u64().unwrap_or(0) & 64 != 0;
         let from_oldest = |id| oldest.is_some_and(|oldest| oldest <= id);
         let to_newest = |id| newest.is_some_and(|newest| id <= newest);
         page.messages.retain(|m| {
-            m["id"].snowflake().is_some_and(|id| match req.mode {
-                // Newer ones are those that just came
+            m["id"].snowflake().is_some_and(|id| there(m, id) && match req.mode {
                 HistoryMode::Latest { .. } | HistoryMode::Before { .. } => !more || from_oldest(id),
                 HistoryMode::After { .. } => !more || to_newest(id),
                 HistoryMode::Around { .. } => from_oldest(id) && to_newest(id),
@@ -685,7 +699,7 @@ fn search_discord(
         // An empty page would read as "no matches"
         Err(e) if only => return Err(Error::Failed(e.to_string())),
         Err(e) => {
-            page.partial_reason = partial(&e).or(page.partial_reason);
+            left_with(page, &e);
             return Ok(());
         }
     };
@@ -2512,9 +2526,32 @@ mod tests {
             let req = HistoryRequest::latest(nz(90), 50);
             let request = messages::page_request(90, messages::Page::Latest, 50).unwrap();
             let out = Permit::take(&ctx, &request).unwrap();
-            assert_eq!(backfill(&ctx, &req, &mut cached(&[]), &go, |_, _, _| panic!("asked")), Ok(None));
-            assert_eq!(backfill(&ctx, &req.clone().policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &go, |_, _, _| panic!("asked")), Err(Error::Refused));
+            // Cancelled while it waits for that one
+            let stop = AtomicBool::new(true);
+            assert_eq!(backfill(&ctx, &req, &mut cached(&[]), &stop, |_, _, _| panic!("asked")), Ok(None));
+            assert_eq!(backfill(&ctx, &req.clone().policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &stop, |_, _, _| panic!("asked")), Err(Error::Refused));
             drop(out);
+            for no in [false, true] {
+                let over = AtomicBool::new(false);
+                let out = Permit::take(&ctx, &request).unwrap();
+                let went = std::thread::scope(|s| {
+                    let job = s.spawn(|| {
+                        backfill(&ctx, &req.clone().policy(FetchPolicy::NetworkOnly), &mut cached(&[]), &go, |_, _, _| {
+                            assert!(over.load(Ordering::Acquire), "one at a time");
+                            Ok(Loaded::Whole(Vec::new()))
+                        })
+                    });
+                    std::thread::sleep(Duration::from_millis(120));
+                    assert!(!job.is_finished());
+                    over.store(true, Ordering::Release);
+                    // You may change your mind meanwhile
+                    rest::REQUESTS.set(&ctx, !no);
+                    drop(out);
+                    job.join().unwrap()
+                });
+                assert_eq!(went.map(|net| net.is_some()), if no { Err(Error::Refused) } else { Ok(true) });
+            }
+            rest::REQUESTS.set(&ctx, true);
             assert!(backfill(&ctx, &req, &mut cached(&[]), &go, |_, _, _| Ok(Loaded::Whole(Vec::new()))).unwrap().is_some());
             assert!(Permit::take(&ctx, &request).is_ok(), "given back");
             // There's no route for these
@@ -2589,9 +2626,22 @@ mod tests {
             let mut page = cached(&[13, 3]);
             run(&latest, &mut page, 200, fresh(&[12, 11, 10]), "limit=3").unwrap();
             assert_eq!((ids(&page), page.complete), (vec![13, 11, 10], true));
+            // Deleted while Phoenix was off: Discord has no 11 and no 3, whether or not it has more
+            let mut page = cached(&[12, 11, 10]);
+            run(&HistoryRequest::latest(nz(90), 4), &mut page, 200, fresh(&[13, 10, 9, 8]), "limit=4").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![13, 10, 9, 8], true, true));
             let mut page = cached(&[3]);
-            run(&latest, &mut page, 200, fresh(&[12, 11]), "limit=3").unwrap();
-            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![11, 3], true, false));
+            run(&latest, &mut page, 200, fresh(&[13, 11]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete, page.has_more_before), (vec![13, 11], true, false));
+            let mut page = cached(&[3]);
+            run(&latest, &mut page, 200, fresh(&[]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![], true));
+            // Only you see that one, so Discord never gives it
+            let mut page = cached(&[10, 9]);
+            page.messages[0]["flags"] = json!(64);
+            let mine = HistoryRequest { include_ephemeral: true, ..HistoryRequest::latest(nz(90), 3) };
+            run(&mine, &mut page, 200, fresh(&[11, 8]), "limit=3").unwrap();
+            assert_eq!((ids(&page), page.complete), (vec![11, 10, 8], true));
 
             let mut page = cached(&[]);
             let only = |req: HistoryRequest| req.policy(FetchPolicy::NetworkOnly);
@@ -2616,13 +2666,14 @@ mod tests {
             assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_before), (vec![4, 3, 2], false, Some(PartialReason::Truncated), true));
             let mut page = cached(&[4, 3]);
             run(&HistoryRequest::before(nz(90), nz(5), 3), &mut page, 200, fresh(&[2, 1]), "limit=3&before=5").unwrap();
-            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_before), (vec![4, 3, 2], false, Some(PartialReason::Truncated), true));
-            let mut page = cached(&[52, 51]);
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_before), (vec![2, 1], true, None, false), "nothing just came before 5");
+            // 51 and 52 are gone, 55 and 56 just came
+            let mut page = cached(&[56, 55, 52, 51]);
             run(&HistoryRequest::after(nz(90), nz(50), 3), &mut page, 200, fresh(&[54, 53]), "limit=3&after=50").unwrap();
-            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![51, 52, 53], false, Some(PartialReason::Truncated), true));
-            let mut page = cached(&[52, 51]);
-            run(&HistoryRequest::range(nz(90), nz(51), nz(54), 3), &mut page, 200, fresh(&[54, 53]), "limit=3&after=50").unwrap();
-            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![51, 52, 53], false, Some(PartialReason::Truncated), true));
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![53, 54, 55], true, None, true));
+            let mut page = cached(&[55, 52, 51]);
+            run(&HistoryRequest::range(nz(90), nz(51), nz(55), 3), &mut page, 200, fresh(&[54, 53]), "limit=3&after=50").unwrap();
+            assert_eq!((ids(&page), page.complete, page.partial_reason, page.has_more_after), (vec![53, 54, 55], true, None, false));
 
             // Around: those nearest stay
             let mut page = cached(&[30, 29, 20]);
@@ -2632,10 +2683,10 @@ mod tests {
             let mut page = cached(&[17]);
             run(&HistoryRequest::around(nz(90), nz(20), 3), &mut page, 200, fresh(&[100, 20, 19]), "limit=3&around=20").unwrap();
             assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![100, 20, 19], true, None));
-            // One of the cache's among them takes the place of one of Discord's: not all of it any more
+            // 50 would be among Discord's if it were still there
             let mut page = cached(&[50, 17]);
             run(&HistoryRequest::around(nz(90), nz(20), 3), &mut page, 200, fresh(&[100, 20, 19]), "limit=3&around=20").unwrap();
-            assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![50, 20, 19], false, Some(PartialReason::Truncated)));
+            assert_eq!((ids(&page), page.complete, page.partial_reason), (vec![100, 20, 19], true, None));
 
             // After: nothing of the cache's from beyond a gap (9 to 19) either
             record_deleted(90, &[7]);
@@ -2650,7 +2701,11 @@ mod tests {
                 assert_eq!(run(&latest, &mut page, status, body.clone(), "limit=3"), Ok(None));
                 assert_eq!((ids(&page), page.partial_reason), (vec![10], Some(why)));
                 assert_eq!(run(&only(latest.clone()), &mut page, status, body, "limit=3"), Err(Error::Failed(format!("HTTP {status}: No"))));
+                assert_eq!(page.retry_after_ms, None);
             }
+            let mut page = cached(&[10]);
+            assert_eq!(run(&latest, &mut page, 429, json!({ "retry_after": 2.5 }), "limit=3"), Ok(None));
+            assert_eq!((page.partial_reason, page.retry_after_ms), (Some(PartialReason::RateLimited), Some(2_500)));
             consent::forget(&ctx.id);
         });
     }

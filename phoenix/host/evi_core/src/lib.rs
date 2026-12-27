@@ -16,6 +16,7 @@ pub mod scan;
 pub mod scans;
 mod chain;
 mod comp;
+mod cover;
 mod composer;
 mod data;
 mod discord;
@@ -885,6 +886,14 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             // These small, versioned UI call sites include hot text layout paths.
             // Verify and bind them before the launcher lets Phoenix draw a frame.
             unsafe { native_ui::install(&img) };
+            // Before Phoenix makes anything: each row, header and call then has the box covers go by
+            if img.known() {
+                match pulls::hook(&img, "frame", || unsafe { frame::install(&img) }) {
+                    Ok(()) => native_ui::entries::frames_read(true),
+                    Err(e) => log(&format!("pages: no drawing in GPUI's frame: {e}")),
+                }
+                native_ui::covers_settled(false);
+            }
             if let Err(e) = unsafe { comp::hook_imports(&img) } {
                 log(&format!("pages: can't draw in Phoenix's windows: {e}"));
             }
@@ -919,6 +928,7 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
                 host::able("gateway", gw_ok);
                 host::able("me", gw_ok);
+                host::able("ext.stream_cover", gw_ok);
                 unsafe { native_ui::install_scanned(&img, true) };
             }
             data::Data::load();
@@ -978,7 +988,7 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                     }
                 }
                 // Before the tint: with it, tinted rows carry which message they are (frame.rs)
-                let in_frame = pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
+                let in_frame = frame::on() || !frame::failed() && pulls::hook(&img, "frame", || unsafe { frame::install(&img) }).map_err(|e| log(&format!("pages: no drawing in GPUI's frame: {e}"))).is_ok();
                 let ok = pulls::hook(&img, "tint", || unsafe { tint::install(&img) }).map_err(|e| log(&format!("pages: deleted messages aren't tinted by Phoenix: {e}"))).is_ok();
                 host::able("tint", ok);
                 let ok = pulls::hook(&img, "labels", || unsafe { label::install(&img) }).map_err(|e| log(&format!("pages: plugins' message labels aren't drawn by Phoenix: {e}"))).is_ok();
@@ -1001,6 +1011,7 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 let ok = pulls::hook(&img, "menus", || unsafe { menus::install(&img) }).map_err(|e| log(&format!("menus: not watched: {e}"))).is_ok();
                 host::able("menus", ok);
                 unsafe { native_ui::install_scanned(&img, false) };
+                native_ui::covers_settled(true);
                 if let Err(e) = unsafe { trace::install(&img) } {
                     log(&format!("trace: {e}"));
                 }

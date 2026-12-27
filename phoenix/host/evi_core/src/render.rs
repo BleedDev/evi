@@ -642,6 +642,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
+            crate::cover::drawing(crate::cover::Drawn::Nothing);
             *PANE.lock().unwrap() = None;
             continue;
         };
@@ -880,11 +881,17 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         let noticed = ui.notices_visible() || ui.cards_visible();
         NOTICE_HAND.store(notice_in.mouse.is_some() && (hand || ui.corners.hand), Ordering::Relaxed);
         *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, ui.corners.taken.clone());
+        // Evi's own cards and menus, which get covers of their own
+        let mut popups: Vec<crate::cover::Rect> = Vec::new();
         if let Some((spot, popup)) = row_tip.as_ref().filter(|_| !chat_dialog) {
             let [l, t, r, b] = spot.bounds.map(|v| v / scale);
             let floated = ui.row_tip(window, Rect::new(l, t, r - l, b - t), popup, &crate::native_rows::tips::popup_input(spot.tag, scale));
             let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
-            crate::native_rows::tips::popup_shown(spot.tag, floated.areas.into_iter().map(px).collect(), floated.hand);
+            let areas: Vec<_> = floated.areas.into_iter().map(px).collect();
+            if popup.tree.is_some() {
+                popups.extend(areas.iter().map(|a| a.map(|v| v.round() as i32)));
+            }
+            crate::native_rows::tips::popup_shown(spot.tag, areas, floated.hand);
             if let (Some(tree), Some(icon)) = (&popup.tree, crate::native_rows::tips::icon(spot.tag)) {
                 floated.said.iter().for_each(|said| crate::plugins::people::popup_said(tree.from, icon.user, said));
             }
@@ -894,10 +901,19 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if let Some((menu, hovered)) = &person_menu {
             let (area, rows) = ui.person_menu(window, (menu.at.0 as f32 / scale, menu.at.1 as f32 / scale), menu, *hovered);
             let px = |r: Rect| [r.x, r.y, r.right(), r.bottom()].map(|v| v * scale);
+            popups.push(px(area).map(|v| v.round() as i32));
             crate::native_rows::person_menu::shown(px(area), rows.into_iter().map(px).collect());
             shown_on = Some(layer.hwnd);
         }
         ui.painter().end()?;
+        let opened = open.is_some() || closing.is_some() || followed || chat_dialog;
+        crate::cover::drawing(match ui.corners.taken.columns(scale) {
+            _ if opened => crate::cover::Drawn::Window,
+            // One that fades out isn't among them; cover.rs holds where it was for a while
+            cards if noticed => crate::cover::Drawn::Cards([cards, popups].concat()),
+            _ if !popups.is_empty() => crate::cover::Drawn::Cards(popups),
+            _ => crate::cover::Drawn::Nothing,
+        });
         // (the dialog first: the frame the page asks for then has both)
         match over.as_mut().filter(|_| handed_over) {
             Some(c) => {

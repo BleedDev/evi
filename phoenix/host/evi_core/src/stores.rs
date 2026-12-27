@@ -129,7 +129,7 @@ pub(crate) fn observe_gateway(connection: usize, event: &str, bytes: &[u8]) -> V
     live::observe(connection, event, bytes)
 }
 
-pub(crate) use live::{do_not_disturb, end_use, is_anothers, just_in, own_channel, start_use, voice_picked};
+pub(crate) use live::{do_not_disturb, end_use, is_anothers, just_in, own_channel, signed_in, start_use, voice_picked};
 pub(crate) use own_voice::{asks as voice_asks, hears_asks as hears_voice_asks};
 
 /// Bring the shown account's live store to the front on account change / panel switch.

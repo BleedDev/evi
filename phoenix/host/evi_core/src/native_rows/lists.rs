@@ -159,6 +159,18 @@ impl Arena {
         self.child(parent, &mut slot);
     }
 
+    /// A box all over `parent`, out of its layout: every inset 0 and no size of its own
+    pub(crate) unsafe fn cover_box(&self, parent: *mut u8, colour: [f32; 4]) {
+        let mut part = self.div();
+        let style = (self.style)(&mut part);
+        *style.add(0x275) = 1;
+        for edge in 0..4 {
+            px(style, 0x1c8 + 8 * edge, 0.0);
+        }
+        fill(style, colour);
+        self.child(parent, &mut part);
+    }
+
     unsafe fn positioned_box(&self, parent: *mut u8, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]) {
         let mut part = self.cell(w, h);
         let style = (self.style)(&mut part);

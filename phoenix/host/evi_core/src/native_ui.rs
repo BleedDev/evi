@@ -28,6 +28,7 @@ pub(crate) mod client_ops;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
+pub(crate) mod entries;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
 pub(crate) mod header;
@@ -41,6 +42,7 @@ pub(crate) mod notifications;
 pub(crate) mod quests;
 pub(crate) mod requests;
 pub(crate) mod rest;
+pub(crate) mod share_source;
 pub(crate) mod sidebar;
 pub(crate) mod targets;
 pub(crate) mod typing;
@@ -372,6 +374,7 @@ fn groups() -> Vec<Group> {
         quests::group(),
         rest::group(),
         blur::group(),
+        entries::group(),
         crate::page_element::group(),
     ]
 }
@@ -601,6 +604,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_member_line"
                 | "native_panel_line"
                 | "native_above_composer"
+                | "native_stream_entries"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -650,6 +654,7 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
         Resource::IdentifyProperties { .. } => Some("native_identify"),
         Resource::Look(Look::PhoenixFonts { .. }) => Some("native_font_families"),
         Resource::Sound { name, .. } if name == "message1" => Some("native_message_sound"),
+        Resource::StreamCover { .. } | Resource::CaptureCover { .. } => Some(COVERS),
         _ => None,
     }
 }
@@ -692,11 +697,34 @@ fn start_again(now_in: &[&str]) {
     }
 }
 
+/// What `StreamCover` and `CaptureCover` can't do without: frames that can be read, with everything
+/// in them made with its box
+const COVERS: &str = "covers";
+
+/// Once frames can be read, or never will be. `late`: plugins may have been told no
+pub(crate) fn covers_settled(late: bool) {
+    if SETTLED.lock().unwrap_or_else(|e| e.into_inner()).contains(&COVERS) {
+        return;
+    }
+    if late && entries::will_be_able() && crate::frame::on() {
+        let from = std::time::Instant::now();
+        // Asked again until it's done: the window is only known once a frame was read
+        while !entries::able() && from.elapsed() < std::time::Duration::from_secs(5) {
+            entries::frames_read(false);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    settled(COVERS);
+    if late && entries::able() {
+        start_again(&[COVERS]);
+    }
+}
+
 /// Installs the signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 12] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 13] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
@@ -709,6 +737,7 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         ("native_voice_ops", |i| drop(client_ops::find(i)), client_ops::install),
         ("native_status_ops", |i| drop(client_ops::find_status(i)), client_ops::install_status),
         ("native_requests", |i| drop(requests::find(i)), requests::install),
+        ("native_share_source", |i| drop(share_source::find(i)), share_source::install),
     ];
     let mut late = Vec::new();
     for (name, look, put) in items {
@@ -758,6 +787,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("native_voice_ops", "voice", client_ops::find(img).map(|[join, leave]| crate::log(&format!("voice: join {:#x}, leave {:#x}", join - img.base, leave - img.base)))),
         ("native_status_ops", "the status in discord_ops", client_ops::find_status(img).map(|f| crate::log(&format!("status: set {:#x}", f - img.base)))),
         ("native_requests", "discord, requests, sending", requests::find(img).map(|f| crate::log(&format!("requests: dispatch {:#x}, bytes {:#x}", f.dispatch - img.base, f.from_vec - img.base)))),
+        ("native_share_source", "what a stream shows, for ext.stream_cover", share_source::find(img).map(|f| crate::log(&format!("share source: {:#x}", f - img.base)))),
     ];
     let mut found = match (img.id == BUILD, files()) {
         (true, _) => None,
@@ -781,6 +811,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_dm_list" => "native_dm_list",
             "native_channel_pins" => "native_channel_pins",
             "native_header_actions" => "native_header_actions",
+            "native_stream_entries" => "single rows in ext.stream_cover",
             "native_composer_actions" => "native_composer_actions",
             "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
             "native_member_line" => "native_member_line",

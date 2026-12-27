@@ -78,6 +78,9 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
         Resource::StoreSubscribe { .. } => true,
+        Resource::StreamCover { areas, .. } | Resource::CaptureCover { areas, .. } => {
+            areas.iter().all(|a| *a == evi_plugin::extensions::cover::Area::Window) || crate::native_ui::entries::able() || cfg!(test)
+        }
         Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
         Resource::ChannelPins(_) => crate::native_ui::channels::available(),
         Resource::ViewerZoom(_) => crate::native_ui::viewer::available(),
@@ -387,7 +390,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     Query::Version | Query::LocalOffset(_) | Query::Region | Query::KeysHeld | Query::StorageKeys | Query::Setting(_)
                     | Query::Themes | Query::Fonts | Query::SoundNames | Query::OnlineFriends | Query::DrawnMessage(_)
                     | Query::InlineMarks { .. } | Query::Entity(_) | Query::Entities(_) | Query::StoreSnapshot(_)
-                    | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_)
+                    | Query::History(_) | Query::HistorySearch(_) | Query::PluginEnabled(_) | Query::StreamCover
                 ))
             }
         }
@@ -402,6 +405,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let mut redraws = false;
+                let covers = match &call {
+                    Call::Register { resource, .. } | Call::Update { resource, .. } => is_cover(resource),
+                    call => matches!(call, Call::Release(_)),
+                };
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
                     if shifts(&state.registry, &call) {
@@ -432,6 +439,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     }
                     if let Some(key) = dialog_release {
                         crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                    if covers {
+                        crate::cover::refresh();
                     }
                 }
                 ans
@@ -474,6 +484,7 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
             Query::PluginEnabled(id.clone()).validate()?;
             json!(crate::plugins::any_running(&id))
         }
+        Query::StreamCover => json!(crate::cover::current()),
         _ => return Err(Error::Unsupported),
     })
 }
@@ -757,6 +768,35 @@ pub(crate) fn channel_pins() -> Option<Vec<evi_plugin::links::Destination>> {
         }
     })?;
     Some(pins)
+}
+
+fn is_cover(r: &Resource) -> bool {
+    matches!(r, Resource::StreamCover { .. } | Resource::CaptureCover { .. })
+}
+
+/// What each plugin wants covered, if anything, whatever account is shown. None while one is busy
+pub(crate) fn cover_areas() -> Option<std::collections::HashMap<String, crate::cover::Asked>> {
+    let mut all = std::collections::HashMap::new();
+    for plugin in LOADED.try_read().ok()?.iter() {
+        let want = crate::cover::Asked::of(plugin.ctx.people.try_lock().ok()?.registry.entries().map(|e| e.2));
+        if !want.is_empty() { all.insert(plugin.id.clone(), want); }
+    }
+    Some(all)
+}
+
+pub(crate) fn cover_areas_of(id: &str) -> crate::cover::Asked {
+    let Ok(loaded) = LOADED.read() else { return Default::default() };
+    loaded.iter().find(|l| l.id == id).and_then(|l| l.ctx.people.lock().ok().map(|s| crate::cover::Asked::of(s.registry.entries().map(|e| e.2)))).unwrap_or_default()
+}
+
+pub(crate) fn cover_changed(state: evi_plugin::extensions::cover::CoverState) {
+    let Ok(loaded) = LOADED.read() else { return };
+    for l in loaded.iter() {
+        let tags: Vec<u32> = l.ctx.people.lock().map_or(Vec::new(), |s| {
+            s.registry.entries().filter_map(|(_, tag, r)| is_cover(r).then_some(tag)).collect()
+        });
+        for tag in tags { unsafe { send(l.vt, &Event::StreamCover { tag, state }) }; }
+    }
 }
 
 /// First active plugin's outbound `IDENTIFY` property overrides (`browser`, `os`, `device`).

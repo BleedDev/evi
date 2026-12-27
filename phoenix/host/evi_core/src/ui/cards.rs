@@ -179,6 +179,7 @@ impl Ui {
             if let Some(card) = self.boxes.as_mut().and_then(|b| b.cards.get_mut(n)) {
                 card.at = at;
             }
+            self.corners.taken.tips.push(at);
             n += 1;
         }
         out
@@ -191,6 +192,7 @@ impl Ui {
         let Ok(p) = self.p.paragraph(&[Span { text, ..Span::default() }], &kind, WIDEST.0 - 2.0 * PAD.0, 0, 0.5) else { return };
         let placed = place(window, target, (p.w + 2.0 * PAD.0, p.h + 2.0 * PAD.1), Side::Above);
         let card = self.snap(Rect::new(placed.at.0, placed.at.1, p.w + 2.0 * PAD.0, p.h + 2.0 * PAD.1));
+        self.corners.taken.tips.push(card);
         self.tooltip_card(card, placed, Side::Above);
         self.p.draw_paragraph(&p, card.x + PAD.0, card.y + PAD.1, self.c.default, &[], false);
     }

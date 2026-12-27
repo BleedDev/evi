@@ -326,6 +326,20 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
     load_locked(id, dll, ctx)
 }
 
+/// Puts it among the loaded ones; given back when it's there already
+fn join(loaded: Loaded) -> Option<Loaded> {
+    {
+        let mut g = LOADED.write().unwrap();
+        if g.iter().any(|l| l.id == loaded.id) {
+            return Some(loaded);
+        }
+        g.push(loaded);
+    }
+    // What it registered as it was made was asked for before it was here
+    crate::cover::refresh();
+    None
+}
+
 fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
     if LOADED.read().unwrap().iter().any(|l| l.id == id) {
         return Ok(());
@@ -359,16 +373,7 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: Mutex::default(), _host: host, ctx }
     };
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((loaded.vt as usize, id.to_string()));
-    let raced = {
-        let mut g = LOADED.write().unwrap();
-        if g.iter().any(|l| l.id == id) {
-            Some(loaded)
-        } else {
-            g.push(loaded);
-            None
-        }
-    };
-    if let Some(l) = raced {
+    if let Some(l) = join(loaded) {
         *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
         let dropped_hotkey = l.ctx.people.lock().ok().and_then(|mut s| s.hotkeys.active.take());
         drop(dropped_hotkey);
@@ -398,13 +403,17 @@ fn forget_table(vt: *const Vtable) {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n.0 != vt as usize);
 }
 
-/// Stops a plugin and unloads its DLL (after any call into it has returned)
+/// Stops a plugin and unloads its DLL (after any call into it has returned). It may be back soon
 pub fn unload(id: &str) {
     let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    unload_locked(id);
+    unload_locked(id, false);
 }
 
-fn unload_locked(id: &str) {
+/// `by_you`: you switched it off or removed it
+fn unload_locked(id: &str, by_you: bool) {
+    if !by_you {
+        crate::cover::keep(id);
+    }
     let l = {
         let mut g = LOADED.write().unwrap();
         let Some(i) = g.iter().position(|l| l.id == id) else { return };
@@ -421,6 +430,7 @@ fn unload_locked(id: &str) {
     services::invalidate_layout();
     services::native_menu::clear_plugin(id);
     services::history::cancel_plugin(id);
+    crate::cover::refresh();
     crate::ui::dialogs::clear_plugin(id);
     crate::notices::clear_plugin(id);
     if had_sheet {
@@ -463,7 +473,8 @@ pub fn remove(id: &str) -> Result<(), String> {
     }
     // Without its manifest it isn't installed, so nothing starts it again meanwhile
     let _ = std::fs::remove_file(folder.join("manifest.json"));
-    unload_locked(id);
+    unload_locked(id, true);
+    crate::cover::let_go(id);
     if let Ok(mut g) = HAS_UI.lock() {
         if let Some(map) = g.as_mut() { map.remove(id); }
     }
@@ -534,8 +545,11 @@ fn sync_locked(settings: &Value) {
     let running: Vec<(String, PathBuf)> = LOADED.read().unwrap().iter().map(|l| (l.id.clone(), l.dll.clone())).collect();
     for (id, dll) in &running {
         if !installed.iter().any(|p| &p.id == id && enabled(p) && &p.dll == dll) {
-            unload_locked(id);
+            unload_locked(id, installed.iter().any(|p| &p.id == id && !switched_on(p)));
         }
+    }
+    for p in installed.iter().filter(|p| !switched_on(p)) {
+        crate::cover::let_go(&p.id);
     }
     for p in installed.iter().filter(|p| enabled(p)) {
         if let Err(e) = load_locked(&p.id, &p.dll, HostCtx::new(&p.id)) {
@@ -606,6 +620,7 @@ pub(crate) fn gateway_on(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
 }
 
 fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+    crate::cover::heard();
     let event = event_name(buf)?;
     crate::feel::gateway(&event);
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
@@ -619,6 +634,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
     let store_deltas = crate::stores::observe_gateway(connection, &event, buf);
+    crate::cover::gateway(&event, buf);
     // Before the event it's read from, so a plugin knows which channels you picked
     if event == "VOICE_STATE_UPDATE" {
         if let Some(picked) = crate::stores::voice_picked(connection, buf) {
@@ -1612,5 +1628,42 @@ mod subjects {
         for kind in [MenuKind::Message, MenuKind::Guild, MenuKind::Attach, MenuKind::Other] {
             assert_eq!(on(kind), None, "{kind:?}: it could be about several things");
         }
+    }
+}
+
+#[cfg(test)]
+mod followers {
+    use super::*;
+    use windows::Win32::Foundation::HMODULE;
+
+    struct Private(#[allow(dead_code)] Option<evi_plugin::extensions::Handle>);
+    impl evi_plugin::Plugin for Private {
+        fn new(evi: evi_plugin::Evi) -> Self {
+            use evi_plugin::extensions::{cover::Area, Resource};
+            Private(evi.register(1, Resource::StreamCover { areas: vec![Area::DmList], channels: vec![] }).ok())
+        }
+    }
+
+    #[test]
+    fn a_stopped_plugins_cover_stays_unless_you_stopped_it() {
+        crate::host::able("ext.stream_cover", true);
+        let id = "cover-test";
+        let start = || {
+            let ctx = HostCtx::new(id);
+            let host = crate::host::table(&ctx);
+            let vt = unsafe { evi_plugin::__export::<Private>(&*host) };
+            LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: HMODULE::default(), vt, events: Vec::new(), settings: Default::default(), _host: host, ctx });
+        };
+        let _alone = crate::cover::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        start();
+        assert!(!services::cover_areas_of(id).is_empty());
+        unload_locked(id, false);
+        assert!(services::cover_areas_of(id).is_empty() && crate::cover::keeps(id));
+        crate::cover::let_go(id);
+        assert!(!crate::cover::keeps(id), "switched off while it was pulled");
+        start();
+        unload_locked(id, true);
+        assert!(!crate::cover::keeps(id));
     }
 }

@@ -1074,9 +1074,9 @@ impl Ui {
         }
         let saved = std::mem::replace(&mut self.view, pass.clip);
         let identity = pass.transform == Matrix3x2::identity();
-        if let Some((tag, input)) = self.draw_node(pass.plugin, pass.key, node, r).filter(|_| identity) {
+        if let Some((tag, input, meant)) = self.draw_node(pass.plugin, pass.key, node, r).filter(|_| identity) {
             pass.pressed = Some(r);
-            pass.out.push((tag, input, true));
+            pass.out.push((tag, input, meant));
         }
         self.view = saved;
         self.mouse = mouse;
@@ -1274,6 +1274,7 @@ impl Ui {
         if started && self.focus.as_deref() != Some(&id) {
             self.focus = Some(id.clone());
             self.text.insert(id.clone(), value.to_string());
+            boxes.edit = Default::default();
         }
         let editing = self.focus.as_deref() == Some(id.as_str());
         let mut text = if editing { self.text.get(&id).cloned().unwrap_or_else(|| value.to_string()) } else { value.to_string() };

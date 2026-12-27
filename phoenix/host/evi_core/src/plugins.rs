@@ -998,13 +998,17 @@ pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, valu
 }
 
 /// A panel row's button was pressed
-pub fn press(id: &str, row: &str) {
+///
+/// `meant`: it had been there long enough for a click to be meant for it
+pub fn press(id: &str, row: &str, meant: bool) {
     if services::consent::pressed(id, row) {
         return;
     }
     if let Ok(g) = LOADED.read() {
         if let Some(l) = g.iter().find(|l| l.id == id) {
-            l.ctx.pressed();
+            if meant {
+                l.ctx.pressed();
+            }
             unsafe {
                 if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, pressed), std::mem::size_of::<usize>()) {
                     called(l.vt, "button", || ((*l.vt).pressed)((*l.vt).state, Str::new(row)));

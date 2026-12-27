@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
+use std::time::Instant;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     LazyLock, Mutex,
@@ -679,9 +680,9 @@ fn lines(own: &[Option<f32>], w: f32, gap: f32) -> Vec<Vec<f32>> {
 
 enum PendingAction {
     Close,
-    /// `pressed`: one of the dialog's buttons was clicked
+    /// `pressed`: one of the dialog's buttons was clicked, which had been there long enough
     LegacyInput { item_id: String, value: String, pressed: bool },
-    NodeInput { scope: u64, key: NonZeroU64, node: u32, input: ExtInput },
+    NodeInput { scope: u64, key: NonZeroU64, node: u32, input: ExtInput, meant: bool },
 }
 
 impl Ui {
@@ -782,8 +783,8 @@ impl Ui {
             }
             DialogKind::Node { root, mount } => {
                 let ev = self.draw_node(&state.plugin_id, &state.dialog_id, root, Rect::new(body_x, body_y, inner, content_h));
-                if let (None, Some((scope, key)), Some((node, input))) = (&action, *mount, ev) {
-                    action = Some(PendingAction::NodeInput { scope, key, node, input });
+                if let (None, Some((scope, key)), Some((node, input, meant))) = (&action, *mount, ev) {
+                    action = Some(PendingAction::NodeInput { scope, key, node, input, meant });
                 }
             }
             DialogKind::Pending => {}
@@ -811,11 +812,12 @@ impl Ui {
                     } else {
                         self.button(&bid, &btn.label, None, bx, fy, btn.primary, false)
                     };
+                    let meant = self.settled.is(&bid, Rect::new(bx, fy, bw, 34.0), Instant::now());
                     if clicked && action.is_none() {
                         action = Some(PendingAction::LegacyInput {
                             item_id: btn.id.clone(),
                             value: String::new(),
-                            pressed: true,
+                            pressed: meant,
                         });
                     }
                     bx -= 8.0;
@@ -870,8 +872,8 @@ impl Ui {
                 }
                 true
             }
-            Some(PendingAction::NodeInput { scope, key, node, input }) => {
-                crate::plugins::services::input(&state.plugin_id, scope, key, node, input);
+            Some(PendingAction::NodeInput { scope, key, node, input, meant }) => {
+                crate::plugins::services::window_input(&state.plugin_id, scope, key, node, input, meant);
                 true
             }
             None => true,
@@ -1040,8 +1042,9 @@ impl Ui {
                         } else {
                             self.button(&bid, label, None, bx, by, false, !*enabled)
                         };
+                        let meant = self.settled.is(&bid, Rect::new(bx, by, bw, 34.0), Instant::now());
                         if clicked && *enabled && inside && fired.is_none() {
-                            fired = Some((id.clone(), String::new(), true));
+                            fired = Some((id.clone(), String::new(), meant));
                         }
                     }
                 }
@@ -1121,8 +1124,9 @@ impl Ui {
         }
     }
 
-    pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput)> {
-        let mut out: Option<(u32, ExtInput)> = None;
+    /// `true` with an input when the button had been there long enough for a click to be meant for it
+    pub(super) fn draw_node(&mut self, plugin_id: &str, dialog_id: &str, node: &Node, r: Rect) -> Option<(u32, ExtInput, bool)> {
+        let mut out: Option<(u32, ExtInput, bool)> = None;
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
                 let g = f32::from(*gap).min(48.0);
@@ -1147,8 +1151,9 @@ impl Ui {
             }
             _ => {
                 let fid = format!("pd:{plugin_id}:{dialog_id}:n:{}", node.tag);
+                let meant = self.settled.is(&fid, r, Instant::now());
                 if let Some(input) = self.draw_dialog_widget(plugin_id, &fid, &node.widget, r) {
-                    out = Some((node.tag, input));
+                    out = Some((node.tag, input, meant));
                 }
             }
         }

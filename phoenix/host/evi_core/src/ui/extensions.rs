@@ -7,6 +7,7 @@ use evi_plugin::extensions::{
     Input,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -47,6 +48,39 @@ fn panel_images_share_the_earliest_deadline_and_skip_late_frames() {
     assert_eq!(clock.wait(later), Some(Duration::from_millis(75)));
     clock.frame(&Image::Frames { svgs: vec!["one".into()], frame_ms: 20 }, later);
     assert_eq!(clock.wait(later), None);
+}
+
+/// Since when each of a plugin's buttons is where it is, for those drawn in the last frame
+#[derive(Default)]
+pub(super) struct Settled {
+    last: HashMap<String, (Rect, Instant)>,
+    now: HashMap<String, (Rect, Instant)>,
+}
+
+impl Settled {
+    pub(super) fn next_frame(&mut self) {
+        self.last = std::mem::take(&mut self.now);
+    }
+    /// Asked in every frame the button is drawn in: whether a click on it now was meant for it, and not for
+    /// what was there before
+    pub(super) fn is(&mut self, id: &str, r: Rect, now: Instant) -> bool {
+        let (_, since) = self.last.get(id).copied().filter(|(at, _)| *at == r).unwrap_or((r, now));
+        self.now.insert(id.into(), (r, since));
+        now.duration_since(since) >= Duration::from_millis(500)
+    }
+}
+
+#[test]
+fn a_button_settles_where_it_stays() {
+    let (start, mut settled) = (Instant::now(), Settled::default());
+    let mut frame = |ms, y: Option<f32>| {
+        settled.next_frame();
+        y.is_some_and(|y| settled.is("a", Rect::new(0., y, 80., 34.), start + Duration::from_millis(ms)))
+    };
+    assert!(!frame(0, Some(10.)) && !frame(499, Some(10.)) && frame(500, Some(10.)));
+    assert!(!frame(600, Some(50.)), "it moved");
+    assert!(frame(1100, Some(50.)));
+    assert!(!frame(1200, None) && !frame(1300, Some(50.)), "it was gone");
 }
 
 /// The question that's up, and since when
@@ -151,7 +185,8 @@ impl Ui {
             }
             UiItem::Widget { key, scope, node, widget } => {
                 let fid = format!("ext:{id}:{key}:{node}");
-                if let Some(input) = self.widget(id, &fid, widget, r) { services::input(id, *scope, *key, *node, input); }
+                let meant = self.settled.is(&fid, r, Instant::now());
+                if let Some(input) = self.widget(id, &fid, widget, r) { services::window_input(id, *scope, *key, *node, input, meant); }
             }
             UiItem::Viewer(v) => {
                 let y = if let Some(px) = &v.pixels {

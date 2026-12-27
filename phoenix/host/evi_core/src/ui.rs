@@ -6,7 +6,7 @@
 //! each page is on, scroll positions, text typed, animations) is kept between frames.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::Numerics::Matrix3x2;
 
@@ -238,6 +238,7 @@ pub struct Ui {
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
     question: extensions::Question,
+    settled: extensions::Settled,
     /// Seconds, which go on while nothing is drawn; `dt` is for what moves
     pub(crate) clock: f64,
     /// `clock` when the corner cards were last drawn
@@ -318,6 +319,7 @@ impl Ui {
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
             question: extensions::Question::default(),
+            settled: extensions::Settled::default(),
             clock: 0.0,
             cards_seen: 0.0,
             corners: corners::Corners::new(),
@@ -411,6 +413,7 @@ impl Ui {
 
     fn frame_with_dialog(&mut self, page: Option<&'static str>, pane: Rect, window: Rect, input: &Input, dt: f32) {
         self.dt = dt;
+        self.settled.next_frame();
         self.animating = false;
         self.hand = false;
         self.clicked_any = false;
@@ -1731,8 +1734,9 @@ impl Ui {
                         let (bx, byy) = (x + SETTINGS_PAD + inner - bw, by + (ih - 34.0) / 2.0);
                         let usable = *enabled && running;
                         let pressed = if *danger && usable { self.danger_button(&format!("pr:{id}:{row}"), b, bx, byy) } else { self.button(&format!("pr:{id}:{row}"), b, None, bx, byy, false, !usable) };
+                        let meant = self.settled.is(&format!("pr:{id}:{row}"), Rect::new(bx, byy, bw, 34.0), Instant::now());
                         if pressed && usable && body.contains(self.press_at.0, self.press_at.1) {
-                            crate::plugins::press(id, row);
+                            crate::plugins::press(id, row, meant);
                         }
                     }
                 }

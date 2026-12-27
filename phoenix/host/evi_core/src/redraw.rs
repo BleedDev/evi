@@ -6,6 +6,8 @@
 //! the next frame is made without any of that.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -22,6 +24,11 @@ static CALL: AtomicUsize = AtomicUsize::new(0);
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static HWND_OF: AtomicUsize = AtomicUsize::new(0);
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// As `WANTED`, for what may wait its turn
+static WANTED_SOON: AtomicBool = AtomicBool::new(false);
+/// When a frame was last made for that
+static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+const APART: Duration = Duration::from_millis(500);
 const TIMER: usize = 0x4576_6951;
 
 pub fn find(img: &Image) -> Result<usize, String> {
@@ -57,12 +64,35 @@ pub fn everything() {
     }
 }
 
+/// As `everything`, at most twice a second for all plugins together: a plugin may change its buttons as
+/// often as it likes, such as for a running clock
+pub fn soon() {
+    if CALL.load(Ordering::Acquire) != 0 {
+        WANTED_SOON.store(true, Ordering::Release);
+        crate::in_frame::send();
+    }
+}
+
+fn wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    last.and_then(|t| APART.checked_sub(now.duration_since(t))).filter(|d| !d.is_zero())
+}
+
 /// Evi's message arrived in Phoenix's main window (its UI thread)
 pub unsafe fn answer(hwnd: HWND) {
     let (call, window) = (CALL.load(Ordering::Acquire), WINDOW.load(Ordering::Relaxed));
-    if call == 0 || window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize || !WANTED.swap(false, Ordering::AcqRel) {
+    if call == 0 || window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize {
         return;
     }
+    if !WANTED.load(Ordering::Acquire) {
+        if !WANTED_SOON.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(left) = wait(*LAST.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()) {
+            SetTimer(hwnd, TIMER, left.as_millis() as u32 + 1, Some(later));
+            return;
+        }
+    }
+    WANTED.store(false, Ordering::Release);
     // As the function itself does: `window.invalidator` (an Rc<RefCell>), whether it's free and the phase
     let invalidator = *((window + std::ptr::read_unaligned((call + 10) as *const u32) as usize) as *const usize);
     let free = *((invalidator + 0x10) as *const usize) < 0x7fff_ffff_ffff_ffff;
@@ -70,6 +100,9 @@ pub unsafe fn answer(hwnd: HWND) {
         WANTED.store(true, Ordering::Release);
         SetTimer(hwnd, TIMER, 15, Some(later));
         return;
+    }
+    if WANTED_SOON.swap(false, Ordering::AcqRel) {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call)(window);
     let _ = InvalidateRect(hwnd, None, false);
@@ -87,6 +120,16 @@ unsafe extern "system" fn later(hwnd: HWND, _: u32, id: usize, _: u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_redraws_wait_their_turn() {
+        let start = Instant::now();
+        let after = |ms| wait(Some(start), start + Duration::from_millis(ms));
+        assert_eq!((wait(None, start), after(500), after(900)), (None, None, None));
+        assert_eq!(after(100), Some(Duration::from_millis(400)));
+    }
+
     #[test]
     fn only_a_window_being_drawn_waits() {
         assert_eq!([0, 1, 2, 3].map(super::drawing), [false, true, true, false]);

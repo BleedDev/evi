@@ -35,7 +35,7 @@ pub(super) use panel::items;
 pub(crate) use panel::header_pressed;
 #[cfg(test)]
 pub(crate) use panel::run;
-pub(crate) use panel::{dialog_supported, flush, input, mount_icon_pressed, run_local, valid_arguments, window_input};
+pub(crate) use panel::{dialog_supported, flush, mount_icon_pressed, run_local, valid_arguments, window_input};
 
 pub(super) fn supported(resource: &Resource) -> bool {
     match resource {
@@ -154,7 +154,7 @@ impl BarButton {
 
 /// Off Phoenix's UI thread: the plugin may take its time
 pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
-    let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press));
+    let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || window_input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press, true));
 }
 
 /// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
@@ -425,7 +425,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 });
                 if !matches!(ans, Answer::Error(_)) {
                     if redraws {
-                        crate::redraw::everything();
+                        crate::redraw::soon();
                     }
                     if let Some((dialog_id, scope, key, root)) = dialog_update {
                         crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);

@@ -323,7 +323,7 @@ fn counter_through_sample_dll() {
         UiItem::Widget { scope, key, node, .. } => Some((*scope, *key, *node)),
         _ => None,
     }).unwrap();
-    input(id, scope, key, node, Input::Press);
+    window_input(id, scope, key, node, Input::Press, true);
     assert_eq!(count(), Outcome::Reply("Count: 0".into()));
     assert!(reset());
     plugins::unload(id);

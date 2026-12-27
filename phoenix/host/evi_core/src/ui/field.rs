@@ -76,6 +76,12 @@ impl Edit {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }
 
+    /// Both ends between two letters of `text`, which may not be the text they were set in
+    fn fit(&mut self, text: &str) {
+        let between = |at: usize| (0..=at.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        (self.caret, self.anchor) = (between(self.caret), between(self.anchor));
+    }
+
     fn put(&mut self, text: &mut String, new: &str) {
         let range = self.range();
         if text.len() - range.len() + new.len() > MAX {
@@ -140,8 +146,7 @@ impl Edit {
     /// How far the text is scrolled so the caret shows. `around` is the space over and under the lines of a taller
     /// field, which scrolls with them.
     pub fn show_caret(&mut self, p: &Paragraph, text: &str, r: Rect, around: Option<(f32, f32)>) -> (f32, f32) {
-        self.caret = self.caret.min(text.len());
-        self.anchor = self.anchor.min(text.len());
+        self.fit(text);
         let at = self.caret_at(p, text);
         self.scroll = match around {
             Some((over, under)) => (0.0, reveal(self.scroll.1, (over + at.y, over + at.bottom()), over + r.h + under, over + p.h + under)),
@@ -173,8 +178,7 @@ fn place(p: &Paragraph, text: &str, x: f32, y: f32) -> usize {
 impl Ui {
     /// This frame's mouse, keys and characters. `started`: this press is on the field.
     pub(super) fn edit_field(&mut self, edit: &mut Edit, text: &mut String, p: Option<&Paragraph>, r: Rect, multiline: bool, started: bool) -> Option<Input> {
-        edit.caret = narrow(text, wide(text, edit.caret.min(text.len())));
-        edit.anchor = edit.anchor.min(text.len());
+        edit.fit(text);
         let pressed_here = self.press_at.0 >= r.x - 40.0 && self.press_at.0 < r.right() + 40.0 && self.press_at.1 >= r.y - 20.0 && self.press_at.1 < r.bottom() + 20.0;
         if let (Some(p), Some((x, y))) = (p, self.mouse.filter(|_| started || self.down && pressed_here)) {
             let top = if multiline { r.y } else { r.y + (r.h - p.h) / 2.0 };
@@ -230,6 +234,19 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::paint::rich::{Span, Type};
+
+    #[test]
+    fn a_selection_from_another_field_doesnt_start_inside_a_letter() {
+        let mut edit = Edit { caret: 1, anchor: 1, ..Edit::default() };
+        let mut text = "\u{1f600}b".to_string();
+        edit.fit(&text);
+        edit.to(text.len(), true);
+        edit.put(&mut text, "c");
+        assert_eq!((text.as_str(), edit.caret, edit.anchor), ("c", 1, 1));
+        let mut long = Edit { caret: 9, anchor: 2, ..Edit::default() };
+        long.fit("a\u{e9}");
+        assert_eq!((long.caret, long.anchor), (3, 1));
+    }
 
     #[test]
     fn keys_move_and_edit_by_letters_and_words() {

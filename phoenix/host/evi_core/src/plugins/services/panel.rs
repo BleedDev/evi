@@ -98,10 +98,6 @@ pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::
     mount_icon_pressed(Mount::HeaderActions, icon, anchor)
 }
 
-pub(crate) fn input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input) {
-    window_input(id, scope, key, node, input, true);
-}
-
 /// `meant`: a click on what had been there long enough, or Enter on what Tab had got to that long before
 pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input, meant: bool) {
     let Ok(g) = LOADED.try_read() else { return };

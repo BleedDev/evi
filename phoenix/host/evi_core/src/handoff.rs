@@ -14,7 +14,7 @@ pub(crate) enum Place {
 }
 
 impl Place {
-    fn link(self) -> String {
+    pub(crate) fn link(self) -> String {
         match self {
             Self::Chat(to) => navigation::route(to),
             Self::Person(user) => format!("discord://-/users/{user}"),

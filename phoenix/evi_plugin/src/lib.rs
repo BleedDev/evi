@@ -1582,11 +1582,13 @@ pub struct MenuItem {
     pub danger: bool,
     /// A tick box in front, ticked or not, as Discord's own checkbox items; None for a plain item
     pub checked: Option<bool>,
+    /// Greyed out, as Discord's own items that can't be picked now
+    pub disabled: bool,
 }
 
 impl MenuItem {
     pub fn new(id: &str, label: &str) -> MenuItem {
-        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false, checked: None }
+        MenuItem { id: id.into(), label: label.into(), subtext: None, danger: false, checked: None, disabled: false }
     }
 
     /// A tick box in front of the label. Evis without `Feature::Checks` show a plain item, so say
@@ -1606,12 +1608,23 @@ impl MenuItem {
         self
     }
 
+    /// Greyed out; Evi doesn't pass its press on. Evis from before this show it as any other.
+    pub fn disabled(mut self, off: bool) -> MenuItem {
+        self.disabled = off;
+        self
+    }
+
     #[doc(hidden)]
     pub fn line(&self) -> String {
         let mut fields = vec![self.id.as_str(), self.label.as_str(), if self.danger { "1" } else { "0" }, self.subtext.as_deref().unwrap_or("")];
-        // A plain item's line is what it always was; a tick box adds a fifth field
-        if let Some(on) = self.checked {
-            fields.push(if on { "1" } else { "0" });
+        // A plain item's line is what it always was; a tick box adds a fifth field, greyed out a sixth
+        match self.checked {
+            Some(on) => fields.push(if on { "1" } else { "0" }),
+            None if self.disabled => fields.push(""),
+            None => {}
+        }
+        if self.disabled {
+            fields.push("1");
         }
         ui_line(&fields)
     }
@@ -1628,7 +1641,8 @@ impl MenuItem {
             Some("0") => Some(false),
             _ => None,
         };
-        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger, checked })
+        let disabled = p.next() == Some("1");
+        (!id.is_empty() && !label.is_empty()).then(|| MenuItem { id: id.into(), label: label.into(), subtext, danger, checked, disabled })
     }
 }
 
@@ -1943,6 +1957,16 @@ pub enum Notice {
     /// is, so a toast can stand in); clicking it brings Phoenix forward
     System { title: String, text: String },
     Sound(Sound),
+    /// Discord's own status toast: a pill at the top of the window, one at a time, the rest waiting
+    /// their turn. Up for `ms` (1 to 30 seconds; Discord's own stay 3).
+    Status { text: String, tone: Tone, ms: u32 },
+    /// One of Discord's sounds at a volume, 0 to 100. False within a second of the last one; a name
+    /// this Phoenix doesn't have plays nothing.
+    Play { sound: Sound, volume: u8 },
+    /// A Windows notification about someone, in front or not: their picture beside it, and a click
+    /// opens your DM with them (their profile when you have none). A new one takes the place of your
+    /// last with the same `tag`. Silent. False on Do Not Disturb.
+    Person { user: String, tag: String, title: String, text: String },
 }
 
 impl Notice {
@@ -1951,6 +1975,15 @@ impl Notice {
     }
     pub fn system(title: &str, text: &str) -> Notice {
         Notice::System { title: title.into(), text: text.into() }
+    }
+    pub fn status(text: &str, tone: Tone, ms: u32) -> Notice {
+        Notice::Status { text: text.into(), tone, ms }
+    }
+    pub fn play(sound: Sound, volume: u8) -> Notice {
+        Notice::Play { sound, volume }
+    }
+    pub fn person(user: &str, tag: &str, title: &str, text: &str) -> Notice {
+        Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into() }
     }
     /// A toast's icon; nothing for other notices
     pub fn icon(mut self, with: Icon) -> Notice {
@@ -1965,6 +1998,9 @@ impl Notice {
             Notice::Toast { text, tone, icon } => ui_line(&["toast", tone.name(), icon.map_or("", Icon::name), text]),
             Notice::System { title, text } => ui_line(&["system", title, text]),
             Notice::Sound(s) => ui_line(&["sound", s.name()]),
+            Notice::Status { text, tone, ms } => ui_line(&["status", tone.name(), &ms.to_string(), text]),
+            Notice::Play { sound, volume } => ui_line(&["play", sound.name(), &volume.to_string()]),
+            Notice::Person { user, tag, title, text } => ui_line(&["person", user, tag, title, text]),
         }
     }
 }
@@ -2636,6 +2672,11 @@ mod tests {
         assert!(evi.notice(Notice::Sound(Sound::MENTION)));
         let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
         assert_eq!(told, [vec!["toast", "success", "CircleCheck", "Saved twice"], vec!["system", "Removed", "Five left Evi"], vec!["sound", "mention2"]]);
+        evi.notice(Notice::status(&format!("Five{LABEL_SEP}is online"), Tone::Info, 5000));
+        evi.notice(Notice::play(Sound::MESSAGE, 40));
+        evi.notice(Notice::person("5", "online", "Five", "is online"));
+        let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
+        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["person", "5", "online", "Five", "is online"]]);
         assert_eq!(Sound::named("stream_started").map(Sound::name), Some("stream_started"));
         assert_eq!(Sound::named("../x.mp3"), None);
     }
@@ -2805,5 +2846,10 @@ mod tests {
         let plain = MenuItem::new("clear", "Clear").danger();
         assert_eq!(plain.line(), ui_line(&["clear", "Clear", "1", ""]));
         assert_eq!(MenuItem::parse(&plain.line()), Some(plain));
+        // Greyed out comes after the tick, which Evis from before it read as ever
+        for i in [MenuItem::new("on", "Alerts").disabled(true), MenuItem::new("on", "Alerts").checked(true).disabled(true)] {
+            assert_eq!(i.line().split(LABEL_SEP).nth(5), Some("1"));
+            assert_eq!(MenuItem::parse(&i.line()), Some(i));
+        }
     }
 }

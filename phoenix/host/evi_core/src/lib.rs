@@ -60,6 +60,7 @@ mod trace;
 mod cost;
 mod feel;
 mod secret;
+mod sounds;
 pub(crate) mod stores;
 mod timers;
 pub mod ui;
@@ -820,6 +821,8 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         })),
         ("right-click menus", "", menus::find(img).map(|f| log(&format!("menus: to_leyline {:#x}", f - img.base)))),
         ("making plugins' menu items", "", menus::find_make(img).map(|f| log(&format!("menus: row new, with_id, subtext, tone {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
+        ("greying out plugins' menu items", "", menus::find_off(img).map(|f| log(&format!("menus: enabled {:#x}", f - img.base)))),
+        ("Discord's sounds by name", "", sounds::check(img)),
         ("lines under names in the DM list", "under_names", under::find(img).map(|(l, r)| log(&format!("under names: line {:#x}, row {:#x}", l - img.base, r - img.base)))),
         ("plugins' menu items", "", menus::find_views(img).map(|(c, r)| log(&format!("menus: views {:#x}, reserve {:#x}", c - img.base, r - img.base)))),
         ("kept attachments standing in", "", stand_in::find(img).map(|f| log(&format!("stand-in: Request::new {:#x}", f - img.base)))),

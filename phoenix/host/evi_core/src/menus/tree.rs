@@ -77,7 +77,7 @@ unsafe extern "C" fn press(data: *const *const Binding, _window: usize, app: usi
             return;
         }
         let binding = &**data;
-        if !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
+        if binding.entry.disabled || !binding.entry.children.is_empty() || !binding_matches(binding.account, binding.revision) {
             return;
         }
         if let Some(dest) = binding.entry.destination {
@@ -194,6 +194,7 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
         entry.subtext.as_deref(),
         entry.danger,
         entry.checked.filter(|_| crate::host::has("checks")),
+        entry.disabled,
         owner.as_ptr() as usize,
         table(branch),
     );

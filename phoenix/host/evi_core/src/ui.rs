@@ -245,7 +245,7 @@ pub struct Ui {
     cards_seen: f64,
     pub(crate) corners: corners::Corners,
     /// Plugins' own designs; out while they're drawn
-    boxes: Option<Box<boxes::Boxes>>,
+    pub(crate) boxes: Option<Box<boxes::Boxes>>,
     /// The tooltip of what's pointed at in one, drawn over all of them
     box_tip: Option<(Rect, String)>,
     /// The plugin whose settings its popouts lie over, and while those are drawn, what they hear

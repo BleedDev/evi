@@ -395,7 +395,7 @@ impl Boxes {
         }
     }
 
-    pub(super) fn token(&self, name: &str, or: u32) -> Colour {
+    pub(crate) fn token(&self, name: &str, or: u32) -> Colour {
         self.paint(&Paint::token(name, or))
     }
 
@@ -435,7 +435,7 @@ fn half(px: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
-fn reduced_motion() -> bool {
+pub(crate) fn reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut moves = windows::Win32::Foundation::BOOL(1);
     let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut moves as *mut windows::Win32::Foundation::BOOL).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };

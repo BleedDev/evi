@@ -336,6 +336,8 @@ pub struct Make {
     with_id: usize,
     with_sub: usize,
     tone: usize,
+    /// None: plugins' greyed out items look like any other, and still do nothing
+    enabled: Option<usize>,
     /// Where an action item keeps its row, and the row's size
     row_at: usize,
     row_size: usize,
@@ -502,6 +504,15 @@ fn find_tone(img: &Image) -> Option<usize> {
     })
 }
 
+/// The enabled setter (out, &item, enabled), the tone setter's twin: it stores the opposite of r8b
+/// (`xor r8b,1; mov [rdx+rax+..],r8b`)
+fn find_enabled(img: &Image) -> Option<usize> {
+    match img.find_text_hex("41 80 f0 01 44 88 84 02")[..] {
+        [at] => img.function_start(at).filter(|f| at - f < 0x60),
+        _ => None,
+    }
+}
+
 /// Where an inline SmolStr holding `s` sits in `buf`
 fn place_of(buf: &[u8], s: &str) -> Option<usize> {
     let mut want = vec![s.len() as u8];
@@ -517,7 +528,7 @@ fn place_of(buf: &[u8], s: &str) -> Option<usize> {
 /// Discord's own tick box items pass them (Hide Muted Channels, Show All Channels: `mov r8b,1;
 /// mov r9d,<ticked>` before the call; plain items pass 0, 0).
 #[allow(clippy::too_many_arguments)]
-unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, red: bool, check: Option<bool>, rc: usize, vt: usize) -> Vec<u64> {
+unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, red: bool, check: Option<bool>, off: bool, rc: usize, vt: usize) -> Vec<u64> {
     let words = size / 8 + 8;
     let mut row = vec![0u64; m.row_size / 8 + 8];
     let mut lbl = [0u8; 24];
@@ -544,6 +555,11 @@ unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, 
         std::mem::transmute::<usize, ToneFn>(m.tone)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, RED);
         b = c;
     }
+    if let Some(enabled) = m.enabled.filter(|_| off) {
+        let mut c = vec![0u64; words];
+        std::mem::transmute::<usize, ToneFn>(enabled)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, 0);
+        b = c;
+    }
     b
 }
 
@@ -567,10 +583,11 @@ unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     if heap[0] != 0x19 {
         return Err(format!("SmolStr isn't laid out as expected ({:#x})", heap[0]));
     }
-    let mut m = Make { row_new, with_id, with_sub, tone, row_at, row_size, label: 0, id: 0, sub: 0 };
-    let plain = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, 0, 0);
-    let red = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), true, None, 0, 0);
-    let ticked = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, Some(true), 0, 0);
+    let mut m = Make { row_new, with_id, with_sub, tone, enabled: find_enabled(img), row_at, row_size, label: 0, id: 0, sub: 0 };
+    let plain = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, false, 0, 0);
+    let red = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), true, None, false, 0, 0);
+    let ticked = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, Some(true), false, 0, 0);
+    let off = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, true, 0, 0);
     let row = |v: &Vec<u64>| std::slice::from_raw_parts((v.as_ptr() as *const u8).add(row_at), row_size).to_vec();
     let (pr, rr) = (row(&plain), row(&red));
     m.label = place_of(&pr, "evi-calib-l").ok_or("the label's place wasn't measured")?;
@@ -589,6 +606,13 @@ unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     if !checks {
         log(&format!("menus: tick boxes off: a ticked item changed {} bytes", tdiff.len()));
     }
+    // Greyed out: one byte, 1
+    let or = row(&off);
+    let odiff: Vec<usize> = (0..row_size).filter(|&k| pr[k] != or[k]).collect();
+    if !matches!(odiff[..], [k] if or[k] == 1 && pr[k] == 0) {
+        m.enabled = None;
+        log(&format!("menus: greyed out items off: one changed {} bytes", odiff.len()));
+    }
     Ok(m)
 }
 
@@ -600,6 +624,11 @@ pub fn find_make(img: &Image) -> Result<[usize; 4], String> {
     let with_sub = find_with_sub(img).ok_or("the subtext setter wasn't found")?;
     let tone = find_tone(img).ok_or("the tone setter wasn't found")?;
     Ok([row_new, with_id, with_sub, tone])
+}
+
+/// For the build check: what greys an item out
+pub fn find_off(img: &Image) -> Result<usize, String> {
+    find_enabled(img).ok_or("the enabled setter wasn't found".into())
 }
 
 /// Evi's items by number: (plugin, item id, target line); a click names its number
@@ -858,7 +887,7 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
         };
         let rc = &BOXES[n] as *const RcBox as usize;
         // An action (Rc<dyn Fn> in Evi's never-freed box), made as Discord makes its own
-        out.push(make(m, size, &item.label, &format!("evi:{n}"), item.subtext.as_deref(), item.danger, item.checked.filter(|_| crate::host::has("checks")), rc, vt()));
+        out.push(make(m, size, &item.label, &format!("evi:{n}"), item.subtext.as_deref(), item.danger, item.checked.filter(|_| crate::host::has("checks")), item.disabled, rc, vt()));
     }
     out
 }

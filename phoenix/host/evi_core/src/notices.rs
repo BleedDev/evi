@@ -14,6 +14,7 @@
 //! Corner pop-ups wait while the mouse is on them or Discord isn't the window in front. Only the cards
 //! take the mouse (render.rs), so the chat around them works as ever.
 
+pub(crate) mod pills;
 pub(crate) mod system;
 
 use std::collections::{HashSet, VecDeque};
@@ -28,6 +29,7 @@ use crate::log;
 use crate::paint::{Colour, Rect};
 use crate::tabs::inbox::{kind_icon, parse_notes, Link, Note};
 use crate::ui::{ts, Input, Ui};
+pub(crate) use pills::status;
 
 /// Bumped on each `announcements` event (stream.rs) and when the stream (re)connects
 pub static ANNOUNCEMENTS_CHANGED: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +195,7 @@ pub(crate) fn clear_plugin(id: &str) {
     if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
         queue.retain(|t| t.from != id);
     }
+    pills::clear(Some(id));
     if let Ok(mut cleared) = PLUGIN_CLEARED.lock() {
         if cleared.len() < 64 && !cleared.iter().any(|p| p == id) {
             cleared.push(id.to_owned());
@@ -205,6 +208,7 @@ pub(crate) fn clear_plugin_toasts() {
     if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
         queue.clear();
     }
+    pills::clear(None);
     PLUGIN_CLEAR_GEN.fetch_add(1, Ordering::Release);
     crate::render::wake();
 }
@@ -312,6 +316,7 @@ impl Ui {
             let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
             let sticky = self.data.flag("phoenixPluginSticky",true);
             if !alerts {
+                pills::clear(None);
                 self.notices.waiting.retain(|t| !t.key.starts_with("plugin:"));
                 self.notices.toasts.retain(|t| !t.key.starts_with("plugin:"));
             }
@@ -357,12 +362,12 @@ impl Ui {
     /// Something to draw or about to be: Evi's layer stays up for it
     pub(crate) fn notices_busy(&self) -> bool {
         let n = &self.notices;
-        n.current.is_some() || !n.toasts.is_empty() || !n.waiting.is_empty()
+        n.current.is_some() || !n.toasts.is_empty() || !n.waiting.is_empty() || pills::any()
     }
 
     /// One is on screen (or leaving it)
     pub(crate) fn notices_visible(&self) -> bool {
-        self.notices.current.is_some() || !self.notices.toasts.is_empty()
+        self.notices.current.is_some() || !self.notices.toasts.is_empty() || pills::any()
     }
 
     /// When a pop-up next needs a frame without any input (a corner one's clock running out)
@@ -372,7 +377,7 @@ impl Ui {
             // Waiting for Discord to come to the front
             return Some(Duration::from_millis(500));
         }
-        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).min()
+        n.toasts.iter().filter(|t| t.closing.is_none()).map(|t| toast_wait(t.left)).chain(pills::wait()).min()
     }
 
     fn sync_announcements(&mut self, list: Vec<Announcement>) {
@@ -482,6 +487,7 @@ impl Ui {
             rects.push(r);
         }
         rects.extend(self.draw_toasts(window, now, front));
+        self.draw_pill(window, now);
         rects
     }
 
@@ -746,6 +752,13 @@ mod tests {
 }
 
 impl Ui {
+    /// For previews (preview.rs "toast"): Discord's status toast, by tab a plain, a green and a red one
+    pub fn preview_status(&mut self, tab: usize) {
+        self.data.read_only = true;
+        let (text, tone) = [("Robin is online, playing Celeste", "info"), ("Online alerts on for Robin", "success"), ("Robin removed you as a friend, and that is a long line", "failure")][tab.min(2)];
+        pills::preview(text, tone);
+    }
+
     /// For previews (preview.rs "notices"): an announcement with a link and two corner pop-ups,
     /// already in
     pub fn preview_notices(&mut self) {

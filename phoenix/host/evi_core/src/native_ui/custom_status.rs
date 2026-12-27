@@ -539,7 +539,8 @@ pub(crate) fn beside<T>(change: impl FnOnce() -> Result<T, String>) -> Result<T,
     Ok(done)
 }
 
-fn forget() {
+/// What Discord last said may be out of date: it's asked again before the next save
+pub(crate) fn forget() {
     let mut k = known();
     k.0 += 1;
     k.1 = None;
@@ -1713,6 +1714,12 @@ mod tests {
         seen(&serde_json::to_vec(&json!({ "d": { "settings": { "proto": crate::secret::b64(b"\x0a\x02\x08\x02"), "type": 1 } } })).unwrap());
         assert_eq!(read(5).ok().and_then(|b| custom_of(&b)), Some(c("phone", 0)));
         assert!(read(6).is_err(), "not another account's");
+        // A new session: it may have changed while there was none (this one is nobody's)
+        assert!(crate::plugins::gateway(&mut br#"{"t":"READY","d":{}}"#.to_vec()).is_none());
+        assert!(read(5).is_err());
+        let events = known().0;
+        keep(5, events, &status(None));
+        assert!(read(5).is_ok());
         reset();
         assert!(read(5).is_err());
     }

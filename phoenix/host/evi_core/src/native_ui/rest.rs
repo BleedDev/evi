@@ -29,11 +29,19 @@ const HEADER_GET_FN: usize = 0x12da_5a2c;
 /// `HeaderValue::to_str`. The finder compares this one and the join handle's whole, they're that small
 const HEADER_TEXT_FN: usize = 0x1034_48ff;
 
-/// `execute`'s future before its first poll: method, client, path, options, json (none), state 0
-const EXECUTE_WORDS: usize = 0x1f10 / 8;
-const OPTIONS_WORDS: usize = 0x2b8 / 8;
-/// Answers a captcha or a two-factor demand as it is, instead of asking you and trying again
-const NO_CHALLENGES: usize = 0x2b3;
+/// `execute`'s future before its first poll: method, client, path, options, json (none), state 0.
+/// Its size, as `NEW_EXECUTE_FN` copies it (0x2010 in 2.0.102203)
+const EXECUTE_SIZE: (usize, i32) = (NEW_EXECUTE_FN + 0x1c, 0x1f10);
+/// More than the options need: 0x2b8 bytes, 0x2d9 in 2.0.102203
+const OPTIONS_WORDS: usize = 0x300 / 8;
+/// Answers a captcha or a two-factor demand as it is, instead of asking you and trying again: where
+/// it's read, and the option's place (0x2d3 in 2.0.102203)
+const NO_CHALLENGES: (usize, i32) = (0x0d61_f2e8, 0x2b3);
+/// Where the default options are filled in up to +0x26f: the same distance from each other
+const DEFAULTS: &[usize] = &[
+    0x0d66_91f3, 0x0d66_9205, 0x0d66_920c, 0x0d66_9219, 0x0d66_9220, 0x0d66_9227, 0x0d66_922e, 0x0d66_9235, 0x0d66_923c, 0x0d66_9243, 0x0d66_924a, 0x0d66_9251, 0x0d66_9258,
+    0x0d66_925f, 0x0d66_9266, 0x0d66_9272, 0x0d66_9278, 0x0d66_927e, 0x0d66_9281, 0x0d66_9285,
+];
 
 /// What a plugin may know of an answer's headers
 const HEADERS: [&str; 9] = [
@@ -61,7 +69,7 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_rest",
         active: &READY,
-        layout: Layout::default(),
+        layout: Layout { moves: &[&[EXECUTE_SIZE.0, NEW_EXECUTE_FN + 0x33, 0x0d62_624f], DEFAULTS, &[0x0d61_f2e1], &[NO_CHALLENGES.0]], ..Default::default() },
         uses: &[NEW_EXECUTE_FN, DROP_RESPONSE_FN, DROP_ERROR_FN, DROP_JOIN_HANDLE_FN, HEADER_GET_FN, HEADER_TEXT_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN],
         sites: vec![],
         hook: Some(quests::ready),
@@ -75,15 +83,14 @@ pub(super) fn group() -> Group {
                 0x89, 0x51, 4, 0x48, 0x89, 0x41, 8, 0x48, 0x89, 0x51, 0x10, 0xf, 0x11, 0x41, 0x20, 0x4c, 0x89, 0x41, 0x38, 0x4c, 0x89, 0x59, 0x30, 0xc6, 0x81, 8, 0x1f, 0, 0, 0,
                 0xe8, 0xbd, 0xe5, 0xec, 0xff,
             ]),
-            // A route's default options, field by field (rax is the options + 0x2d0)
+            // A route's default options, field by field (rax is the options + 0x2d0); the rest is zeros
             (0x0d66_91f3, &[
                 0x48, 0xc7, 0x80, 0x30, 0xfd, 0xff, 0xff, 2, 0, 0, 0, 0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff, 0x48, 0x89, 0x90, 0xe0, 0xfd, 0xff, 0xff,
                 0x48, 0x89, 0x88, 0, 0xfe, 0xff, 0xff, 0x41, 0xb8, 8, 0, 0, 0, 0x4c, 0x89, 0x80, 8, 0xfe, 0xff, 0xff, 0xf, 0x11, 0x80, 0x10, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0x80,
                 0x20, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x88, 0x28, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x90, 0x30, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x90, 0x78, 0xfe, 0xff, 0xff, 0x48, 0x89,
                 0x90, 0x90, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x90, 0xa8, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x90, 0xe0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x90, 0x10, 0xff, 0xff, 0xff, 0x48,
                 0x89, 0x90, 0x28, 0xff, 0xff, 0xff, 0x48, 0x89, 0x90, 0x40, 0xff, 0xff, 0xff, 0xba, 0xff, 0xff, 0xff, 0xff, 0x89, 0x90, 0x60, 0xff, 0xff, 0xff, 0x89, 0x90, 0x70,
-                0xff, 0xff, 0xff, 0x89, 0x50, 0x80, 0xf, 0x11, 0x40, 0x98, 0xf, 0x11, 0x40, 0x88, 0xf, 0x11, 0x40, 0xb0, 0x48, 0x89, 0x48, 0xc8, 0x66, 0x89, 0x48, 0xd8, 0x88, 0x48,
-                0xda, 0x88, 0x48, 0x78, 0x89, 0x48, 0xe2, 0x66, 0x89, 0x48, 0xe6,
+                0xff, 0xff, 0xff, 0x89, 0x50, 0x80, 0xf, 0x11, 0x40, 0x98, 0xf, 0x11, 0x40, 0x88,
             ]),
             // `options.no_challenges` (+0x2b3): the first answer is the answer
             (0x0d61_f2e1, &[0x48, 0x8b, 0x80, 0xb0, 0, 0, 0, 0x80, 0xb8, 0xb3, 2, 0, 0, 0, 0xf, 0x85]),
@@ -245,6 +252,7 @@ fn borrowed(s: &str) -> PhxString {
 const BODY: usize = 0x190;
 
 fn options(request: &Request, pairs: &[[PhxString; 2]], body: Option<&PhxBytes>) -> Box<[usize; OPTIONS_WORDS]> {
+    let no_challenges = offset(NO_CHALLENGES.0, NO_CHALLENGES.1) as usize;
     let mut o = Box::new([0usize; OPTIONS_WORDS]);
     for none in [0xb0, 0x100, 0x148, 0x160, 0x178, 0x1b0, 0x1e0, 0x1f8, 0x210] {
         o[none / 8] = usize::MAX;
@@ -254,7 +262,7 @@ fn options(request: &Request, pairs: &[[PhxString; 2]], body: Option<&PhxBytes>)
     }
     o[0] = 2;
     o[0xf0 / 8] = 8;
-    o[NO_CHALLENGES / 8] = 1 << (8 * (NO_CHALLENGES % 8));
+    o[no_challenges / 8] = 1 << (8 * (no_challenges % 8));
     o[0xd0 / 8] = pairs.len();
     o[0xd8 / 8] = pairs.as_ptr() as usize;
     o[0xe0 / 8] = pairs.len();
@@ -274,7 +282,7 @@ impl Job {
     unsafe fn new(client: usize, http: usize, request: Request, body: Option<PhxBytes>) -> Self {
         let pairs: Vec<_> = request.query.iter().map(|(k, v)| [borrowed(k), borrowed(v)]).collect();
         let options = options(&request, &pairs, body.as_ref());
-        let mut state = Box::new([0usize; EXECUTE_WORDS]);
+        let mut state = vec![0usize; offset(EXECUTE_SIZE.0, EXECUTE_SIZE.1) as usize / 8];
         state[0] = METHODS.iter().position(|m| *m == request.method).unwrap_or(1);
         state[3] = client + http;
         state[4] = request.path.as_ptr() as usize;

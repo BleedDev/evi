@@ -6,7 +6,7 @@
 use crate::{scan::Image, tint};
 use crate::places::{code::{self, Memory}, known};
 use evi_plugin::extensions::{discord::DiscordOp, Action, Call, Look, Resource};
-use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, Register};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -72,8 +72,8 @@ pub(crate) fn at(was: usize) -> usize {
     h.places.binary_search_by_key(&(was as u32), |p| p.0).map_or(0, |i| h.base + h.places[i].1 as usize)
 }
 
-/// The offset (of a field, or in a function's frame) that the instruction at `place` uses here; it
-/// used `was` in BUILD. The place has to be in its group's evidence.
+/// The offset (of a field, or in a function's frame) that the instruction at `place` uses here, or the
+/// number it puts in a register; it used `was` in BUILD. The place has to be in its group's evidence.
 pub(crate) fn offset(place: usize, was: i32) -> i32 {
     HERE.get().and_then(|h| Some(h.offsets[h.offsets.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1)).unwrap_or(was)
 }
@@ -90,6 +90,9 @@ pub(crate) enum Extra {
     Address(Arg, usize),
     /// The register it writes
     Register(Arg, usize),
+    /// The struct it reads a field of, soon after the call: in a register the call keeps, or taken
+    /// from the frame in between
+    Struct(Arg, usize),
 }
 /// The third and fourth arguments
 #[derive(Clone, Copy)]
@@ -120,8 +123,8 @@ impl Site {
 
 #[derive(Default)]
 pub(crate) struct Layout {
-    /// Instructions in the evidence whose field may be elsewhere, as Evi reads where (`offset`) or
-    /// only Phoenix uses it. Those in one list have to have moved by the same.
+    /// Instructions in the evidence whose field may be elsewhere, or that put another size or offset in
+    /// a register, as Evi reads which (`offset`) or only Phoenix uses it. Those in one list have to have moved by the same.
     pub(crate) moves: &'static [&'static [usize]],
     /// Pairs whose offsets have to stay as far apart as they were
     pub(crate) apart: &'static [(usize, usize)],
@@ -172,6 +175,11 @@ fn displacement(i: &Instruction) -> Option<i64> {
     }
 }
 
+/// A size or an offset put in a register: `mov r32, 0x1f10`
+fn number(i: &Instruction) -> Option<i64> {
+    (i.code() == Code::Mov_r32_imm32).then(|| i.immediate32() as i64)
+}
+
 impl Group {
     fn instructions(&self) -> impl Iterator<Item = Instruction> + '_ {
         self.evidence.iter().flat_map(|&(at, bytes)| code::instructions(at as u32, bytes))
@@ -196,9 +204,12 @@ impl Group {
                     bad.push(format!("+{:#x} {:?} isn't there", was.ip(), was.mnemonic()));
                     continue;
                 };
-                let ok = if may_move(was.ip()) { code::alike_but_moved(&was, &now) } else { code::alike(&was, &now) };
+                let ok = if may_move(was.ip()) { code::alike_but_moved(&was, &now) || number(&was).and(number(&now)).is_some() } else { code::alike(&was, &now) };
                 if !ok {
                     bad.push(format!("+{:#x} {:?} {:x?} is {:?} {:x?} at +{:#x}", was.ip(), was.mnemonic(), code::memory(&was), now.mnemonic(), code::memory(&now), now.ip()));
+                }
+                if let (Some(a), Some(b)) = (number(&was), number(&now)) {
+                    moved.insert(was.ip() as u32, b - a);
                 }
                 if let (Some(a), Some(b)) = (displacement(&was), displacement(&now)) {
                     moved.insert(was.ip() as u32, b - a);
@@ -276,8 +287,19 @@ impl Site {
     fn stub(&self, see: &Seen, adapter: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         for extra in self.extra {
-            let (Extra::Value(to, from) | Extra::Address(to, from) | Extra::Register(to, from)) = *extra;
-            let i = see.instruction(from as u32).ok_or_else(|| format!("+{from:#x} isn't there"))?;
+            let (Extra::Value(to, from) | Extra::Address(to, from) | Extra::Register(to, from) | Extra::Struct(to, from)) = *extra;
+            let mut i = see.instruction(from as u32).ok_or_else(|| format!("+{from:#x} isn't there"))?;
+            let mut value = matches!(extra, Extra::Value(..));
+            if let Extra::Struct(..) = extra {
+                match self.comes_from(see, &i)? {
+                    Some(load) => (i, value) = (load, true),
+                    None => {
+                        let n = i.memory_base().number() as u8;
+                        out.extend([0x49 | (n >> 3) << 2, 0x89, 0xc0 | (n & 7) << 3 | to as u8]);
+                        continue;
+                    }
+                }
+            }
             if let Extra::Register(..) = extra {
                 let r = i.op0_register();
                 self.still(see, &i, r)?;
@@ -296,7 +318,7 @@ impl Site {
             }
             let by = i32::try_from(by).map_err(|_| "too far")?;
             let n = base.number() as u8;
-            let op = if matches!(extra, Extra::Value(..)) { 0x8b } else { 0x8d };
+            let op = if value { 0x8b } else { 0x8d };
             out.extend([0x4c | n >> 3, op, 0x80 | (to as u8) << 3 | n & 7]);
             if n & 7 == 4 {
                 out.push(0x24);
@@ -306,6 +328,31 @@ impl Site {
         out.extend([0xff, 0x25, 0, 0, 0, 0]);
         out.extend(adapter.to_le_bytes());
         if out.len() > STUB { Err("its stub is too long".into()) } else { Ok(out) }
+    }
+
+    /// Where the struct that `reads` uses is at the call, which comes before it: `None` when that's its
+    /// register already, else the `mov` from the frame that puts it there
+    fn comes_from(&self, see: &Seen, reads: &Instruction) -> Result<Option<Instruction>, String> {
+        use Register::*;
+        let r = reads.memory_base();
+        let call = (see.find)(self.at as u32).ok_or("the call isn't there")?.0;
+        let n = reads.ip().checked_sub(call as u64).filter(|n| (5..0x400).contains(n)).ok_or("it isn't soon after the call")?;
+        let between = (see.bytes)(call as usize, n as usize).map(|b| code::instructions(call, b)).ok_or("the call isn't there")?;
+        let mut info = InstructionInfoFactory::new();
+        let mut writes = |i: &Instruction| info.info(i).used_registers().iter().any(|u| u.register().full_register() == r && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None));
+        let kept = matches!(r, RBX | RSI | RDI | R12 | R13 | R14 | R15);
+        let Some(load) = between.iter().rev().find(|i| writes(i)) else {
+            return if kept { Ok(Option::None) } else { Err(format!("{r:?} isn't kept up to +{:#x}", reads.ip())) };
+        };
+        let slot = |i: &Instruction| (i.memory_base() == RBP && i.memory_index() == Register::None).then(|| i.memory_displacement64());
+        if load.code() != Code::Mov_r64_rm64 || load.op1_kind() != OpKind::Memory || slot(load).is_none() {
+            return Err(format!("{r:?} is written at +{:#x}, after the call", load.ip()));
+        }
+        // The frame's place is written before the call, not after
+        if between.iter().any(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Memory && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) && slot(i) == slot(load)) {
+            return Err(format!("what +{:#x} reads is written after the call", load.ip()));
+        }
+        Ok(Some(*load))
     }
 
     /// `r` holds at the call what it holds at `from`: one calls keep, not written in between
@@ -450,7 +497,7 @@ pub(crate) unsafe fn install(img: &Image) {
     let mut offsets: Vec<(u32, i32)> = verified
         .iter()
         .flat_map(|(g, _)| g.instructions().collect::<Vec<_>>())
-        .filter_map(|i| Some((i.ip() as u32, displacement(&see.instruction(i.ip() as u32)?)? as i32)))
+        .filter_map(|i| Some((i.ip() as u32, see.instruction(i.ip() as u32).and_then(|i| number(&i).or(displacement(&i)))? as i32)))
         .collect();
     offsets.sort_unstable();
     offsets.dedup();
@@ -850,7 +897,7 @@ mod tests {
             // What they read offsets from is in the evidence, so it's checked
             let evidence: std::collections::HashSet<usize> = group.instructions().map(|i| i.ip() as usize).collect();
             let extras = group.sites.iter().flat_map(|s| s.extra).map(|e| match *e {
-                Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) => p,
+                Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) | Extra::Struct(_, p) => p,
             });
             for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)) {
                 assert!(evidence.contains(&p), "{}: +{p:#x} isn't in its evidence", group.name);
@@ -882,6 +929,30 @@ mod tests {
         ask(Resource::HideTyping);
         assert!(told_no(&["native_typing"]).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A struct read just after the call is found in the register the call keeps, or where it's taken
+    /// from the frame, and nowhere else
+    #[test]
+    fn a_struct_read_after_the_call_is_passed_to_it() {
+        const CALL: [u8; 6] = [0xe8, 0, 1, 0, 0, 0x90];
+        const KEEPS_RESULT: [u8; 4] = [0x48, 0x89, 0x45, 0x20];
+        const LOADS: [u8; 4] = [0x48, 0x8b, 0x45, 0x10];
+        const FROM_RAX: [u8; 4] = [0x0f, 0xb6, 0x40, 0x2f];
+        const FROM_RDI: [u8; 4] = [0x0f, 0xb6, 0x47, 0x2f];
+        let stub = |parts: &[&[u8]]| {
+            let code = parts.concat();
+            let bytes = |at: usize, n: usize| code.get(at..at + n).map(|b| unsafe { std::slice::from_raw_parts(b.as_ptr(), n) });
+            let reads = code.len() - 4;
+            let see = Seen { bytes: &bytes, find: &|r| Some((r, true)) };
+            let extra: &'static [Extra] = Box::leak(Box::new([Extra::Struct(Arg::R8, reads)]));
+            Site::with(0, 0x105, std::ptr::null(), extra).stub(&see, 0).map(|s| s[..s.len() - 14].to_vec())
+        };
+        assert_eq!(stub(&[&CALL, &KEEPS_RESULT, &FROM_RDI]).unwrap(), [0x49, 0x89, 0xf8]);
+        assert_eq!(stub(&[&CALL, &KEEPS_RESULT, &LOADS, &FROM_RAX]).unwrap(), [0x4c, 0x8b, 0x85, 0x10, 0, 0, 0]);
+        // In a register the call doesn't keep, or in a place of the frame written since
+        assert!(stub(&[&CALL, &KEEPS_RESULT, &FROM_RAX]).is_err());
+        assert!(stub(&[&CALL, &[0x48, 0x89, 0x45, 0x10], &LOADS, &FROM_RAX]).is_err());
     }
 
     /// Every `at(..)` and `offset(..)` in the hooks names a place some group has checked

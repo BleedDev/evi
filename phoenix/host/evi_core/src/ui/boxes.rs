@@ -276,6 +276,8 @@ pub(super) struct Laid {
     pub size: (f32, f32),
     /// Where a node has been since when on `Ui::clock`, and when it first showed up on the window's
     since: HashMap<u32, (Rect, f64, f32)>,
+    /// The box with the options
+    options: Option<usize>,
 }
 
 /// A value on its way
@@ -300,6 +302,17 @@ struct View {
     at: (f32, f32),
     motions: Motions,
     told: HashMap<u32, (f32, f32)>,
+    picked: Picked,
+}
+
+/// Which option Up, Down or the mouse got to (`Node::options`)
+#[derive(Default)]
+struct Picked {
+    /// None is the first
+    on: Option<u32>,
+    /// The one last scrolled to
+    shown: Option<u32>,
+    mouse: Option<(f32, f32)>,
 }
 
 /// Where Tab has got to, and when on `Ui::clock`
@@ -376,6 +389,12 @@ impl Boxes {
     /// A date that has the focus or its calendar open
     fn picking(&self, key: &str, node: &Node, i: usize) -> bool {
         matches!(node.widget.plain(), Widget::Date { .. }) && (self.tabbed(key, id_of(node, i)) || self.drop.as_ref().is_some_and(|d| d.owner == key && d.tag == node.tag))
+    }
+
+    /// An option that's picked
+    #[cfg(test)]
+    pub(super) fn lit(&self, key: &str, tag: u32) -> bool {
+        self.views.get(key).is_some_and(|v| v.picked.shown == Some(tag))
     }
 
     /// Tab has got to something
@@ -499,6 +518,8 @@ pub(super) struct Pass<'a> {
     /// From what's pointed at to the root
     over: Vec<usize>,
     target: Option<u32>,
+    /// The option picked
+    picked: Option<u32>,
     clip: Rect,
     /// (node, what to tell the plugin, whether that was a click meant for it)
     pub out: Vec<(u32, Input, bool)>,
@@ -545,7 +566,8 @@ impl Ui {
             note_places(root, &mut 0, &cells, &before, (self.clock, age), &mut since);
             view.motions.looks.retain(|(id, _), _| since.contains_key(id));
             view.motions.scrolls.retain(|id, _| since.contains_key(id));
-            view.laid = Some(Laid { root: root.clone(), room, scale, cells, fonts, size, since });
+            let options = options_in(root, &mut 0);
+            view.laid = Some(Laid { root: root.clone(), room, scale, cells, fonts, size, since, options });
         }
         let size = view.laid.as_ref().map_or((0.0, 0.0), |l| l.size);
         self.boxes = Some(boxes);
@@ -565,7 +587,7 @@ impl Ui {
             return (vec![], None);
         };
         let root = laid.root.clone();
-        let mut pass = Pass { plugin, key, at, live, age, transform, laid: &laid, over: vec![], target: None, clip: window, out: vec![], pressed: None };
+        let mut pass = Pass { plugin, key, at, live, age, transform, laid: &laid, over: vec![], target: None, picked: None, clip: window, out: vec![], pressed: None };
         self.point(&mut boxes, &mut view, &mut pass, &root);
         let ink = Ink { colour: boxes.token("text-default", 0xffdb_dee1), underline: false, off: false, lit: false, framed: false };
         self.p.set_transform(&pass.transform);
@@ -674,7 +696,62 @@ impl Ui {
                 }
             }
         }
+        self.pick(boxes, view, pass);
         self.keys(boxes, view, pass, root);
+    }
+
+    /// `Node::options`: which one is picked, and what the keys and the mouse do about it
+    fn pick(&mut self, boxes: &mut Boxes, view: &mut View, pass: &mut Pass) {
+        let Some(list) = pass.laid.options else { return };
+        let cells = &pass.laid.cells;
+        let root = &pass.laid.root;
+        let path: Vec<usize> = root_path(cells, list).into_iter().chain([list]).rev().collect();
+        let Some(&(node, _)) = chain(root, &path, cells).first() else { return };
+        let mut all = Vec::new();
+        stops_in(node, list, cells, &mut all);
+        let id = |n: usize| all.get(n).map(|(node, i)| id_of(node, *i));
+        let from = view.picked.on.and_then(|on| (0..all.len()).find(|n| id(*n) == Some(on))).unwrap_or(0);
+        let mut at = from;
+
+        let moved_to = self.mouse.filter(|m| view.picked.mouse.replace(*m).is_some_and(|was| was != *m));
+        if moved_to.is_some() {
+            at = pass.over.iter().find_map(|over| all.iter().position(|(_, i)| i == over)).unwrap_or(at);
+        }
+        let typing = self.focus.as_deref().is_some_and(|f| field::is_in(f, pass.key)) && self.menu.is_none() && boxes.drop.is_none();
+        if typing && !all.is_empty() {
+            self.input.keys.retain(|key| {
+                at = match *key {
+                    field::UP => (at + all.len() - 1) % all.len(),
+                    field::DOWN => (at + 1) % all.len(),
+                    _ => return true,
+                };
+                false
+            });
+            if at != from { view.picked.on = id(at); }
+            if self.input.chars.contains(&'\r') && !self.input.held {
+                self.input.chars.retain(|c| *c != '\r');
+                if let Some(&(node, i)) = all.get(at) {
+                    let steady = steady_since(self.clock, pass.laid.since.get(&id_of(node, i)).map(|s| s.1));
+                    self.click(boxes, pass, view, node, i, steady);
+                }
+            }
+        } else if at != from {
+            view.picked.on = id(at);
+        }
+        pass.picked = id(at);
+        if pass.picked == view.picked.shown {
+            return;
+        }
+        view.picked.shown = pass.picked;
+        // As `scrollIntoView({ block: "nearest" })` does, at once
+        let (cell, Some(&(_, i))) = (&cells[list], all.get(at)) else { return };
+        if node.widget.style().is_some_and(|s| s.scroll == Scroll::Down) {
+            let most = (cell.content.1 - cell.rect.h).max(0.0);
+            let scroll = view.motions.scrolls.entry(id_of(node, list)).or_default();
+            let (top, bottom) = (cells[i].rect.y - cell.rect.y, cells[i].rect.bottom() - cell.rect.y);
+            let to = scroll.1.max(bottom - cell.rect.h).min(top).clamp(0.0, most);
+            if to != scroll.1 { *scroll = (to, to); }
+        }
     }
 
     fn click(&mut self, boxes: &mut Boxes, pass: &mut Pass, view: &View, node: &Node, i: usize, meant: bool) {
@@ -874,6 +951,7 @@ impl Ui {
         let id = id_of(node, i);
         let hovered = pass.over.contains(&i) && !style.disabled;
         let held = hovered && self.down && boxes.held.as_ref().is_some_and(|(key, held)| key == pass.key && *held == id);
+        let hovered = if laid.options.is_some_and(|list| list < i && i < laid.cells[list].end) && takes_clicks(node) { pass.picked == Some(id) } else { hovered };
         let hover = if style.hover.is_some() { self.glide(view, id, 0, hovered || boxes.picking(pass.key, node, i), style.ease, style.ease_back) } else { 0.0 };
         let down = if style.down.is_some() { self.glide(view, id, 1, held, style.ease, style.ease_back) } else { 0.0 };
         let looks: [(&Option<Change>, f32); 2] = [(&style.hover, hover), (&style.down, down)];
@@ -1121,6 +1199,7 @@ impl Ui {
             Widget::Bar(value) => self.draw_bar(boxes, pass, *value, node, i, r, ink),
             Widget::Input { value, placeholder, multiline, search } => {
                 let sent = self.draw_field(boxes, pass, node, i, (value, placeholder, *multiline, *search), r, ink);
+                if matches!(sent, Some(Input::Input(_))) { view.picked.on = None; }
                 pass.out.extend(sent.map(|input| (node.tag, input, false)));
             }
             old => {
@@ -1391,6 +1470,16 @@ fn round(style: &Style) -> Round {
 /// The one field without a border of its own right inside this box, whose focus the box shows
 fn bare_field_in(node: &Node) -> Option<u32> {
     node.children.iter().find(|c| matches!(c.widget.plain(), Widget::Input { .. }) && c.widget.style().is_some_and(|s| s.border.is_none())).map(|c| c.tag)
+}
+
+/// The cell of the box with the options
+fn options_in(node: &Node, i: &mut usize) -> Option<usize> {
+    let here = *i;
+    *i += 1;
+    if node.widget.style().is_some_and(|s| s.options) {
+        return Some(here);
+    }
+    inside(node).iter().find_map(|child| options_in(child, i))
 }
 
 fn note_places(node: &Node, i: &mut usize, cells: &[Cell], before: &HashMap<u32, (Rect, f64, f32)>, (now, age): (f64, f32), out: &mut HashMap<u32, (Rect, f64, f32)>) {

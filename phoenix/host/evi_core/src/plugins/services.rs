@@ -455,7 +455,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 Answer::Ok
             }
         }
-        Some(Call::ProbeQuery(ref query @ Query::Format { .. })) if query.validate().is_ok() => operation(intl::available()),
+        Some(Call::ProbeQuery(ref query @ (Query::Format { .. } | Query::TimeZone { .. }))) if query.validate().is_ok() => operation(intl::available()),
         Some(Call::ProbeQuery(Query::StoreSnapshot(StoreKind::Unread))) => operation(crate::native_ui::unread::available()),
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
         Some(Call::ProbeQuery(query)) => {
@@ -540,6 +540,7 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
             let language = language.or_else(region).ok_or(Error::Missing)?;
             json!(intl::write(&language, &formats).ok_or(Error::Missing)?)
         }
+        Query::TimeZone { id, since_ms } => json!(intl::zone(id.as_deref(), since_ms).ok_or(Error::Missing)?),
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),

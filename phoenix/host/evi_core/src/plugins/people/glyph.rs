@@ -1,7 +1,7 @@
 use crate::icons;
-use evi_plugin::extensions::ui::{Glyph, Image, Node};
+use evi_plugin::extensions::ui::{Glyph, Image, Node, Piece};
 use resvg::{tiny_skia::{Pixmap, Transform}, usvg};
-use std::sync::{Arc, Mutex};
+use std::{borrow::Cow, sync::{Arc, LazyLock, Mutex}};
 
 type Raster = (String, Option<u32>, Arc<Pixmap>);
 // Only geometry and resolved colour are shared. Never cache user tooltips here.
@@ -31,6 +31,8 @@ pub(crate) struct Mark {
     pub click: Option<super::Click>,
     /// An SVG in `currentColor`, which has the theme's colour and lights up under the mouse
     pub themed: Option<Arc<str>>,
+    /// A muted text and how high it is, instead of a picture (`pixels` is empty)
+    pub text: Option<(Arc<str>, u8)>,
 }
 
 /// A popup's tree, and whose it is
@@ -50,7 +52,7 @@ pub(crate) struct Popup {
 
 impl Mark {
     fn new(pixels: Arc<Pixmap>, tip: &str) -> Self {
-        Self { pixels, tip: tip.chars().filter(|c| !c.is_control()).take(120).collect(), popup: None, click: None, themed: None }
+        Self { pixels, tip: tip.chars().filter(|c| !c.is_control()).take(120).collect(), popup: None, click: None, themed: None, text: None }
     }
 
     pub(crate) fn popup(&self) -> Option<Popup> {
@@ -58,7 +60,21 @@ impl Mark {
         (!self.tip.is_empty()).then(|| Popup { tip: self.tip.clone(), tree: self.popup.clone(), lit: lit() })
     }
 
-    pub(crate) fn data_url(&self) -> Option<String> { Self::png(&self.pixels) }
+    /// A text has none
+    pub(crate) fn data_url(&self) -> Option<String> {
+        if self.text.is_some() { return None; }
+        Self::png(&self.pixels)
+    }
+
+    /// The text a row draws for this piece
+    pub(crate) fn small_text(piece: &Piece) -> Option<Self> {
+        static NOTHING: LazyLock<Option<Arc<Pixmap>>> = LazyLock::new(|| Pixmap::new(1, 1).map(Arc::new));
+        let px = piece.px?.clamp(10, 16);
+        let text: String = piece.text.chars().filter(|c| !c.is_control()).take(48).collect();
+        if text.trim().is_empty() { return None; }
+        let tip = piece.tip.as_deref().unwrap_or_default();
+        Some(Self { text: Some((text.into(), px)), ..Self::new(NOTHING.clone()?, tip) })
+    }
 
     pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
         Some(format!("data:image/png;base64,{}", crate::badges::base64(&pixels.encode_png().ok()?)))
@@ -87,7 +103,7 @@ impl Mark {
             Image::Svg(svg) if glyph.argb.is_none() && svg.contains("currentColor") => {
                 Some(Self { themed: Some(svg.as_str().into()), ..Self::in_colour(svg, "interactive-text-default", tip)? })
             }
-            Image::Svg(svg) => Self::svg(svg, glyph.argb, tip),
+            Image::Svg(svg) => Self::svg(&in_theme(svg), glyph.argb, tip),
             _ => None,
         }
     }
@@ -139,6 +155,19 @@ impl Mark {
     }
 }
 
+/// With the theme's colours in place of `var(--icon-muted)`, as an SVG in Discord's own pages would have them
+fn in_theme(svg: &str) -> Cow<'_, str> {
+    if !svg.contains("var(--") { return Cow::Borrowed(svg); }
+    let mut parts = svg.split("var(--");
+    let mut out = String::from(parts.next().unwrap_or_default());
+    for part in parts {
+        let Some((name, rest)) = part.split_once(')') else { return Cow::Borrowed(svg) };
+        let [a, r, g, b] = super::token_argb(&[name.trim()]).to_be_bytes();
+        out.push_str(&format!("#{r:02x}{g:02x}{b:02x}{a:02x}{rest}"));
+    }
+    Cow::Owned(out)
+}
+
 fn say_missing(name: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let name: String = name.chars().take(40).collect();
@@ -172,7 +201,7 @@ pub(crate) fn svg_tree(svg: &str) -> Option<usvg::Tree> {
     let doc = usvg::roxmltree::Document::parse(svg).ok()?;
     for (i, node) in doc.descendants().filter(|n| n.is_element()).enumerate() {
         if i >= 64 || node.ancestors().count() > 12
-            || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc" | "linearGradient" | "radialGradient" | "stop")
+            || !matches!(node.tag_name().name(), "svg" | "g" | "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline" | "title" | "desc" | "linearGradient" | "radialGradient" | "stop" | "mask")
         {
             return None;
         }
@@ -224,6 +253,19 @@ mod tests {
         let at = |x| lit.pixel(x, 24).unwrap().demultiply();
         assert_eq!((at(40).red(), at(40).green(), at(40).blue()), (255, 0, 0), "its own colour stays");
         assert_ne!(at(8), at(40));
+    }
+
+    #[test]
+    fn a_mask_and_the_themes_colours_are_drawn() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><circle cx="18" cy="18" r="6" fill="black"/></mask><g mask="url(#m)"><path fill="var(--icon-muted)" d="M0 0h24v24H0Z"/></g></svg>"##;
+        let mark = Mark::glyph(&Glyph::svg(svg, None), "").unwrap();
+        let at = |x, y| mark.pixels.pixel(x, y).unwrap().demultiply();
+        let [a, r, g, b] = super::super::token_argb(&["icon-muted"]).to_be_bytes();
+        let near = |x: u8, y: u8| x.abs_diff(y) < 4;
+        let shown = at(8, 8);
+        assert!(near(shown.red(), r) && near(shown.green(), g) && near(shown.blue(), b) && near(shown.alpha(), a));
+        assert_eq!(at(36, 36).alpha(), 0, "cut out");
+        assert_eq!(in_theme("a var(--icon-muted b"), "a var(--icon-muted b");
     }
 
     #[test]

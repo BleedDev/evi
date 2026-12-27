@@ -756,3 +756,13 @@ fn formats_are_asked_for_within_limits() {
         assert!(!ok(None, vec![bad]));
     }
 }
+
+#[test]
+fn a_time_zone_has_its_offset_at_each_moment() {
+    let zone = intl::TimeZone::new("Europe/Berlin", vec![(100, 60), (200, 120), (300, 60)]);
+    assert_eq!([0, 100, 199, 200, 299, 300, 900].map(|at| zone.offset(at)), [60, 60, 60, 120, 120, 60, 60]);
+    let ok = |id: Option<&str>| Query::TimeZone { id: id.map(Into::into), since_ms: 0 }.validate().is_ok();
+    assert!(ok(None) && ok(Some("America/Argentina/Buenos_Aires")) && ok(Some("Etc/GMT+3")) && !ok(Some("")) && !ok(Some("Europe/Berlin?")));
+    let json = serde_json::to_string(&Query::TimeZone { id: None, since_ms: 5 }).unwrap();
+    assert_eq!(json, r#"{"time_zone":{"id":null,"since_ms":5}}"#);
+}

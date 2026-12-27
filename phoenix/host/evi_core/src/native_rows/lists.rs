@@ -229,7 +229,9 @@ unsafe fn name(out: *mut u8, row: *mut u8, tag: *mut u8, key: u64, dm: bool) -> 
                 (key, Place::FriendsList)
             };
             for icon in marks(user, place) {
-                arena.tagged_box(result, &icon.url, 16.0, 3.0, icon.tag);
+                if let Some(url) = icon.picture() {
+                    arena.tagged_box(result, url, 16.0, 3.0, icon.tag);
+                }
             }
         }));
     }

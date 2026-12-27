@@ -8,6 +8,7 @@
 
 mod device;
 mod events;
+mod strings;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,16 +16,22 @@ use std::sync::Mutex;
 
 use device::{device_of, Device};
 use evi_plugin::extensions::ui::{Decorate, Rendered};
+use evi_plugin::extensions::stores::{StoreDomain, StoreFilter};
 use evi_plugin::extensions::{Event, Handle, Reply, Resource};
 use evi_plugin::*;
 use serde::Deserialize;
+use strings::t;
 
 /// Where icons go: a registration's tag, its setting, the row and the place in it
 const PLACES: [(u32, &str, Place, Slot); 3] = [
-    (1, "showInChat", Place::ChatHeader, Slot::BeforeTimestamp),
+    (1, "showInChat", Place::ChatHeader, Slot::AfterBadges),
     (2, "showInMemberList", Place::MemberList, Slot::AfterBadges),
-    (3, "showOnProfiles", Place::Profile, Slot::ProfileBadges),
+    (PROFILES, "showOnProfiles", Place::Profile, Slot::ProfileBadges),
 ];
+const PROFILES: u32 = 3;
+const LANGUAGE: u32 = 4;
+/// Before Timezones' time, as on the desktop
+const PRIORITY: i32 = 1;
 /// People whose icon Evi keeps; past this they're all asked for again
 const ASKED: usize = 4_000;
 /// The timer that finds out who's a bot: reading that takes longer than a row may
@@ -44,7 +51,7 @@ struct State {
     own: Option<Device>,
     /// Whose icon Evi was given
     asked: HashSet<u64>,
-    /// Bots and people, as far as is known: bots get no icon
+    /// Bots and people, as far as is known: bots get no icon in rows
     bots: HashMap<u64, bool>,
     /// Still to find out
     who: Vec<u64>,
@@ -56,7 +63,6 @@ impl State {
         let Some(id) = p.id() else { return false };
         if p.bot() {
             self.bots.insert(id, true);
-            return false;
         }
         let before = self.people.get(&id).and_then(|p| p.device);
         if p.online() {
@@ -81,6 +87,7 @@ pub struct PlatformIndicators {
     /// Held while that place shows icons: dropping one takes them away
     shown: Mutex<HashMap<u32, Handle>>,
     show_own: AtomicBool,
+    _language: Option<Handle>,
 }
 
 impl PlatformIndicators {
@@ -128,7 +135,7 @@ impl PlatformIndicators {
 
     /// The icon after `id`'s name, empty for none. Asked while a row is drawn: never waits. Evi asks
     /// again after `Pass`
-    fn icon(&self, id: u64) -> Reply {
+    fn icon(&self, tag: u32, id: u64) -> Reply {
         let me = self.evi.account_id().is_some_and(|me| me.get() == id);
         let Ok(mut g) = self.state.try_lock() else { return Reply::Pass };
         if g.asked.len() >= ASKED {
@@ -141,7 +148,7 @@ impl PlatformIndicators {
             g.people.get(&id).and_then(|p| p.device)
         };
         let Some(device) = device else { return Reply::Render(Rendered::default()) };
-        if !me {
+        if !me && tag != PROFILES {
             match g.bots.get(&id) {
                 Some(true) => return Reply::Render(Rendered::default()),
                 Some(false) => {}
@@ -155,7 +162,9 @@ impl PlatformIndicators {
                 }
             }
         }
-        Reply::Render(Rendered::svg_piece(device.words(), device.svg(), None))
+        // On profiles it's a picture among the badges
+        let colour = if tag == PROFILES { "#949ba4" } else { "var(--icon-muted)" };
+        Reply::Render(Rendered::svg_piece(device.words(), device.svg(colour), None))
     }
 
     fn is_bot(&self, id: u64) -> bool {
@@ -172,7 +181,9 @@ impl Plugin for PlatformIndicators {
     const EVENTS: &'static str = "READY,READY_SUPPLEMENTAL,PRESENCE_UPDATE,GUILD_MEMBER_LIST_UPDATE,GUILD_MEMBERS_CHUNK,SESSIONS_REPLACE";
 
     fn new(evi: Evi) -> Self {
-        PlatformIndicators { evi, state: Mutex::default(), shown: Mutex::default(), show_own: true.into() }
+        strings::follow(evi);
+        let language = Resource::StoreSubscribe { store: StoreDomain::UserSettings, filter: StoreFilter::default() };
+        PlatformIndicators { evi, state: Mutex::default(), shown: Mutex::default(), show_own: true.into(), _language: evi.register(LANGUAGE, language).ok() }
     }
 
     fn gateway(&self, event: &str, payload: &mut [u8]) {
@@ -228,7 +239,7 @@ impl Plugin for PlatformIndicators {
                     shown.remove(&tag);
                 } else if let std::collections::hash_map::Entry::Vacant(e) = shown.entry(tag) {
                     // Without asking whether Evi has the place: the one on profiles is ready after plugins start
-                    match self.evi.register(tag, Resource::Decorator { target: Decorate::Person { place, slot }, priority: 0 }) {
+                    match self.evi.register(tag, Resource::Decorator { target: Decorate::Person { place, slot }, priority: PRIORITY }) {
                         Ok(handle) => drop(e.insert(handle)),
                         Err(why) => self.evi.log(&format!("no icons in {}: {why:?}", place.name())),
                     }
@@ -239,19 +250,27 @@ impl Plugin for PlatformIndicators {
     }
 
     fn options(&self) -> Vec<Opt> {
+        let switch = |key: &str, label, about| Opt::switch(key, t(label), t(about), true);
         vec![
-            Opt::switch("showOnProfiles", "On profiles", "Next to the badges on someone's profile. Hover it for the words.", true),
-            Opt::switch("showInChat", "In chat", "After the name on each message.", true),
-            Opt::switch("showInMemberList", "In the member list", "After each name in a server's member list.", true),
-            Opt::switch("showOwn", "Your own devices", "Show which of your own devices you're on too.", true),
+            switch("showOnProfiles", "settings.showOnProfiles", "settings.showOnProfiles.description"),
+            switch("showInChat", "settings.showInChat", "settings.showInChat.description"),
+            switch("showInMemberList", "settings.showInMemberList", "settings.showInMemberList.description"),
+            switch("showOwn", "settings.showOwn", "settings.showOwn.description"),
         ]
     }
 
     fn extension(&self, event: Event) -> Reply {
         match event {
-            Event::Render { id, .. } => self.icon(id),
+            Event::Render { tag, id } => self.icon(tag, id),
+            Event::StoreChanged { tag: LANGUAGE, .. } => {
+                if strings::follow(self.evi) {
+                    self.redraw_all();
+                }
+                Reply::Handled
+            }
             // Another account's friends and servers
             Event::AccountChanged(_) => {
+                strings::follow(self.evi);
                 self.redraw_all();
                 Reply::Handled
             }
@@ -332,6 +351,7 @@ mod tests {
         assert_eq!(icon(&p, 7).as_deref(), Some("Online on a console"));
         assert_eq!(icon(&p, 8).as_deref(), Some("Idle on desktop"));
         assert_eq!(icon(&p, 9), None, "a bot");
+        assert!(matches!(p.extension(Event::Render { tag: PROFILES, id: 9 }), Reply::Render(r) if r.pieces[0].text == "Online on the web"), "but on its profile");
         Evi::put_for_tests("user", "7070", r#"{"id":"7070","bot":true}"#);
         send(&p, "PRESENCE_UPDATE", r#"{"user":{"id":"7070"},"status":"online","client_status":{"web":"online"}}"#);
         assert_eq!(icon(&p, 7070), None, "a bot Discord doesn't say is one here");

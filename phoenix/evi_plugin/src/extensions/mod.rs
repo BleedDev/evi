@@ -169,6 +169,9 @@ impl Resource {
             Self::Decorator { target: Decorate::Person { place, slot }, .. } if !slot.fits(*place) => {
                 invalid("slot missing from row")
             }
+            Self::Decorator { target: Decorate::Message { slot }, .. } if !slot.fits(crate::Place::ChatHeader) => {
+                invalid("slot missing from row")
+            }
             Self::Look(Look::PhoenixFonts { main, mono })
                 if [main, mono].iter().any(|s| s.len() > 23 || s.contains(char::is_control)) =>
             {
@@ -373,12 +376,15 @@ pub enum Query {
     HistorySearch(history::SearchQuery),
     /// Whether another installed plugin ID is currently enabled (`bool`).
     PluginEnabled(String),
+    /// How far a time zone ("Europe/Berlin", or this PC's own without one) is ahead of UTC, from then until
+    /// two years from now: an `intl::TimeZone`. `Error::Missing` for one Windows doesn't know.
+    TimeZone { id: Option<String>, since_ms: i64 },
 }
 
 impl Query {
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) => Capability::System,
+            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) | Self::TimeZone { .. } => Capability::System,
             Self::StorageKeys => Capability::Storage,
             Self::Setting(_) => Capability::Settings,
             Self::Themes | Self::Fonts => Capability::Appearance,
@@ -395,6 +401,7 @@ impl Query {
     pub fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Format { language, formats } if !intl::valid(language.as_deref(), formats) => Err(Error::Invalid("a language, a date or a number Evi can't write".into())),
+            Self::TimeZone { id: Some(id), .. } if !intl::zone_valid(id) => Err(Error::Invalid("not a time zone's name".into())),
             Self::Entity(lookup) => lookup.validate().map_err(Error::Invalid),
             Self::Entities(batch) => batch.validate().map_err(Error::Invalid),
             Self::StoreSnapshot(kind) => kind.validate().map_err(Error::Invalid),
@@ -514,6 +521,9 @@ pub enum Event {
     HistoryPage { tag: u32, page: history::HistoryPage },
     /// Terminal completion event for an async history or search job.
     HistoryDone { tag: u32, result: Result<history::HistoryResult, Error> },
+    /// As `Render`, for a `Decorate::Message` decorator: `user` wrote `message`. Asked while the row is
+    /// drawn, once until it's invalidated.
+    RenderMessage { tag: u32, message: u64, user: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -676,6 +686,11 @@ impl Evi {
     /// Dates, numbers and lists in a language (see `intl`), Windows' region without one
     pub fn format(self, language: Option<&str>, formats: Vec<intl::Format>) -> Result<Vec<String>, Error> {
         self.query(Query::Format { language: language.map(str::to_owned), formats })
+    }
+
+    /// A time zone's offsets since then, this PC's own without an `id`. Not while something is drawn.
+    pub fn time_zone(self, id: Option<&str>, since_ms: i64) -> Result<intl::TimeZone, Error> {
+        self.query(Query::TimeZone { id: id.map(str::to_owned), since_ms })
     }
 
     /// Read a typed snapshot from the confirmed account's native stores.

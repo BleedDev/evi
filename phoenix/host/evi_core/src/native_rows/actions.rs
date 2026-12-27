@@ -184,7 +184,9 @@ unsafe fn button(arena: &Arena, container: *mut Div, icon: &RowIcon, frame: &Fra
     if icon.tag != 0 {
         fill(s, tips::background(icon.tag));
     }
-    arena.image_box((&mut cell as *mut Div).cast(), &icon.url, picture(), 0.0);
+    if let Some(url) = icon.picture() {
+        arena.image_box((&mut cell as *mut Div).cast(), url, picture(), 0.0);
+    }
     let circle = hovering.assume_init_mut();
     arena.child((circle as *mut Div).cast(), &mut cell);
     arena.child(container.cast(), circle);

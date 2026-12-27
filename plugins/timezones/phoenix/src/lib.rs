@@ -1,97 +1,168 @@
 //! Timezones for Evi on Phoenix: remember where someone lives and see what time it is there.
 //!
-//! - Set it from someone's right-click menu: a city, a country, "EST" or "UTC+3".
-//! - Their time is under their name in your DMs, and a small clock shows it in chat, on profiles and
-//!   in the member list. Its face is filled while it's night there.
+//! - Set it from someone's right-click menu, in a picker of every zone: a city, a country, "EST" or "UTC+3".
+//! - Their time is after their name in chat and in the member list, and on profiles a small clock shows it.
 //! - Kept on this PC in the form Evi on desktop kept it, and taken over from there the first time.
-//! - Once a minute the clocks that are on screen are asked for again, no others.
+//! - Once a minute the times that are on screen are asked for again, no others.
 
+mod clock;
+mod strings;
 mod table;
+mod views;
 mod zones;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
-use evi_plugin::data::{display_name, now_ms};
-use evi_plugin::extensions::ui::{Decorate, Rendered};
-use evi_plugin::extensions::{Event, Handle, Reply, Resource};
+use clock::Clock;
+use evi_plugin::data::now_ms;
+use evi_plugin::extensions::stores::{StoreDomain, StoreFilter, StoreKind, UserSettings};
+use evi_plugin::extensions::ui::{Decorate, Piece, Rendered};
+use evi_plugin::extensions::{Event, Handle, Input, Reply, Resource};
 use evi_plugin::*;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
-use zones::{difference, offset_label, Zone};
+use strings::{t, tv};
+use views::{Picker, PICK};
+use zones::Zone;
 
 /// Where people's zones are saved, and their key in desktop's settings
 const ZONES: &str = "zones";
-/// The dialog that sets one
-const PICK: &str = "pick";
 /// Timers: the next minute, and finding out names
 const MINUTE: &str = "minute";
 const NAMES: &str = "names";
-/// Zones the dialog lists at once
-const LISTED: usize = 12;
-/// Where clocks go: a registration's tag, its setting, whether that's on at first, the row and the
-/// place in it
-const PLACES: [(u32, &str, bool, Place, Slot); 3] = [
-    (1, "showInChat", true, Place::ChatHeader, Slot::BeforeTimestamp),
-    (2, "showInMemberList", false, Place::MemberList, Slot::AfterBadges),
-    (3, "showOnProfiles", true, Place::Profile, Slot::ProfileBadges),
-];
+/// What's registered
+const CHAT: u32 = 1;
+const MEMBERS: u32 = 2;
+const PROFILES: u32 = 3;
+const PICKER: u32 = 4;
+const PEOPLE: u32 = 5;
+const LANGUAGE: u32 = 6;
 
-#[derive(Default)]
+type Zones = Vec<(u64, &'static Zone)>;
+
 struct State {
-    zones: BTreeMap<u64, &'static Zone>,
+    /// In the order they were set
+    zones: Zones,
     names: HashMap<u64, String>,
-    /// Whose clock Evi was given since the last minute
+    clock: Clock,
+    /// What `clock` was made for: Discord's language and the format setting
+    language: String,
+    format: String,
+    /// Whose time Evi was given since the last minute
     asked: HashSet<u64>,
-    in_dms: bool,
-    clock24: bool,
-    /// Who the dialog is for, and its search
-    who: u64,
+    /// Who the picker is open for, and its search
+    who: Option<u64>,
     query: String,
 }
 
 pub struct Timezones {
     evi: Evi,
     state: Mutex<State>,
-    /// Held while that place shows clocks: dropping one takes them away
-    shown: Mutex<HashMap<u32, Handle>>,
+    /// Held while that place shows times: dropping one takes them away
+    shown: Mutex<HashMap<u32, (Resource, Handle)>>,
+    picker: Mutex<Option<Handle>>,
+    people: Mutex<Option<Handle>>,
+    _language: Option<Handle>,
 }
 
-fn unix() -> i64 {
-    (now_ms() / 1000) as i64
+fn now() -> i64 {
+    now_ms() as i64
 }
 
-fn saved(v: &Value) -> BTreeMap<u64, &'static Zone> {
-    let people = v.as_object().into_iter().flatten();
-    people.filter_map(|(id, zone)| Some((id.parse().ok().filter(|id| *id != 0)?, zones::find(zone.as_str()?)?))).collect()
+/// When a message was sent, by its id
+fn sent(message: u64) -> i64 {
+    (message >> 22) as i64 + 1_420_070_400_000
 }
 
-/// Minutes since 1970 on the clock there
-fn local(zone: &Zone, unix: i64) -> i64 {
-    unix.div_euclid(60) + i64::from(zone.offset(unix))
+/// `{"42":"Europe/Berlin"}` in its own order. What isn't a person or a zone is left out
+#[derive(Default)]
+struct Saved(Zones);
+
+impl<'de> Deserialize<'de> for Saved {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct People;
+        impl<'de> Visitor<'de> for People {
+            type Value = Saved;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("zones by person")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Saved, A::Error> {
+                let mut people = Zones::new();
+                while let Some(id) = map.next_key::<String>()? {
+                    let zone = map.next_value::<Value>()?;
+                    let Some(id) = id.parse::<u64>().ok().filter(|id| *id != 0) else { continue };
+                    let Some(zone) = zone.as_str().and_then(zones::find) else { continue };
+                    put(&mut people, id, Some(zone));
+                }
+                Ok(Saved(people))
+            }
+        }
+        from.deserialize_map(People)
+    }
 }
 
-fn clock(minutes: i64, clock24: bool) -> String {
-    let m = minutes.rem_euclid(1440) as i32;
-    if clock24 { format!("{:02}:{:02}", m / 60, m % 60) } else { Evi::clock(m) }
+/// Desktop's settings, of which only the zones are read
+struct Desktop(Saved);
+
+impl<'de> Deserialize<'de> for Desktop {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Settings;
+        impl<'de> Visitor<'de> for Settings {
+            type Value = Desktop;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("settings")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Desktop, A::Error> {
+                let mut zones = Saved::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == ZONES { zones = map.next_value()? } else { map.next_value::<IgnoredAny>()?; }
+                }
+                Ok(Desktop(zones))
+            }
+        }
+        from.deserialize_map(Settings)
+    }
 }
 
-/// 1970 began on a Thursday
-fn weekday(minutes: i64) -> &'static str {
-    ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][minutes.div_euclid(1440).rem_euclid(7) as usize]
+fn put(people: &mut Zones, id: u64, zone: Option<&'static Zone>) {
+    match (people.iter().position(|(who, _)| *who == id), zone) {
+        (Some(n), Some(zone)) => people[n].1 = zone,
+        (Some(n), None) => drop(people.remove(n)),
+        (None, Some(zone)) => people.push((id, zone)),
+        (None, None) => {}
+    }
 }
 
-/// A clock face with their time, to five minutes; filled from 9 PM to 7 AM
-fn face(minutes: i64) -> String {
-    let m = minutes.rem_euclid(1440) / 5 * 5;
-    let hand = |turn: f64, length: f64| {
-        let (y, x) = (turn * std::f64::consts::TAU).sin_cos();
-        format!("M12 12L{:.1} {:.1}", 12. + y * length, 12. - x * length)
-    };
-    let hands = hand((m % 720) as f64 / 720., 4.5) + &hand((m % 60) as f64 / 60., 6.5);
-    let (fill, colour) = if (7 * 60..21 * 60).contains(&m) { ("none", "#949ba4") } else { ("#949ba4", "#2b2d31") };
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="{fill}" stroke="#949ba4" stroke-width="2"/><path d="{hands}" fill="none" stroke="{colour}" stroke-width="2" stroke-linecap="round"/></svg>"##
-    )
+fn written(people: &Zones) -> String {
+    let each: Vec<String> = people.iter().map(|(id, zone)| format!(r#""{id}":"{}""#, zone.id)).collect();
+    format!("{{{}}}", each.join(","))
+}
+
+impl State {
+    fn zone(&self, id: u64) -> Option<&'static Zone> {
+        self.zones.iter().find(|(who, _)| *who == id).map(|(_, zone)| *zone)
+    }
+
+    /// "Istanbul · 3:42 PM"
+    fn there(&self, zone: &Zone) -> String {
+        format!("{} · {}", zone.city(), self.clock.time(zone, now(), false))
+    }
+
+    fn name(&self, id: u64) -> &str {
+        self.names.get(&id).map_or(t("user.them"), String::as_str)
+    }
+
+    fn people(&self) -> Resource {
+        let list: Vec<(String, String)> = self.zones.iter().map(|(id, zone)| (self.name(*id).to_string(), self.there(zone))).collect();
+        views::people(&list)
+    }
+
+    fn picker(&self) -> Resource {
+        let Some(who) = self.who else { return views::closed() };
+        Picker { name: self.name(who), current: self.zone(who), query: &self.query, clock: &self.clock, now_ms: now() }.view()
+    }
 }
 
 impl Timezones {
@@ -99,115 +170,228 @@ impl Timezones {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Evi asks for these people's clocks again, and for the lines in your DMs
-    fn redraw(&self, ids: impl IntoIterator<Item = u64>) {
-        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        for id in ids {
-            for handle in shown.values() {
-                let _ = handle.invalidate(Some(id));
+    /// The picker and the people list as they are now
+    fn redraw_views(&self) {
+        let (people, picker) = {
+            let g = self.lock();
+            (g.people(), g.who.map(|_| g.picker()))
+        };
+        for (at, view) in [(&self.people, Some(people)), (&self.picker, picker)] {
+            if let (Some(handle), Some(view)) = (&*at.lock().unwrap_or_else(|e| e.into_inner()), view) {
+                let _ = handle.update(view);
             }
         }
-        drop(shown);
-        self.evi.refresh();
+    }
+
+    /// After a zone, a setting or the language changed: every time again
+    fn redraw(&self) {
+        for (_, handle) in self.shown.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            let _ = handle.invalidate(None);
+        }
+        self.redraw_views();
     }
 
     fn next_minute(&self) {
         self.evi.timer(MINUTE, 60_000 - now_ms() % 60_000 + 50);
     }
 
+    /// Follows Discord's language and the format setting. Whether anything changed
+    fn learn(&self, format: Option<&str>) -> bool {
+        strings::follow(self.evi);
+        let settings = self.evi.store_snapshot::<UserSettings>(StoreKind::UserSettings);
+        let language = settings.ok().and_then(|s| s.locale).filter(|l| !l.is_empty());
+        let (language, format, zones) = {
+            let g = self.lock();
+            let language = language.unwrap_or_else(|| g.language.clone());
+            let format = format.unwrap_or(&g.format).to_string();
+            if g.language == language && g.format == format {
+                return false;
+            }
+            (language, format, g.zones.clone())
+        };
+        let clock = Clock::learn(self.evi, &language, &format, zones.iter().map(|(_, zone)| *zone));
+        let mut g = self.lock();
+        (g.clock, g.language, g.format) = (clock, language, format);
+        true
+    }
+
     /// Sets or forgets someone's zone
     fn set(&self, id: u64, zone: Option<&'static Zone>) {
         let text = {
             let mut g = self.lock();
-            match zone {
-                Some(zone) => g.zones.insert(id, zone),
-                None => g.zones.remove(&id),
-            };
+            if let Some(zone) = zone {
+                g.clock.meet(self.evi, zone);
+            }
+            put(&mut g.zones, id, zone);
             written(&g.zones)
         };
         if !self.evi.save(ZONES, &text) {
             self.evi.log("couldn't save");
         }
-        self.redraw([id]);
+        self.redraw();
         self.next_minute();
     }
 
     /// Someone's name, looked up once. Not while something is drawn: it reads a file
-    fn name(&self, id: u64) -> String {
-        if let Some(name) = self.lock().names.get(&id) {
-            return name.clone();
+    fn find_name(&self, id: u64) {
+        if self.lock().names.contains_key(&id) {
+            return;
         }
         let user = self.evi.user(&id.to_string()).and_then(|u| serde_json::from_str::<Value>(&u).ok());
-        match user.as_ref().map(display_name).filter(|n| n != "Unknown user") {
-            Some(name) => self.lock().names.entry(id).or_insert(name).clone(),
-            None => "them".into(),
+        let name = user.as_ref().and_then(|u| ["global_name", "username"].iter().filter_map(|k| u.get(*k)?.as_str()).find(|n| !n.trim().is_empty()));
+        if let Some(name) = name {
+            self.lock().names.insert(id, name.to_string());
         }
     }
 
     fn pick(&self, id: u64) {
-        self.name(id);
+        self.find_name(id);
         {
             let mut g = self.lock();
-            g.who = id;
-            g.query.clear();
+            (g.who, g.query) = (Some(id), String::new());
         }
+        self.redraw_views();
         self.evi.show(PICK);
     }
 
-    fn choose(&self, zone: Option<&'static Zone>) {
-        let id = self.lock().who;
-        self.set(id, zone);
-        self.evi.hide(PICK);
-        let name = self.name(id);
-        self.evi.toast(zone.map_or_else(|| format!("Timezone removed for {name}"), |z| format!("Timezone set for {name}: {}", z.city())), Tone::Success);
+    /// The picker is gone, or goes now
+    fn close(&self, hide: bool) {
+        {
+            let mut g = self.lock();
+            (g.who, g.query) = (None, String::new());
+        }
+        if hide {
+            self.evi.hide(PICK);
+        }
     }
 
-    /// The clock after `id`'s name, empty for none. Asked while a row is drawn: never waits. Evi
-    /// asks again after `Pass`
-    fn icon(&self, id: u64) -> Reply {
+    fn choose(&self, zone: &'static Zone) {
+        let Some(id) = self.lock().who else { return };
+        self.set(id, Some(zone));
+        let text = tv("toast.set", &[("name", self.lock().name(id)), ("city", &zone.city())]);
+        self.evi.toast(text, Tone::Success);
+        self.close(true);
+    }
+
+    /// The time after `user`'s name, or the clock on their profile; empty for none. Asked while a row is
+    /// drawn: never waits. Evi asks again after `Pass`
+    fn time(&self, tag: u32, user: u64, message: Option<u64>) -> Reply {
         let Ok(mut g) = self.state.try_lock() else { return Reply::Pass };
-        let Some(zone) = g.zones.get(&id).copied() else { return Reply::Render(Rendered::default()) };
-        g.asked.insert(id);
-        let now = unix();
-        let there = local(zone, now);
-        let offset = zone.offset(now);
-        let words = format!("Their time: {} {} ({}) · {}", weekday(there), clock(there, g.clock24), offset_label(offset), difference(offset, self.evi.utc_offset()));
-        Reply::Render(Rendered::svg_piece(words, face(there), None))
+        let Some(zone) = g.zone(user) else { return Reply::Render(Rendered::default()) };
+        if message.is_none() {
+            g.asked.insert(user);
+        }
+        let at = message.map_or_else(now, sent);
+        let there = g.clock.there(zone, at);
+        let tip = there.tooltip(t(if message.is_some() { "tooltip.sent" } else { "tooltip.theirs" }));
+        let piece = match tag {
+            CHAT => Piece::small_text(there.short, 12, tip),
+            MEMBERS => Piece::small_text(there.short, 11, tip),
+            _ => return Reply::Render(Rendered::svg_piece(tip, g.clock.face(zone, at), None)),
+        };
+        Reply::Render(Rendered { pieces: vec![piece], ..Rendered::default() })
     }
-}
 
-fn written(zones: &BTreeMap<u64, &'static Zone>) -> String {
-    Value::Object(zones.iter().map(|(id, z)| (id.to_string(), z.id.into())).collect()).to_string()
+    /// Registers what the settings ask for and lets go of the rest
+    fn show_in(&self, wanted: [(u32, bool, Decorate); 3]) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        for (tag, on, target) in wanted {
+            let resource = Resource::Decorator { target, priority: 0 };
+            if shown.get(&tag).is_some_and(|(now, _)| on && *now == resource) {
+                continue;
+            }
+            shown.remove(&tag);
+            if !on {
+                continue;
+            }
+            // Without asking whether Evi has the place: the one on profiles is ready after plugins start
+            match self.evi.register(tag, resource.clone()) {
+                Ok(handle) => drop(shown.insert(tag, (resource, handle))),
+                Err(why) => self.evi.log(&format!("no times in {target:?}: {why:?}")),
+            }
+        }
+    }
+
+    fn picked(&self, node: u32, input: Input) -> Reply {
+        match (node, input) {
+            (views::ROOT, Input::Closed) => self.close(false),
+            (views::CLOSE, Input::Press) => self.close(true),
+            (views::SEARCH, Input::Input(text)) => {
+                self.lock().query = text;
+                self.redraw_views();
+            }
+            (node, Input::Press) => {
+                let zone = node.checked_sub(views::FIRST).and_then(|n| zones::all().get(n as usize));
+                if let Some(zone) = zone {
+                    self.choose(zone);
+                }
+            }
+            _ => return Reply::Pass,
+        }
+        Reply::Handled
+    }
 }
 
 impl Plugin for Timezones {
     fn new(evi: Evi) -> Self {
-        let zones = evi.load(ZONES).and_then(|t| serde_json::from_str(&t).ok()).map(|v| saved(&v)).unwrap_or_default();
-        let p = Timezones { evi, state: Mutex::new(State { zones, in_dms: true, ..Default::default() }), shown: Mutex::default() };
-        p.next_minute();
-        p.evi.timer(NAMES, 0);
-        p
+        let zones = evi.load(ZONES).and_then(|text| serde_json::from_str::<Saved>(&text).ok()).unwrap_or_default().0;
+        let state = State {
+            zones,
+            names: HashMap::new(),
+            clock: Clock::new(),
+            language: "en-US".into(),
+            format: String::new(),
+            asked: HashSet::new(),
+            who: None,
+            query: String::new(),
+        };
+        let language = Resource::StoreSubscribe { store: StoreDomain::UserSettings, filter: StoreFilter::default() };
+        let plugin = Timezones {
+            evi,
+            state: Mutex::new(state),
+            shown: Mutex::default(),
+            picker: Mutex::default(),
+            people: Mutex::default(),
+            _language: evi.register(LANGUAGE, language).ok(),
+        };
+        plugin.learn(Some("auto"));
+        let (people, picker) = {
+            let g = plugin.lock();
+            (g.people(), g.picker())
+        };
+        for (at, tag, view) in [(&plugin.people, PEOPLE, people), (&plugin.picker, PICKER, picker)] {
+            match evi.register(tag, view) {
+                Ok(handle) => *at.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
+                Err(why) => evi.log(&format!("no window: {why:?}")),
+            }
+        }
+        plugin.next_minute();
+        evi.timer(NAMES, 0);
+        plugin
     }
 
     fn timer(&self, id: &str) {
         match id {
             MINUTE => {
-                let (asked, dms) = {
-                    let mut g = self.lock();
-                    (std::mem::take(&mut g.asked), g.in_dms && !g.zones.is_empty())
-                };
-                if dms || !asked.is_empty() {
-                    self.redraw(asked);
+                let asked = std::mem::take(&mut self.lock().asked);
+                for (resource, handle) in self.shown.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                    // When a message was sent stays the same
+                    if !matches!(resource, Resource::Decorator { target: Decorate::Message { .. }, .. }) {
+                        for id in &asked {
+                            let _ = handle.invalidate(Some(*id));
+                        }
+                    }
                 }
-                if !self.lock().zones.is_empty() {
+                self.redraw_views();
+                let g = self.lock();
+                if !g.zones.is_empty() || g.who.is_some() {
                     self.next_minute();
                 }
             }
             NAMES => {
-                let ids: Vec<u64> = self.lock().zones.keys().copied().collect();
-                for id in ids {
-                    self.name(id);
-                }
+                let ids: Vec<u64> = self.lock().zones.iter().map(|(id, _)| *id).collect();
+                ids.into_iter().for_each(|id| self.find_name(id));
+                self.redraw_views();
             }
             _ => {}
         }
@@ -216,13 +400,13 @@ impl Plugin for Timezones {
     fn settings(&self, json: &str) {
         let v: Value = serde_json::from_str(json).unwrap_or_default();
         let on = |key: &str, default: bool| v.get(key).and_then(Value::as_bool).unwrap_or(default);
-        let desktop = v.get(ZONES).map(saved).unwrap_or_default();
+        let chosen = |key: &str| v.get(key).and_then(Value::as_str);
+        let desktop = serde_json::from_str::<Desktop>(json).map(|d| d.0 .0).unwrap_or_default();
         let taken = {
             let mut g = self.lock();
-            g.in_dms = on("showInDms", true);
-            g.clock24 = v.get("timeFormat").and_then(Value::as_str) == Some("24h");
             let first = g.zones.is_empty() && !desktop.is_empty() && self.evi.load(ZONES).is_none();
             first.then(|| {
+                desktop.iter().for_each(|(_, zone)| g.clock.meet(self.evi, zone));
                 g.zones = desktop;
                 written(&g.zones)
             })
@@ -232,68 +416,45 @@ impl Plugin for Timezones {
             self.evi.timer(NAMES, 0);
             self.next_minute();
         }
-        {
-            let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-            for (tag, key, default, place, slot) in PLACES {
-                if !on(key, default) {
-                    shown.remove(&tag);
-                } else if let std::collections::hash_map::Entry::Vacant(e) = shown.entry(tag) {
-                    // Without asking whether Evi has the place: the one on profiles is ready after plugins start
-                    match self.evi.register(tag, Resource::Decorator { target: Decorate::Person { place, slot }, priority: 0 }) {
-                        Ok(handle) => drop(e.insert(handle)),
-                        Err(why) => self.evi.log(&format!("no clocks in {}: {why:?}", place.name())),
-                    }
-                }
-            }
-        }
-        let all: Vec<u64> = self.lock().zones.keys().copied().collect();
-        self.redraw(all);
+        self.learn(Some(chosen("timeFormat").unwrap_or("auto")));
+        let slot = Slot::AfterBadges;
+        let chat = match chosen("chatTime") {
+            Some("sent") => Decorate::Message { slot },
+            _ => Decorate::Person { place: Place::ChatHeader, slot },
+        };
+        self.show_in([
+            (CHAT, on("showInChat", true), chat),
+            (MEMBERS, on("showInMemberList", false), Decorate::Person { place: Place::MemberList, slot }),
+            (PROFILES, on("showOnProfiles", true), Decorate::Person { place: Place::Profile, slot: Slot::ProfileBadges }),
+        ]);
+        self.redraw();
     }
 
     fn options(&self) -> Vec<Opt> {
+        let switch = |key: &str, label, about, default| Opt::switch(key, t(label), t(about), default);
         vec![
-            Opt::select("timeFormat", "Time format", "", "auto", &[("auto", "Like Discord"), ("12h", "12-hour (3:42 PM)"), ("24h", "24-hour (15:42)")]),
-            Opt::switch("showInDms", "In your DMs", "Their time under their name.", true),
-            Opt::switch("showInChat", "In chat", "A small clock on each message, filled while it's night there.", true),
-            Opt::switch("showOnProfiles", "On profiles", "A clock next to the badges; hover it for their time.", true),
-            Opt::switch("showInMemberList", "In the member list", "A small clock after each name.", false),
+            Opt::select("timeFormat", t("settings.timeFormat"), t("settings.timeFormat.description"), "auto", &[
+                ("auto", t("settings.timeFormat.auto")),
+                ("12h", t("settings.timeFormat.12h")),
+                ("24h", t("settings.timeFormat.24h")),
+            ]),
+            Opt::select("chatTime", t("settings.chatTime"), t("settings.chatTime.description"), "current", &[
+                ("current", t("settings.chatTime.current")),
+                ("sent", t("settings.chatTime.sent")),
+            ]),
+            switch("showInChat", "settings.inChat", "settings.inChat.description", true),
+            switch("showOnProfiles", "settings.onProfiles", "settings.onProfiles.description", true),
+            switch("showInMemberList", "settings.inMemberList", "settings.inMemberList.description", false),
         ]
-    }
-
-    fn panel(&self) -> Vec<Row> {
-        let g = self.lock();
-        if g.zones.is_empty() {
-            return vec![Row::info("People", "Nobody yet. Right-click someone and choose Set Timezone.")];
-        }
-        let now = unix();
-        let mut people: Vec<Row> = g
-            .zones
-            .iter()
-            .map(|(id, zone)| {
-                let name = g.names.get(id).cloned().unwrap_or_else(|| format!("User {id}"));
-                Row::action(id.to_string(), name, format!("{} · {}", zone.city(), clock(local(zone, now), g.clock24)), "Change")
-            })
-            .collect();
-        people.sort_by_cached_key(|r| r.title.to_lowercase());
-        people
-    }
-
-    fn pressed(&self, id: &str) {
-        if let Ok(id) = id.parse() {
-            self.pick(id);
-        }
     }
 
     fn menu(&self, target: &MenuTarget) -> Vec<MenuItem> {
         let id = target.user.as_deref().and_then(|id| id.parse::<u64>().ok()).filter(|_| target.kind == MenuKind::User);
-        let Some(id) = id.filter(|id| self.evi.account_id().is_none_or(|me| me.get() != *id)) else { return Vec::new() };
+        let Some(id) = id else { return Vec::new() };
         let g = self.lock();
-        let set = MenuItem::new("set", "Set Timezone");
-        match g.zones.get(&id) {
-            Some(zone) => vec![
-                set.subtext(&format!("{} · {}", zone.city(), clock(local(zone, unix()), g.clock24))),
-                MenuItem::new("remove", "Remove Timezone").danger(),
-            ],
+        let set = MenuItem::new("set", t("menu.set"));
+        match g.zone(id) {
+            Some(zone) => vec![set.subtext(&g.there(zone)), MenuItem::new("remove", t("menu.remove")).danger()],
             None => vec![set],
         }
     }
@@ -307,80 +468,24 @@ impl Plugin for Timezones {
         }
     }
 
-    fn dialog(&self, id: &str) -> Option<Dialog> {
-        if id != PICK {
-            return None;
-        }
-        let g = self.lock();
-        let now = unix();
-        let current = g.zones.get(&g.who).copied();
-        let hint = match current {
-            Some(z) => format!("Now {}, {} {} there.", z.city(), weekday(local(z, now)), clock(local(z, now), g.clock24)),
-            None => "Search a city, a region, an abbreviation like EST, or an offset like UTC+3.".into(),
-        };
-        let mut d = Dialog::new(&format!("Set timezone for {}", g.names.get(&g.who).map_or("them", String::as_str)))
-            .item(Item::text(&hint))
-            .item(Opt::text("query", "Search", "", &g.query, "Istanbul, PST, UTC+3…").max(64));
-        let found = zones::search(&g.query, now);
-        let searched = !g.query.trim().is_empty();
-        if searched {
-            for zone in found.iter().take(LISTED) {
-                let about = [zone.region(), offset_label(zone.offset(now)), clock(local(zone, now), g.clock24)];
-                let about = about.iter().filter(|s| !s.is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ");
-                d = d.item(Row::action(zone.id, zone.city(), about, "Choose"));
-            }
-            match found.len() {
-                0 => d = d.item(Item::text(&format!("No timezone matches “{}”.", g.query.trim()))),
-                n if n > LISTED => d = d.item(Item::text(&format!("{} more. Type more to narrow it down.", n - LISTED))),
-                _ => {}
-            }
-        }
-        if current.is_some() {
-            d = d.button(Button::new("remove", "Remove").danger());
-        }
-        d = d.button(Button::new("cancel", "Cancel"));
-        if let Some(first) = found.first().filter(|_| searched) {
-            d = d.button(Button::new("first", &format!("Choose {}", first.city())).primary());
-        }
-        Some(d)
-    }
-
-    fn input(&self, dialog: &str, id: &str, value: &str) {
-        if dialog != PICK {
-            return;
-        }
-        match id {
-            "" => {}
-            "query" => self.lock().query = value.into(),
-            "cancel" => drop(self.evi.hide(PICK)),
-            "remove" => self.choose(None),
-            "first" => {
-                let first = zones::search(&self.lock().query, unix()).first().copied();
-                if first.is_some() {
-                    self.choose(first);
-                }
-            }
-            zone => {
-                if let Some(zone) = zones::find(zone) {
-                    self.choose(Some(zone));
-                }
-            }
-        }
-    }
-
-    /// "3:42 PM · 2h ahead of you". Asked while the DM list is drawn: never waits
-    fn under_name(&self, user: &str) -> Option<String> {
-        let g = self.state.try_lock().ok().filter(|g| g.in_dms)?;
-        let zone = g.zones.get(&user.parse().ok()?)?;
-        let now = unix();
-        Some(format!("{} · {}", clock(local(zone, now), g.clock24), difference(zone.offset(now), self.evi.utc_offset())))
-    }
-
     fn extension(&self, event: Event) -> Reply {
         match event {
-            Event::Render { id, .. } => self.icon(id),
-            _ => Reply::Pass,
+            Event::Render { tag, id } => return self.time(tag, id, None),
+            Event::RenderMessage { tag, message, user } => return self.time(tag, user, Some(message)),
+            Event::Input { tag: PICKER, node, input, .. } => return self.picked(node, input),
+            Event::Input { tag: PEOPLE, node, input: Input::Press, .. } => {
+                let nth = node.checked_sub(views::change(0)).map(|n| n as usize / 2);
+                let Some(id) = nth.and_then(|n| self.lock().zones.get(n).map(|(id, _)| *id)) else { return Reply::Pass };
+                if node % 2 == 0 { self.pick(id) } else { self.set(id, None) }
+            }
+            Event::StoreChanged { tag: LANGUAGE, .. } | Event::AccountChanged(_) => {
+                if self.learn(None) {
+                    self.redraw();
+                }
+            }
+            _ => return Reply::Pass,
         }
+        Reply::Handled
     }
 }
 
@@ -389,6 +494,7 @@ export!(Timezones);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evi_plugin::extensions::ui::{Node, Widget};
 
     /// One test at a time: `Evi::for_tests` keeps one storage
     fn plugin(settings: &str) -> (MutexGuard<'static, ()>, Timezones) {
@@ -406,81 +512,125 @@ mod tests {
         MenuTarget { kind: MenuKind::User, user: Some(user.into()), ..Default::default() }
     }
 
-    fn icon(p: &Timezones, id: u64) -> Option<String> {
-        match p.extension(Event::Render { tag: 1, id }) {
-            Reply::Render(r) => r.pieces.first().map(|p| p.text.clone()),
+    fn drawn(p: &Timezones, event: Event) -> Option<Piece> {
+        match p.extension(event) {
+            Reply::Render(r) => r.pieces.into_iter().next(),
             other => panic!("{other:?}"),
         }
     }
 
-    fn buttons(p: &Timezones) -> Vec<String> {
-        p.dialog(PICK).unwrap().buttons.into_iter().map(|b| b.label).collect()
+    fn texts(view: Resource) -> Vec<String> {
+        fn add(node: &Node, out: &mut Vec<String>) {
+            if let Widget::Text { value, .. } = node.widget.plain() { out.push(value.clone()); }
+            node.children.iter().for_each(|c| add(c, out));
+        }
+        view.validate().unwrap();
+        let Resource::View { root, .. } = view else { panic!() };
+        let mut out = vec![];
+        add(&root, &mut out);
+        out
+    }
+
+    fn press(p: &Timezones, tag: u32, node: u32, input: Input) {
+        assert_eq!(p.extension(Event::Input { tag, node, input, here: None }), Reply::Handled);
+    }
+
+    fn nth(zone: &str) -> u32 {
+        views::FIRST + zones::all().iter().position(|z| z.id == zone).unwrap() as u32
     }
 
     /// `Evi::for_tests` is at UTC, and you're user 1
     #[test]
     fn set_from_the_menu_shown_then_removed() {
         let (_alone, p) = plugin("{}");
-        assert!(p.menu(&on("1")).is_empty(), "you");
-        assert_eq!(p.menu(&on("7")), [MenuItem::new("set", "Set Timezone")]);
-        assert_eq!((icon(&p, 7), p.under_name("7")), (None, None));
+        for who in ["1", "7"] {
+            assert_eq!(p.menu(&on(who)), [MenuItem::new("set", "Set Timezone")], "yourself too");
+        }
+        let chat = || Event::Render { tag: CHAT, id: 7 };
+        assert_eq!(drawn(&p, chat()), None);
         p.menu_pressed("set", &on("7"));
-        assert_eq!(p.dialog(PICK).unwrap().title, "Set timezone for Ada");
-        assert_eq!(buttons(&p), ["Cancel"]);
-        p.input(PICK, "query", "india");
-        assert_eq!(buttons(&p), ["Cancel", "Choose Kolkata"]);
-        p.input(PICK, "first", "");
-        assert!(p.under_name("7").unwrap().ends_with(" · 5h 30m ahead of you"));
-        let words = icon(&p, 7).unwrap();
-        assert!(words.starts_with("Their time: ") && words.ends_with(" (UTC+5:30) · 5h 30m ahead of you") && words.len() < 120, "{words}");
-        assert!(p.menu(&on("7"))[0].subtext.as_deref().unwrap().starts_with("Kolkata · "));
+        let shown = texts(p.lock().picker());
+        assert_eq!(shown[..2], ["Set timezone for Ada", "Search a city, a region, an abbreviation like EST, or an offset like UTC+3."]);
+        assert!(shown.len() > 4 * 400, "every zone");
+        press(&p, PICKER, views::SEARCH, Input::Input("india".into()));
+        assert_eq!(texts(p.lock().picker())[2..5], ["Kolkata", "Asia", "UTC+5:30"]);
+        press(&p, PICKER, nth("Asia/Kolkata"), Input::Press);
+        assert_eq!(p.lock().who, None);
+        assert!(Evi::shown_for_tests().ends_with(&[("hide", PICK.into())]));
+
+        let time = drawn(&p, chat()).unwrap();
+        assert_eq!(time.px, Some(12));
+        let tip = time.tip.unwrap();
+        assert!(tip.starts_with("Their time: ") && tip.ends_with(" (UTC+5:30) · 5h 30m ahead of you") && tip.contains(&time.text), "{tip}");
+        assert_eq!(drawn(&p, Event::Render { tag: MEMBERS, id: 7 }).unwrap().px, Some(11));
+        assert_eq!(drawn(&p, Event::Render { tag: PROFILES, id: 7 }).unwrap().icons.len(), 1);
+        let menu = p.menu(&on("7"));
+        assert!(menu[0].subtext.as_deref().unwrap().starts_with("Kolkata · ") && menu[1] == MenuItem::new("remove", "Remove Timezone").danger());
         assert_eq!(p.evi.load(ZONES).as_deref(), Some(r#"{"7":"Asia/Kolkata"}"#));
-        assert_eq!(p.panel()[0].title, "Ada");
         p.menu_pressed("remove", &on("7"));
-        assert_eq!((icon(&p, 7), p.under_name("7"), p.evi.load(ZONES).as_deref()), (None, None, Some("{}")));
+        assert_eq!((drawn(&p, chat()), p.evi.load(ZONES).as_deref()), (None, Some("{}")));
     }
 
     #[test]
-    fn desktops_are_taken_over_once() {
-        let settings = r#"{"zones":{"7":"Asia/Calcutta","8":"Nowhere/Else","x":"UTC"},"timeFormat":"24h"}"#;
+    fn when_the_message_was_sent() {
+        let (_alone, p) = plugin(r#"{"chatTime":"sent","timeFormat":"24h"}"#);
+        p.set(7, zones::find("Asia/Tokyo"));
+        // 2026-07-01 12:00 UTC
+        let message = ((1_782_907_200_000_u64 - 1_420_070_400_000) << 22) + 5;
+        let time = drawn(&p, Event::RenderMessage { tag: CHAT, message, user: 7 }).unwrap();
+        assert_eq!((time.text.as_str(), time.tip.as_deref()), ("21:00", Some("Their time when sent: Wed 21:00 (UTC+9) · 9h ahead of you")));
+        assert!(p.lock().asked.is_empty(), "it doesn't change by the minute");
+        assert_eq!(drawn(&p, Event::RenderMessage { tag: CHAT, message, user: 8 }), None);
+    }
+
+    #[test]
+    fn desktops_are_taken_over_once_in_their_order() {
+        let settings = r#"{"zones":{"900":"Europe/Paris","7":"Asia/Calcutta","8":"Nowhere/Else","x":"UTC"},"timeFormat":"24h"}"#;
         let (_alone, p) = plugin(settings);
-        assert_eq!(p.evi.load(ZONES).as_deref(), Some(r#"{"7":"Asia/Kolkata"}"#));
-        p.menu_pressed("remove", &on("7"));
+        assert_eq!(p.evi.load(ZONES).as_deref(), Some(r#"{"900":"Europe/Paris","7":"Asia/Kolkata"}"#));
+        for who in ["7", "900"] {
+            p.menu_pressed("remove", &on(who));
+        }
         p.settings(settings);
-        assert_eq!(p.panel()[0].title, "People", "removed stays removed");
+        assert_eq!(texts(p.lock().people()), ["People", "Nobody yet. Right-click someone and choose Set Timezone."], "removed stays removed");
+    }
+
+    #[test]
+    fn the_people_list() {
+        let (_alone, p) = plugin("{}");
+        p.set(900, zones::find("UTC"));
+        p.set(7, zones::find("Europe/Paris"));
+        p.set(900, zones::find("Asia/Tokyo"));
+        p.timer(NAMES);
+        let shown = texts(p.lock().people());
+        assert_eq!((shown.len(), shown[1].as_str(), shown[5].as_str()), (9, "them", "Ada"), "a new zone keeps its place");
+        assert!(shown[2].starts_with("Tokyo · ") && shown[3..5] == ["Change", "Remove"]);
+        press(&p, PEOPLE, views::change(1), Input::Press);
+        assert_eq!(p.lock().who, Some(7));
+        press(&p, PICKER, views::ROOT, Input::Closed);
+        press(&p, PEOPLE, views::remove(0), Input::Press);
+        assert_eq!(p.evi.load(ZONES).as_deref(), Some(r#"{"7":"Europe/Paris"}"#));
+        assert_eq!(p.extension(Event::Input { tag: PEOPLE, node: views::change(5), input: Input::Press, here: None }), Reply::Pass);
     }
 
     #[test]
     fn settings_and_the_minute() {
-        let (_alone, p) = plugin(r#"{"showInDms":false,"timeFormat":"24h"}"#);
+        let (_alone, p) = plugin("{}");
+        let keys: Vec<String> = p.options().into_iter().map(|o| o.key).collect();
+        assert_eq!(keys, ["timeFormat", "chatTime", "showInChat", "showOnProfiles", "showInMemberList"]);
         p.set(7, zones::find("UTC"));
-        assert_eq!(p.under_name("7"), None);
-        assert!(icon(&p, 7).is_some());
-        assert_eq!(p.lock().asked.len(), 1);
+        assert!(drawn(&p, Event::Render { tag: CHAT, id: 7 }).is_some() && p.lock().asked.len() == 1);
         Evi::timers_for_tests();
         p.timer(MINUTE);
         assert!(p.lock().asked.is_empty());
         assert_eq!(Evi::timers_for_tests()[0].0, MINUTE);
-        assert_eq!([clock(5, true), clock(15 * 60 + 42, true), clock(15 * 60 + 42, false)], ["00:05", "15:42", "3:42 PM"]);
     }
 
     #[test]
-    fn faces() {
-        assert!(face(15 * 60).contains("M12 12L16.5 12.0M12 12L12.0 5.5"), "{}", face(15 * 60));
-        assert_eq!(face(15 * 60), face(15 * 60 + 4));
-        assert_ne!(face(3 * 60), face(15 * 60), "night and day");
-    }
-
-    #[test]
-    fn a_search_with_nothing_or_too_much() {
+    fn a_search_with_nothing() {
         let (_alone, p) = plugin("{}");
-        p.pressed("7");
-        for (query, last) in [("zzz", "No timezone matches “zzz”."), ("america", "Type more to narrow it down.")] {
-            p.input(PICK, "query", query);
-            let d = p.dialog(PICK).unwrap();
-            assert!(matches!(d.items.last(), Some(Item::Text(t)) if t.ends_with(last)), "{query}");
-        }
-        p.input(PICK, "Europe/Paris", "");
-        assert_eq!(p.lock().zones[&7].id, "Europe/Paris");
+        p.pick(7);
+        press(&p, PICKER, views::SEARCH, Input::Input("zzz".into()));
+        assert_eq!(texts(p.lock().picker())[2..], ["No timezone matches \u{201c}zzz\u{201d}."]);
     }
 }

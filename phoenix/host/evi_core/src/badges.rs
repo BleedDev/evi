@@ -752,7 +752,37 @@ fn directory(doc: &Value, user: &str, mine: bool, now: u64) -> Vec<(String, Valu
     out
 }
 
-/// The directory's JSON with the person's Evi badges in it, or None (not the directory, or nothing to add)
+/// What a plugin puts on the person's profile, as entries of the directory (badgeSettings.ts
+/// pluginEntry). They say how someone is right now, so they're shown, never earned, and their numbers
+/// are nobody's when the order is saved (`to_prefs`)
+fn plugin_entries(plugin: &str, name: &str, marks: &[Value]) -> Vec<Value> {
+    marks.iter().enumerate().map(|(i, b)| {
+        let (tip, pic) = (&b["description"], &b["icon_src"]);
+        json!({
+            "badge_id": badge_number(&format!("plugin:{plugin}:{i}")), "owned": true, "hidden": false, "is_earnable": false,
+            "name": tip, "description": tip, "info_label": format!("Shown by {name}, an Evi plugin"), "rarity": 1,
+            "simple_icon_url": pic, "simple_icon_raster_url": pic, "complex_icon_static_url": pic, "tiers": [], "progress": [],
+        })
+    }).collect()
+}
+
+fn by_plugins(user: &str) -> Vec<Value> {
+    let Some(id) = user.parse::<u64>().ok().filter(|u| *u != 0 && crate::plugins::any()) else { return Vec::new() };
+    let mut names: Option<HashMap<String, String>> = None;
+    let mut out = Vec::new();
+    for (plugin, row) in crate::plugins::people::on_profile(id) {
+        let marks = profile_marks(&row);
+        if marks.is_empty() {
+            continue;
+        }
+        let names = names.get_or_insert_with(|| crate::plugins::installed().into_iter().map(|p| (p.id, p.name)).collect());
+        out.extend(plugin_entries(&plugin, names.get(&plugin).filter(|n| !n.is_empty()).unwrap_or(&plugin), &marks));
+    }
+    out
+}
+
+/// The directory's JSON with the person's Evi badges in it and after them what plugins show, or None
+/// (not the directory, or nothing to add)
 fn with_directory(json: &[u8], asked: u64, me: Option<String>, now: u64) -> Option<Vec<u8>> {
     let mut v: Value = serde_json::from_slice(json).ok()?;
     let obj = v.as_object_mut()?;
@@ -780,16 +810,20 @@ fn with_directory(json: &[u8], asked: u64, me: Option<String>, now: u64) -> Opti
         id => id.to_string(),
     };
     let mine = me.as_deref() == Some(user.as_str());
+    // Don't hold the badge list across plugin calls
+    let plugins = by_plugins(&user);
     let g = DOC.read().ok()?;
-    let doc = g.as_ref()?;
+    let doc = g.as_ref().unwrap_or(&Value::Null);
     let ours = directory(doc, &user, mine, now);
-    if ours.is_empty() {
+    if ours.is_empty() && plugins.is_empty() {
         return None;
     }
     let n = ours.len();
     let order: Vec<Value> = doc.pointer(&format!("/prefs/{user}/order")).and_then(Value::as_array).cloned().unwrap_or_default();
     let theirs: Vec<Value> = std::mem::take(theirs).into_iter().filter(|b| b.get("badge_id").and_then(Value::as_u64).is_none_or(|id| id < FIRST_ID as u64)).collect();
-    obj.insert("badges".into(), Value::Array(arrange(theirs, ours, &order)));
+    let mut list = arrange(theirs, ours, &order);
+    list.extend(plugins);
+    obj.insert("badges".into(), Value::Array(list));
     if DIR_ADDED.fetch_add(1, Ordering::Relaxed) < 5 {
         log(&format!("badges: {n} Evi badges added to {} badge list", if mine { "your" } else { "someone's" }));
     }
@@ -1037,6 +1071,22 @@ mod tests {
         assert!(with_directory(list, NOBODY, me.clone(), now_ms()).is_none(), "nobody asked: as it is");
         assert!(with_directory(br#"{"badge_id":1}"#, ME, me.clone(), now_ms()).is_none());
         assert!(with_directory(br#"{"badges":[{"id":"premium"}]}"#, ME, me, now_ms()).is_none(), "a profile's badges");
+    }
+
+    #[test]
+    fn plugins_badges_are_shown_but_not_saved() {
+        let mut row = evi_plugin::InlineRow::new(evi_plugin::Place::Profile);
+        for tip in ["Their time: 14:05", "Online on desktop"] {
+            row.push(&evi_plugin::ui_line(&["at", "profile_badges", "Clock", "icon-muted", tip]), crate::plugins::people::Mark::named);
+        }
+        let list = plugin_entries("timezones", "Timezones", &profile_marks(&row));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1]["name"], "Online on desktop");
+        assert_eq!(list[0]["info_label"], "Shown by Timezones, an Evi plugin");
+        assert!(list[0]["simple_icon_url"].as_str().unwrap().starts_with("data:image/png"));
+        let ids: Vec<u32> = list.iter().map(|b| b["badge_id"].as_u64().unwrap() as u32).collect();
+        assert!(ids[0] != ids[1] && ids.iter().all(|&n| n >= FIRST_ID), "taken out of what Discord is sent");
+        assert!(to_prefs(&ids, false, &keys_by_number(&doc())).is_empty(), "and out of what evi.rest is");
     }
 
     #[test]

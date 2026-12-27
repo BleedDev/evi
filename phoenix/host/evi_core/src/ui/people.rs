@@ -74,7 +74,7 @@ impl Ui {
         let mut icons = Vec::new();
         for slot in slots {
             if time_w <= 8. && matches!(slot, Slot::BeforeTimestamp | Slot::AfterTimestamp) { continue; }
-            row.insert(slot, &mut room, 18., 4., |m| icons.push((slot, m)));
+            row.insert(slot, &mut room, 18., 4., |m| if m.text.is_none() { icons.push((slot, m)) });
         }
         let nw = p.measure(&person.name, &name).ceil().min(room + min_name);
         p.text(&person.name, x, y, nw, &name, false);

@@ -78,6 +78,29 @@ impl Format {
     }
 }
 
+/// A time zone over some years (`Evi::time_zone`)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TimeZone {
+    /// "Europe/Berlin". Windows can have an older name ("Asia/Calcutta")
+    pub id: String,
+    /// (from when in ms since 1970, minutes ahead of UTC), the earliest first and never empty
+    pub offsets: Vec<(i64, i32)>,
+}
+
+impl TimeZone {
+    pub fn new(id: impl Into<String>, offsets: Vec<(i64, i32)>) -> Self { Self { id: id.into(), offsets } }
+    /// Minutes ahead of UTC at that moment; before the first one, that one's
+    pub fn offset(&self, at_ms: i64) -> i32 {
+        let next = self.offsets.partition_point(|(from, _)| *from <= at_ms);
+        self.offsets.get(next.saturating_sub(1)).map_or(0, |o| o.1)
+    }
+}
+
+pub(super) fn zone_valid(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b))
+}
+
 pub(super) fn valid(language: Option<&str>, formats: &[Format]) -> bool {
     let known = |l: &str| (2..=35).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     language.is_none_or(known) && formats.len() <= MAX_FORMATS && formats.iter().all(Format::valid)

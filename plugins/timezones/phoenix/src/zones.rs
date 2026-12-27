@@ -1,4 +1,4 @@
-//! Timezones: the time in each, and finding one by city, country, abbreviation or offset.
+//! Timezones: how far each is from UTC, and finding one by city, country, abbreviation or offset.
 
 use std::sync::OnceLock;
 
@@ -129,6 +129,11 @@ impl Zone {
         self.rule.offset(unix)
     }
 
+    /// "Asia/Calcutta" for "Asia/Kolkata"
+    pub fn older_name(&self) -> Option<&'static str> {
+        RENAMED.iter().find(|(now, _)| *now == self.id).map(|(_, old)| *old)
+    }
+
     /// "Buenos Aires"
     pub fn city(&self) -> String {
         self.id.rsplit('/').next().unwrap_or(self.id).replace('_', " ")
@@ -169,19 +174,6 @@ pub fn offset_label(minutes: i32) -> String {
         (_, 0) => format!("UTC{}{h}", if minutes < 0 { '-' } else { '+' }),
         _ => format!("UTC{}{h}:{m:02}", if minutes < 0 { '-' } else { '+' }),
     }
-}
-
-/// "2h ahead of you", "3h 30m behind you", "same time as you"
-pub fn difference(theirs: i32, yours: i32) -> String {
-    let diff = theirs - yours;
-    let (h, m) = (diff.abs() / 60, diff.abs() % 60);
-    let amount = match (h, m) {
-        (0, 0) => return "same time as you".into(),
-        (0, m) => format!("{m}m"),
-        (h, 0) => format!("{h}h"),
-        _ => format!("{h}h {m}m"),
-    };
-    format!("{amount} {} you", if diff > 0 { "ahead of" } else { "behind" })
 }
 
 /// "utc+3", "gmt-5:30", "+3", "-0530" in minutes
@@ -244,7 +236,7 @@ pub fn search(query: &str, unix: i64) -> Vec<&'static Zone> {
     } else {
         all().iter().filter_map(|z| Some((score(z, query.trim(), &q, offset, unix)?, z))).collect()
     };
-    found.sort_by_key(|(score, z)| (*score, z.id));
+    found.sort_by_cached_key(|(score, z)| (*score, z.id.to_lowercase().replace('_', "\u{1}").replace('-', "\u{2}").replace('/', "\u{3}")));
     found.into_iter().map(|(_, z)| z).collect()
 }
 
@@ -265,21 +257,20 @@ fn score(z: &Zone, raw: &str, q: &str, offset: Option<i32>, unix: i64) -> Option
                 offer(450);
             }
         }
-        for id in std::iter::once(z.id).chain(RENAMED.iter().filter(|(now, _)| *now == z.id).map(|(_, old)| *old)) {
-            let city = plain(id.rsplit('/').next().unwrap_or(id));
-            let id = plain(id);
-            let len = |s: &str| s.len() as i32;
-            if id == q {
-                offer(0);
-            } else if city == q {
-                offer(300);
-            } else if city.starts_with(q) {
-                offer(400 + rare + len(&city));
-            } else if id.starts_with(q) || id.contains(&format!(" {q}")) {
-                offer(500 + rare + len(&id));
-            } else if id.contains(q) {
-                offer(600 + rare + len(&id));
-            }
+        let ids: Vec<&str> = std::iter::once(z.id).chain(z.older_name()).collect();
+        let cities: Vec<String> = ids.iter().map(|id| plain(id.rsplit('/').next().unwrap_or(id))).collect();
+        let ids: Vec<String> = ids.into_iter().map(plain).collect();
+        let long = rare + ids[0].len() as i32;
+        if ids.iter().any(|id| id == q) {
+            offer(0);
+        } else if cities.iter().any(|c| c == q) {
+            offer(300);
+        } else if cities.iter().any(|c| c.starts_with(q)) {
+            offer(400 + rare + cities.iter().map(|c| c.len() as i32).min().unwrap_or(0));
+        } else if ids.iter().any(|id| id.starts_with(q) || id.contains(&format!(" {q}"))) {
+            offer(500 + long);
+        } else if ids.iter().any(|id| id.contains(q)) {
+            offer(600 + long);
         }
     }
     if offset.is_some_and(|o| z.offset(unix) == o) {
@@ -494,10 +485,6 @@ mod tests {
     #[test]
     fn words() {
         assert_eq!([0, 180, -330].map(offset_label), ["UTC", "UTC+3", "UTC-5:30"]);
-        assert_eq!(difference(180, 60), "2h ahead of you");
-        assert_eq!(difference(-150, 60), "3h 30m behind you");
-        assert_eq!(difference(45, 0), "45m ahead of you");
-        assert_eq!(difference(60, 60), "same time as you");
         let z = find("America/Buenos_Aires").unwrap();
         assert_eq!((z.city().as_str(), z.region().as_str()), ("Buenos Aires", "America · Argentina"));
     }

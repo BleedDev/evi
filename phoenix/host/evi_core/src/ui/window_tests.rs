@@ -331,3 +331,45 @@ fn a_press_counts_once_it_can_have_been_meant() {
     assert_eq!(click(0.0, &low, 100.0), pressed(false), "it only just moved there");
     assert_eq!(click(3.0, &low, 100.0), pressed(true), "a calm click");
 }
+
+/// `Node::options`: a list picked from while its search field keeps the focus
+#[test]
+fn options_are_picked_from_the_search_field() {
+    use evi_plugin::extensions::ui::{Change, Node};
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dialogs::clear_all();
+    let row = |tag| Node::row(tag).height(40.0).rigid().press().hover(Change::fill(0xff00_ff00u32));
+    let list = Node::column(3).height(100.0).scroll().options().children((10..20).map(row));
+    let root = Node::column(1).size(300.0, 140.0).child(Node::field(2, "", "").height(40.0)).child(list);
+    root.validate().unwrap();
+    open_for_tests("a", "pick", false, NonZeroU64::MIN, root);
+    ui.open_dialog(Dialog::Plugin);
+    let mut frame = |input: Input| {
+        unsafe { ui.painter().begin_surface(&canvas.surface, 96.0).unwrap() };
+        ui.chat_dialog(WINDOW, &input, 0.05);
+        unsafe { ui.painter().end().unwrap() };
+        let picked = (10..20).find(|tag| ui.boxes.as_ref().is_some_and(|b| b.lit("a/pick", *tag)));
+        let first = ui.measured().iter().find(|l| l.starts_with("#10 ")).and_then(|l| l.split(" | ").nth(1)?.split(' ').nth(1)?.parse::<f32>().ok()).unwrap();
+        (picked, 270.0 - first)
+    };
+    let key = |code: u32| Input { keys: vec![code], mouse: Some((260.0, 240.0)), ..Input::new() };
+    let (up, down) = (0x26, 0x28);
+    let click = |at| Input { mouse: Some(at), press_at: at, pressed: true, down: true, ..Input::new() };
+    assert_eq!(frame(Input::new()), (Some(10), 0.0), "the first from the start");
+    frame(click((260.0, 240.0)));
+    frame(key(down));
+    assert_eq!(frame(Input::new()), (Some(11), 0.0));
+    frame(key(down));
+    assert_eq!(frame(Input::new()), (Some(12), 20.0), "just far enough to show it");
+    for _ in 0..3 { frame(key(up)); }
+    assert_eq!(frame(Input::new()), (Some(19), 300.0), "around");
+    let over = |y| Input { mouse: Some((300.0, y)), ..Input::new() };
+    frame(over(275.0));
+    assert_eq!(frame(over(275.0)).0, Some(17), "the mouse picks too");
+    frame(Input { keys: vec![down], ..over(275.0) });
+    assert_eq!(frame(over(275.0)).0, Some(18), "but not by standing there");
+    frame(Input { chars: vec!['x'], ..over(275.0) });
+    assert_eq!(frame(over(275.0)), (Some(10), 0.0), "typing starts over");
+    dialogs::clear_all();
+}

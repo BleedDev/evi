@@ -347,6 +347,8 @@ sparse! {
         motion: Option<Motion>,
         /// `Input::Size` says how much room is inside it when the window opens and each time that changes
         tell_size: bool,
+        /// What the text field above it finds: see `Node::options`
+        options: bool,
     }
 }
 
@@ -368,7 +370,7 @@ impl Change {
 impl Style {
     /// Sets something only a row or column has
     pub(super) fn arranges(&self) -> bool {
-        self.gap.is_some() || self.align.is_some() || self.justify != Justify::Start || self.wrap || self.line_gap.is_some() || self.columns.is_some() || self.scroll != Scroll::No
+        self.gap.is_some() || self.align.is_some() || self.justify != Justify::Start || self.wrap || self.line_gap.is_some() || self.columns.is_some() || self.scroll != Scroll::No || self.options
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -647,6 +649,10 @@ impl Node {
     pub fn ease_back(self, ms: u16) -> Self { self.with(|s| s.ease_back = Some(ms)) }
     pub fn motion(self, motion: Motion) -> Self { self.with(|s| s.motion = Some(motion)) }
     pub fn tell_size(self) -> Self { self.with(|s| s.tell_size = true) }
+    /// The results of a search field, picked from without leaving it. One of the pressable nodes in this box is
+    /// always the picked one and has its `hover` look, and is scrolled to: the first after each change to what's
+    /// typed, then what Up, Down or the mouse go to. Enter presses it. Only in a `Mount::Dialog`, one for a view.
+    pub fn options(self) -> Self { self.with(|s| s.options = true) }
 }
 
 #[cfg(test)]
@@ -736,6 +742,16 @@ mod tests {
         assert!(at(Mount::SettingsPage, Node::column(1).child(Node::field(2, "", ""))) && !at(Mount::SettingsPage, Node::column(1).child(next(2))));
         let row = |tag| Node::row(tag).press().child(Node::check(0, "", true)).child(Node::switch(0, false));
         assert!(at(dialog(), Node::column(1).child(row(2)).child(row(3))), "those with tag 0 only show their state");
+    }
+
+    #[test]
+    fn a_dialog_has_one_list_of_options() {
+        let at = |mount: Mount, root: Node| Resource::View { at: mount, root }.validate().is_ok();
+        let dialog = || Mount::Dialog { id: "a".into() };
+        let list = |tag| Node::column(tag).scroll().options().child(Node::row(tag + 1).press());
+        assert!(at(dialog(), Node::column(1).child(Node::field(2, "", "").focused()).child(list(3))));
+        assert!(!at(dialog(), Node::column(1).child(list(3)).child(list(5))) && !at(Mount::SettingsPage, Node::column(1).child(list(3))));
+        assert!(!at(dialog(), Node::column(1).child(Node::text(3, "a").options())));
     }
 
     #[test]

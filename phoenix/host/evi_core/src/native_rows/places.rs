@@ -2,7 +2,7 @@
 use super::{
     lists::{px, Arena, Div},
     marks,
-    phoenix::{append_marks, DIV_APPEND, DIV_CENTER, DIV_MIN_WIDTH, DIV_NEW, DIV_ROW},
+    phoenix::{append_marks, Space, DIV_APPEND, DIV_CENTER, DIV_MIN_WIDTH, DIV_NEW, DIV_ROW},
     ICON,
 };
 use crate::native_ui::{at, offset, Arg, Extra, Group, Layout, Site};
@@ -35,6 +35,7 @@ type Element = *mut c_void;
 type Child = unsafe extern "C" fn(Element, Element) -> Element;
 
 const GAP: f32 = 4.0;
+const SPACE: Space = Space { icon: GAP, text: 6.0 };
 
 /// The person's icons in one spaced element, or null. Phoenix frees it with the row it's added to.
 unsafe fn strip(user: u64, place: Place, slot: Slot) -> Element {
@@ -44,10 +45,8 @@ unsafe fn strip(user: u64, place: Place, slot: Slot) -> Element {
         if icons.is_empty() {
             return null_mut();
         }
-        let new: unsafe extern "C" fn() -> Element = transmute(at(DIV_NEW));
-        // An empty element first: the space after it keeps the icons off the name
-        let mut strip = new();
-        append_marks(&mut strip, &icons, ICON, Some(GAP));
+        let mut strip = null_mut();
+        append_marks(&mut strip, &icons, ICON, Some(SPACE));
         strip
     }))
     .unwrap_or(null_mut())
@@ -356,7 +355,9 @@ unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64
         let row_ptr = (&mut row as *mut Div).cast();
         arena.child(row_ptr, &mut holder);
         for icon in &icons {
-            arena.tagged_box(row_ptr, &icon.url, ICON, GAP, icon.tag);
+            if let Some(url) = icon.picture() {
+                arena.tagged_box(row_ptr, url, ICON, GAP, icon.tag);
+            }
         }
         arena.any(&mut row)
     });

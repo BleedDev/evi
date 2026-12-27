@@ -491,10 +491,13 @@ pub enum Feature {
     IdentifyProperties,
     /// Clicks on a row's icons (`Rendered::clickable`) and a popup of your own over them (`Rendered::popup`)
     RowPopups,
+    /// Muted texts by a name in chat, the member list, voice and profiles (`Piece::px`), and what's by a name
+    /// for each message (`Decorate::Message`)
+    RowText,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 53] = [
+    pub const ALL: [Feature; 54] = [
         Feature::Gateway,
         Feature::Chat,
         Feature::Tint,
@@ -548,6 +551,7 @@ impl Feature {
         Feature::InterPlugin,
         Feature::IdentifyProperties,
         Feature::RowPopups,
+        Feature::RowText,
     ];
     /// Its name between Evi and plugins
     pub fn name(self) -> &'static str {
@@ -605,6 +609,7 @@ impl Feature {
             Feature::InterPlugin => "inter_plugin",
             Feature::IdentifyProperties => "identify_properties",
             Feature::RowPopups => "row_popups",
+            Feature::RowText => "row_text",
         }
     }
 }
@@ -2725,7 +2730,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Host, ctx), 8);
         assert_eq!(std::mem::offset_of!(Vtable, size), 4);
         assert_eq!(std::mem::offset_of!(Vtable, state), 8);
-        assert_eq!(Feature::ALL.len(), 53);
+        assert_eq!(Feature::ALL.len(), 54);
         let names: std::collections::HashSet<_> = Feature::ALL.into_iter().map(Feature::name).collect();
         assert_eq!(names.len(), Feature::ALL.len(), "feature names must be unique");
         assert_eq!(std::mem::offset_of!(Vtable, menu), std::mem::offset_of!(Vtable, pressed) + 8);

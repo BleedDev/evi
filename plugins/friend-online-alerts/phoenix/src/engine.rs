@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use crate::strings::tv;
+
 /// How long after a start or reconnect nothing is announced
 pub const GRACE_MS: u64 = 15_000;
 
@@ -18,6 +20,17 @@ pub enum Kind {
     Offline,
     Game,
     Stream,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Online => "online",
+            Kind::Offline => "offline",
+            Kind::Game => "game",
+            Kind::Stream => "stream",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,17 +64,20 @@ pub struct Alert {
 }
 
 impl Alert {
-    /// "Ada is online, playing Celeste"
-    pub fn text(&self, name: &str) -> String {
+    /// What it says, in Discord's language: the rest of the sentence after the name, and all of it
+    pub fn say(&self, name: &str) -> (String, String) {
         let game = self.game.as_deref();
-        match (self.kind, game) {
-            (Kind::Online, None) => format!("{name} is online"),
-            (Kind::Online, Some(g)) => format!("{name} is online, playing {g}"),
-            (Kind::Offline, _) => format!("{name} went offline"),
-            (Kind::Game, g) => format!("{name} started playing {}", g.unwrap_or("a game")),
-            (Kind::Stream, None) => format!("{name} started streaming"),
-            (Kind::Stream, Some(g)) => format!("{name} started streaming {g}"),
-        }
+        let (body, text) = match (self.kind, game) {
+            (Kind::Online, None) => ("alert.online", "alert.online.text"),
+            (Kind::Online, Some(_)) => ("alert.onlineGame", "alert.onlineGame.text"),
+            (Kind::Offline, _) => ("alert.offline", "alert.offline.text"),
+            (Kind::Game, None) => ("alert.gameUnknown", "alert.gameUnknown.text"),
+            (Kind::Game, Some(_)) => ("alert.game", "alert.game.text"),
+            (Kind::Stream, None) => ("alert.stream", "alert.stream.text"),
+            (Kind::Stream, Some(_)) => ("alert.streamGame", "alert.streamGame.text"),
+        };
+        let vars = [("name", name), ("game", game.unwrap_or_default())];
+        (tv(body, &vars), tv(text, &vars))
     }
 }
 
@@ -84,44 +100,62 @@ impl Engine {
         self.quiet_until = self.quiet_until.max(at + GRACE_MS);
     }
 
+    #[cfg(test)]
+    pub fn without_grace(self) -> Self {
+        Engine { quiet_until: 0, ..self }
+    }
+
     pub fn forget(&mut self, user: u64) {
         self.people.remove(&user);
         self.last.retain(|(id, _), _| *id != user);
     }
 
-    /// How someone is now, without an alert
-    pub fn baseline(&mut self, user: u64, now: Snapshot) {
-        self.people.insert(user, Person { now, offline_at: None, silent: false });
+    pub fn has(&self, user: u64) -> bool {
+        self.people.contains_key(&user)
     }
 
-    /// Takes in how someone is now: the alert it causes, if any
-    pub fn observe(&mut self, user: u64, next: Snapshot, at: u64, rules: &Rules) -> Option<Alert> {
+    /// How someone is now, without an alert. When they left and what was said stay as they were
+    pub fn seed(&mut self, user: u64, now: Snapshot, at: u64) {
+        self.take(user, now, at, &Rules::default(), true);
+    }
+
+    /// Takes in how someone is now: the alerts it causes, usually none
+    pub fn observe(&mut self, user: u64, next: Snapshot, at: u64, rules: &Rules) -> Vec<Alert> {
+        self.take(user, next, at, rules, at < self.quiet_until)
+    }
+
+    fn take(&mut self, user: u64, next: Snapshot, at: u64, rules: &Rules, quiet: bool) -> Vec<Alert> {
         let next = if next.online { next } else { Snapshot::default() };
         let Some(person) = self.people.get_mut(&user) else {
-            self.baseline(user, next);
-            return None;
+            self.people.insert(user, Person { now: next, offline_at: None, silent: false });
+            return Vec::new();
         };
-        let quiet = at < self.quiet_until;
         let before = std::mem::replace(&mut person.now, next.clone());
-        let kind = match (before.online, next.online) {
+        let kinds = match (before.online, next.online) {
             (false, true) => {
                 person.silent = person.offline_at.is_some_and(|gone| at.saturating_sub(gone) < rules.flap_ms);
                 // What they're doing as they come online is part of that alert
-                (!person.silent).then_some(Kind::Online)
+                [(!person.silent).then_some(Kind::Online), None]
             }
             (true, false) => {
                 person.offline_at = Some(at);
-                (!std::mem::take(&mut person.silent) && rules.offline).then_some(Kind::Offline)
+                [(!std::mem::take(&mut person.silent) && rules.offline).then_some(Kind::Offline), None]
             }
-            (true, true) if rules.stream && next.streaming && !before.streaming => Some(Kind::Stream),
-            (true, true) if rules.game && next.game.is_some() && next.game != before.game => Some(Kind::Game),
-            _ => None,
-        }?;
-        if quiet || self.last.get(&(user, kind)).is_some_and(|last| at.saturating_sub(*last) < rules.cooldown_ms) {
-            return None;
+            (true, true) => [
+                (rules.game && next.game.is_some() && next.game != before.game).then_some(Kind::Game),
+                (rules.stream && next.streaming && !before.streaming).then_some(Kind::Stream),
+            ],
+            (false, false) => return Vec::new(),
+        };
+        let mut alerts = Vec::new();
+        for kind in kinds.into_iter().flatten().filter(|_| !quiet) {
+            if self.last.get(&(user, kind)).is_some_and(|last| at.saturating_sub(*last) < rules.cooldown_ms) {
+                continue;
+            }
+            self.last.insert((user, kind), at);
+            alerts.push(Alert { kind, user, game: next.game.clone() });
         }
-        self.last.insert((user, kind), at);
-        Some(Alert { kind, user, game: next.game })
+        alerts
     }
 }
 
@@ -144,57 +178,86 @@ mod tests {
         Rules { offline: true, game: true, stream: true, ..Default::default() }
     }
 
+    /// What `observe` says, with "Ada" for whoever it is
+    fn see(e: &mut Engine, id: u64, now: Snapshot, at: u64, rules: &Rules) -> Vec<String> {
+        e.observe(id, now, at, rules).iter().map(|a| a.say("Ada").1).collect()
+    }
+
+    const NOTHING: [String; 0] = [];
+
     #[test]
     fn the_first_look_is_only_a_baseline() {
         let mut e = Engine::default();
-        assert_eq!(e.observe(7, on(), 0, &all()), None);
-        assert_eq!(e.observe(7, off(), MIN, &all()).map(|a| a.kind), Some(Kind::Offline));
-        assert_eq!(e.observe(7, on(), 10 * MIN, &all()).map(|a| a.text("Ada")), Some("Ada is online".into()));
+        assert_eq!(see(&mut e, 7, on(), 0, &all()), NOTHING);
+        assert_eq!(see(&mut e, 7, off(), MIN, &all()), ["Ada went offline"]);
+        assert_eq!(see(&mut e, 7, on(), 10 * MIN, &all()), ["Ada is online"]);
     }
 
     #[test]
     fn a_short_drop_is_quiet_to_its_end() {
         let mut e = Engine::default();
-        e.baseline(7, on());
-        assert!(e.observe(7, off(), 0, &all()).is_some());
-        assert_eq!(e.observe(7, on(), MIN, &all()), None, "back within five minutes");
-        assert_eq!(e.observe(7, off(), 20 * MIN, &all()), None, "the end of that session");
-        assert!(e.observe(7, on(), 40 * MIN, &all()).is_some());
+        e.seed(7, on(), 0);
+        assert_eq!(see(&mut e, 7, off(), 0, &all()).len(), 1);
+        assert_eq!(see(&mut e, 7, on(), MIN, &all()), NOTHING, "back within five minutes");
+        assert_eq!(see(&mut e, 7, off(), 20 * MIN, &all()), NOTHING, "the end of that session");
+        assert_eq!(see(&mut e, 7, on(), 40 * MIN, &all()).len(), 1);
         let mut e = Engine::default();
-        e.baseline(7, on());
+        e.seed(7, on(), 0);
         let rules = Rules { flap_ms: 0, cooldown_ms: 0, ..all() };
-        assert!(e.observe(7, off(), 0, &rules).is_some());
-        assert!(e.observe(7, on(), 1, &rules).is_some(), "0 announces every time");
+        assert_eq!(see(&mut e, 7, off(), 0, &rules).len(), 1);
+        assert_eq!(see(&mut e, 7, on(), 1, &rules).len(), 1, "0 announces every time");
     }
 
     #[test]
     fn quiet_after_a_start() {
         let mut e = Engine::default();
-        e.baseline(7, off());
+        e.seed(7, off(), 0);
         e.grace(0);
-        assert_eq!(e.observe(7, on(), GRACE_MS - 1, &all()), None);
-        assert_eq!(e.observe(7, playing("Celeste"), GRACE_MS, &all()).map(|a| a.text("Ada")), Some("Ada started playing Celeste".into()));
+        assert_eq!(see(&mut e, 7, on(), GRACE_MS - 1, &all()), NOTHING);
+        assert_eq!(see(&mut e, 7, playing("Celeste"), GRACE_MS, &all()), ["Ada started playing Celeste"]);
+    }
+
+    #[test]
+    fn a_look_without_alerts_keeps_when_they_left() {
+        let mut e = Engine::default();
+        e.seed(7, on(), 0);
+        e.seed(7, off(), MIN);
+        assert_eq!(see(&mut e, 7, on(), 2 * MIN, &all()), NOTHING, "gone for a minute");
+        assert_eq!(see(&mut e, 7, playing("A"), 3 * MIN, &all()).len(), 1);
+        e.seed(7, on(), 3 * MIN);
+        assert_eq!(see(&mut e, 7, playing("B"), 4 * MIN, &all()), NOTHING, "the cooldown goes on");
+        e.forget(7);
+        assert!(!e.has(7));
+        e.seed(7, on(), 4 * MIN);
+        assert_eq!(see(&mut e, 7, playing("B"), 4 * MIN, &all()).len(), 1);
     }
 
     #[test]
     fn cooldown_is_per_person_and_kind() {
         let mut e = Engine::default();
-        e.baseline(7, on());
-        e.baseline(8, on());
-        assert!(e.observe(7, playing("A"), 0, &all()).is_some());
-        assert_eq!(e.observe(7, playing("B"), MIN, &all()), None);
-        assert!(e.observe(8, playing("A"), MIN, &all()).is_some());
-        assert!(e.observe(7, Snapshot { streaming: true, ..playing("B") }, MIN, &all()).is_some_and(|a| a.text("Ada") == "Ada started streaming B"));
-        assert!(e.observe(7, playing("C"), 3 * MIN, &all()).is_some());
+        e.seed(7, on(), 0);
+        e.seed(8, on(), 0);
+        assert_eq!(see(&mut e, 7, playing("A"), 0, &all()).len(), 1);
+        assert_eq!(see(&mut e, 7, playing("B"), MIN, &all()), NOTHING);
+        assert_eq!(see(&mut e, 8, playing("A"), MIN, &all()).len(), 1);
+        assert_eq!(see(&mut e, 7, Snapshot { streaming: true, ..playing("B") }, MIN, &all()), ["Ada started streaming B"]);
+        assert_eq!(see(&mut e, 7, playing("C"), 3 * MIN, &all()).len(), 1);
+    }
+
+    #[test]
+    fn a_game_and_a_stream_at_once_are_two_alerts() {
+        let mut e = Engine::default();
+        e.seed(7, on(), 0);
+        assert_eq!(see(&mut e, 7, Snapshot { streaming: true, ..playing("A") }, 0, &all()), ["Ada started playing A", "Ada started streaming A"]);
     }
 
     #[test]
     fn only_what_was_asked_for() {
         let mut e = Engine::default();
-        e.baseline(7, off());
+        e.seed(7, off(), 0);
         let rules = Rules::default();
-        assert_eq!(e.observe(7, playing("Celeste"), 0, &rules).map(|a| a.text("Ada")), Some("Ada is online, playing Celeste".into()));
-        assert_eq!(e.observe(7, playing("Hades"), 9 * MIN, &rules), None);
-        assert_eq!(e.observe(7, off(), 10 * MIN, &rules), None);
+        assert_eq!(see(&mut e, 7, playing("Celeste"), 0, &rules), ["Ada is online, playing Celeste"]);
+        assert_eq!(see(&mut e, 7, playing("Hades"), 9 * MIN, &rules), NOTHING);
+        assert_eq!(see(&mut e, 7, off(), 10 * MIN, &rules), NOTHING);
     }
 }

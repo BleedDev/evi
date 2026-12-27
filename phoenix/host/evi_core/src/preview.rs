@@ -98,6 +98,8 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         preview_plugin();
     } else if page == "notices" {
         ui.preview_notices();
+    } else if page == "toast" {
+        ui.preview_status(tab);
     } else if page != "popup" {
         ui.show_tab(page, tab);
     }
@@ -153,7 +155,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
-            } else if page == "notices" {
+            } else if matches!(page, "notices" | "toast") {
                 // Evi's pop-ups over a stand-in for Phoenix's chat (window CSS px, not the pane's)
                 ui.painter().fill(win, 0.0, ui.c.pane);
                 let mut n = input.clone();

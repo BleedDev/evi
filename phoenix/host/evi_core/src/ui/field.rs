@@ -40,6 +40,8 @@ pub(super) struct Edit {
     anchor: usize,
     scroll: (f32, f32),
     clicked: Option<(Instant, usize)>,
+    /// Entered and not changed since, with what the plugin had it as then
+    entered: Option<String>,
 }
 
 fn wide(text: &str, at: usize) -> u32 {
@@ -70,6 +72,24 @@ fn step(text: &str, at: usize, back: bool, word: bool) -> usize {
 impl Edit {
     pub fn all_of(text: &str) -> Self {
         Self { caret: text.len(), ..Self::default() }
+    }
+
+    /// A plugin that empties the field after Enter, to take the next one: what's typed goes too
+    pub fn emptied(&mut self, value: &str) -> bool {
+        let gone = value.is_empty() && self.entered.as_ref().is_some_and(|had| !had.is_empty());
+        if gone {
+            *self = Self::default();
+        }
+        gone
+    }
+
+    /// After a frame of typing: whether Enter was pressed, or the text changed
+    pub fn note(&mut self, entered: bool, changed: bool, value: &str) {
+        if entered {
+            self.entered = Some(value.to_string());
+        } else if changed {
+            self.entered = None;
+        }
     }
 
     fn range(&self) -> std::ops::Range<usize> {
@@ -246,6 +266,20 @@ mod tests {
         let mut long = Edit { caret: 9, anchor: 2, ..Edit::default() };
         long.fit("a\u{e9}");
         assert_eq!((long.caret, long.anchor), (3, 1));
+    }
+
+    #[test]
+    fn a_plugin_empties_its_field_only_after_enter() {
+        let mut e = Edit { caret: 3, anchor: 3, ..Edit::default() };
+        e.note(false, true, "");
+        assert!(!e.emptied(""), "it hasn't heard yet what's typed");
+        e.note(true, false, "123");
+        e.note(false, false, "123");
+        assert!(!e.emptied("123") && e.emptied("") && e.caret == 0);
+        assert!(!e.emptied(""), "once");
+        e.note(true, false, "123");
+        e.note(false, true, "123");
+        assert!(!e.emptied(""), "typed on");
     }
 
     #[test]

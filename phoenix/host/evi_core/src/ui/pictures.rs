@@ -178,6 +178,11 @@ fn work() {
     }
 }
 
+/// One of Discord's own pictures, now: for a thread that may wait
+pub(crate) fn fetch(url: &str) -> Result<Pixmap, String> {
+    load(&source("", &[], url).filter(|s| matches!(s, Source::Web(_))).ok_or("not Discord's")?)
+}
+
 fn load(source: &Source) -> Result<Pixmap, String> {
     let bytes = match source {
         Source::Inline(data) => crate::secret::unb64(data).ok_or("not base64")?,

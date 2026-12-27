@@ -395,7 +395,7 @@ impl Boxes {
         }
     }
 
-    pub(super) fn token(&self, name: &str, or: u32) -> Colour {
+    pub(crate) fn token(&self, name: &str, or: u32) -> Colour {
         self.paint(&Paint::token(name, or))
     }
 
@@ -435,7 +435,7 @@ fn half(px: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
-fn reduced_motion() -> bool {
+pub(crate) fn reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut moves = windows::Win32::Foundation::BOOL(1);
     let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut moves as *mut windows::Win32::Foundation::BOOL).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
@@ -1279,6 +1279,10 @@ impl Ui {
         let editing = self.focus.as_deref() == Some(id.as_str());
         let mut text = if editing { self.text.get(&id).cloned().unwrap_or_else(|| value.to_string()) } else { value.to_string() };
         let mut sent = None;
+        if editing && boxes.edit.emptied(value) {
+            text.clear();
+            self.text.insert(id.clone(), String::new());
+        }
         if editing && !ink.off {
             self.hand &= pass.target != Some(id_of(node, i));
             let before = text.clone();
@@ -1290,6 +1294,7 @@ impl Ui {
                 let shown = boxes.texts.at(self, &spans_of(&text), &font, room);
                 sent = self.edit_field(&mut boxes.edit, &mut text, shown.as_ref(), r, multiline, started);
             }
+            boxes.edit.note(matches!(sent, Some(Input::Submit(_))), text != before, value);
             if text != before {
                 self.text.insert(id, text.clone());
                 self.caret_t = 0.0;

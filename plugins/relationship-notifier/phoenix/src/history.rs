@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::strings::{t, tv};
+
 /// Kept at most
 pub const CAP: usize = 500;
 /// The same thing again this soon (a reconnect, another account) is the same thing
@@ -33,15 +35,16 @@ impl Kind {
         }
     }
 
-    pub fn filter_label(self) -> &'static str {
-        match self {
-            Kind::FriendRemoved => "Friends",
-            Kind::RequestCancelled => "Declined requests",
-            Kind::RequestAccepted => "Accepted requests",
-            Kind::RequestUnanswered => "Unanswered requests",
-            Kind::GroupRemoved => "Group DMs",
-            Kind::ServerRemoved => "Servers",
-        }
+    /// The filter that shows only this
+    pub fn label(self) -> &'static str {
+        t(match self {
+            Kind::FriendRemoved => "filter.friendRemoved",
+            Kind::RequestCancelled => "filter.requestCancelled",
+            Kind::RequestAccepted => "filter.requestAccepted",
+            Kind::RequestUnanswered => "filter.requestUnanswered",
+            Kind::GroupRemoved => "filter.groupRemoved",
+            Kind::ServerRemoved => "filter.serverRemoved",
+        })
     }
 }
 
@@ -66,16 +69,21 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Discord doesn't tell a plugin who did it, so neither does this
+    /// What the toast and the history say, in Discord's language. What was noticed after Discord was
+    /// closed may have been you, elsewhere, and is put that way
     pub fn text(&self) -> String {
-        let name = &self.name;
-        match self.kind {
-            Kind::FriendRemoved => format!("You and {name} aren't friends any more"),
-            Kind::RequestCancelled => format!("Your friend request to {name} was declined or cancelled"),
-            Kind::RequestAccepted => format!("{name} accepted your friend request"),
-            Kind::RequestUnanswered => format!("Your friend request to {name} has had no answer for a week"),
-            Kind::GroupRemoved | Kind::ServerRemoved => format!("You're no longer in {name}"),
-        }
+        let key = match (self.kind, self.offline_since.is_some()) {
+            (Kind::FriendRemoved, false) => "text.friendRemoved",
+            (Kind::FriendRemoved, true) => "offline.friendRemoved",
+            (Kind::RequestCancelled, false) => "text.requestCancelled",
+            (Kind::RequestCancelled, true) => "offline.requestCancelled",
+            (Kind::ServerRemoved, false) => "text.serverRemoved",
+            (Kind::ServerRemoved, true) => "offline.serverRemoved",
+            (Kind::RequestAccepted, _) => "text.requestAccepted",
+            (Kind::RequestUnanswered, _) => "text.requestUnanswered",
+            (Kind::GroupRemoved, _) => "text.groupRemoved",
+        };
+        tv(key, &[("name", &self.name)])
     }
 
     pub fn matches(&self, kind: Option<Kind>, query: &str) -> bool {
@@ -154,7 +162,7 @@ mod tests {
             { "kind": "somethingNew", "id": "7", "name": "Ada", "at": 9 }, 3,
         ]);
         let list = parse(&saved);
-        assert_eq!(list.iter().map(Entry::text).collect::<Vec<_>>(), ["You and Ada aren't friends any more", "You're no longer in Club"]);
+        assert_eq!(list.iter().map(Entry::text).collect::<Vec<_>>(), ["Ada is no longer your friend", "You were removed from Club"]);
         assert_eq!((list[0].since, list[0].offline_since), (Some(1), Some(4)));
         assert_eq!(parse(&serde_json::to_value(&list).unwrap()), list);
     }

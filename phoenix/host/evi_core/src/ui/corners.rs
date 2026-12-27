@@ -63,11 +63,32 @@ pub(crate) struct Taken {
     pub notices: Vec<Rect>,
     popouts: Vec<Rect>,
     cards: Vec<Rect>,
+    /// Tooltips and hover cards opened from anything on Evi's layer
+    pub(super) tips: Vec<Rect>,
 }
 
 impl Taken {
     pub(crate) const fn new() -> Self {
-        Self { notices: Vec::new(), popouts: Vec::new(), cards: Vec::new() }
+        Self { notices: Vec::new(), popouts: Vec::new(), cards: Vec::new(), tips: Vec::new() }
+    }
+
+    /// Where notices and cards are, in client pixels, those over each other as one, and what they open
+    pub(crate) fn columns(&self, scale: f32) -> Vec<crate::cover::Rect> {
+        const SHADOW: f32 = 8.0;
+        // A toast leaves to the right
+        const SLIDE: f32 = 16.0;
+        let (from, to) = (|v: f32| ((v - SHADOW) * scale).floor() as i32, |v: f32| ((v + SHADOW) * scale).ceil() as i32);
+        let px = |r: &Rect| [from(r.x), from(r.y), to(r.right()), to(r.bottom())];
+        let mut columns: Vec<crate::cover::Rect> = Vec::new();
+        for r in self.notices.iter().chain(&self.cards) {
+            let r = px(&Rect::new(r.x, r.y, r.w + SLIDE, r.h));
+            match columns.iter_mut().find(|c| c[0] < r[2] && r[0] < c[2]) {
+                Some(c) => *c = [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])],
+                None => columns.push(r),
+            }
+        }
+        columns.extend(self.popouts.iter().chain(&self.tips).map(px));
+        columns
     }
 
     /// A popout hears the mouse as a window does, so it isn't taken there
@@ -97,6 +118,7 @@ impl Corners {
         (self.input, self.front, self.drawn, self.hand) = (input.clone(), front, false, false);
         self.taken.popouts.clear();
         self.taken.cards.clear();
+        self.taken.tips.clear();
     }
 }
 
@@ -353,10 +375,19 @@ mod tests {
 
     #[test]
     fn the_mouse_goes_to_what_is_on_top() {
-        let taken = Taken { notices: vec![Rect::new(0.0, 0.0, 10.0, 100.0)], popouts: vec![Rect::new(0.0, 40.0, 50.0, 20.0)], cards: vec![Rect::new(0.0, 50.0, 100.0, 50.0)] };
+        let taken = Taken { notices: vec![Rect::new(0.0, 0.0, 10.0, 100.0)], popouts: vec![Rect::new(0.0, 40.0, 50.0, 20.0)], cards: vec![Rect::new(0.0, 50.0, 100.0, 50.0)], tips: Vec::new() };
         assert!(taken.has(5.0, 55.0), "Evi's own notice is over a popout");
         assert!(!taken.has(30.0, 55.0), "a popout is over the card it came from");
         assert!(taken.has(30.0, 70.0) && !taken.has(30.0, 20.0));
+        assert_eq!(taken.columns(1.5), [[-12, -12, 186, 162], [-12, 48, 87, 102]], "one cover for what lies in a column, and one for what a card opened");
+        let corners = Taken { cards: vec![Rect::new(0.0, 0.0, 100.0, 50.0), Rect::new(200.0, 0.0, 100.0, 50.0)], ..Taken::new() };
+        assert_eq!(corners.columns(1.0).len(), 2);
+    }
+
+    #[test]
+    fn a_stream_covers_a_notice_and_what_it_opens_and_no_more() {
+        let taken = Taken { notices: vec![Rect::new(600.0, 500.0, 300.0, 60.0)], popouts: vec![Rect::new(100.0, 100.0, 50.0, 50.0)], cards: Vec::new(), tips: vec![Rect::new(620.0, 460.0, 80.0, 30.0)] };
+        assert_eq!(taken.columns(1.0), [[592, 492, 924, 568], [92, 92, 158, 158], [612, 452, 708, 498]]);
     }
 
     #[test]

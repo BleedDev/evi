@@ -115,6 +115,7 @@ pub unsafe fn answer(hwnd: HWND) {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call)(window);
+    crate::native_ui::entries::made_again();
     let _ = InvalidateRect(hwnd, None, false);
 }
 

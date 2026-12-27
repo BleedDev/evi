@@ -904,7 +904,7 @@ fn read_all_shows_only_while_something_is_unread() {
     button(Some("Mark 3 channels as read"));
     assert_eq!(in_menu(), 1);
     let icon = server_list().unwrap().remove(0).image;
-    let picture = |argb| crate::native_rows::glyph_url_at(&evi_plugin::extensions::ui::Glyph { image: icon.clone(), argb: Some(argb), fallback: None }, 20.0);
+    let picture = |argb| crate::native_rows::glyph_url(&evi_plugin::extensions::ui::Glyph { image: icon.clone(), argb: Some(argb), fallback: None }, 20.0);
     assert!(picture(0xff23_a55a).is_some() && picture(0xffff_ffff).is_some(), "drawn in both colours");
     unread(1, 1, 4);
     button(Some("Mark 1 channel as read"));

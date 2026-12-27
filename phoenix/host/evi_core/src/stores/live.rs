@@ -401,6 +401,11 @@ pub(crate) fn show_account() {
 }
 
 /// Whether a gateway connection is another account's than the one shown. Not when it's not known.
+/// Whether this is one of the accounts signed in here
+pub(crate) fn signed_in(user: u64) -> bool {
+    ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).connections.values().any(|a| *a == user)
+}
+
 pub(crate) fn is_anothers(connection: usize) -> bool {
     let shown = crate::discord::confirmed();
     ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).is_anothers(connection, shown)

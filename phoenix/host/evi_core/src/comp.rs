@@ -171,13 +171,24 @@ unsafe extern "system" fn present(this: *mut c_void, sync: u32, flags: u32) -> H
     let orig: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(present_orig(this).0);
     // Counted before it goes out: Phoenix laid this frame out already, and input after it is the next one's
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
-    orig(this, sync, flags)
+    let hr = orig(this, sync, flags);
+    frame_out(this);
+    hr
 }
 
 unsafe extern "system" fn present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
     let orig: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT = std::mem::transmute(present_orig(this).1);
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
-    orig(this, sync, flags, params)
+    let hr = orig(this, sync, flags, params);
+    frame_out(this);
+    hr
+}
+
+/// What the frame no longer shows can lose its cover once this one is composed
+unsafe fn frame_out(this: *mut c_void) {
+    if !EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
+        crate::cover::presented();
+    }
 }
 /// How many of Phoenix's calls on a root have been logged (enough to see how it builds its tree)
 static LOGGED_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -581,7 +592,7 @@ unsafe fn imports(img: &Image, apply: bool) -> Result<(), String> {
             break;
         }
         let dll = std::ffi::CStr::from_ptr((base + name) as *const i8).to_string_lossy().to_ascii_lowercase();
-        if dll == "dcomp.dll" {
+        if dll == "dcomp.dll" || dll == "user32.dll" {
             let mut i = 0;
             loop {
                 let thunk = std::ptr::read((base + if int != 0 { int } else { iat } + i * 8) as *const u64);
@@ -594,6 +605,13 @@ unsafe fn imports(img: &Image, apply: bool) -> Result<(), String> {
                     let (hook, orig): (usize, &AtomicUsize) = match &*f {
                         "DCompositionCreateDevice" => (create_device as usize, &ORIG_CREATE),
                         "DCompositionCreateDevice3" => (create_device3 as usize, &ORIG_CREATE3),
+                        "SetWindowDisplayAffinity" | "GetWindowDisplayAffinity" => {
+                            if apply {
+                                swap_ptr(slot, if f.starts_with('S') { crate::cover::phoenix_affinity as usize } else { crate::cover::phoenix_reads_affinity as usize })?;
+                            }
+                            i += 1;
+                            continue;
+                        }
                         _ => {
                             i += 1;
                             continue;
@@ -696,7 +714,12 @@ unsafe extern "system" fn end_draw(this: *mut c_void) -> HRESULT {
     let orig: NoArgFn = std::mem::transmute(orig);
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     // (Reading UI Automation here, on Phoenix's thread mid-frame, crashed Phoenix: never do that)
-    orig(this)
+    let hr = orig(this);
+    // Phoenix's own frames end here: their Commit goes past the hook
+    if hr.is_ok() {
+        frame_out(this);
+    }
+    hr
 }
 
 /// IDCompositionSurface::EndDraw is slot 4 (after IUnknown and BeginDraw)
@@ -718,14 +741,16 @@ unsafe fn hook_end_draw(iface: *mut c_void) {
 /// Composition device vtables whose Commit is hooked: (vtable, original Commit)
 static COMMIT_ORIGS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// Phoenix draws into composition surfaces and shows each frame with Commit (it presents no swap
-/// chain): a Commit is one of its frames
+/// Phoenix commits as it puts a window's tree together. Its frames after that end in EndDraw, and
+/// don't come through here
 unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
     let vt = *(this as *const usize);
     let orig = COMMIT_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
     let orig: NoArgFn = std::mem::transmute(orig);
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
-    orig(this)
+    let hr = orig(this);
+    frame_out(this);
+    hr
 }
 
 /// Hooks Commit (slot 3 on every composition device interface) on an interface's vtable
@@ -1038,4 +1063,24 @@ pub(crate) unsafe fn device_as_phoenix(dxgi: &IDXGIDevice) -> IDCompositionDeskt
     let mut out = std::ptr::null_mut();
     create_device3(dxgi.as_raw(), &IDCompositionDesktopDevice::IID, &mut out).ok().unwrap();
     IDCompositionDesktopDevice::from_raw(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Draws into a composition surface as Phoenix does for its frames, with `before` in between
+    pub(crate) fn draw_a_frame(before: impl FnOnce()) {
+        unsafe {
+            let (d3d, _) = new_device().unwrap();
+            let dxgi: IDXGIDevice = d3d.cast().unwrap();
+            let device: IDCompositionDesktopDevice = DCompositionCreateDevice3(&dxgi).unwrap();
+            let surface = device.CreateSurface(8, 8, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED).unwrap();
+            hook_end_draw(surface.as_raw());
+            before();
+            let mut at = windows::Win32::Foundation::POINT::default();
+            let _target: ID3D11Texture2D = surface.BeginDraw(None, &mut at).unwrap();
+            surface.EndDraw().unwrap();
+        }
+    }
 }

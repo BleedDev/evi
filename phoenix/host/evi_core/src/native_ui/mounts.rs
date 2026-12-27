@@ -132,7 +132,7 @@ fn opaque(rgb: u32) -> u32 {
 }
 
 fn picture(image: &Image, argb: u32) -> Option<std::sync::Arc<str>> {
-    glyph_url(&Glyph { image: image.clone(), argb: Some(argb), fallback: None })
+    glyph_url(&Glyph { image: image.clone(), argb: Some(argb), fallback: None }, 16.0)
 }
 
 unsafe fn line(arena: &Arena, Line { plugin, scope, key, pieces }: Line, padding: [f32; 4]) -> Div {

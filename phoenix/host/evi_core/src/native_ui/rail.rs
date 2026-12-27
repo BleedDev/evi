@@ -18,7 +18,7 @@ use crate::{
     gpui_abi::rgb_to_hsla,
     native_rows::{
         actions::{GROUP_HOVER, THREAD_F32, ZOOM},
-        glyph_url_at,
+        glyph_url,
         lists::{fill, px, Arena, Div, CORNER_RADII, INTO_ANY, SHARED_STR_NEW},
     },
     plugins::{
@@ -219,7 +219,7 @@ unsafe fn look() -> usize {
                 drawn.push(had.swap_remove(i));
                 continue;
             }
-            let picture = |argb| glyph_url_at(&Glyph { image: button.image.clone(), argb: Some(argb), fallback: None }, PICTURE * zoom);
+            let picture = |argb| glyph_url(&Glyph { image: button.image.clone(), argb: Some(argb), fallback: None }, PICTURE * zoom);
             if let (Some(resting), Some(hovered)) = (picture(colours[1]), picture(colours[3])) {
                 drawn.push(Drawn { button, colours, size, pictures: [resting, hovered] });
             }

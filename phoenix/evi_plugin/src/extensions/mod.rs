@@ -27,10 +27,12 @@ use std::{ffi::c_void, mem::Discriminant, num::NonZeroU64, sync::{Mutex, MutexGu
 use ui::*;
 
 pub mod commands;
+pub mod cover;
 pub mod discord;
 pub mod history;
 pub mod intl;
 pub mod menus;
+pub mod on_screen;
 pub mod settings;
 pub mod stores;
 mod style;
@@ -42,7 +44,7 @@ pub mod ui;
 pub enum Capability {
     Views, Decorations, Menus, Composer, Dms, Shortcuts, GlobalShortcuts, Commands, Messages,
     Gateway, Settings, Appearance, Sounds, System, Storage, Media, Voice, Http,
-    History, Stores, DiscordOps,
+    History, Stores, DiscordOps, StreamCover, OnScreen,
 }
 
 impl Capability {
@@ -69,6 +71,8 @@ impl Capability {
             Self::History => "ext.history",
             Self::Stores => "ext.stores",
             Self::DiscordOps => "ext.discord_ops",
+            Self::StreamCover => "ext.stream_cover",
+            Self::OnScreen => "ext.on_screen",
         }
     }
 }
@@ -113,6 +117,27 @@ pub enum Resource {
     /// While registered, Discord isn't told you're typing: Phoenix skips its "is typing" request.
     /// Drop the handle to show it again. Probe first: only Evis that find that request take it.
     HideTyping,
+    /// Keep these areas out of the user's own Go Live stream (see `cover`): always, or with `channels`
+    /// only those chats' own.
+    StreamCover {
+        areas: Vec<cover::Area>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
+    /// The same, for as long as it's registered and whatever records the screen: a stream, OBS, a clip,
+    /// your own screenshots (see `cover`).
+    CaptureCover {
+        areas: Vec<cover::Area>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
+    /// Hear where Discord shows these parts of these chats, or of any without `channels` (see
+    /// `on_screen`).
+    OnScreen {
+        parts: Vec<on_screen::Part>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<NonZeroU64>,
+    },
 }
 
 impl Resource {
@@ -137,6 +162,8 @@ impl Resource {
             Self::Look(_) => Capability::Appearance,
             Self::Sound { .. } => Capability::Sounds,
             Self::StoreSubscribe { .. } => Capability::Stores,
+            Self::StreamCover { .. } | Self::CaptureCover { .. } => Capability::StreamCover,
+            Self::OnScreen { .. } => Capability::OnScreen,
         }
     }
 
@@ -177,6 +204,10 @@ impl Resource {
             {
                 invalid("font family names must be at most 23 UTF-8 bytes without control characters")
             }
+            Self::StreamCover { areas, channels } | Self::CaptureCover { areas, channels } if !cover::valid(areas, channels) => {
+                invalid("expected distinct chats, with areas of the open chat")
+            }
+            Self::OnScreen { parts, channels } if !on_screen::valid(parts, channels) => invalid("expected distinct parts, and up to 200 distinct chats"),
             Self::Sound { name, .. } if name.trim().is_empty() => invalid("sound name cannot be empty"),
             Self::Sound { mode: SoundMode::Notification { volume, .. }, .. } if *volume > 100 => {
                 invalid("volume cannot exceed Phoenix's level")
@@ -383,6 +414,8 @@ pub enum Query {
     /// `Intl.Collator` does for names, with `sensitivity: "base"` and `numeric: true` ("a2" before "A10",
     /// "\u{e9}" with "e"). `language` as for `Format`, and the same for every text you sort together.
     SortKeys { language: Option<String>, texts: Vec<String> },
+    /// What the user's stream shows and what's covered in it (`CoverState`).
+    StreamCover,
 }
 
 impl Query {
@@ -399,6 +432,7 @@ impl Query {
             Self::FavoriteGifs => Capability::Media,
             Self::Entity(_) | Self::Entities(_) | Self::StoreSnapshot(_) => Capability::Stores,
             Self::History(_) | Self::HistorySearch(_) => Capability::History,
+            Self::StreamCover => Capability::StreamCover,
         }
     }
 
@@ -532,6 +566,11 @@ pub enum Event {
     /// As `Render`, for a `Decorate::Message` decorator: `user` wrote `message`. Asked while the row is
     /// drawn, once until it's invalidated.
     RenderMessage { tag: u32, message: u64, user: u64 },
+    /// For `Resource::StreamCover` and `CaptureCover`: a stream of the user's began, ended or shows
+    /// something else now, or what's covered changed.
+    StreamCover { tag: u32, state: cover::CoverState },
+    /// For `Resource::OnScreen`: all of it that's on the screen, by part and from top to bottom.
+    OnScreen { tag: u32, shown: Vec<on_screen::Shown> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

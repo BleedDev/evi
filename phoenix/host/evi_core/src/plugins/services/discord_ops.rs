@@ -1,6 +1,7 @@
 //! Policy-gated, rate-limited, account-scoped `Action::DiscordOp` dispatcher.
 //!
-//! Supports `DiscordOp::MarkRead` (`native_ui::discord_ops`) and all five native quest ops:
+//! Supports `DiscordOp::MarkRead` (`native_ui::discord_ops`), `DiscordOp::MarkAllRead`
+//! (`native_ui::read_all`) and all five native quest ops:
 //! `RefreshQuests`, `EnrollQuest`, `ClaimQuestReward`, `QuestVideoProgress`, and `QuestHeartbeat`
 //! (`native_ui::quests`). Quest ops run in the background without foreground-focus gating and use
 //! dedicated rate-limit buckets allowing concurrent in-flight requests.
@@ -125,6 +126,7 @@ pub(crate) fn reset() {
 pub(crate) fn supports(op: &DiscordOp) -> bool {
     match op {
         DiscordOp::MarkRead { .. } => crate::native_ui::discord_ops::available() || cfg!(test),
+        DiscordOp::MarkAllRead { .. } => crate::native_ui::read_all::available() || cfg!(test),
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
         | DiscordOp::ClaimQuestReward { .. }
@@ -195,6 +197,24 @@ fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<Infligh
     .unwrap_or(Err(Error::Refused))
 }
 
+/// Conversations marked read at once: Discord has no request for several, so each is one of its own
+const DMS_AT_ONCE: usize = 40;
+
+/// How many conversations were unread, and whether there may be more
+fn mark_dms() -> (usize, bool) {
+    let mut marked = 0;
+    for channel in crate::discord::dms() {
+        if marked == DMS_AT_ONCE {
+            return (marked, true);
+        }
+        // One that isn't unread, or another account's, changes nothing and sends nothing
+        if crate::native_ui::discord_ops::mark_read(channel, None).is_ok_and(|o| o.acked) {
+            marked += 1;
+        }
+    }
+    (marked, false)
+}
+
 fn phoenix_foreground_hwnd() -> Result<isize, Error> {
     let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
     if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
@@ -226,6 +246,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
     if !matches!(
         op,
         DiscordOp::MarkRead { .. }
+            | DiscordOp::MarkAllRead { .. }
             | DiscordOp::RefreshQuests
             | DiscordOp::EnrollQuest { .. }
             | DiscordOp::ClaimQuestReward { .. }
@@ -296,6 +317,12 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             "acked": outcome.acked,
                             "message": outcome.message_id.map(|id| id.to_string()),
                         }))
+                    }
+                    DiscordOp::MarkAllRead { dms } => {
+                        let channels = crate::native_ui::read_all::mark_servers(&crate::discord::servers())
+                            .map_err(|e| Error::Failed(e.into()))?;
+                        let (dms, more) = if dms { mark_dms() } else { (0, false) };
+                        Ok(json!({ "channels": channels, "dms": dms, "more": more }))
                     }
                     DiscordOp::RefreshQuests => {
                         if crate::native_ui::quests::refresh_quests() {
@@ -392,6 +419,7 @@ mod tests {
         let nz = |v| NonZeroU64::new(v).unwrap();
         assert!(supports(&DiscordOp::MarkRead { channel: nz(10), message: None }));
         assert!(supports(&DiscordOp::MarkRead { channel: nz(10), message: Some(nz(20)) }));
+        assert!(supports(&DiscordOp::MarkAllRead { dms: true }));
         assert!(supports(&DiscordOp::RefreshQuests));
         assert!(supports(&DiscordOp::QuestVideoProgress { quest_id: nz(30), timestamp_secs: 12.5 }));
         assert!(supports(&DiscordOp::QuestHeartbeat {
@@ -515,6 +543,7 @@ mod tests {
             perform(&ctx, 2, DiscordOp::MarkRead { channel: nz(10), message: None }),
             Err(Error::Refused)
         );
+        assert_eq!(perform(&ctx, 3, DiscordOp::MarkAllRead { dms: false }), Err(Error::Refused));
         assert_eq!(perform(&ctx, 3, DiscordOp::RefreshQuests), Err(Error::Refused));
         assert_eq!(
             perform(&ctx, 4, DiscordOp::EnrollQuest { quest_id: nz(30), location: Some(11) }),

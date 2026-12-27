@@ -783,6 +783,55 @@ fn silent_typing_through_its_dll() {
     assert!(!hides_typing(), "a plugin that's off hides nothing");
 }
 
+/// The six ported from desktop, together: each loads, shows its panel, and does its own thing
+#[test]
+#[ignore = "set EVI_PLUGINS to a folder with their DLLs"]
+fn ported_plugins_through_their_dlls() {
+    use evi_plugin::Place;
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let before = std::env::var_os("APPDATA");
+    let tmp = std::env::temp_dir().join(format!("evi-ports-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::env::set_var("APPDATA", &tmp);
+    let dir = std::path::PathBuf::from(std::env::var_os("EVI_PLUGINS").unwrap());
+    let ids = ["read-all", "platform-indicators", "timezones", "friend-online-alerts", "relationship-notifier", "dm-categories"];
+    let _unload = UnloadGuard::new(ids);
+    // Nothing is turned on: plugins start before some of Evi's hooks are in
+    crate::discord::fixture_accounts();
+    for id in ids {
+        plugins::load(id, &dir.join(format!("{}.dll", id.replace('-', "_")))).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        plugins::sync_preview(id, "{}");
+    }
+    plugins::gateway(&mut br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"guilds":[],"friends":[{"user_id":"42","status":"online","client_status":{"desktop":"online"},"activities":[]}]}}}"#.to_vec());
+    for id in ids {
+        let ui = plugins::ui(id);
+        assert!(!ui.is_empty(), "{id} has a panel");
+    }
+
+    let commands = local_commands().unwrap();
+    let mut names: Vec<&str> = commands.iter().map(|c| c.command.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["readall", "relationships"]);
+
+    // Whether they're a bot is asked first, off the drawing thread
+    for place in [Place::ChatHeader, Place::MemberList, Place::Profile] {
+        let since = std::time::Instant::now();
+        while crate::native_rows::count(42, place) != 1 {
+            assert!(since.elapsed().as_secs() < 5, "no device icon in {place:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(crate::native_rows::count(43, place), 0, "offline");
+    }
+    let menu = |line: &[&str]| -> Vec<String> { plugins::menu_items(&evi_plugin::ui_line(line)).into_iter().map(|(id, i)| format!("{id}:{}", i.id)).collect() };
+    assert_eq!(menu(&["user", "", "", "42"]), ["timezones:set", "friend-online-alerts:toggle"]);
+    assert_eq!(menu(&["guild", "", "", "", "12"]), ["read-all:read"]);
+
+    ids.iter().for_each(|id| plugins::unload(id));
+    assert!(local_commands().unwrap().is_empty());
+    if let Some(v) = before { std::env::set_var("APPDATA", v); }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 #[test]
 fn a_button_that_just_appeared_takes_no_press() {
     let ctx = HostCtx::new("steady");

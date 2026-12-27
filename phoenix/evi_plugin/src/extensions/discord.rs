@@ -144,6 +144,13 @@ pub enum DiscordOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<u16>,
     },
+    /// Mark every channel of every server read, and with `dms` your conversations too (at most 40 of
+    /// those at once). Answers `{"channels": n, "dms": n, "more": bool}`: how many were unread, and
+    /// whether unread conversations may be left.
+    MarkAllRead {
+        #[serde(default)]
+        dms: bool,
+    },
     /// Claim a completed quest's reward (`platform` defaults to `0`, `location` defaults to `11`).
     ClaimQuestReward {
         quest_id: NonZeroU64,
@@ -199,6 +206,7 @@ impl DiscordOp {
             | Self::PinMessage { .. }
             | Self::UnpinMessage { .. }
             | Self::MarkRead { .. }
+            | Self::MarkAllRead { .. }
             | Self::ClearCustomStatus
             | Self::SetStatus { .. }
             | Self::RestoreCustomStatus

@@ -184,6 +184,16 @@ fn all_marks(user: u64, place: Place) -> Vec<RowIcon> {
     }).collect()
 }
 
+/// How many marks a person's row gets
+#[cfg(test)]
+pub(crate) fn count(user: u64, place: Place) -> usize {
+    let (row, mut n) = (people::row(user, place), 0);
+    for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp, Slot::ProfileBadges] {
+        row.insert(slot, &mut 200., 16., 3., |_| n += 1);
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

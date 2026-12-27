@@ -553,6 +553,7 @@ fn discord_ops_mounts_outcomes_and_validation() {
         DiscordOp::ClearCustomStatus,
         DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: Some(1_800_000_000_000) },
         DiscordOp::RestoreCustomStatus,
+        DiscordOp::MarkAllRead { dms: true },
     ];
     for op in &ops {
         op.validate().unwrap();

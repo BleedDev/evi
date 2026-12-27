@@ -882,9 +882,10 @@ impl Evi {
         self.host_has(std::mem::offset_of!(Host, timer)) && unsafe { ((*self.host).timer)((*self.host).ctx, Str::new(id), u64::MAX) }
     }
     /// A partial JSON description if the host has one (`Feature::Lookup`).
-    /// Windows Phoenix returns only recently rendered labels for the confirmed
-    /// account. It does not fetch data. Treat missing fields and `None` as
-    /// unknown and never use a display label as a permission or an identifier.
+    /// Windows Phoenix answers for the confirmed account, from what Discord saved on
+    /// this PC and what it said since, then from names on screen. Nothing is fetched.
+    /// It can take some milliseconds: not while rows are drawn. Treat missing fields
+    /// and `None` as unknown, and never use a name as a permission or an identifier.
     pub fn lookup(&self, kind: &str, id: &str) -> Option<String> {
         let mut found = false;
         let v = self.strings(std::mem::offset_of!(Host, lookup), |sink, push| found = unsafe { ((*self.host).lookup)((*self.host).ctx, Str::new(kind), Str::new(id), sink, push) });
@@ -894,15 +895,15 @@ impl Evi {
             None
         }
     }
-    /// A server. On Windows, `id` and `name` from the server rail.
+    /// A server: `id`, `name` and more when known.
     pub fn guild(&self, id: &str) -> Option<String> {
         self.lookup("guild", id)
     }
-    /// A conversation. On Windows, `id`, `name`, `dm` and a `guild_id` when known.
+    /// A conversation: `id`, `name` (the other person's in a DM), `dm`, `recipient_ids` and a `guild_id` when known.
     pub fn channel(&self, id: &str) -> Option<String> {
         self.lookup("channel", id)
     }
-    /// On Windows, the Friends row `id` and `display_name`, which may be a nickname.
+    /// A person: `id`, `display_name` (it can be a nickname) and more when known.
     pub fn user(&self, id: &str) -> Option<String> {
         self.lookup("user", id)
     }

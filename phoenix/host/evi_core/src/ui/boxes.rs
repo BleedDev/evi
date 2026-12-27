@@ -1279,6 +1279,10 @@ impl Ui {
         let editing = self.focus.as_deref() == Some(id.as_str());
         let mut text = if editing { self.text.get(&id).cloned().unwrap_or_else(|| value.to_string()) } else { value.to_string() };
         let mut sent = None;
+        if editing && boxes.edit.emptied(value) {
+            text.clear();
+            self.text.insert(id.clone(), String::new());
+        }
         if editing && !ink.off {
             self.hand &= pass.target != Some(id_of(node, i));
             let before = text.clone();
@@ -1290,6 +1294,7 @@ impl Ui {
                 let shown = boxes.texts.at(self, &spans_of(&text), &font, room);
                 sent = self.edit_field(&mut boxes.edit, &mut text, shown.as_ref(), r, multiline, started);
             }
+            boxes.edit.note(matches!(sent, Some(Input::Submit(_))), text != before, value);
             if text != before {
                 self.text.insert(id, text.clone());
                 self.caret_t = 0.0;

@@ -342,6 +342,10 @@ pub struct HistoryPage {
     pub has_more_after: bool,
     pub total_results: Option<u64>,
     pub source: HistorySource,
+    /// With [`PartialReason::RateLimited`]: how long Discord asks to wait before the next request.
+    /// `None` when it didn't say, and from an Evi that doesn't tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 impl HistoryPage {
@@ -371,6 +375,7 @@ impl HistoryPage {
         if self.source != other.source {
             self.source = HistorySource::Merged;
         }
+        self.retry_after_ms = self.retry_after_ms.max(other.retry_after_ms);
     }
 }
 

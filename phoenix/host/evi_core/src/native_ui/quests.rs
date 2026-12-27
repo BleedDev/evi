@@ -12,7 +12,7 @@
 //! zero credentials or tokens are ever read or exposed. Our spawned future wrapper sets vtable
 //! `size = 0` so Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place`
 //! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
-use super::*;
+use super::{rest::CLIENT_HTTP, *};
 use crate::gpui_abi::PhxString;
 use evi_plugin::extensions::stores::{QuestRewardSummary, QuestSummary, QuestTaskSummary};
 use std::{
@@ -40,18 +40,25 @@ pub(super) fn fields(build: u64) -> Option<(usize, usize)> {
 }
 
 /// `fields` of the Phoenix that's running, set before the group is on
-pub(super) static FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
+static FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
 
-pub(super) unsafe fn ready(img: &Image) -> Result<(), String> {
-    let found = fields(img.id).ok_or("it hasn't been checked on this Phoenix yet")?;
+/// Looking up a quest: `mov ecx, 0x3120; add rcx, [cache]`, where the cache keeps its `Quests`
+const CACHE_QUESTS: usize = 0x00a6_7e1e;
+
+unsafe fn ready(img: &Image) -> Result<(), String> {
+    let found = agreed(img.id, (value(CACHE_QUESTS, 0x3120), value(CLIENT_HTTP, 0x7e0)))?;
     FIELDS.get_or_init(|| found);
     Ok(())
 }
 
+/// What this Phoenix's code says its fields are, if that's also what was seen when it was checked
+fn agreed(build: u64, read: (usize, usize)) -> Result<(usize, usize), String> {
+    let known = fields(build).ok_or("it hasn't been checked on this Phoenix yet")?;
+    if known == read { Ok(read) } else { Err(format!("its fields are at {read:x?}, not at {known:x?}")) }
+}
+
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
-const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
-const VIDEO_PROGRESS_FN: usize = 0x112f_26b9;
 const QUESTS_GET_FN: usize = 0x10fd_09e0;
 
 pub(super) const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
@@ -65,6 +72,10 @@ const VIDEO_PROGRESS_ROUTE_FN: usize = 0x0d66_9059;
 const HEARTBEAT_SER_FN: usize = 0x0d55_4728;
 const AD_DECISION_SER_FN: usize = 0x0d54_61ad;
 const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
+/// In it: a 429's code (+0x08, whether there is one, and +0x10) and its message (+0x18, -1 for none)
+const RATE_LIMIT_READ: usize = 0x0f00_b125;
+/// Where a 429 is made: how many seconds to wait, an `f64`, at +0x30
+const RATE_LIMIT_WAIT: usize = 0x0d62_8b7c;
 
 // Verified `Quests` + `Quest` (`0x428` bytes) offsets.
 const QUESTS_VEC_PTR_OFF: usize = 0x18;
@@ -115,11 +126,6 @@ const DEFAULT_QUEST_LOCATION: u16 = 11; // QUEST_HOME_DESKTOP
 const DEFAULT_CLAIM_PLATFORM: u8 = 0; // Desktop / cross-platform
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LIVE_QUESTS: usize = 256;
-
-const VIDEO_STUB_LEN: usize = 34;
-const VIDEO_STUB_CLIENT_IDX: usize = 31; // 31 * 8 = 0xf8
-const VIDEO_STUB_QUEST_ID_IDX: usize = 32; // 32 * 8 = 0x100
-const VIDEO_STUB_GUARD_IDX: usize = 33; // 33 * 8 = 0x108
 
 // `#[repr(C)]` `Option<String>` niche layout verified in Phoenix 2.0.101989 (`cap == usize::MAX` => `None`).
 #[repr(C)]
@@ -339,19 +345,15 @@ unsafe fn parse_http_error(err_ptr: *const u8) -> QuestOpError {
     }
     let tag = std::ptr::read_unaligned(err_ptr as *const u64);
     match tag {
-        // RateLimited (HTTP 429): retry_after at +0x08, optional message PhxOptString at +0x18.
+        // RateLimited (HTTP 429): Discord's code at +0x10 if +0x08 is 1 (else that's not written),
+        // optional message PhxOptString at +0x18, how many seconds to wait (f64) at +0x30.
         7 => {
-            let raw_secs = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
-            let raw_nanos = std::ptr::read_unaligned(err_ptr.add(0x10) as *const u32);
-            let retry_after_ms = if raw_secs <= 86_400 && raw_nanos < 1_000_000_000 {
-                Some(raw_secs.saturating_mul(1_000).saturating_add((raw_nanos / 1_000_000) as u64))
-            } else {
-                let f = f64::from_bits(raw_secs);
-                (f.is_finite() && (0.0..=86_400.0).contains(&f)).then_some((f * 1_000.0).ceil() as u64)
-            };
+            let has_code = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64) == 1;
+            let code = has_code.then(|| std::ptr::read_unaligned(err_ptr.add(0x10) as *const u64)).filter(|c| *c != 0);
+            let retry_after_ms = super::rest::wait_ms(std::ptr::read_unaligned(err_ptr.add(0x30) as *const f64));
             let message = read_opt_phx_string(err_ptr.add(0x18) as usize)
                 .unwrap_or_else(|| "rate limited".into());
-            QuestOpError { status: Some(429), code: None, retry_after_ms, message }
+            QuestOpError { status: Some(429), code, retry_after_ms, message }
         }
         // HTTP Status Error, told by every tag below 2 and by 3: 0 has no code of Discord's, else it's
         // at +0x08. Message PhxString at +0x10, status u16 at +0x70.
@@ -495,8 +497,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_quests",
         active: &READY,
-        layout: Layout { moves: &[&[0x0c84_5b92], &[0x0c84_5bb1], &[0x0c84_5bbe]], leads: &[(HEARTBEAT_ROUTE_CALL, HEARTBEAT_ROUTE_FN)], ..Default::default() },
-        uses: &[REFRESH_QUESTS_FN, QUEST_HEARTBEAT_FN, VIDEO_PROGRESS_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN, ENROLL_ROUTE_FN, CLAIM_REWARD_ROUTE_FN, HEARTBEAT_ROUTE_FN, VIDEO_PROGRESS_ROUTE_FN],
+        layout: Layout { moves: &[&[0x0c84_5b92], &[0x0c84_5bb1], &[0x0c84_5bbe]], leads: &[(HEARTBEAT_ROUTE_CALL, HEARTBEAT_ROUTE_FN)], values: &[CLIENT_HTTP, CACHE_QUESTS], ..Default::default() },
+        uses: &[REFRESH_QUESTS_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN, ENROLL_ROUTE_FN, CLAIM_REWARD_ROUTE_FN, HEARTBEAT_ROUTE_FN, VIDEO_PROGRESS_ROUTE_FN],
         sites: vec![],
         hook: Some(ready),
         data: &[],
@@ -510,22 +512,6 @@ pub(super) fn group() -> Group {
                 &[
                     0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x15, 0xb6,
                     0xc7, 0x9d, 0x0f, 0xe8, 0xd1, 0x50, 0xfa, 0xff, 0x48, 0x89, 0xc7,
-                ],
-            ),
-            // `ops_quests::quests::heartbeat` sync wrapper (`extern "C" fn(&Client, quest_id: u64)`)
-            (
-                QUEST_HEARTBEAT_FN,
-                &[
-                    0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0x48, 0x8d, 0x6c,
-                    0x24, 0x60, 0x48, 0xc7, 0x45, 0xf8, 0xfe, 0xff, 0xff, 0xff, 0x48,
-                ],
-            ),
-            // `ops_quests::quests::video` progress spawner (`extern "C" fn(*const VideoStub, ts_sec: f64)`)
-            (
-                VIDEO_PROGRESS_FN,
-                &[
-                    0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00, 0x48, 0x83, 0xb9, 0x08, 0x01, 0x00,
-                    0x00, 0x00, 0x75, 0x51, 0x48, 0x8b, 0x81, 0xf8, 0x00, 0x00, 0x00,
                 ],
             ),
             // `Quests::get` layout anchor (`+0x20 len`, `+0x18 ptr`, stride `0x428`, id `+0x418`)
@@ -576,8 +562,10 @@ pub(super) fn group() -> Group {
                     0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x03,
                 ],
             ),
-            // Its caller: `add rcx, [rax]` (the client's `HttpClient`), `mov r8, rbx` (the body), the call
-            (0x10bc_7525, &[0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8, 0x89, 0x06, 0xaa, 0xfc]),
+            // Its caller: where the client's `HttpClient` is, `mov r8, rbx` (the body), the call
+            (CLIENT_HTTP, &[0xb9, 0xe0, 0x07, 0x00, 0x00, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8, 0x89, 0x06, 0xaa, 0xfc]),
+            // Looking up a quest in the cache, up to the call of `Quests::get`
+            (CACHE_QUESTS, &[0xb9, 0x20, 0x31, 0x00, 0x00, 0x48, 0x03, 0x0b, 0x48, 0x8b, 0x17]),
             // `POST /quests/{id}/video-progress` (`0x0d66_9059`)
             (
                 VIDEO_PROGRESS_ROUTE_FN,
@@ -610,6 +598,10 @@ pub(super) fn group() -> Group {
                     0x40, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x3a, 0x48, 0x89, 0xf9, 0x48,
                 ],
             ),
+            // A 429 in there: `movups xmm6, [rdx+8]`, `cmp [rdx+0x18], -1`
+            (RATE_LIMIT_READ, &[0x0f, 0x10, 0x72, 0x08, 0x48, 0x83, 0x7a, 0x18, 0xff]),
+            // and where it's made: `movsd [r14+0x30], xmm6`
+            (RATE_LIMIT_WAIT, &[0xf2, 0x41, 0x0f, 0x11, 0x76, 0x30]),
             // `TaskConfig::get` (`+0x10 len`, `+0x08 ptr`, stride `0x290`)
             (
                 TASKS_GET_FN,
@@ -731,45 +723,6 @@ pub(crate) fn heartbeat_quest(
     spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
         call_route(at(HEARTBEAT_ROUTE_FN), [http as u64, quest_id, &raw const body as u64])
     })
-}
-
-/// Legacy fire-and-forget spawner (`0x112f_26b9`); kept for reference/direct callers.
-#[allow(dead_code)]
-pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
-    if cfg!(test)
-        || !available()
-        || quest_id == 0
-        || !timestamp_secs.is_finite()
-        || !(0.0..=86_400.0).contains(&timestamp_secs)
-    {
-        return false;
-    }
-    super::history_ops::with_pinned_client(|client| unsafe {
-        let arc_inner = client.read() as usize;
-        let mut stub = [0u64; VIDEO_STUB_LEN];
-        stub[VIDEO_STUB_CLIENT_IDX] = arc_inner as u64;
-        stub[VIDEO_STUB_QUEST_ID_IDX] = quest_id;
-        stub[VIDEO_STUB_GUARD_IDX] = 0;
-        let report: unsafe extern "C" fn(*const u64, f64) = transmute(at(VIDEO_PROGRESS_FN));
-        report(stub.as_ptr(), timestamp_secs);
-        true
-    })
-    .unwrap_or(false)
-}
-
-/// Legacy fire-and-forget heartbeat wrapper (`0x10c0_3630`); kept for reference/direct callers.
-#[allow(dead_code)]
-pub(crate) fn heartbeat(quest_id: u64) -> bool {
-    if cfg!(test) || !available() || quest_id == 0 {
-        return false;
-    }
-    super::history_ops::with_pinned_client(|client| unsafe {
-        let beat: unsafe extern "C" fn(*const *const u8, u64) =
-            transmute(at(QUEST_HEARTBEAT_FN));
-        beat(client, quest_id);
-        true
-    })
-    .unwrap_or(false)
 }
 
 unsafe fn read_phx_string(addr: usize) -> Option<String> {
@@ -1016,12 +969,41 @@ mod tests {
         assert_eq!(unsafe { parse_http_error(err.as_ptr().cast()) }.status, None);
     }
 
+    /// Phoenix's error for a 429, as it lays it out
+    fn rate_limited(code: Option<u64>, message: Option<&'static str>, wait: f64) -> QuestOpError {
+        let mut err = [0u64; 0x10];
+        err[0] = 7;
+        err[0x08 / 8] = code.is_some().into();
+        // Phoenix leaves what was there before when there's no code
+        err[0x10 / 8] = code.unwrap_or(0x7ff6_1234_5678);
+        err[0x18 / 8] = message.map_or(u64::MAX, |m| m.len() as u64);
+        err[0x20 / 8] = message.map_or(0, |m| m.as_ptr() as u64);
+        err[0x28 / 8] = message.map_or(0, |m| m.len() as u64);
+        err[0x30 / 8] = wait.to_bits();
+        unsafe { parse_http_error(err.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn a_rate_limit_says_how_long_to_wait() {
+        let e = rate_limited(None, Some("You are being rate limited."), 1.5);
+        assert_eq!((e.status, e.code, e.retry_after_ms), (Some(429), None, Some(1_500)));
+        assert_eq!(e.message, "You are being rate limited.");
+        let e = rate_limited(Some(20_028), None, 0.0301);
+        assert_eq!((e.status, e.code, e.retry_after_ms), (Some(429), Some(20_028), Some(31)));
+        assert_eq!(e.message, "rate limited");
+        assert_eq!(rate_limited(None, None, 86_400.0).retry_after_ms, Some(86_400_000));
+        for no_wait in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0, 86_400.5] {
+            let e = rate_limited(Some(20_028), None, no_wait);
+            assert_eq!((e.status, e.code, e.retry_after_ms), (Some(429), Some(20_028), None), "{no_wait}");
+        }
+    }
+
     #[test]
     fn group_structure_and_offsets() {
         let g = group();
         assert_eq!(g.name, "native_quests");
         assert!(g.sites.is_empty());
-        assert_eq!(g.evidence.len(), 20);
+        assert_eq!(g.evidence.len(), 21);
 
         // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
         assert_eq!(std::mem::size_of::<HeartbeatBody>(), 0x60);
@@ -1029,9 +1011,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<AdDecisionData>(), 0x100);
         assert_eq!(std::mem::size_of::<PhxBoxFuture>(), 0x10);
         assert_eq!(QUEST_OP_VTABLE.size, 0, "must stay 0 for cross-allocator safety");
-        assert_eq!(VIDEO_STUB_CLIENT_IDX * std::mem::size_of::<u64>(), 0xf8);
-        assert_eq!(VIDEO_STUB_QUEST_ID_IDX * std::mem::size_of::<u64>(), 0x100);
-        assert_eq!(VIDEO_STUB_GUARD_IDX * std::mem::size_of::<u64>(), 0x108);
 
         assert!(!available());
         assert!(!refresh_quests());
@@ -1055,6 +1034,11 @@ mod tests {
         // The process running the tests isn't Phoenix
         assert!(unsafe { ready(&Image::current().unwrap()) }.is_err());
         assert!(FIELDS.get().is_none());
+        // Checked, but its code says otherwise
+        assert_eq!(agreed(BUILD, (0x3120, 0x7e0)), Ok((0x3120, 0x7e0)));
+        assert!(agreed(BUILD, (0x3120, 0x848)).is_err());
+        assert!(agreed(BUILD, (0x1c20, 0x7e0)).is_err());
+        assert!(agreed(0, (0x3120, 0x7e0)).is_err());
     }
 
     /// What `like_a_route` was called with: rcx, rdx, r8, r9, xmm2, then seven words from the stack

@@ -400,6 +400,10 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
     };
     if let Some(integration) = looked_for {
         crate::native_ui::asked(&ctx(c).id, integration);
+        // Messages, custom statuses and Spotify need only this one
+        if integration == "native_status_ops" {
+            crate::native_ui::asked(&ctx(c).id, "native_rest");
+        }
     }
     if name == "voice" && has(name) {
         crate::plugins::services::voice::VOICE.may_ask(ctx(c));

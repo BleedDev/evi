@@ -37,7 +37,7 @@ pub(crate) struct Consent {
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
 }
 
-static ALL: [&Consent; 6] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS];
+static ALL: [&Consent; 7] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS, &discord_ops::SPOTIFY];
 
 /// The settings rows of what a plugin was answered on, or may ask
 pub(super) fn rows(ctx: &HostCtx) -> impl Iterator<Item = UiItem> + '_ {
@@ -50,7 +50,8 @@ pub(crate) fn pressed(id: &str, row: &str) -> bool {
     if let Some(ctx) = crate::plugins::ctx_of(id) {
         let allow = c.answer(&ctx) != Some(true);
         c.set(&ctx, allow);
-        if !allow && std::ptr::eq(c, &chats::SAVED) {
+        // A history job reads what's saved, and may ask Discord for the rest
+        if !allow && (std::ptr::eq(c, &chats::SAVED) || std::ptr::eq(c, &rest::REQUESTS)) {
             history::cancel_plugin(id);
         }
         crate::render::wake();
@@ -170,6 +171,20 @@ impl Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_question_is_its_own() {
+        assert_eq!(ALL.len(), 7);
+        assert!(ALL.iter().any(|c| std::ptr::eq(*c, &discord_ops::SPOTIFY)));
+        assert_eq!(ALL.iter().fold(0u8, |bits, c| {
+            assert!(c.bit.is_power_of_two() && bits & c.bit == 0, "{} shares its bit", c.row);
+            bits | c.bit
+        }), 0x7f);
+        for of in [|c: &Consent| c.file, |c: &Consent| c.row, |c: &Consent| c.title] {
+            assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), 7);
+        }
+        assert!(ALL.iter().all(|c| c.row.starts_with("evi.")));
+    }
 
     #[test]
     fn an_answer_is_for_one_account() {

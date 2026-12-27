@@ -6,13 +6,17 @@
 //! to one, whatever the plugin declares. On top of that a request of a plugin's own needs its `API`
 //! list, your yes to that list, and for what can't be undone a run you started by pressing something
 //! of its.
+//!
+//! What Evi asks Discord for a plugin in other ways (`DiscordOp::EditMessage` and `DeleteMessage`, a
+//! history job) is held to the same: `may_make` says whether it can go, and only a `Permit` makes it.
 use super::{consent::{self, Consent}, deliver, listens, Ticket};
 use crate::{
     host::{self, HostCtx},
     log,
+    native_ui::rest::{accepted, HttpError},
     plugins::{called, Loaded, LOADED},
 };
-use evi_plugin::{Bytes, FetchDone, RawRequest, RawResponse, Str};
+use evi_plugin::{extensions::Error, Bytes, FetchDone, RawRequest, RawResponse, Str};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -20,7 +24,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -431,14 +435,39 @@ pub(crate) struct Answer {
 pub(crate) type Done = Box<dyn FnOnce(Result<Answer, String>) + Send>;
 const LONGEST_BODY: usize = 1 << 20;
 
+/// The open route of a request that's on the plugin's list, or why there's none
+fn listed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    if !evi_plugin::api_allows(ctx.rest.api(), method, path) {
+        return Err("its API list doesn't have it");
+    }
+    open(method, path).ok_or("Evi makes that request for no plugin")
+}
+
+/// `listed`, and in a run you started when it's for what lasts
+fn allowed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    let route = listed(ctx, method, path)?;
+    if lasting(method, route, path) && !ctx.rest.running(ctx) {
+        return Err("it only removes things in a run you started by pressing something of its");
+    }
+    Ok(route)
+}
+
+/// Whether you said yes: false when you haven't answered
+fn agreed(ctx: &HostCtx) -> Result<bool, &'static str> {
+    if ctx.rest.stopped.load(Ordering::Acquire) {
+        return Err("Discord wants you, not a plugin, so its requests were stopped");
+    }
+    match REQUESTS.answer(ctx) {
+        Some(false) => Err("you didn't allow it"),
+        said => Ok(said.is_some()),
+    }
+}
+
 /// The request a plugin wants, or why Evi won't make it
 fn wanted(ctx: &HostCtx, method: &str, url: &str, headers: &str, body: &[u8]) -> Result<Request, &'static str> {
     let method = ["GET", "POST", "PUT", "PATCH", "DELETE"].into_iter().find(|m| m.eq_ignore_ascii_case(method)).ok_or("not a method Evi sends")?;
-    if !evi_plugin::api_allows(ctx.rest.api(), method, url) {
-        return Err("its API list doesn't have it");
-    }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let route = open(method, path).ok_or("Evi makes that request for no plugin")?;
+    let route = allowed(ctx, method, path)?;
     let query = pairs(query).ok_or("a query Evi can't read")?;
     if body.len() > LONGEST_BODY || (method == "GET" && !body.is_empty()) {
         return Err("not a body Evi sends");
@@ -465,9 +494,6 @@ fn wanted(ctx: &HostCtx, method: &str, url: &str, headers: &str, body: &[u8]) ->
         if route.path == "/channels/#/threads" && says_something && !evi_plugin::api_allows(ctx.rest.api(), "POST", "/channels/1/messages") {
             return Err("a post sends a message, and its API list has no POST /channels/*/messages");
         }
-    }
-    if lasting(method, route, path) && !ctx.rest.running(ctx) {
-        return Err("it only removes things in a run you started by pressing something of its");
     }
     Ok(Request { method, path: path.into(), query, body: (!body.is_empty()).then(|| body.to_vec()), reason })
 }
@@ -517,8 +543,116 @@ fn without_challenge(body: &[u8]) -> Vec<u8> {
     kept.to_string().into_bytes()
 }
 
+/// No more requests for the plugin, and you hear why
+fn stop(ctx: &HostCtx, why: &str) {
+    ctx.rest.stopped.store(true, Ordering::Release);
+    log(&format!("plugins: {}: no more requests to Discord: {why}", ctx.id));
+    let name = consent::name(&ctx.id);
+    crate::notices::plugin(&ctx.id, &format!("{name} stopped using Discord as you"), why, "danger", false);
+}
+
+/// The one request a plugin may have out, until this is dropped
+struct Busy(Arc<HostCtx>);
+
+impl Busy {
+    fn take(ctx: &Arc<HostCtx>) -> Result<Self, &'static str> {
+        if ctx.rest.busy.swap(true, Ordering::AcqRel) { Err("another of its requests is out") } else { Ok(Self(ctx.clone())) }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.rest.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Whether Evi would make this request for the plugin now, as if it were the plugin's own
+/// (`Evi::discord`). False when only your answer is missing.
+pub(super) fn may_make(ctx: &HostCtx, request: &Request) -> Result<bool, &'static str> {
+    allowed(ctx, request.method, &request.path)?;
+    agreed(ctx)
+}
+
+/// The plugin found out it can ask for this, so its settings let you answer before it does
+pub(super) fn probed(ctx: &HostCtx, request: &Request) {
+    if listed(ctx, request.method, &request.path).is_ok() {
+        REQUESTS.may_ask(ctx);
+    }
+}
+
+pub(super) fn refused(ctx: &HostCtx, request: &Request, why: &str) -> Error {
+    log(&format!("{}: didn't ask Discord {} {}: {why}", ctx.id, request.method, request.path.escape_debug()));
+    Error::Refused
+}
+
+/// What a request Evi makes for a plugin goes through. None of the plugin's others is out meanwhile.
+pub(super) struct Permit {
+    busy: Busy,
+    ticket: Ticket,
+}
+
+impl Permit {
+    pub(super) fn take(ctx: &Arc<HostCtx>, request: &Request) -> Result<Self, &'static str> {
+        if !may_make(ctx, request)? {
+            return Err("you haven't allowed it");
+        }
+        let ticket = Ticket::capture(ctx).map_err(|_| "no account is showing")?;
+        Ok(Self { busy: Busy::take(ctx)?, ticket })
+    }
+
+    /// `take`, once you answered. Only for a worker thread: it waits for you, until `cancelled`.
+    pub(super) fn wait(ctx: &Arc<HostCtx>, request: &Request, cancelled: impl Fn() -> bool) -> Result<Self, &'static str> {
+        if !may_make(ctx, request)? {
+            let (tx, rx) = mpsc::sync_channel(1);
+            REQUESTS.ask(ctx, move |_, _, yes| {
+                let _ = tx.send(yes);
+            }).map_err(|_| "you haven't allowed it")?;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(true) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !cancelled() => {}
+                    _ => return Err("you didn't allow it"),
+                }
+            }
+        }
+        Self::take(ctx, request)
+    }
+
+    /// Makes a request with `send`, which gives Discord's answer whatever its status. Every one is
+    /// checked again, as you may have changed your mind since the last.
+    pub(super) fn ask(&self, request: Request, send: impl FnOnce(Request) -> Result<Answer, HttpError>) -> Result<Answer, HttpError> {
+        let ctx = &self.busy.0;
+        let here = || if self.ticket.valid(ctx) { Ok(()) } else { Err(HttpError::new("you switched accounts")) };
+        here()?;
+        if !ctx.alive.read().is_ok_and(|alive| *alive) {
+            return Err(HttpError::new("the plugin stopped"));
+        }
+        if !may_make(ctx, &request).map_err(HttpError::new)? {
+            return Err(HttpError::new("you haven't allowed it"));
+        }
+        let carries_on = carries_on(&request);
+        if carries_on {
+            ctx.rest.carry_on();
+        }
+        let answer = send(request)?;
+        here()?;
+        if let Some(why) = wants_you(&answer) {
+            stop(ctx, why);
+        }
+        if carries_on {
+            ctx.rest.carry_on();
+        }
+        accepted(answer)
+    }
+}
+
+/// Only what needs the run keeps it going, or one press would last as long as a plugin polls
+fn carries_on(request: &Request) -> bool {
+    open(request.method, &request.path).is_some_and(|r| lasting(request.method, r, &request.path))
+}
+
 struct Reply {
-    ctx: Arc<HostCtx>,
+    busy: Busy,
     ticket: Ticket,
     user: usize,
     done: FetchDone,
@@ -528,20 +662,18 @@ struct Reply {
 impl Reply {
     /// On a thread of its own: a plugin may take its time, and Phoenix's threads can't
     fn give(self, answer: Result<Answer, String>) {
-        let name = format!("evi discord {}", self.ctx.id);
+        let name = format!("evi discord {}", self.busy.0.id);
         let _ = std::thread::Builder::new().name(name).spawn(move || self.give_now(answer));
     }
 
     fn give_now(self, answer: Result<Answer, String>) {
-        let Reply { ctx, ticket, user, done, carries_on } = self;
+        let Reply { busy, ticket, user, done, carries_on } = self;
+        let ctx = busy.0.clone();
         let mut answer = if ticket.valid(&ctx) { answer } else { Err("you switched accounts".into()) };
         if let Ok(a) = &mut answer {
             if let Some(why) = wants_you(a) {
                 a.body = without_challenge(&a.body);
-                ctx.rest.stopped.store(true, Ordering::Release);
-                log(&format!("plugins: {}: no more requests to Discord: {why}", ctx.id));
-                let name = consent::name(&ctx.id);
-                crate::notices::plugin(&ctx.id, &format!("{name} stopped using Discord as you"), why, "danger", false);
+                stop(&ctx, why);
             }
         }
         let error = answer.as_ref().err().cloned().unwrap_or_default();
@@ -552,7 +684,7 @@ impl Reply {
             ctx.rest.carry_on();
         }
         // Before the answer: plugins make their next request from it
-        ctx.rest.busy.store(false, Ordering::Release);
+        drop(busy);
         let alive = ctx.alive.read().unwrap_or_else(|e| e.into_inner());
         if *alive {
             crate::plugins::answered(&ctx.id, || unsafe { done(user as *mut c_void, &raw) });
@@ -577,42 +709,27 @@ type Start = fn(Request, Done) -> Result<(), Done>;
 const NOT_NOW: &str = "Phoenix can't make it now";
 
 fn begin(ctx: &Arc<HostCtx>, request: Request, user: usize, done: FetchDone, start: Start) -> Result<(), &'static str> {
-    if ctx.rest.stopped.load(Ordering::Acquire) {
-        return Err("Discord wants you, not a plugin, so its requests were stopped");
-    }
+    let agreed = agreed(ctx)?;
     let ticket = Ticket::capture(ctx).map_err(|_| "no account is showing")?;
-    let allowed = REQUESTS.answer(ctx);
-    if allowed == Some(false) {
-        return Err("you didn't allow it");
-    }
-    if ctx.rest.busy.swap(true, Ordering::AcqRel) {
-        return Err("another of its requests is out");
-    }
-    // Only what needs the run keeps it going, or one press would last as long as a plugin polls
-    let carries_on = open(request.method, &request.path).is_some_and(|r| lasting(request.method, r, &request.path));
-    let reply = Reply { ctx: ctx.clone(), ticket, user, done, carries_on };
-    let begun = match allowed {
-        Some(_) => {
-            if carries_on {
-                ctx.rest.carry_on();
-            }
-            start(request, Box::new(move |answer| reply.give(answer))).map_err(|_| NOT_NOW)
+    let carries_on = carries_on(&request);
+    // Dropped with the reply when the request can't be made
+    let reply = Reply { busy: Busy::take(ctx)?, ticket, user, done, carries_on };
+    if agreed {
+        if carries_on {
+            ctx.rest.carry_on();
         }
-        None => REQUESTS
-            .ask(ctx, move |_, _, yes| {
-                if !yes {
-                    return reply.give(Err("you didn't allow it".into()));
-                }
-                if let Err(done) = start(request, Box::new(move |answer| reply.give(answer))) {
-                    done(Err(NOT_NOW.into()));
-                }
-            })
-            .map_err(|_| "you haven't allowed it"),
-    };
-    if begun.is_err() {
-        ctx.rest.busy.store(false, Ordering::Release);
+        return start(request, Box::new(move |answer| reply.give(answer))).map_err(|_| NOT_NOW);
     }
-    begun
+    REQUESTS
+        .ask(ctx, move |_, _, yes| {
+            if !yes {
+                return reply.give(Err("you didn't allow it".into()));
+            }
+            if let Err(done) = start(request, Box::new(move |answer| reply.give(answer))) {
+                done(Err(NOT_NOW.into()));
+            }
+        })
+        .map_err(|_| "you haven't allowed it")
 }
 
 #[cfg(test)]
@@ -980,5 +1097,156 @@ mod tests {
         assert!(REQUESTS.answer(&ctx).is_none());
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    use crate::native_ui::messages;
+
+    /// Evi's data in a folder of the test's own meanwhile
+    fn kept_apart(name: &str, test: impl FnOnce()) {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        test();
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn message_from(ago: Duration) -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        ((now - ago).as_millis() as u64 - 1_420_070_400_000) << 22
+    }
+
+    #[test]
+    fn an_operation_is_held_to_what_a_request_is() {
+        kept_apart("rest-parity", || {
+            let (tx, rx) = mpsc::channel::<(u32, String, String)>();
+            let user = &tx as *const _ as usize;
+            let (fresh, old) = (message_from(Duration::from_secs(60)), message_from(2 * FRESH));
+            const BOTH: &str = "PATCH /channels/*/messages/*,DELETE /channels/*/messages/*";
+            let mut went = Vec::new();
+            for case in 0..64u32 {
+                let is = |bit: u32| case & (1 << bit) != 0;
+                let (deletes, declared, yes, aged, press, stopped) = (is(0), is(1), is(2), is(3), is(4), is(5));
+                let ctx = HostCtx::new("rest-parity-test");
+                ctx.rest.declare(&ctx.id, if declared { BOTH } else { "GET /channels/*/messages/*" });
+                REQUESTS.set(&ctx, yes);
+                ctx.rest.stopped.store(stopped, Ordering::Release);
+                if press {
+                    pressed(&ctx);
+                }
+                let message = if aged { old } else { fresh };
+                let request = || if deletes { messages::delete_request(5, message) } else { messages::edit_request(5, message, "new") }.unwrap();
+
+                let typed = may_make(&ctx, &request()).map(|_| ()).and_then(|_| Permit::take(&ctx, &request()).map(drop));
+                let r = request();
+                let raw = wanted(&ctx, r.method, &r.path, "", r.body.as_deref().unwrap_or_default()).and_then(|wanted| {
+                    assert_eq!(wanted, r, "the same request");
+                    begin(&ctx, wanted, user, heard, hold)
+                });
+                assert_eq!(typed, raw, "deletes {deletes} declared {declared} yes {yes} old {aged} press {press} stopped {stopped}");
+                assert_eq!(typed.is_ok(), declared && yes && !stopped && (press || !(deletes || aged)));
+                if raw.is_ok() {
+                    went.push((deletes, aged, press));
+                    answer(Ok(Answer { status: 204, ..Default::default() }));
+                    rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+                assert!(!ctx.rest.busy.load(Ordering::Acquire), "free again");
+            }
+            // A new message's edit, and with a press all of them
+            assert_eq!(went, [(false, false, false), (false, false, true), (true, false, true), (false, true, true), (true, true, true)]);
+            consent::forget("rest-parity-test");
+        });
+    }
+
+    #[test]
+    fn a_permit_is_the_only_one_and_is_given_back() {
+        kept_apart("rest-permit", || {
+            let ctx = HostCtx::new("rest-permit-test");
+            ctx.rest.declare(&ctx.id, "PATCH /channels/*/messages/*,GET /channels/*/messages");
+            let edit = || messages::edit_request(5, message_from(Duration::ZERO), "new").unwrap();
+            let page = messages::page_request(5, messages::Page::Latest, 50).unwrap();
+            assert_eq!(may_make(&ctx, &edit()), Ok(false), "not asked yet");
+            assert!(Permit::take(&ctx, &edit()).is_err());
+            REQUESTS.set(&ctx, true);
+
+            let permit = Permit::take(&ctx, &edit()).unwrap();
+            assert!(Permit::take(&ctx, &edit()).is_err());
+            assert!(Permit::take(&ctx, &page).is_err(), "nor one of a history job");
+            assert!(begin(&ctx, edit(), 0, heard, hold).is_err(), "nor the plugin's own");
+            let e = permit.ask(edit(), |_| Err(HttpError::new("Discord didn't answer in time"))).unwrap_err();
+            assert_eq!(e.to_string(), "Discord didn't answer in time");
+            assert!(Permit::take(&ctx, &page).is_err(), "still out");
+            // It lets nothing through that isn't on the list, nor once you turned it off
+            assert!(permit.ask(messages::delete_request(5, 6).unwrap(), |_| panic!("sent")).is_err());
+            REQUESTS.set(&ctx, false);
+            assert!(permit.ask(edit(), |_| panic!("sent")).is_err());
+            REQUESTS.set(&ctx, true);
+            drop(permit);
+
+            let ctx2 = ctx.clone();
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _permit = Permit::take(&ctx2, &edit()).unwrap();
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            assert!(crashed.is_err());
+            assert!(Permit::take(&ctx, &page).is_ok());
+            // Not made at all: free too
+            assert!(begin(&ctx, page, 0, heard, |_, done| Err(done)).is_err());
+            assert!(!ctx.rest.busy.load(Ordering::Acquire));
+            consent::forget(&ctx.id);
+        });
+    }
+
+    #[test]
+    fn discord_wanting_you_stops_operations_too() {
+        kept_apart("rest-wants-you", || {
+            let said = |status, body: &str| Ok(Answer { status, headers: Vec::new(), body: body.into() });
+            for (status, body) in [
+                (401, r#"{"message":"401: Unauthorized","code":0}"#),
+                (400, r#"{"captcha_key":["captcha-required"],"captcha_sitekey":"k"}"#),
+                (403, r#"{"message":"Verify","code":40002}"#),
+                (401, r#"{"message":"Two factor","code":60003,"mfa":{"ticket":"t"}}"#),
+            ] {
+                // Each way a message is asked for
+                for way in 0..4 {
+                    let ctx = HostCtx::new("rest-wants-you-test");
+                    ctx.rest.declare(&ctx.id, "PATCH /channels/*/messages/*,DELETE /channels/*/messages/*,GET /channels/*/messages,GET /channels/*/messages/search");
+                    REQUESTS.set(&ctx, true);
+                    pressed(&ctx);
+                    let edit = messages::edit_request(5, 6, "new").unwrap();
+                    let permit = Permit::take(&ctx, &edit).unwrap();
+                    let mut sent = 0;
+                    let e = match way {
+                        0 => messages::edit(5, 6, "new", |r| permit.ask(r, |_| said(status, body))).map(drop),
+                        1 => messages::delete(5, 6, |r| permit.ask(r, |_| said(status, body))),
+                        2 => messages::fetch(5, messages::Page::Latest, 50, |r| permit.ask(r, |_| said(status, body))).map(drop),
+                        // While Discord is still indexing
+                        _ => messages::search(messages::SearchIn::Channel(5), &[], |r| permit.ask(r, |_| {
+                            sent += 1;
+                            if sent == 1 { said(202, r#"{"retry_after":1}"#) } else { said(status, body) }
+                        }), |_| ()).map(drop),
+                    };
+                    assert_eq!(e.unwrap_err().status, Some(status));
+                    assert!(ctx.rest.stopped.load(Ordering::Acquire), "{way}: {body}");
+                    assert!(permit.ask(messages::delete_request(5, 6).unwrap(), |_| panic!("sent")).is_err());
+                    drop(permit);
+                    assert!(Permit::take(&ctx, &edit).is_err());
+                    assert!(begin(&ctx, edit, 0, heard, |_, _| panic!("sent")).is_err());
+                }
+            }
+            // Any other error is only that request's
+            let ctx = HostCtx::new("rest-wants-you-test");
+            ctx.rest.declare(&ctx.id, "GET /channels/*/messages");
+            let page = messages::page_request(5, messages::Page::Latest, 50).unwrap();
+            REQUESTS.set(&ctx, true);
+            let permit = Permit::take(&ctx, &page).unwrap();
+            for (status, body) in [(404, r#"{"code":10008}"#), (403, r#"{"code":50001}"#), (429, r#"{"retry_after":2.5}"#)] {
+                assert_eq!(permit.ask(messages::page_request(5, messages::Page::Latest, 50).unwrap(), |_| said(status, body)).unwrap_err().status, Some(status));
+            }
+            assert!(!ctx.rest.stopped.load(Ordering::Acquire));
+            consent::forget("rest-wants-you-test");
+        });
     }
 }

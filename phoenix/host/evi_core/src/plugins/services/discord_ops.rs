@@ -8,8 +8,13 @@
 //! `SetStatus` (`native_ui::client_ops`) and custom statuses (`native_ui::custom_status`) work in the
 //! background too, one at a time each: a schedule may set yours while you're away. They need your yes,
 //! once for each plugin; `RestoreCustomStatus` only gives back what was yours.
+//!
+//! `EditMessage` and `DeleteMessage` (`native_ui::messages`) are requests a plugin could make with
+//! `Evi::discord` too, and are held to the same: its `API` list, your yes to that, your press for what
+//! lasts, one at a time, and none after Discord wants you (`rest::Permit`). `SpotifyPlayer`
+//! (`native_ui::spotify`) needs a yes of its own.
 use super::{consent::Consent, *};
-use crate::native_ui::{client_ops, custom_status, quests::QuestOpError};
+use crate::native_ui::{client_ops, custom_status, messages, quests::QuestOpError, rest::HttpError, spotify};
 use evi_plugin::extensions::discord::{DiscordOp, Status};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -21,6 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const CHAT_MAX_OPS_PER_WINDOW: usize = 5;
 const CHAT_MIN_OP_SPACING: Duration = Duration::from_millis(250);
+const MESSAGE_MUTATE_MAX_OPS_PER_WINDOW: usize = 10;
+const MESSAGE_MUTATE_MIN_OP_SPACING: Duration = Duration::from_millis(200);
+const LOOKUP_MAX_OPS_PER_WINDOW: usize = 5;
+const LOOKUP_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
 const STATUS_MAX_OPS_PER_WINDOW: usize = 4;
@@ -40,9 +49,23 @@ pub(super) static STATUS: Consent = Consent {
     answers: Mutex::new(None),
 };
 
+pub(super) static SPOTIFY: Consent = Consent {
+    file: "spotify-access.json",
+    row: "evi.spotify-access",
+    title: "Seeing what your Spotify plays",
+    asks: "see what your Spotify is playing?",
+    allowed: |_| "It can check what's playing on the Spotify account connected to your Discord, on any of your devices, also while you're away. It never gets access to the account itself.".into(),
+    refused: "It can't see what your Spotify is playing.",
+    scope: |_| "",
+    bit: 64,
+    answers: Mutex::new(None),
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
     Chat,
+    MessageMutate,
+    Lookup,
     QuestProgress,
     QuestAction,
     Status,
@@ -52,6 +75,8 @@ enum Bucket {
 impl Bucket {
     fn for_op(op: &DiscordOp) -> Self {
         match op {
+            DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Self::MessageMutate,
+            DiscordOp::SpotifyPlayer => Self::Lookup,
             DiscordOp::RefreshQuests
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
@@ -69,6 +94,8 @@ impl Bucket {
     const fn max_ops(self) -> usize {
         match self {
             Self::Chat => CHAT_MAX_OPS_PER_WINDOW,
+            Self::MessageMutate => MESSAGE_MUTATE_MAX_OPS_PER_WINDOW,
+            Self::Lookup => LOOKUP_MAX_OPS_PER_WINDOW,
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
             Self::Status => STATUS_MAX_OPS_PER_WINDOW,
@@ -79,13 +106,15 @@ impl Bucket {
     const fn min_spacing(self) -> Duration {
         match self {
             Self::Chat => CHAT_MIN_OP_SPACING,
+            Self::MessageMutate => MESSAGE_MUTATE_MIN_OP_SPACING,
+            Self::Lookup => LOOKUP_MIN_OP_SPACING,
             Self::QuestProgress | Self::QuestAction | Self::Status => Duration::ZERO,
             Self::CustomStatus => CUSTOM_STATUS_MIN_OP_SPACING,
         }
     }
 
     const fn single_inflight(self) -> bool {
-        matches!(self, Self::Chat | Self::Status | Self::CustomStatus)
+        matches!(self, Self::Chat | Self::Lookup | Self::Status | Self::CustomStatus)
     }
 }
 
@@ -125,6 +154,8 @@ pub(crate) fn reset() {
 pub(crate) fn supports(op: &DiscordOp) -> bool {
     match op {
         DiscordOp::MarkRead { .. } => crate::native_ui::discord_ops::available() || cfg!(test),
+        DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => messages::available() || cfg!(test),
+        DiscordOp::SpotifyPlayer => spotify::available() || cfg!(test),
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
         | DiscordOp::ClaimQuestReward { .. }
@@ -141,10 +172,57 @@ fn changes_status(op: &DiscordOp) -> bool {
     matches!(op, DiscordOp::SetStatus { .. } | DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus)
 }
 
+/// The question of its own that an operation takes your yes to
+fn question(op: &DiscordOp) -> Option<&'static Consent> {
+    match op {
+        DiscordOp::SpotifyPlayer => Some(&SPOTIFY),
+        _ => changes_status(op).then_some(&STATUS),
+    }
+}
+
+/// The request an operation on a message comes to
+fn message_request(op: &DiscordOp) -> Option<Result<rest::Request, HttpError>> {
+    match op {
+        DiscordOp::EditMessage { channel, message, content } => Some(messages::edit_request(channel.get(), message.get(), content)),
+        DiscordOp::DeleteMessage { channel, message } => Some(messages::delete_request(channel.get(), message.get())),
+        _ => None,
+    }
+}
+
 /// A plugin checked for this operation, so its settings let you answer before it asks
 pub(super) fn probed(ctx: &HostCtx, op: &DiscordOp) {
-    if changes_status(op) {
-        STATUS.may_ask(ctx);
+    if let Some(question) = question(op) {
+        question.may_ask(ctx);
+    }
+    if let Some(Ok(request)) = message_request(op) {
+        rest::probed(ctx, &request);
+    }
+}
+
+/// What a question does with your answer: the operation starts, or ends with `Error::Refused`
+fn once_answered(tag: u32, op: DiscordOp) -> impl FnOnce(&Arc<HostCtx>, Ticket, bool) + Send + 'static {
+    move |ctx, ticket, yes| {
+        let started = if yes { perform(ctx, tag, op) } else { Err(Error::Refused) };
+        if let Err(e) = started {
+            complete(ctx, ticket, tag, Err(e));
+        }
+    }
+}
+
+/// Edits or deletes a message; `ask` is its permit's
+fn change_message(op: DiscordOp, ask: impl FnOnce(rest::Request) -> Result<rest::Answer, HttpError>) -> Result<Value, Error> {
+    let failed = |e: HttpError| Error::Failed(e.to_string());
+    match op {
+        DiscordOp::EditMessage { channel, message, content } => {
+            let edited = messages::edit(channel.get(), message.get(), &content, ask).map_err(failed)?;
+            Ok(json!({ "channel": channel.to_string(), "message": message.to_string(), "edited": true, "body": edited }))
+        }
+        DiscordOp::DeleteMessage { channel, message } => {
+            messages::delete(channel.get(), message.get(), ask).map_err(failed)?;
+            history::record_deleted(channel.get(), &[message.get()]);
+            Ok(json!({ "channel": channel.to_string(), "message": message.to_string(), "deleted": true }))
+        }
+        _ => Err(Error::Unsupported),
     }
 }
 
@@ -217,7 +295,7 @@ fn format_quest_error(err: QuestOpError) -> Error {
 }
 
 /// Executes a supported `Action::DiscordOp` on a worker thread after verifying account scoping,
-/// foreground focus (for chat mutations only), and per-bucket rate limits.
+/// your yes, foreground focus (for the `Chat` bucket only), and per-bucket rate limits.
 pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(), Error> {
     if !supports(&op) {
         return Err(Error::Unsupported);
@@ -226,6 +304,9 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
     if !matches!(
         op,
         DiscordOp::MarkRead { .. }
+            | DiscordOp::EditMessage { .. }
+            | DiscordOp::DeleteMessage { .. }
+            | DiscordOp::SpotifyPlayer
             | DiscordOp::RefreshQuests
             | DiscordOp::EnrollQuest { .. }
             | DiscordOp::ClaimQuestReward { .. }
@@ -242,18 +323,19 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
         still_ahead(at, unix_ms())?;
     }
 
-    if changes_status(&op) {
-        match STATUS.answer(ctx) {
+    if let Some(question) = question(&op) {
+        match question.answer(ctx) {
             Some(true) => {}
             Some(false) => return Err(Error::Refused),
-            None => {
-                return STATUS.ask(ctx, move |ctx, ticket, yes| {
-                    let started = if yes { perform(ctx, tag, op) } else { Err(Error::Refused) };
-                    if let Err(e) = started {
-                        complete(ctx, ticket, tag, Err(e));
-                    }
-                })
-            }
+            None => return question.ask(ctx, once_answered(tag, op)),
+        }
+    }
+    let request = message_request(&op).transpose().map_err(|e| Error::Invalid(e.to_string()))?;
+    if let Some(request) = &request {
+        match rest::may_make(ctx, request) {
+            Ok(true) => {}
+            Ok(false) => return rest::REQUESTS.ask(ctx, once_answered(tag, op)),
+            Err(why) => return Err(rest::refused(ctx, request, why)),
         }
     }
 
@@ -265,6 +347,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
     };
     let ticket = Ticket::capture(ctx)?;
     let account = crate::discord::confirmed().ok_or(Error::Refused)?;
+    let permit = request.map(|r| rest::Permit::take(ctx, &r).map_err(|why| rest::refused(ctx, &r, why))).transpose()?;
     let guard = acquire_slot(&ctx.id, bucket, Instant::now())?;
 
     let worker_ctx = ctx.clone();
@@ -285,6 +368,11 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     }
                 }
                 match op {
+                    op @ (DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. }) => {
+                        let permit = permit.as_ref().ok_or(Error::Refused)?;
+                        change_message(op, |request| permit.ask(request, |r| messages::send(account, r)))
+                    }
+                    DiscordOp::SpotifyPlayer => spotify::player(account).map_err(|e| Error::Failed(e.to_string())),
                     DiscordOp::MarkRead { channel, message } => {
                         let outcome = crate::native_ui::discord_ops::mark_read(
                             channel.get(),
@@ -375,6 +463,8 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     _ => Err(Error::Unsupported),
                 }
             })();
+            // Before the answer: plugins make their next request from it
+            drop(permit);
             complete(&worker_ctx, ticket, tag, result);
         })
         .map_err(|_| Error::Failed("Couldn't start Discord operation worker".into()))?;
@@ -386,6 +476,121 @@ mod tests {
     use super::*;
     use evi_plugin::extensions::discord::CustomStatusInput;
     use std::num::NonZeroU64;
+
+    fn edit(channel: u64, message: u64) -> DiscordOp {
+        DiscordOp::EditMessage { channel: NonZeroU64::new(channel).unwrap(), message: NonZeroU64::new(message).unwrap(), content: "new".into() }
+    }
+
+    fn delete(channel: u64, message: u64) -> DiscordOp {
+        DiscordOp::DeleteMessage { channel: NonZeroU64::new(channel).unwrap(), message: NonZeroU64::new(message).unwrap() }
+    }
+
+    fn answer(status: u16, body: &str) -> rest::Answer {
+        rest::Answer { status, headers: Vec::new(), body: body.into() }
+    }
+
+    #[test]
+    fn messages_and_lookups_have_limits_of_their_own() {
+        // Whoever shows another account, or tests limits too, clears them
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "message-limits-test";
+        let t0 = Instant::now();
+        let at = |bucket, ms| acquire_slot(id, bucket, t0 + Duration::from_millis(ms)).map(drop);
+        assert_eq!([Bucket::for_op(&edit(1, 2)), Bucket::for_op(&delete(1, 2)), Bucket::for_op(&DiscordOp::SpotifyPlayer)], [Bucket::MessageMutate, Bucket::MessageMutate, Bucket::Lookup]);
+        assert!(!Bucket::MessageMutate.requires_foreground() && !Bucket::Lookup.requires_foreground());
+        for (bucket, spacing, most) in [(Bucket::MessageMutate, 200, 10), (Bucket::Lookup, 1_000, 5)] {
+            assert_eq!(at(bucket, 0), Ok(()));
+            assert_eq!(at(bucket, spacing - 1), Err(Error::Refused), "{bucket:?}");
+            for i in 1..most {
+                assert_eq!(at(bucket, spacing * i), Ok(()), "{bucket:?} {i}");
+            }
+            assert_eq!(at(bucket, spacing * most), Err(Error::Refused), "{bucket:?}");
+            assert_eq!(at(bucket, 10_000), Ok(()), "{bucket:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_changes_as_discord_says() {
+        let edited = change_message(edit(70, 71), |r| {
+            assert_eq!((r.method, r.path.as_str(), r.body.as_deref()), ("PATCH", "/channels/70/messages/71", Some(&br#"{"content":"new"}"#[..])));
+            Ok(answer(200, r#"{"id":"71"}"#))
+        });
+        assert_eq!(edited, Ok(json!({ "channel": "70", "message": "71", "edited": true, "body": { "id": "71" } })));
+        for status in [204, 404] {
+            let gone = change_message(delete(70, 71), |r| {
+                assert_eq!((r.method, r.path.as_str(), r.body), ("DELETE", "/channels/70/messages/71", None));
+                crate::native_ui::rest::accepted(answer(status, ""))
+            });
+            assert_eq!(gone, Ok(json!({ "channel": "70", "message": "71", "deleted": true })), "{status}");
+        }
+        let said = |op| change_message(op, |_| crate::native_ui::rest::accepted(answer(403, r#"{"message":"Missing Access","code":50001}"#)));
+        for op in [edit(70, 71), delete(70, 71)] {
+            assert_eq!(said(op), Err(Error::Failed("HTTP 403: Missing Access (code=50001)".into())));
+        }
+    }
+
+    #[test]
+    fn spotify_and_messages_need_their_yes() {
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-op-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let used = |id: &str| with_state(|s| s.recent.keys().any(|(p, _)| p == id)).unwrap();
+        let shows = |ctx: &HostCtx, c: &Consent| consent::rows(ctx).any(|i| matches!(i, crate::plugins::UiItem::Row { id, .. } if id == c.row));
+
+        let ctx = HostCtx::new("op-access-test");
+        ctx.rest.declare(&ctx.id, "PATCH /channels/*/messages/*");
+        probed(&ctx, &DiscordOp::SpotifyPlayer);
+        assert!(shows(&ctx, &SPOTIFY) && !shows(&ctx, &rest::REQUESTS));
+        probed(&ctx, &delete(1, 2));
+        assert!(!shows(&ctx, &rest::REQUESTS), "not on its list");
+        probed(&ctx, &edit(1, 2));
+        assert!(shows(&ctx, &rest::REQUESTS));
+
+        SPOTIFY.set(&ctx, false);
+        rest::REQUESTS.set(&ctx, false);
+        for op in [DiscordOp::SpotifyPlayer, edit(1, 2), delete(1, 2)] {
+            assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
+        }
+        assert!(ctx.people.lock().unwrap().review.is_none(), "a no isn't asked about again");
+        // Undeclared: nothing to ask you about either
+        rest::REQUESTS.set(&ctx, true);
+        rest::pressed(&ctx);
+        assert_eq!(perform(&ctx, 2, delete(1, 2)), Err(Error::Refused));
+        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(!used(&ctx.id), "a refusal doesn't count against its limits");
+        let long = DiscordOp::EditMessage { channel: NonZeroU64::MIN, message: NonZeroU64::MIN, content: " ".into() };
+        assert!(matches!(perform(&ctx, 3, long), Err(Error::Invalid(_))));
+
+        // Unanswered: it's asked, and the caller doesn't wait
+        for (id, op, title) in [
+            ("op-asks-spotify", DiscordOp::SpotifyPlayer, "Let op-asks-spotify see what your Spotify is playing?"),
+            ("op-asks-delete", delete(1, 2), "Let op-asks-delete use Discord as you?"),
+        ] {
+            let ctx = HostCtx::new(id);
+            ctx.rest.declare(id, "DELETE /channels/*/messages/*");
+            rest::pressed(&ctx);
+            assert_eq!(perform(&ctx, 1, op), Ok(()));
+            let token = loop {
+                if let Some(r) = &ctx.people.lock().unwrap().review {
+                    assert_eq!(r.title, title);
+                    break r.token;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(!used(id));
+            review::reply(token, false);
+            while consent::ASKING.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            consent::forget(id);
+        }
+
+        consent::forget(&ctx.id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn supports_verified_mark_read_and_all_quest_ops() {
@@ -420,11 +625,15 @@ mod tests {
             reply_to: None,
             mention_replied_user: None,
         }));
-        assert!(!supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(supports(&edit(10, 20)));
+        assert!(supports(&DiscordOp::SpotifyPlayer));
     }
 
     #[test]
     fn rate_limit_buckets_allow_concurrent_quests() {
+        // Whoever shows another account, or tests limits too, clears them
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let id = "rate-limit-test-plugin";
         reset();
         let t0 = Instant::now();

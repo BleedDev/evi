@@ -35,13 +35,16 @@ pub(crate) mod history_ops;
 pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
+pub(crate) mod messages;
 pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
+pub(crate) mod presence;
 pub(crate) mod quests;
 pub(crate) mod requests;
 pub(crate) mod rest;
 pub(crate) mod sidebar;
+pub(crate) mod spotify;
 pub(crate) mod targets;
 pub(crate) mod typing;
 pub(crate) mod viewer;
@@ -58,6 +61,8 @@ struct Here {
     places: Vec<(u32, u32)>,
     /// (instruction in BUILD, the offset it uses here), sorted
     offsets: Vec<(u32, i32)>,
+    /// (instruction in BUILD, the constant it uses here), sorted: the groups' `values`
+    values: Vec<(u32, u64)>,
 }
 static HERE: OnceLock<Here> = OnceLock::new();
 
@@ -75,6 +80,13 @@ pub(crate) fn at(was: usize) -> usize {
 /// used `was` in BUILD. The place has to be in its group's evidence.
 pub(crate) fn offset(place: usize, was: i32) -> i32 {
     HERE.get().and_then(|h| Some(h.offsets[h.offsets.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1)).unwrap_or(was)
+}
+
+/// Where a field is that Phoenix adds to an address by itself (`mov ecx, 0x7e0; add rcx, [client]`):
+/// the constant of the instruction at `place`, which was `was` in BUILD. The place has to be in its
+/// group's `values`.
+pub(crate) fn value(place: usize, was: usize) -> usize {
+    HERE.get().and_then(|h| Some(h.values[h.values.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1 as usize)).unwrap_or(was)
 }
 
 pub(crate) type Check = (usize, &'static [u8]);
@@ -122,6 +134,8 @@ pub(crate) struct Layout {
     /// Instructions in the evidence whose field may be elsewhere, as Evi reads where (`offset`) or
     /// only Phoenix uses it. Those in one list have to have moved by the same.
     pub(crate) moves: &'static [&'static [usize]],
+    /// Instructions in the evidence whose constant is where a field is, which may be elsewhere (`value`)
+    pub(crate) values: &'static [usize],
     /// Pairs whose offsets have to stay as far apart as they were
     pub(crate) apart: &'static [(usize, usize)],
     /// (table, offset in it, what's there)
@@ -186,6 +200,7 @@ impl Group {
     pub(crate) fn differences(&self, see: &Seen) -> Vec<String> {
         let mut bad = Vec::new();
         let may_move = |at: u64| self.layout.moves.iter().any(|m| m.iter().any(|&p| p as u64 == at));
+        let a_value = |at: u64| self.layout.values.iter().any(|&p| p as u64 == at);
         let mut moved: HashMap<u32, i64> = HashMap::new();
         // A place in a function's frame can be elsewhere, but it's one place for all who use it
         let mut frame: HashMap<(usize, i64), (i64, u64)> = HashMap::new();
@@ -195,7 +210,14 @@ impl Group {
                     bad.push(format!("+{:#x} {:?} isn't there", was.ip(), was.mnemonic()));
                     continue;
                 };
-                let ok = if may_move(was.ip()) { code::alike_but_moved(&was, &now) } else { code::alike(&was, &now) };
+                let ok = if a_value(was.ip()) {
+                    // A field of one of Phoenix's biggest structures, aligned as a pointer is
+                    code::alike_but_for_the_constant(&was, &now) && code::constant(&now).is_some_and(|c| (8..0x10000).contains(&c) && c % 8 == 0)
+                } else if may_move(was.ip()) {
+                    code::alike_but_moved(&was, &now)
+                } else {
+                    code::alike(&was, &now)
+                };
                 if !ok {
                     bad.push(format!("+{:#x} {:?} {:x?} is {:?} {:x?} at +{:#x}", was.ip(), was.mnemonic(), code::memory(&was), now.mnemonic(), code::memory(&now), now.ip()));
                 }
@@ -377,9 +399,9 @@ fn groups() -> Vec<Group> {
 }
 
 /// Why a group stays off on a Phoenix nobody read by hand yet: quests read and write Phoenix's own
-/// structures at offsets the group's evidence doesn't all show, and requests start from one of them
+/// structures at offsets the group's evidence doesn't all show
 fn unchecked(img: &Image, name: &str) -> Option<String> {
-    (matches!(name, "native_quests" | "native_rest") && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
+    (name == "native_quests" && quests::fields(img.id).is_none()).then(|| "it hasn't been checked on this Phoenix yet".into())
 }
 
 struct Pending {
@@ -452,9 +474,16 @@ pub(crate) unsafe fn install(img: &Image) {
         .collect();
     offsets.sort_unstable();
     offsets.dedup();
+    let mut values: Vec<(u32, u64)> = verified
+        .iter()
+        .flat_map(|(g, _)| g.layout.values)
+        .filter_map(|&p| Some((p as u32, code::constant(&see.instruction(p as u32)?)?)))
+        .collect();
+    values.sort_unstable();
+    values.dedup();
     let places = found.iter().flatten().map(|(&was, &(now, _))| (was, now)).collect::<Vec<_>>();
     let nothing = found.is_some() && places.is_empty();
-    if HERE.set(Here { base: img.base, places, offsets }).is_err() || nothing {
+    if HERE.set(Here { base: img.base, places, offsets, values }).is_err() || nothing {
         return;
     }
     sidebar::ready_ids();
@@ -640,7 +669,8 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
     if let Call::ProbeAction(Action::DiscordOp(op)) = call {
         return match op {
             DiscordOp::SetStatus { .. } => Some("native_status_ops"),
-            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Some("native_requests"),
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus
+            | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
             _ => None,
         };
     }
@@ -696,13 +726,14 @@ fn start_again(now_in: &[&str]) {
 /// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
 /// frame is out, as they're searched for.
 pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
-    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 12] = [
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 13] = [
         ("native_commands", |i| drop(crate::native_commands::find(i)), crate::native_commands::install),
         ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
         ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
         ("native_navigation", |i| drop(navigation::find(i)), navigation::install),
         ("native_identify", |i| drop(identify::find(i)), identify::install),
         ("native_typing", |i| drop(typing::find(i)), typing::install),
+        ("native_presence", |i| drop(presence::find(i)), presence::install),
         ("channel_select", |i| drop(crate::composer::find_open(i)), crate::composer::install_open),
         ("drafts", |i| drop(crate::composer::find_store(i)), crate::composer::install_store),
         ("voice_select", |i| drop(voice_sent::find(i)), voice_sent::install),
@@ -733,6 +764,13 @@ pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
         if ok && !early {
             late.push(name);
         }
+        if name == "native_requests" {
+            // Its group went in (or didn't) at the start, but it works only with these
+            settled("native_rest");
+            if !early && rest::available() {
+                late.push("native_rest");
+            }
+        }
         match res {
             Ok(()) => crate::log(&format!("Phoenix: {name} ready")),
             Err(e) => crate::log(&format!("Phoenix: {name} off ({e})")),
@@ -752,6 +790,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
         ("native_typing", "hide_typing", typing::find(img).map(|f| crate::log(&format!("typing: note {:#x}", f - img.base)))),
+        ("native_presence", "showing a custom status at once", presence::find(img).map(|f| crate::log(&format!("presence: send {:#x}", f - img.base)))),
         ("channel_select", "channel_select", crate::composer::find_open(img).map(|f| crate::log(&format!("composer: open {:#x}", f - img.base)))),
         ("drafts", "drafts", crate::composer::find_store(img).map(|f| crate::log(&format!("composer: store {:#x}", f - img.base)))),
         ("voice_select", "voice_select", voice_sent::find(img).map(|f| crate::log(&format!("voice: op 4 {:#x}", f - img.base)))),
@@ -793,7 +832,7 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
             "native_history_ops" => "native_history_ops",
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
-            "native_rest" => "discord",
+            "native_rest" => "discord, editing and deleting messages, custom statuses, Spotify and searching history",
             "native_blur" => "fast image previews",
             "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",
@@ -844,7 +883,7 @@ mod tests {
             let extras = group.sites.iter().flat_map(|s| s.extra).map(|e| match *e {
                 Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) => p,
             });
-            for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)) {
+            for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)).chain(group.layout.values.iter().copied()) {
                 assert!(evidence.contains(&p), "{}: +{p:#x} isn't in its evidence", group.name);
             }
         }
@@ -903,6 +942,46 @@ mod tests {
         assert_eq!(settled(&[(call, (0, false)), (place, (0x100, true))]), None);
         assert_eq!(settled(&[(call, (5, true)), (place, (0x100, true))]), None);
         assert_eq!(settled(&[(place, (0x100, true))]), None);
+    }
+
+    /// A field's place that's a constant in the code may change, nothing else about it
+    #[test]
+    fn values_are_read_where_the_code_found_has_them() {
+        static OFF: AtomicBool = AtomicBool::new(false);
+        // mov ecx, 0x7e0; add rcx, [rax]; mov r8, rbx
+        const WAS: &[u8] = &[0xb9, 0xe0, 0x07, 0, 0, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8];
+        let group = || Group {
+            name: "made up",
+            active: &OFF,
+            evidence: &[(0x1000, WAS)],
+            data: &[],
+            uses: &[],
+            layout: Layout { values: &[0x1000], ..Default::default() },
+            sites: vec![],
+            hook: None,
+        };
+        let differences = |code: &[u8]| {
+            let code = code.to_vec().leak();
+            let bytes = |at: usize, n: usize| code.get(at..at + n).map(|b| &*b);
+            group().differences(&Seen { bytes: &bytes, find: &|r| Some((r - 0x1000, true)) }).len()
+        };
+        let with = |at: usize, b: u8| {
+            let mut code = WAS.to_vec();
+            code[at] = b;
+            differences(&code)
+        };
+        assert_eq!([with(0, 0xb9), with(1, 0x48), with(2, 0x08)], [0, 0, 0]);
+        // Not aligned, too far, another instruction after it
+        assert_eq!([with(1, 0xe1), with(3, 1), with(6, 0x2b)].map(|n| n > 0), [true; 3]);
+        assert_eq!(value(0x1000, 0x7e0), 0x7e0);
+    }
+
+    /// Requests of Evi's own say in their evidence where everything is; quests don't
+    #[test]
+    fn only_quests_wait_for_a_checked_build() {
+        let img = unsafe { Image::current() }.unwrap();
+        let waits: Vec<_> = groups().iter().map(|g| g.name).filter(|n| unchecked(&img, n).is_some()).collect();
+        assert_eq!(waits, ["native_quests"]);
     }
 
     /// A made-up Phoenix: one function that keeps an id in its frame, at another place than before

@@ -35,6 +35,7 @@
 //! own, and the whole save with them, so Evi takes its numbers out there and saves them to evi.rest
 //! (PUT /v1/me/badges, as the desktop app does). Which list a call is: its return address.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -54,20 +55,24 @@ pub use seeds::{Kind, Seeds};
 static BY_USER: RwLock<Option<HashMap<String, Vec<Value>>>> = RwLock::new(None);
 /// Profiles Evi added badges to, for the log
 static ADDED: AtomicUsize = AtomicUsize::new(0);
-/// The JSON Phoenix read with Evi's badges in it, kept in a bounded ring:
-/// anything Phoenix borrows during deserialization stays valid without leaking unbounded memory.
-static KEPT: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
 const MAX_KEPT: usize = 64;
+
+thread_local! {
+    /// The JSON Phoenix read with Evi's badges in it, kept in a bounded ring. Each thread's own: another
+    /// thread's changes must not free what this one is still reading.
+    static KEPT: RefCell<VecDeque<Box<[u8]>>> = const { RefCell::new(VecDeque::new()) };
+}
 
 /// Keeps `new`, and says where it is
 fn keep(new: Vec<u8>) -> (*const u8, usize) {
     let new = new.into_boxed_slice();
     let at = (new.as_ptr(), new.len());
-    let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    while k.len() >= MAX_KEPT {
-        k.pop_front();
-    }
-    k.push_back(new);
+    KEPT.with_borrow_mut(|k| {
+        while k.len() >= MAX_KEPT {
+            k.pop_front();
+        }
+        k.push_back(new);
+    });
     at
 }
 

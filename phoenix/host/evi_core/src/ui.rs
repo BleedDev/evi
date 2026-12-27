@@ -207,6 +207,7 @@ pub struct Ui {
     mark_hover: people::Hover,
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
+    question: extensions::Question,
     pub(crate) filter: Filter,
     pub(crate) plugin_page: usize,
     pub(crate) undo: Option<Undo>,
@@ -272,6 +273,7 @@ impl Ui {
             mark_hover: None,
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
+            question: extensions::Question::default(),
             filter: Filter::All,
             plugin_page: 0,
             undo: None,
@@ -573,6 +575,12 @@ impl Ui {
     pub(crate) fn button_w(&self, label: &str, icon: Option<&str>) -> f32 {
         let text = self.p.measure(label, &ts(14.0, 500, self.c.strong, 18.0));
         2.0 + 24.0 + text.ceil() + icon.map_or(0.0, |_| 22.0)
+    }
+
+    /// How wide a row's text can be with its button to the right
+    pub(crate) fn beside_button(&self, w: f32, button: Option<&String>) -> f32 {
+        let taken = button.map_or(0.0, |label| self.button_w(label, None)).max(132.0);
+        (w - 16.0 - taken).max(80.0)
     }
 
     /// Evi's Button: secondary (or accent), 34 tall with its border
@@ -1313,6 +1321,9 @@ impl Ui {
         }
         self.dialog = Some(d);
         self.dialog_open = true;
+        self.question = Default::default();
+        // It can be drawn in this same frame, where the click that opened it isn't one on it
+        (self.pressed, self.released) = (false, false);
         self.focus = None;
         self.menu = None;
     }
@@ -1466,7 +1477,7 @@ impl Ui {
             self.dialog = None;
             return;
         };
-        let items = crate::plugins::ui(id);
+        let items = crate::plugins::shown(crate::plugins::ui(id));
         let running = crate::plugins::any_running(id);
         let w = 520.0_f32.min(window.w - 32.0);
         let inner = w - 32.0;
@@ -1482,6 +1493,7 @@ impl Ui {
                 UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
+                    let tw = if let UiItem::Row { button, .. } = it { self.beside_button(inner, button.as_ref()) } else { tw };
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                     lh + if description.is_empty() { 0.0 } else { 4.0 + self.p.layout(description, &desc_s, tw, true).2 }
                 }
@@ -1623,6 +1635,7 @@ impl Ui {
                     }
                 }
                 UiItem::Row { id: row, title, text, button, danger, enabled } => {
+                    let tw = self.beside_button(inner, button.as_ref());
                     self.p.text(title, x + 16.0, by, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {

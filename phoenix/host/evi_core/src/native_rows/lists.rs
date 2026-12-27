@@ -135,8 +135,7 @@ impl Arena {
         for corner in 0..4 {
             px(style, CORNER_RADII + 8 * corner, radius);
         }
-        style.add(0x250).cast::<u32>().write(1);
-        style.add(0x254).cast::<[f32; 4]>().write(color);
+        fill(style, color);
         self.child(parent, &mut part);
     }
 }
@@ -148,6 +147,14 @@ fn rgb_color(rgb: u32) -> [f32; 4] {
 
 /// Where a style keeps its four corner radii. (The border widths are the four before them.)
 pub(crate) const CORNER_RADII: usize = 0x130;
+
+/// A solid background, as GPUI's own setter writes one: solid (0) in sRGB (0), the colour, no gradient.
+/// (+0x250 is the border's colour, which shows nothing without a border's width.)
+pub(crate) unsafe fn fill(style: *mut u8, colour: [f32; 4]) {
+    style.add(0x150).cast::<[u32; 2]>().write([0, 0]);
+    style.add(0x158).cast::<[f32; 4]>().write(colour);
+    style.add(0x168).write_bytes(0, 0x30);
+}
 
 pub(crate) unsafe fn px(style: *mut u8, at: usize, value: f32) {
     style.add(at).cast::<[u32; 2]>().write([0, value.to_bits()]);

@@ -591,10 +591,15 @@ pub fn sync_preview(id: &str, json: &str) {
 /// A gateway message on its way to Phoenix, to the plugins that asked for its event; what Phoenix
 /// should get instead when a plugin replaced it (`Evi::replace_event`)
 pub fn gateway(buf: &mut [u8]) -> Option<Vec<u8>> {
-    crate::cost::time(&crate::cost::GATEWAY, || gateway_now(buf))
+    gateway_on(0, buf)
 }
 
-fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
+/// `connection` tells the signed-in accounts' gateway connections apart, 0 when it's not known
+pub(crate) fn gateway_on(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+    crate::cost::time(&crate::cost::GATEWAY, || gateway_now(connection, buf))
+}
+
+fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     let event = event_name(buf)?;
     crate::feel::gateway(&event);
     // Who you are and where channels are, whatever plugins run (one may start later and ask)
@@ -603,7 +608,7 @@ fn gateway_now(buf: &mut [u8]) -> Option<Vec<u8>> {
         crate::native_ui::history_ops::reset();
     }
     // Keep live store mirror updated even if no plugin currently subscribes.
-    let store_deltas = crate::stores::observe_gateway(&event, buf);
+    let store_deltas = crate::stores::observe_gateway(connection, &event, buf);
     // `message` (host.rs) opens only the messages Discord's own event is about;
     // also tombstone deleted IDs in history so stale SQLite rows never resurrect.
     let about = crate::host::messages_about(&event, buf);
@@ -775,7 +780,18 @@ pub fn parse_ui(lines: &[String]) -> Vec<UiItem> {
             }
         })
         .filter(|i| !matches!(i, UiItem::Switch { key, .. } | UiItem::Number { key, .. } | UiItem::Text { key, .. } | UiItem::Select { key, .. } if key.is_empty()))
+        // These ids are for Evi's own rows, whose buttons `press` answers itself
+        .filter(|i| !matches!(i, UiItem::Row { id, .. } if id.starts_with("evi.")))
         .collect()
+}
+
+/// What of a plugin's items its settings show: a question stands alone
+pub(crate) fn shown(mut items: Vec<UiItem>) -> Vec<UiItem> {
+    let question = |i: &UiItem| matches!(i, UiItem::Review(_));
+    if items.iter().any(question) {
+        items.retain(question);
+    }
+    items
 }
 
 /// Plugins with settings or rows of their own, as last asked (`ui`)
@@ -1311,6 +1327,35 @@ mod tests {
             });
         }
         hand_over_marks(true);
+    }
+
+    #[test]
+    fn a_question_stands_alone_and_evis_rows_are_its_own() {
+        use evi_plugin::{extensions::settings::{Control, Field}, Opt, Row};
+        const EVIS: &str = services::chats::ROW;
+        struct Rows;
+        impl Plugin for Rows {
+            fn new(_: Evi) -> Self { Self }
+            fn options(&self) -> Vec<Opt> { vec![Opt::switch("on", "On", "", true)] }
+            fn fields(&self) -> Vec<Field> {
+                [EVIS, "field"].map(|id| Field::new(id, "A field", Control::Button(None))).into()
+            }
+            fn panel(&self) -> Vec<Row> { [EVIS, "row"].map(|id| Row::action(id, "A row", "", "Press")).into() }
+        }
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "rows-test";
+        let rows = |items: &[UiItem]| items.iter().filter_map(|i| match i { UiItem::Row { id, .. } => Some(id.clone()), _ => None }).collect::<Vec<_>>();
+        unsafe {
+            with_plugin::<Rows>(id, "", |ctx| {
+                let items = shown(ui(id));
+                assert_eq!((items.len(), rows(&items)), (3, vec!["field".to_string(), "row".into()]));
+                let question = services::review::confirm(ctx, "Let it?".into(), "It can then.".into(), "Allow", false).unwrap();
+                assert_eq!(ui(id).len(), 4);
+                assert!(matches!(&shown(ui(id))[..], [UiItem::Review(_)]));
+                drop(question);
+                assert_eq!(shown(ui(id)).len(), 3);
+            });
+        }
     }
 
     #[test]

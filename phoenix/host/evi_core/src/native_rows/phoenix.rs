@@ -118,6 +118,9 @@ type DivPushChildFn = unsafe extern "C" fn(*mut c_void, *const [u8; 32]);
 type IconBuildFn = unsafe extern "C" fn(*mut [u8; 0xa8], *const PhxString, f32, u8) -> *mut [u8; 0xa8];
 type IconIntoAnyFn = unsafe extern "C" fn(*mut [u8; 32], *mut [u8; 0xa8]) -> *mut [u8; 32];
 
+/// Logical pixels
+pub(super) const HEADER_ICON: f32 = 17.0;
+
 unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], member: bool) {
     if urls.is_empty() || (member && (*div_out).is_null()) || !crate::native_ui::menu::available() {
         return;
@@ -141,7 +144,7 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
             *div_out = append(*div_out, badges);
         }
     }
-    let size_px = if member { 16.0 } else { 17.0 };
+    let size_px = if member { 16.0 } else { HEADER_ICON };
     for uri in urls {
         // Allocate a genuine Phoenix-owned Rust `String` so Phoenix frees its own buffer.
         let Some(src) = PhxString::clone_to_phoenix(uri) else { continue };

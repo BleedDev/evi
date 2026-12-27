@@ -6,7 +6,8 @@
 //! plugins that asked for its event, in place, before Phoenix reads it.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use retour::GenericDetour;
 
@@ -71,6 +72,37 @@ unsafe fn put(o: &mut Inflated, v: &[u8]) {
     }
 }
 
+/// Closed until Evi's plugins have started. Discord can sign in before they have, and READY isn't
+/// sent twice, so its events wait here.
+struct StartGate(Mutex<bool>, Condvar);
+
+static PLUGINS_STARTED: StartGate = StartGate::new();
+const LONGEST_HOLD: Duration = Duration::from_secs(5);
+
+impl StartGate {
+    const fn new() -> Self {
+        Self(Mutex::new(false), Condvar::new())
+    }
+
+    fn open(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.1.notify_all();
+    }
+
+    /// Opens by itself after `limit`: Discord must sign in even when a plugin hangs while starting.
+    fn pass(&self, limit: Duration) {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            let (mut open, _) = self.1.wait_timeout_while(open, limit, |open| !*open).unwrap_or_else(|e| e.into_inner());
+            *open = true;
+        }
+    }
+}
+
+pub fn plugins_started() {
+    PLUGINS_STARTED.open();
+}
+
 /// Finds everything `install` patches, changing nothing (for checking a Phoenix build)
 pub unsafe fn check(img: &Image) -> Result<usize, String> {
     img.find_text_pattern(&INFLATE).ok_or_else(|| "Phoenix's gateway inflater wasn't found".to_string())
@@ -95,10 +127,35 @@ unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *
     if !r.is_null() {
         let o = &*r;
         if o.tag == 0 && (o.cap as isize) >= 0 && !o.ptr.is_null() && o.len > 0 && o.len <= o.cap {
-            if let Some(v) = crate::plugins::gateway(std::slice::from_raw_parts_mut(o.ptr, o.len)) {
+            PLUGINS_STARTED.pass(LONGEST_HOLD);
+            if let Some(v) = crate::plugins::gateway_on(this as usize, std::slice::from_raw_parts_mut(o.ptr, o.len)) {
                 put(&mut *r, &v);
             }
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn events_wait_for_plugins_but_not_forever() {
+        let gate = StartGate::new();
+        std::thread::scope(|s| {
+            let event = s.spawn(|| gate.pass(Duration::from_secs(30)));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!event.is_finished());
+            gate.open();
+        });
+        gate.pass(Duration::from_secs(30));
+
+        let hung = StartGate::new();
+        hung.pass(Duration::from_millis(20));
+        let after = Instant::now();
+        hung.pass(Duration::from_secs(30));
+        assert!(after.elapsed() < Duration::from_secs(5), "one timeout opens it for every later event");
+    }
 }

@@ -31,7 +31,7 @@ pub(crate) fn pin_url(priority: usize) -> Option<Arc<str>> {
                 argb: Some(0xff00_0000 | pin_color(priority)),
                 fallback: None,
             };
-            artwork(&Mark::glyph(&glyph, "Pinned")?).url()
+            artwork(&Mark::glyph(&glyph, "Pinned")?, 16.0).url()
         })
         .clone()
 }
@@ -53,14 +53,46 @@ pub(crate) fn finalize() {
     crate::log("native person rows: chat, members, Friends and DMs ready");
 }
 
+/// Averages the pixels each new one covers. Rows shrink pictures in ways of their own, so theirs are
+/// made the size they're shown at.
+fn shrink(px: &Pixmap, side: u32) -> Option<Pixmap> {
+    let from = px.width().min(px.height());
+    if side >= from {
+        return Some(px.clone());
+    }
+    let ratio = from as f32 / side as f32;
+    let shares = |i: u32| {
+        let (start, end) = (i as f32 * ratio, (i + 1) as f32 * ratio);
+        (start as u32..(end.ceil() as u32).min(from)).map(move |p| (p, (end.min(p as f32 + 1.0) - start.max(p as f32)) / ratio))
+    };
+    let mut out = Pixmap::new(side, side)?;
+    for y in 0..side {
+        for x in 0..side {
+            let mut sum = [0.0f32; 4];
+            for (sy, wy) in shares(y) {
+                for (sx, wx) in shares(x) {
+                    let at = ((sy * px.width() + sx) * 4) as usize;
+                    for (s, c) in sum.iter_mut().zip(&px.data()[at..at + 4]) {
+                        *s += *c as f32 * wx * wy;
+                    }
+                }
+            }
+            let at = ((y * side + x) * 4) as usize;
+            out.data_mut()[at..at + 4].copy_from_slice(&sum.map(|c| c.round() as u8));
+        }
+    }
+    Some(out)
+}
+
 struct Art {
     pixels: Arc<Pixmap>,
+    side: u32,
     url: OnceLock<Option<Arc<str>>>,
 }
 
 impl Art {
     fn url(&self) -> Option<Arc<str>> {
-        self.url.get_or_init(|| Mark::png(&self.pixels).map(Arc::from)).clone()
+        self.url.get_or_init(|| Mark::png(&shrink(&self.pixels, self.side)?).map(Arc::from)).clone()
     }
 }
 
@@ -68,12 +100,14 @@ thread_local! {
     static ART: RefCell<VecDeque<Arc<Art>>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn artwork(mark: &Mark) -> Arc<Art> {
+/// `size`: logical pixels
+fn artwork(mark: &Mark, size: f32) -> Arc<Art> {
+    let side = (size * crate::frame::scale()).round() as u32;
     ART.with_borrow_mut(|cache| {
-        if let Some(a) = cache.iter().find(|a| Arc::ptr_eq(&a.pixels, &mark.pixels)) {
+        if let Some(a) = cache.iter().find(|a| a.side == side && Arc::ptr_eq(&a.pixels, &mark.pixels)) {
             return a.clone();
         }
-        let art = Arc::new(Art { pixels: mark.pixels.clone(), url: OnceLock::new() });
+        let art = Arc::new(Art { pixels: mark.pixels.clone(), side, url: OnceLock::new() });
         if cache.len() >= 64 {
             cache.pop_front();
         }
@@ -88,9 +122,10 @@ fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, Arc<Art>)> {
         _ => 8,
     };
     let mut budget = (count * 19) as f32;
+    let size = if place == Place::ChatHeader { phoenix::HEADER_ICON } else { 16.0 };
     let mut out = Vec::new();
     for slot in [Slot::AfterName, Slot::AfterBadges, Slot::BeforeTimestamp, Slot::AfterTimestamp] {
-        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m))));
+        row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, artwork(m, size))));
     }
     out
 }
@@ -141,6 +176,23 @@ mod tests {
         assert_eq!(ordered(&people::row(42, Place::DmList), Place::DmList).len(), 2);
         plugins::unload("sample");
         assert!(ordered(&people::row(42, Place::DmList), Place::DmList).is_empty());
+    }
+
+    #[test]
+    fn pictures_shrink_without_losing_colour() {
+        let mut px = Pixmap::new(48, 48).unwrap();
+        for (i, p) in px.data_mut().chunks_exact_mut(4).enumerate() {
+            if i % 48 < 24 { p.copy_from_slice(&[200, 100, 50, 255]); }
+        }
+        for side in [16, 20, 24, 32] {
+            let small = shrink(&px, side).unwrap();
+            assert_eq!((small.width(), small.height()), (side, side));
+            assert_eq!(&small.data()[..4], &[200, 100, 50, 255]);
+            assert_eq!(&small.data()[small.data().len() - 4..], &[0; 4]);
+            let sum: u32 = small.pixels().iter().map(|p| p.alpha() as u32).sum();
+            assert!(sum.abs_diff(255 * side * side / 2) < side * side);
+        }
+        assert_eq!(shrink(&px, 48).unwrap().data(), px.data());
     }
 
     #[test]

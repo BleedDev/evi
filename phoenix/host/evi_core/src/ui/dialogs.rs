@@ -595,6 +595,26 @@ fn scale_snap(scale: &Scale, t: f32) -> f64 {
     (scale.min + (raw / scale.step).round() * scale.step).clamp(scale.min, scale.max)
 }
 
+/// The lines of a horizontal stack, as its children's widths: those with a width of their own keep
+/// it, the others share what's left of their line
+fn lines(own: &[Option<f32>], w: f32, gap: f32) -> Vec<Vec<f32>> {
+    const LEAST: f32 = 40.0;
+    let taken = |line: &[Option<f32>]| line.iter().map(|c| c.unwrap_or(LEAST)).sum::<f32>() + gap * line.len() as f32;
+    let mut lines: Vec<Vec<Option<f32>>> = Vec::new();
+    for &child in own {
+        match lines.last_mut().filter(|line| taken(line) + child.unwrap_or(LEAST) <= w) {
+            Some(line) => line.push(child),
+            None => lines.push(vec![child]),
+        }
+    }
+    let widths = |line: Vec<Option<f32>>| {
+        let sharing = line.iter().filter(|c| c.is_none()).count();
+        let left = w - line.iter().flatten().sum::<f32>() - gap * (line.len() - 1) as f32;
+        line.into_iter().map(|c| c.unwrap_or((left / sharing as f32).max(LEAST))).collect()
+    };
+    lines.into_iter().map(widths).collect()
+}
+
 enum PendingAction {
     Close,
     LegacyInput { item_id: String, value: String },
@@ -808,6 +828,7 @@ impl Ui {
             LegacyItem::Text(text) => self.p.layout(text, &ts(14.0, 400, self.c.default, 18.0), w, true).2.max(18.0),
             LegacyItem::Switch { label, description, .. } => self.switch_row_h(label, description, w),
             LegacyItem::Number { label, description, .. } | LegacyItem::Row { title: label, text: description, .. } => {
+                let tw = if let LegacyItem::Row { button, .. } = item { self.beside_button(w, button.as_ref()) } else { tw };
                 let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
                 (lh + if description.is_empty() { 0.0 } else { 4.0 + self.p.layout(description, &desc_s, tw, true).2 }).max(34.0)
             }
@@ -939,6 +960,7 @@ impl Ui {
                     }
                 }
                 LegacyItem::Row { id, title, text, button, danger, enabled } => {
+                    let tw = self.beside_button(w, button.as_ref());
                     self.p.text(title, x, y, tw, &label_s, true);
                     let lh = self.p.layout(title, &label_s, tw, true).2.max(20.0);
                     if !text.is_empty() {
@@ -981,6 +1003,22 @@ impl Ui {
         }
     }
 
+    /// Where a horizontal stack's children go, and how tall it is. A button is as wide as its text.
+    fn side_by_side(&self, children: &[Node], w: f32, gap: f32) -> (Vec<Rect>, f32) {
+        let own = |c: &Node| if let Widget::Button { label, .. } = &c.widget { Some(self.button_w(label, None)) } else { None };
+        let (mut places, mut rest, mut bottom) = (Vec::new(), children.iter(), 0.0_f32);
+        for line in lines(&children.iter().map(own).collect::<Vec<_>>(), w, gap) {
+            let (mut x, y) = (0.0, if places.is_empty() { 0.0 } else { bottom + gap });
+            for (cw, child) in line.into_iter().zip(rest.by_ref()) {
+                let place = Rect::new(x, y, cw, self.node_height(child, cw));
+                bottom = bottom.max(place.bottom());
+                x += cw + gap;
+                places.push(place);
+            }
+        }
+        (places, bottom)
+    }
+
     fn node_height(&self, node: &Node, w: f32) -> f32 {
         match &node.widget {
             Widget::Stack { horizontal: false, gap, .. } => {
@@ -988,15 +1026,7 @@ impl Ui {
                 let sum: f32 = node.children.iter().map(|c| self.node_height(c, w)).sum();
                 sum + g * node.children.len().saturating_sub(1) as f32
             }
-            Widget::Stack { horizontal: true, gap, .. } => {
-                if node.children.is_empty() {
-                    return 0.0;
-                }
-                let g = f32::from(*gap).min(48.0);
-                let n = node.children.len() as f32;
-                let cw = ((w - g * (n - 1.0)) / n).max(40.0);
-                node.children.iter().map(|c| self.node_height(c, cw)).fold(0.0_f32, f32::max)
-            }
+            Widget::Stack { horizontal: true, gap, .. } => self.side_by_side(&node.children, w, f32::from(*gap).min(48.0)).1,
             Widget::Text { value, style, rgb } => {
                 let st = self.node_text_style(*style, *rgb);
                 self.p.layout(value, &st, w, true).2.max(18.0)
@@ -1031,20 +1061,12 @@ impl Ui {
                 }
             }
             Widget::Stack { horizontal: true, gap, .. } => {
-                if node.children.is_empty() {
-                    return None;
-                }
-                let g = f32::from(*gap).min(48.0);
-                let n = node.children.len() as f32;
-                let cw = ((r.w - g * (n - 1.0)) / n).max(40.0);
-                let mut x = r.x;
-                for child in &node.children {
-                    let h = self.node_height(child, cw);
-                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(x, r.y, cw, h));
+                let (places, _) = self.side_by_side(&node.children, r.w, f32::from(*gap).min(48.0));
+                for (child, at) in node.children.iter().zip(places) {
+                    let ev = self.draw_node(plugin_id, dialog_id, child, Rect::new(r.x + at.x, r.y + at.y, at.w, at.h));
                     if out.is_none() {
                         out = ev;
                     }
-                    x += cw + g;
                 }
             }
             _ => {
@@ -1199,6 +1221,48 @@ mod tests {
     use super::*;
     use crate::host::HostCtx;
     use evi_plugin::{Button, Dialog, Evi, Item, Opt, Plugin, Row};
+
+    fn bare() -> Ui {
+        let painter = unsafe {
+            let (device, _) = crate::comp::new_device().unwrap();
+            crate::paint::Painter::new(&crate::scan::Image::current().unwrap(), &windows::core::Interface::cast(&device).unwrap()).unwrap()
+        };
+        let data = crate::data::Data { settings: serde_json::json!({}), plugins: vec![], themes: vec![], error: None, read_only: true };
+        Ui::with_data(painter, Default::default(), data)
+    }
+
+    #[test]
+    fn the_click_that_opens_a_dialog_isnt_one_on_it() {
+        let mut ui = bare();
+        let gear = Rect::new(0.0, 0.0, 32.0, 32.0);
+        (ui.mouse, ui.press_at, ui.released) = (Some((8.0, 8.0)), (8.0, 8.0), true);
+        assert!(ui.hit(gear).clicked);
+        ui.open_dialog(crate::ui::Dialog::Settings("a".into()));
+        assert!(!ui.hit(gear).clicked);
+        assert_eq!(ui.next_frame(), Some(std::time::Duration::ZERO), "drawn again at once");
+    }
+
+    #[test]
+    fn buttons_side_by_side_are_as_wide_as_their_text() {
+        assert_eq!(lines(&[None, None], 408.0, 8.0), [[200.0, 200.0]]);
+        assert_eq!(lines(&[Some(40.0), Some(70.0), None], 400.0, 8.0), [[40.0, 70.0, 274.0]]);
+        assert_eq!(lines(&[Some(250.0), None, Some(200.0)], 488.0, 8.0), [vec![250.0, 230.0], vec![200.0]], "what doesn't fit goes under them");
+        assert_eq!(lines(&[Some(600.0), Some(80.0)], 488.0, 8.0), [[600.0], [80.0]]);
+        assert!(lines(&[], 488.0, 8.0).is_empty());
+
+        let ui = bare();
+        let button = |label: &str| Node::new(1, Widget::Button { style: ButtonStyle::Secondary, label: label.into(), icon: None, disabled: false, active: false, active_rgb: None });
+        let labels = ["Copy", "Open where it was sent", "Everything they said there", "Close"];
+        let (places, h) = ui.side_by_side(&labels.map(button), 488.0, 8.0);
+        for (i, (a, label)) in places.iter().zip(labels).enumerate() {
+            assert!(a.w == ui.button_w(label, None) && a.right() <= 488.0 && a.bottom() <= h);
+            assert!(places[..i].iter().all(|b| b.right() + 8.0 <= a.x || b.bottom() + 8.0 <= a.y));
+        }
+
+        let long = labels[2].to_string();
+        assert!(ui.beside_button(488.0, Some(&long)) + 16.0 + ui.button_w(&long, None) <= 488.0);
+        assert_eq!(ui.beside_button(488.0, Some(&"Run".into())), 340.0);
+    }
 
     #[test]
     fn parse_legacy_roundtrips_all_dialog_items() {

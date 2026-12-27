@@ -273,9 +273,34 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     None
 }
 
+/// Phoenix's loop tries every key on its own shortcuts before the window hears of it: Escape in one
+/// of Evi's dialogs would close Discord's settings behind it
+unsafe extern "system" fn before_phoenix(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wp.0 as u32 == PM_REMOVE.0 {
+        take_key(&mut *(lp.0 as *mut MSG));
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+unsafe fn take_key(msg: &mut MSG) {
+    if msg.message != WM_KEYDOWN || !TYPING.load(Ordering::Relaxed) {
+        return;
+    }
+    if !PANE.lock().is_ok_and(|p| p.is_some_and(|(hwnd, ..)| hwnd == msg.hwnd.0 as isize)) {
+        return;
+    }
+    INPUT.lock().unwrap().keys.push(msg.wParam.0 as u32);
+    let _ = TranslateMessage(msg);
+    msg.message = WM_NULL;
+    wake();
+}
+
 unsafe fn subclass(hwnd: isize) {
     if ORIG_PROC.load(Ordering::SeqCst) != 0 {
         return;
+    }
+    if let Err(e) = SetWindowsHookExW(WH_GETMESSAGE, Some(before_phoenix), None, GetWindowThreadProcessId(HWND(hwnd as _), None)) {
+        log(&format!("pages: Phoenix's shortcuts hear keys before Evi's dialogs: {e}"));
     }
     let prev = SetWindowLongPtrW(HWND(hwnd as _), GWLP_WNDPROC, wnd_proc as usize as isize);
     ORIG_PROC.store(prev, Ordering::SeqCst);
@@ -870,4 +895,41 @@ unsafe fn draw_closing(ui: &mut Ui, closing: &mut Option<Closing>, window: Rect,
     ui.p.ctx.PopLayer();
     ui.p.base.set(Matrix3x2::identity());
     ui.p.set_transform(&Matrix3x2::identity());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    #[test]
+    fn keys_for_evis_dialog_dont_reach_phoenix() {
+        unsafe {
+            let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 8, 8, None, None, None, None).unwrap();
+            let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(before_phoenix), None, GetCurrentThreadId()).unwrap();
+            let next = || {
+                let mut m = MSG::default();
+                PeekMessageW(&mut m, window, 0, 0, PM_REMOVE).as_bool().then_some((m.message, m.wParam.0))
+            };
+            let press = || PostMessageW(window, WM_KEYDOWN, WPARAM(0x1b), LPARAM(1)).unwrap();
+            let passes = |why: &str| {
+                press();
+                assert_eq!((next(), next()), (Some((WM_KEYDOWN, 0x1b)), None), "{why}");
+            };
+            while next().is_some() {}
+            *PANE.lock().unwrap() = Some((window.0 as isize, RECT::default(), 1.0));
+            passes("no dialog or field of Evi's is open");
+            TYPING.store(true, Ordering::Relaxed);
+            press();
+            assert_eq!(next().map(|m| m.0), Some(WM_NULL));
+            assert_eq!((next(), next()), (Some((WM_CHAR, 0x1b)), None), "what the dialog closes on, once");
+            assert_eq!(std::mem::take(&mut INPUT.lock().unwrap().keys), [0x1b]);
+            *PANE.lock().unwrap() = None;
+            passes("not over this window");
+            TYPING.store(false, Ordering::Relaxed);
+            UnhookWindowsHookEx(hook).unwrap();
+            DestroyWindow(window).unwrap();
+        }
+    }
 }

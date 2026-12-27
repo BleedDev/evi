@@ -901,8 +901,6 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             if let Err(e) = unsafe { chain::install() } {
                 log(&format!("starter: can't follow restarts: {e}"));
             }
-            // Plugins first (the gateway connects early, and READY says who you are): loading Evi's
-            // settings starts the ones switched on, then the gateway reaches them
             // Complete deferred native detours and publish capabilities before loading plugins
             // so Feature::NativePersonRows and scanned native_ui::* are accurate in new().
             if let Ok(img) = unsafe { Image::current() } {
@@ -914,6 +912,11 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
                 if let Some(a) = &answers {
                     let _ = a.recv_timeout(std::time::Duration::from_millis(1500).saturating_sub(started.elapsed()));
                 }
+                // Before the plugins, which loading Evi's settings starts: that can take over a second,
+                // and READY, which says who you are, comes once. The hook holds events until they run
+                let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
+                host::able("gateway", gw_ok);
+                host::able("me", gw_ok);
                 unsafe { native_ui::install_scanned(&img, true) };
             }
             data::Data::load();
@@ -924,14 +927,12 @@ extern "system" fn DllMain(_h: *mut c_void, reason: u32, _r: *mut c_void) -> i32
             notices::start();
             badges::start();
             if let Ok(img) = unsafe { Image::current() } {
-                let gw_ok = pulls::hook(&img, "gateway", || unsafe { gateway::install(&img) }).map_err(|e| log(&format!("plugins: no gateway events: {e}"))).is_ok();
-                host::able("gateway", gw_ok);
                 let ok = pulls::hook(&img, "dispatch", || unsafe { inject::install(&img) }).map_err(|e| log(&format!("plugins: can't send Phoenix events: {e}"))).is_ok();
                 host::able("dispatch", ok);
+                gateway::plugins_started();
                 if let Err(e) = pulls::hook(&img, "stand-in", || unsafe { stand_in::install(&img) }) {
                     log(&format!("stand-in: kept attachments can't stand in: {e}"));
                 }
-                host::able("me", gw_ok);
                 // The rest reads all of Phoenix's code (hundreds of MB): after Phoenix's first
                 // frame, so it never holds up the window (on 2026-12-16, with the PC short on
                 // memory, it held the first frame 2.5 s and Phoenix kept its startup size, the rest

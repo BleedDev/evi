@@ -353,9 +353,10 @@ unsafe fn parse_http_error(err_ptr: *const u8) -> QuestOpError {
                 .unwrap_or_else(|| "rate limited".into());
             QuestOpError { status: Some(429), code: None, retry_after_ms, message }
         }
-        // HTTP Status Error: code at +0x08, message PhxString at +0x10, status u16 at +0x70.
-        3 => {
-            let code = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
+        // HTTP Status Error, told by every tag below 2 and by 3: 0 has no code of Discord's, else it's
+        // at +0x08. Message PhxString at +0x10, status u16 at +0x70.
+        0 | 1 | 3 => {
+            let code = if tag == 0 { 0 } else { std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64) };
             let status = std::ptr::read_unaligned(err_ptr.add(0x70) as *const u16);
             let message = read_phx_string(err_ptr.add(0x10) as usize)
                 .unwrap_or_else(|| format!("HTTP {status}"));
@@ -1000,6 +1001,20 @@ pub(crate) fn read_live_quests() -> Option<Vec<QuestSummary>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn every_status_error_keeps_its_status() {
+        let mut err = [0u64; 0x10];
+        err[0x08 / 8] = 50001;
+        err[0x70 / 8] = 403;
+        for (tag, code) in [(0, None), (1, Some(50001)), (3, Some(50001))] {
+            err[0] = tag;
+            let e = unsafe { parse_http_error(err.as_ptr().cast()) };
+            assert_eq!((e.status, e.code), (Some(403), code), "{tag}");
+        }
+        err[0] = 4;
+        assert_eq!(unsafe { parse_http_error(err.as_ptr().cast()) }.status, None);
+    }
 
     #[test]
     fn group_structure_and_offsets() {

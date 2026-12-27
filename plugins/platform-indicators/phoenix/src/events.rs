@@ -175,14 +175,14 @@ pub struct Session {
     client_info: Client,
 }
 
-/// The device you're on: the ones in use, each with your status unless it's idle there
+/// The device you're on: the ones in use, or else all of them, each with your status unless it's idle there
 pub fn own_device(list: &[Session]) -> Option<Device> {
-    let there = |s: &&Session| s.active != Some(false) && Status::parse(&s.status).is_some();
+    let there = |s: &&Session| s.active != Some(false) && !matches!(s.status.as_str(), "invisible" | "offline");
     let live: Vec<&Session> = list.iter().filter(there).collect();
-    let counted = if live.iter().any(|s| s.session_id != "all") { live } else { list.iter().collect() };
+    let counted = if live.is_empty() { list.iter().collect() } else { live };
     let overall = list.iter().find(|s| s.session_id == "all").map(|s| s.status.as_str());
     let mut status = ClientStatus::default();
-    for s in counted.into_iter().filter(|s| s.session_id != "all") {
+    for s in counted {
         let slot = match s.client_info.client.as_str() {
             "desktop" => &mut status.desktop,
             "mobile" => &mut status.mobile,

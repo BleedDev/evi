@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::strings::{t, tv};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Desktop,
@@ -64,31 +66,36 @@ pub fn device_of(s: &ClientStatus) -> Option<Device> {
     best
 }
 
+/// Outline glyphs on a 24px grid, 2px strokes
+const GLYPH_DESKTOP: &str = r#"<rect x="2.5" y="3.5" width="19" height="12.5" rx="2.5"/><path d="M12 16v4.5M8 20.5h8"/>"#;
+const GLYPH_MOBILE: &str = r#"<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10.5 18.5h3"/>"#;
+const GLYPH_WEB: &str = r#"<circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19"/><path d="M12 2.5c2.6 2.7 3.9 5.9 3.9 9.5s-1.3 6.8-3.9 9.5c-2.6-2.7-3.9-5.9-3.9-9.5S9.4 5.2 12 2.5Z"/>"#;
+const GLYPH_CONSOLE: &str = r#"<path d="M7.5 6.5h9a5 5 0 0 1 4.9 4l.9 4.6a3.2 3.2 0 0 1-5.6 2.6L15 15.5H9l-1.7 2.2a3.2 3.2 0 0 1-5.6-2.6l.9-4.6a5 5 0 0 1 4.9-4Z"/><path d="M7.5 10v3M6 11.5h3"/><path d="M15.5 11h.01M17.5 13h.01"/>"#;
+
 impl Device {
     /// "Online on mobile"
     pub fn words(self) -> String {
         let status = match self.status {
-            Status::Online => "Online",
-            Status::Idle => "Idle",
-            Status::Dnd => "Do Not Disturb",
+            Status::Online => "status.online",
+            Status::Idle => "status.idle",
+            Status::Dnd => "status.dnd",
         };
-        let kind = match self.kind {
-            Kind::Desktop => "desktop",
-            Kind::Mobile => "mobile",
-            Kind::Web => "the web",
-            Kind::Console => "a console",
+        let device = match self.kind {
+            Kind::Desktop => "device.desktop",
+            Kind::Mobile => "device.mobile",
+            Kind::Web => "device.web",
+            Kind::Console => "device.embedded",
         };
-        format!("{status} on {kind}")
+        tv("tooltip", &[("status", t(status)), ("device", t(device))])
     }
 
-    /// An outline in Discord's muted icon colour that stops short of the status dot in its corner, so
-    /// the dot reads on any background
-    pub fn svg(self) -> String {
+    /// The outline in this colour, cut away around the status dot, so the dot reads on any background
+    pub fn svg(self, colour: &str) -> String {
         let glyph = match self.kind {
-            Kind::Desktop => "M21.5 13V6A2.5 2.5 0 0 0 19 3.5H5A2.5 2.5 0 0 0 2.5 6v7.5A2.5 2.5 0 0 0 5 16h8.5M12 16v4.5M8 20.5h4.3",
-            Kind::Mobile => "M18 12.6V5a3 3 0 0 0-3-3H9a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h4M10.5 18.5h1.6",
-            Kind::Web => "M12.78 21.47A9.5 9.5 0 1 1 21.47 12.78M2.5 12h19M12 2.5c2.6 2.7 3.9 5.9 3.9 9.5M12 21.5c-2.6-2.7-3.9-5.9-3.9-9.5S9.4 5.2 12 2.5",
-            Kind::Console => "M13.5 15.5H9l-1.7 2.2a3.2 3.2 0 0 1-5.6-2.6l.9-4.6a5 5 0 0 1 4.9-4h9a5 5 0 0 1 4.9 4l.4 2.1M7.5 10v3M6 11.5h3M15.5 11h.01",
+            Kind::Desktop => GLYPH_DESKTOP,
+            Kind::Mobile => GLYPH_MOBILE,
+            Kind::Web => GLYPH_WEB,
+            Kind::Console => GLYPH_CONSOLE,
         };
         let dot = match self.status {
             Status::Online => "#23a55a",
@@ -96,7 +103,7 @@ impl Device {
             Status::Dnd => "#f23f43",
         };
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{glyph}" fill="none" stroke="#949ba4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19.5" cy="19.5" r="4" fill="{dot}"/></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><circle cx="19.5" cy="19.5" r="6" fill="black"/></mask><g mask="url(#m)" fill="none" stroke="{colour}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{glyph}</g><circle cx="19.5" cy="19.5" r="4" fill="{dot}"/></svg>"##
         )
     }
 }

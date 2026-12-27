@@ -60,9 +60,18 @@ impl Presence {
         if !is_online(&self.status) {
             return Snapshot::default();
         }
-        let game = self.activities.iter().filter(|a| a.kind == 0).filter_map(|a| a.name.as_deref()).map(str::trim).find(|n| !n.is_empty());
-        Snapshot { online: true, game: game.map(String::from), streaming: self.activities.iter().any(|a| a.kind == 1) }
+        online(self.activities.iter().map(|a| (a.kind, a.name.as_deref().unwrap_or_default())))
     }
+}
+
+/// Someone online, by what they're doing: the first game with a name, and whether they stream
+pub fn online<'a>(activities: impl Iterator<Item = (u32, &'a str)> + Clone) -> Snapshot {
+    let game = activities.clone().filter(|a| a.0 == 0).map(|a| a.1.trim()).find(|n| !n.is_empty());
+    Snapshot { online: true, game: game.map(String::from), streaming: activities.clone().any(|a| a.0 == 1) }
+}
+
+pub fn nickname(n: Option<String>) -> Option<String> {
+    n.filter(|n| !n.trim().is_empty())
 }
 
 /// Someone in voice: whether they're showing their screen there

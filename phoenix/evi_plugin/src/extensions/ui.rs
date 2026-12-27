@@ -331,6 +331,13 @@ pub enum Mount {
     MemberList,
     /// The same kind of line above your name in the bottom left, under Voice Connected when that's there.
     UserPanel,
+    /// A round button in the server list, between the line under Home and the first server: one
+    /// `Node::icon` (named or SVG) with `press`. Its `background` and `colour` are its looks, those of its
+    /// `hover` what they become under the mouse, and its `tip` shows on its right. The size (40px), the
+    /// place and the corners, which get tighter under the mouse like a server's, are Evi's. An empty
+    /// `Stack` hides it, and the list closes up. A press is `Input::Press`. `Evi::probe` says whether this
+    /// Evi has it.
+    ServerList,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

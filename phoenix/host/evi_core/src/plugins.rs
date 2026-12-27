@@ -404,6 +404,12 @@ pub fn unload(id: &str) {
     unload_locked(id);
 }
 
+/// How much is unread is another number (native_ui/unread.rs)
+pub(crate) fn unread_changed() {
+    let Ok(g) = LOADED.read() else { return };
+    services::notify_stores(&g, &[(evi_plugin::extensions::stores::StoreDomain::Unread, Vec::new(), false)], &[]);
+}
+
 fn unload_locked(id: &str) {
     let l = {
         let mut g = LOADED.write().unwrap();
@@ -614,6 +620,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
         crate::native_ui::history_ops::reset();
         crate::native_ui::custom_status::reset();
     }
+    crate::native_ui::unread::seen(&event);
     if event == "USER_SETTINGS_PROTO_UPDATE" && !crate::stores::is_anothers(connection) {
         crate::native_ui::custom_status::seen(buf);
     }

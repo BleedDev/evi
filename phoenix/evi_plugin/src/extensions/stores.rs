@@ -103,6 +103,9 @@ pub enum StoreDomain {
     Sessions,
     VoiceStates,
     Drafts,
+    /// How much is unread (`StoreKind::Unread`). Its changes name no ids, come about a second and a half
+    /// after the last thing that happened, and only when a number is another.
+    Unread,
 }
 
 /// Optional ID filter for store change subscriptions.
@@ -162,6 +165,9 @@ pub enum StoreKind {
     Draft {
         channel: NonZeroU64,
     },
+    /// [`UnreadCounts`], or `null` while they aren't known: just after signing in, or where Evi can't count
+    /// them. Which channels they are isn't told.
+    Unread,
 }
 
 impl StoreKind {
@@ -498,4 +504,18 @@ pub struct DraftState {
     pub content: String,
     pub reply_message_id: Option<u64>,
     pub reply_mention_author: Option<bool>,
+}
+
+/// How much is unread for the signed-in account, muted channels and servers included, as marking all of
+/// it read counts it. Forums and media channels count when they have posts you haven't seen, threads
+/// when you're in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnreadCounts {
+    /// Channels and threads in servers
+    pub channels: u32,
+    /// Servers they're in
+    pub servers: u32,
+    /// Conversations, with one person or a group
+    pub dms: u32,
 }

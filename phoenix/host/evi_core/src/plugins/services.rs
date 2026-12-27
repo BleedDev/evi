@@ -3,7 +3,7 @@ use super::{people::send, Loaded, LOADED};
 use crate::host::HostCtx;
 use evi_plugin::{
     data::Payload,
-    extensions::{ui::*, Action, Answer, Call, Error, Event, MenuEvent, Query, Reply, Resource},
+    extensions::{stores::{StoreDomain, StoreKind}, ui::*, Action, Answer, Call, Error, Event, MenuEvent, Query, Reply, Resource},
     MenuItem, MenuKind, MenuTarget, Str, Vtable,
 };
 use serde_json::{json, Value};
@@ -72,11 +72,15 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::View { at: at @ (Mount::MemberList | Mount::UserPanel), root } => {
             (crate::native_ui::mounts::available(at) || cfg!(test)) && lines::supported(root)
         }
+        Resource::View { at: Mount::ServerList, root } => {
+            (crate::native_ui::rail::available() || cfg!(test)) && (empty(root) || list_button(root).is_some())
+        }
         Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. } | Mount::SettingsPage, root } if root.widget.style().is_some() => {
             crate::ui::boxes::supported(root)
         }
         Resource::View { at: Mount::SettingsPage, root } => panel::supported(root),
         Resource::View { at: Mount::Dialog { .. }, root } => panel::dialog_supported(root),
+        Resource::StoreSubscribe { store: StoreDomain::Unread, .. } => crate::native_ui::unread::available() || cfg!(test),
         Resource::StoreSubscribe { .. } => true,
         Resource::DmList(list) => crate::native_ui::sidebar::available() && dms::supported(list),
         Resource::ChannelPins(_) => crate::native_ui::channels::available(),
@@ -185,6 +189,68 @@ pub(crate) fn above_composer() -> Option<Vec<BarButton>> {
             }
         }
     })?;
+    Some(out)
+}
+
+/// A plugin's button in the server list
+#[derive(Clone, PartialEq)]
+pub(crate) struct ListButton {
+    plugin: String,
+    pub label: String,
+    pub image: Image,
+    paints: [Paint; 4],
+    scope: super::people::Scope,
+    key: NonZeroU64,
+    node: u32,
+}
+
+impl ListButton {
+    pub(crate) fn press(&self) {
+        press(self.plugin.clone(), self.scope.0, self.key, self.node);
+    }
+    /// Background, icon, and both under the mouse
+    pub(crate) fn paints(&self) -> [&Paint; 4] {
+        self.paints.each_ref()
+    }
+}
+
+/// A `Stack` without anything in it: there's nothing to show
+fn empty(root: &Node) -> bool {
+    matches!(root.widget.plain(), Widget::Stack { .. }) && root.children.is_empty()
+}
+
+/// The icon, tooltip and colours of a button in the server list. Anything else a node can say is refused,
+/// as Evi wouldn't draw it.
+fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
+    let (Widget::Icon(image @ (Image::Named(_) | Image::Svg(_))), Some(style)) = (root.widget.plain(), root.widget.style()) else { return None };
+    let mut rest = style.clone();
+    let mut hover = rest.hover.take().unwrap_or_default();
+    let back = rest.background.take().unwrap_or_else(|| Paint::token("background-surface-high", 0xff24_2429));
+    let ink = rest.font.colour.take().unwrap_or_else(|| Paint::token("interactive-icon-default", 0xffb5_bac1));
+    let hovered = [hover.background.take().unwrap_or_else(|| back.clone()), hover.colour.take().unwrap_or_else(|| ink.clone())];
+    let pressed = std::mem::take(&mut rest.press);
+    rest.tip.take();
+    let label = style.tip.as_deref().filter(|t| t.chars().count() <= 100 && review::plain(t) && !t.contains('\n'))?;
+    let [back_hovered, ink_hovered] = hovered;
+    (pressed && rest == Style::default() && hover == Change::default() && root.children.is_empty()).then_some((image, label, [back, ink, back_hovered, ink_hovered]))
+}
+
+/// None while a plugin is busy: which of them has buttons there can't be told then
+pub(crate) fn server_list() -> Option<Vec<ListButton>> {
+    let loaded = LOADED.try_read().ok()?;
+    let mut out = Vec::new();
+    for plugin in loaded.iter() {
+        let state = plugin.ctx.people.try_lock().ok()?;
+        if !state.current() {
+            continue;
+        }
+        for (key, _, resource) in state.registry.entries() {
+            let Resource::View { at: Mount::ServerList, root } = resource else { continue };
+            if let Some((image, label, paints)) = list_button(root) {
+                out.push(ListButton { plugin: plugin.id.clone(), label: label.into(), image: image.clone(), paints, scope: state.scope, key, node: root.tag });
+            }
+        }
+    }
     Some(out)
 }
 
@@ -303,9 +369,19 @@ fn supports_action(action: &Action) -> bool {
     }
 }
 
+/// How much is unread is Evi's own number: it takes none of what the other stores keep
+fn uses_unread(call: &Call) -> bool {
+    match call {
+        Call::Read(Query::StoreSnapshot(kind)) | Call::ProbeQuery(Query::StoreSnapshot(kind)) => *kind == StoreKind::Unread,
+        Call::Probe(Resource::StoreSubscribe { store, .. }) | Call::Register { resource: Resource::StoreSubscribe { store, .. }, .. } => *store == StoreDomain::Unread,
+        _ => false,
+    }
+}
+
 fn uses_stores(call: &Call) -> bool {
     use evi_plugin::extensions::Capability::Stores;
     match call {
+        _ if uses_unread(call) => false,
         Call::Read(q) | Call::ProbeQuery(q) => q.capability() == Stores,
         Call::Probe(r) | Call::Register { resource: r, .. } => r.capability() == Stores,
         _ => false,
@@ -314,12 +390,12 @@ fn uses_stores(call: &Call) -> bool {
 
 /// Where a plugin's buttons sit between Phoenix's own
 fn among_phoenixs(at: &Mount) -> bool {
-    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList | Mount::UserPanel)
+    matches!(at, Mount::HeaderActions | Mount::ComposerActions | Mount::AboveComposer | Mount::MemberList | Mount::UserPanel | Mount::ServerList)
 }
 
 /// How many pieces a view there shows: an empty stack none, a widget by itself one
 fn drawn(root: &Node) -> usize {
-    if matches!(root.widget, Widget::Stack { .. }) { root.children.len() } else { 1 }
+    if matches!(root.widget.plain(), Widget::Stack { .. }) { root.children.len() } else { 1 }
 }
 
 /// Whether a call changes what such buttons look like: GPUI shows a view it wasn't told about as it was
@@ -359,6 +435,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     if call.as_ref().is_some_and(uses_stores) {
         ctx.uses.stores();
     }
+    if call.as_ref().is_some_and(uses_unread) && crate::native_ui::unread::available() {
+        ctx.uses.unread();
+    }
     if let Some(integration) = call.as_ref().and_then(crate::native_ui::needed_by) {
         crate::native_ui::asked(&ctx.id, integration);
     }
@@ -377,6 +456,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             }
         }
         Some(Call::ProbeQuery(ref query @ Query::Format { .. })) if query.validate().is_ok() => operation(intl::available()),
+        Some(Call::ProbeQuery(Query::StoreSnapshot(StoreKind::Unread))) => operation(crate::native_ui::unread::available()),
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
         Some(Call::ProbeQuery(query)) => {
             if let Err(e) = query.validate() {
@@ -467,6 +547,8 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::InlineMarks { user, place } => json!(super::people::icons(ctx, user, place)?),
         Query::Entity(lookup) => crate::stores::entity(&lookup)?,
         Query::Entities(batch) => crate::stores::entities(&batch)?,
+        Query::StoreSnapshot(StoreKind::Unread) if !crate::native_ui::unread::available() => return Err(Error::Unsupported),
+        Query::StoreSnapshot(StoreKind::Unread) => json!(crate::native_ui::unread::now()),
         Query::StoreSnapshot(kind) => crate::stores::snapshot(&kind)?,
         Query::History(req) => json!(history::query(&req)?),
         Query::HistorySearch(q) => json!(history::search(&q)?),
@@ -599,6 +681,7 @@ pub(crate) fn panel_changed() {
     super::changed();
     crate::under::refresh();
     crate::native_ui::history_ops::reset();
+    crate::native_ui::unread::reset();
     crate::native_ui::custom_status::reset();
     discord_ops::reset();
     crate::stores::on_account_changed();

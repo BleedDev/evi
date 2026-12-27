@@ -64,6 +64,20 @@ pub(super) fn bezier([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
 }
 
 /// CSS blends colours by how much of each shows
+/// What a plugin's colour is with these tokens
+pub(crate) fn colour(paint: &Paint, token: &dyn Fn(&str) -> Option<Colour>) -> Colour {
+    match paint {
+        Paint::Argb(argb) => {
+            let [a, r, g, b] = argb.to_be_bytes().map(|v| f32::from(v) / 255.0);
+            Colour([r, g, b, a])
+        }
+        Paint::Token { name, or } => token(name).unwrap_or_else(|| colour(or, token)),
+        Paint::Faded { colour: of, part } => colour(of, token).alpha(*part),
+        Paint::Mix { colour: of, part, with } => blend(colour(with, token), colour(of, token), *part),
+        _ => Colour::TRANSPARENT,
+    }
+}
+
 fn blend(from: Colour, to: Colour, t: f32) -> Colour {
     let (a, b) = (from.0[3] * (1.0 - t), to.0[3] * t);
     let alpha = a + b;
@@ -383,16 +397,7 @@ impl Boxes {
     }
 
     pub(super) fn paint(&self, paint: &Paint) -> Colour {
-        match paint {
-            Paint::Argb(argb) => {
-                let [a, r, g, b] = argb.to_be_bytes().map(|v| f32::from(v) / 255.0);
-                Colour([r, g, b, a])
-            }
-            Paint::Token { name, or } => self.tokens.maybe(name).unwrap_or_else(|| self.paint(or)),
-            Paint::Faded { colour, part } => self.paint(colour).alpha(*part),
-            Paint::Mix { colour, part, with } => blend(self.paint(with), self.paint(colour), *part),
-            _ => Colour::TRANSPARENT,
-        }
+        colour(paint, &|name| self.tokens.maybe(name))
     }
 
     pub(crate) fn token(&self, name: &str, or: u32) -> Colour {

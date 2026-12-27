@@ -42,7 +42,7 @@ fn header_accepts_only_local_icons() {
 fn only_a_button_that_changed_draws_phoenix_again() {
     let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
     let mut now = crate::plugins::registry::Registry::default();
-    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList, Mount::UserPanel] {
+    for at in [Mount::HeaderActions, Mount::ComposerActions, Mount::AboveComposer, Mount::MemberList, Mount::UserPanel, Mount::ServerList] {
         assert!(redraws_phoenix(&now, &Call::Register { tag: 1, resource: view(at.clone(), "Eye") }));
         let Answer::Registered(id) = now.apply(Call::Register { tag: 1, resource: view(at.clone(), "Eye") }, |_| true) else { panic!("{at:?}") };
         assert!(redraws_phoenix(&now, &Call::Update { id, resource: view(at.clone(), "Star") }), "{at:?}");
@@ -65,6 +65,36 @@ fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
     assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
     assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
     for label in ["", "two\nlines", "bidi\u{202e}", &"x".repeat(41)] { assert!(!accepts(button(1, label)), "{label:?}"); }
+}
+
+#[test]
+fn a_button_in_the_server_list_is_an_icon_with_a_tooltip() {
+    let accepts = |root: Node| supported(&Resource::View { at: Mount::ServerList, root });
+    let icon = || Node::icon(1, Image::Named("Check".into())).press().tip("Mark 3 channels as read");
+    let nothing = Node::new(1, Widget::Stack { horizontal: true, gap: 0, align: Align::Center, wrap: false });
+    assert!(accepts(nothing.clone()) && accepts(Node::row(1)) && accepts(icon()));
+    assert_eq!((drawn(&nothing), drawn(&icon())), (0, 1));
+
+    let green = Paint::from(0xff23_a55a);
+    let whole = icon().background(0xff01_0203).colour(green.clone()).hover(Change::fill(green.clone()).colour(0xffff_ffff));
+    assert_eq!(list_button(&whole).unwrap().2, [0xff01_0203.into(), green.clone(), green, 0xffff_ffff.into()]);
+    // Without a look under the mouse it stays as it is
+    let [back, ink, back_hovered, ink_hovered] = list_button(&icon()).unwrap().2;
+    assert!(back == back_hovered && ink == ink_hovered && back != ink);
+
+    for bad in [
+        Node::icon(1, Image::Named("Check".into())).press(),
+        Node::icon(1, Image::Named("Check".into())).tip("It does nothing"),
+        Node::icon(1, Image::Url("https://example.org/x.png".into())).press().tip("x"),
+        icon().tip("two\nlines"),
+        icon().tip("x".repeat(101)),
+        icon().opacity(0.5),
+        icon().hover(Change::new().scale(1.1)),
+        Node::new(1, Widget::Icon(Image::Named("Check".into()))),
+        Node::text(1, "text"),
+    ] {
+        assert!(!accepts(bad.clone()), "{bad:?}");
+    }
 }
 
 #[test]
@@ -720,6 +750,11 @@ fn only_store_calls_keep_the_store() {
     assert!(!uses_stores(&Call::Read(Query::OnlineFriends)));
     assert!(!uses_stores(&Call::Probe(Resource::VoiceJoin)));
     assert!(uses_stores(&Call::Read(Query::StoreSnapshot(StoreKind::Guilds))));
+    let unread = [
+        Call::Read(Query::StoreSnapshot(StoreKind::Unread)),
+        Call::Register { tag: 1, resource: Resource::StoreSubscribe { store: StoreDomain::Unread, filter: StoreFilter::default() } },
+    ];
+    assert!(unread.iter().all(|c| uses_unread(c) && !uses_stores(c)), "Evi counts that itself");
     assert!(uses_stores(&Call::Register {
         tag: 1,
         resource: Resource::StoreSubscribe { store: StoreDomain::Presences, filter: StoreFilter::default() },
@@ -803,7 +838,8 @@ fn ported_plugins_through_their_dlls() {
         plugins::sync_preview(id, "{}");
     }
     plugins::gateway(&mut br#"{"t":"READY_SUPPLEMENTAL","d":{"merged_presences":{"guilds":[],"friends":[{"user_id":"42","status":"online","client_status":{"desktop":"online"},"activities":[]}]}}}"#.to_vec());
-    for id in ids {
+    // (read-all has only its settings, as on desktop)
+    for id in ids.into_iter().filter(|id| *id != "read-all") {
         let ui = plugins::ui(id);
         assert!(!ui.is_empty(), "{id} has a panel");
     }
@@ -824,12 +860,67 @@ fn ported_plugins_through_their_dlls() {
     }
     let menu = |line: &[&str]| -> Vec<String> { plugins::menu_items(&evi_plugin::ui_line(line)).into_iter().map(|(id, i)| format!("{id}:{}", i.id)).collect() };
     assert_eq!(menu(&["user", "", "", "42"]), ["timezones:set", "friend-online-alerts:toggle"]);
-    assert_eq!(menu(&["guild", "", "", "", "12"]), ["read-all:read"]);
+    assert_eq!(menu(&["guild", "", "", "", "12"]), [""; 0], "nothing is known to be unread");
 
     ids.iter().for_each(|id| plugins::unload(id));
     assert!(local_commands().unwrap().is_empty());
     if let Some(v) = before { std::env::set_var("APPDATA", v); }
     let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+#[ignore = "set EVI_PLUGIN to the read-all DLL"]
+fn read_all_shows_only_while_something_is_unread() {
+    use crate::native_ui::unread::pretend;
+    use evi_plugin::extensions::stores::UnreadCounts;
+    // (The test above loads it too)
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "read-all";
+    let _unload = UnloadGuard::new([id]);
+    crate::discord::fixture_accounts();
+    // Events reach a plugin from their own thread
+    let button = |want: Option<&str>| {
+        let since = std::time::Instant::now();
+        loop {
+            let there = server_list().map(|all| all.into_iter().map(|b| b.label).collect::<Vec<_>>());
+            if there.as_deref().is_some_and(|all| all.iter().map(|l| &**l).eq(want)) {
+                return;
+            }
+            assert!(since.elapsed().as_secs() < 5, "{want:?} wanted, {there:?} there");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let in_menu = || plugins::menu_items(&evi_plugin::ui_line(&["guild", "", "", "", "12"])).len();
+
+    let unread = |channels, servers, dms| pretend(Some(UnreadCounts { channels, servers, dms }));
+    unread(3, 2, 4);
+    plugins::load(id, Path::new(&dll)).unwrap();
+    plugins::sync_preview(id, "{}");
+    button(Some("Mark 3 channels as read"));
+    assert_eq!(in_menu(), 1);
+    let icon = server_list().unwrap().remove(0).image;
+    let picture = |argb| crate::native_rows::glyph_url_at(&evi_plugin::extensions::ui::Glyph { image: icon.clone(), argb: Some(argb), fallback: None }, 20.0);
+    assert!(picture(0xff23_a55a).is_some() && picture(0xffff_ffff).is_some(), "drawn in both colours");
+    unread(1, 1, 4);
+    button(Some("Mark 1 channel as read"));
+    plugins::sync_preview(id, r#"{"includeDms":true,"contextMenu":false}"#);
+    button(Some("Mark 5 channels as read"));
+    assert_eq!(in_menu(), 0, "switched off");
+    plugins::sync_preview(id, r#"{"showButton":false}"#);
+    button(None);
+    assert_eq!(in_menu(), 1);
+    plugins::sync_preview(id, "{}");
+    button(Some("Mark 1 channel as read"));
+    unread(0, 0, 4);
+    button(None);
+    assert_eq!(in_menu(), 0);
+
+    unread(2, 1, 0);
+    button(Some("Mark 2 channels as read"));
+    plugins::unload(id);
+    button(None);
+    pretend(None);
 }
 
 #[test]

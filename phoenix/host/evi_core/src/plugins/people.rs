@@ -40,10 +40,18 @@ pub(crate) fn token_argb(names: &[&str]) -> u32 {
             let t = g.as_ref()?;
             names.iter().find_map(|name| t.maybe(name))
         })
-        .map_or(0xffb5_bac1, |c| {
-            let [r, g, b, a] = c.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-            u32::from_be_bytes([a, r, g, b])
-        })
+        .map_or(0xffb5_bac1, argb)
+}
+
+/// A plugin's colour in Phoenix's own views
+pub(crate) fn paint_argb(paint: &evi_plugin::extensions::ui::Paint) -> u32 {
+    let theme = THEME.try_read().ok();
+    argb(crate::ui::boxes::colour(paint, &|name| theme.as_ref()?.as_ref()?.maybe(name)))
+}
+
+fn argb(c: crate::paint::Colour) -> u32 {
+    let [r, g, b, a] = c.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    u32::from_be_bytes([a, r, g, b])
 }
 
 /// Host-only identity. Registration keys restart on every DLL load, and

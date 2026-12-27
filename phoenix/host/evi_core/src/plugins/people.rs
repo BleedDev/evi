@@ -61,6 +61,14 @@ impl Default for Scope {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Click { pub scope: Scope, pub key: NonZeroU64, pub piece: u32 }
 
+/// The row marks are for: whose, where, and over which message
+#[derive(Clone, Copy)]
+struct Asked { user: u64, place: Place, message: Option<u64> }
+
+/// What a decorator answers for
+#[derive(Clone, Copy)]
+enum About { Person, Message(u64) }
+
 #[derive(Default)]
 pub(crate) struct People {
     pub(super) scope: Scope,
@@ -89,11 +97,20 @@ impl People {
 
     pub(super) fn clear_cache(&mut self) { self.registry.clear_rendered(); }
 
-    fn decorators(&self, place: Place, native_badges: bool) -> Vec<(i32, NonZeroU64, Slot)> {
+    /// The best first: what each goes by (the person, or the message), and where it goes
+    fn decorators(&self, asked: Asked, native_badges: bool) -> Vec<(NonZeroU64, About, Slot)> {
         let mut jobs = Vec::new();
+        let place = asked.place;
         for (id, tag, resource) in self.registry.entries() {
-            let Resource::Decorator { target: Decorate::Person { place: at, slot }, priority } = resource else { continue };
-            if *at != place { continue; }
+            let Resource::Decorator { target, priority } = resource else { continue };
+            let slot = match target {
+                Decorate::Person { place: at, slot } if *at == place => slot,
+                Decorate::Message { slot } if place == Place::ChatHeader => {
+                    if let Some(message) = asked.message { jobs.push((*priority, id, About::Message(message), *slot)); }
+                    continue;
+                }
+                _ => continue,
+            };
             // Phoenix uses the profile's badge strip in the popout too. Let the strip own that copy.
             if native_badges && place == Place::ProfilePopout && *slot == Slot::ProfileBadges
                 && self.registry.entries().any(|(_, other, r)| {
@@ -102,16 +119,17 @@ impl People {
             {
                 continue;
             }
-            jobs.push((*priority, id, *slot));
+            jobs.push((*priority, id, About::Person, *slot));
         }
         jobs.sort_by_key(|(priority, ..)| std::cmp::Reverse(*priority));
-        jobs
+        jobs.into_iter().map(|(_, id, about, slot)| (id, about, slot)).collect()
     }
 
     pub(super) fn apply(&mut self, call: Call) -> Answer {
         if let Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } = &call {
             let supported = match r {
                 Resource::Decorator { target: Decorate::Person { place, slot }, .. } => slot.fits(*place),
+                Resource::Decorator { target: Decorate::Message { slot }, .. } => slot.fits(Place::ChatHeader),
                 _ => super::services::supported(r),
             };
             if !supported { return Answer::Error(Error::Unsupported); }
@@ -215,7 +233,7 @@ pub(super) unsafe fn subtitle(ctx: &HostCtx, vt: *const Vtable, user: u64) -> Op
 pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return Reply::Pass; }
     let Ok(json) = serde_json::to_string(event) else { return Reply::Pass };
-    let mut result = Lines { long: matches!(event, Event::Menu { .. } | Event::Render { .. }), ..Default::default() };
+    let mut result = Lines { long: matches!(event, Event::Menu { .. } | Event::Render { .. } | Event::RenderMessage { .. }), ..Default::default() };
     let what = if matches!(event, Event::Gateway { .. }) { "gateway" } else { "extension" };
     super::called(vt, what, || ((*vt).extension)((*vt).state, Str::new(&json), (&mut result as *mut Lines).cast(), collect));
     if matches!(event, Event::Input { .. } | Event::MenuCommand { .. } | Event::Shortcut { .. } | Event::Completed { .. } | Event::AccountChanged(_)
@@ -228,12 +246,13 @@ pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     }
 }
 
-unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) -> Option<Kept> {
+unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64, about: About) -> Option<Kept> {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return None; }
     let (pending, scope) = {
         let state = ctx.people.try_lock().ok()?;
         if !state.current() { return None; }
-        match state.registry.render(id, user).ok()? {
+        let (item, author) = match about { About::Person => (user, None), About::Message(message) => (message, Some(user)) };
+        match state.registry.render(id, item, author).ok()? {
             Render::Cached(value) => return Some(value.clone()),
             Render::Request(pending) => (pending, state.scope),
         }
@@ -252,7 +271,8 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64) ->
     (state.current() && state.scope == scope && state.registry.remember(pending, value.clone())).then_some(value)
 }
 
-unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, user: u64, place: Place) {
+unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, asked: Asked) {
+    let Asked { user, place, .. } = asked;
     let native_badges = place == Place::ProfilePopout && !ctx.preview_rows && crate::host::has("decorate_profiles");
     if place == Place::DmList {
         for line in dm_lines(ctx, vt, user).iter() { row.push(line, Mark::named); }
@@ -266,16 +286,22 @@ unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, us
     }
     let (scope, jobs) = {
         let Ok(state) = ctx.people.try_lock() else { return };
-        (state.scope, state.decorators(place, native_badges))
+        (state.scope, state.decorators(asked, native_badges))
     };
-    for (_, id, slot) in jobs {
-        let Some(value) = render(ctx, vt, id, user) else { continue };
-        let tree = value.popup.map(|root| Tree { plugin: ctx.id.as_str().into(), root, from: Click { scope, key: id, piece: 0 } });
+    for (id, about, slot) in jobs {
+        let Some(value) = render(ctx, vt, id, user, about) else { continue };
+        // What opens or hears a click is found again by the person alone (tips.rs)
+        let live = matches!(about, About::Person);
+        let tree = value.popup.filter(|_| live).map(|root| Tree { plugin: ctx.id.as_str().into(), root, from: Click { scope, key: id, piece: 0 } });
         for (piece, from) in value.row.pieces.iter().zip(0..) {
+            if let Some(text) = Mark::small_text(piece) {
+                row.push_resolved(slot, text);
+            }
+            let tip = if piece.px.is_some() { piece.tip.as_deref().unwrap_or_default() } else { &piece.text };
             for glyph in piece.icons.iter().filter(|g| g.image.valid()) {
-                let Some(mark) = Mark::glyph(glyph, &piece.text) else { continue };
+                let Some(mark) = Mark::glyph(glyph, tip) else { continue };
                 // A press can allow a deletion, so an icon that takes one has to say it's there
-                let click = (value.row.clickable && !mark.tip.trim().is_empty()).then_some(Click { scope, key: id, piece: from });
+                let click = (value.row.clickable && live && !mark.tip.trim().is_empty()).then_some(Click { scope, key: id, piece: from });
                 row.push_resolved(slot, Mark { popup: tree.clone(), click, ..mark });
             }
         }
@@ -322,28 +348,50 @@ pub(crate) fn clicked(click: Click, user: u64, double: bool, at: [f32; 4]) {
 
 thread_local! { static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-fn collect_row(user: u64, place: Place, caller: Option<&HostCtx>) -> Result<InlineRow<Mark>, Error> {
-    if user == 0 { return Err(Error::Invalid("missing user".into())); }
+fn each(asked: Asked, caller: Option<&HostCtx>, mut add: impl FnMut(&super::Loaded)) -> Result<(), Error> {
+    if asked.user == 0 { return Err(Error::Invalid("missing user".into())); }
     let loaded = LOADED.try_read().map_err(|_| Error::Refused)?;
     if BUILDING.replace(true) { return Err(Error::Refused); }
     struct Reset;
     impl Drop for Reset { fn drop(&mut self) { BUILDING.set(false); } }
     let _reset = Reset;
-    let mut row = InlineRow::new(place);
     for l in loaded.iter() {
         if caller.is_some_and(|ctx| std::ptr::eq(ctx, &*l.ctx)) { continue; }
         if !l.ctx.people.try_lock().is_ok_and(|s| s.current()) { continue; }
-        unsafe { append(&mut row, &l.ctx, l.vt, user, place) };
+        add(l);
     }
+    Ok(())
+}
+
+fn collect_row(asked: Asked, caller: Option<&HostCtx>) -> Result<InlineRow<Mark>, Error> {
+    let mut row = InlineRow::new(asked.place);
+    each(asked, caller, |l| unsafe { append(&mut row, &l.ctx, l.vt, asked) })?;
     Ok(row)
 }
 
+/// What each plugin (its id) puts on someone's profile
+pub(crate) fn on_profile(user: u64) -> Vec<(String, InlineRow<Mark>)> {
+    let asked = Asked { user, place: Place::Profile, message: None };
+    let mut rows = Vec::new();
+    let _ = each(asked, None, |l| {
+        let mut row = InlineRow::new(asked.place);
+        unsafe { append(&mut row, &l.ctx, l.vt, asked) };
+        rows.push((l.id.clone(), row));
+    });
+    rows
+}
+
 pub(crate) fn row(user: u64, place: Place) -> InlineRow<Mark> {
-    collect_row(user, place, None).unwrap_or_else(|_| InlineRow::new(place))
+    collect_row(Asked { user, place, message: None }, None).unwrap_or_else(|_| InlineRow::new(place))
+}
+
+/// Over a message in chat
+pub(crate) fn message_row(user: u64, message: u64) -> InlineRow<Mark> {
+    collect_row(Asked { user, place: Place::ChatHeader, message: Some(message) }, None).unwrap_or_else(|_| InlineRow::new(Place::ChatHeader))
 }
 
 pub(super) fn icons(caller: &HostCtx, user: u64, place: Place) -> Result<Vec<InlineIcon>, Error> {
-    let row = collect_row(user, place, Some(caller))?;
+    let row = collect_row(Asked { user, place, message: None }, Some(caller))?;
     let mut icons = Vec::new();
     let mut left = 8.0;
     for slot in Slot::ALL {
@@ -412,7 +460,7 @@ mod tests {
             let vt = evi_plugin::__export::<Counts>(&*host);
             let row = |user: u64| {
                 let mut row = InlineRow::new(Place::DmList);
-                append(&mut row, &ctx, vt, user, Place::DmList);
+                append(&mut row, &ctx, vt, at(user, Place::DmList));
                 assert_eq!(subtitle(&ctx, vt, user).as_deref(), Some("today"));
                 assert_eq!(row.subtitle(), Some("today"));
             };
@@ -431,6 +479,8 @@ mod tests {
         }
     }
 
+    fn at(user: u64, place: Place) -> Asked { Asked { user, place, message: None } }
+
     fn registration(place: Place, slot: Slot) -> Call {
         Call::Register { tag: 1, resource: Resource::Decorator { target: Decorate::Person { place, slot }, priority: 0 } }
     }
@@ -448,16 +498,16 @@ mod tests {
     fn shared_profile_badge_is_not_overlaid_on_the_popout_name() {
         let mut state = People::default();
         state.apply(registration(Place::ProfilePopout, Slot::ProfileBadges));
-        assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 1);
+        assert_eq!(state.decorators(at(1, Place::ProfilePopout), true).len(), 1);
         state.apply(registration(Place::Profile, Slot::ProfileBadges));
-        assert_eq!(state.decorators(Place::Profile, true).len(), 1);
-        assert!(state.decorators(Place::ProfilePopout, true).is_empty());
-        assert_eq!(state.decorators(Place::ProfilePopout, false).len(), 1);
+        assert_eq!(state.decorators(at(1, Place::Profile), true).len(), 1);
+        assert!(state.decorators(at(1, Place::ProfilePopout), true).is_empty());
+        assert_eq!(state.decorators(at(1, Place::ProfilePopout), false).len(), 1);
         state.apply(registration(Place::ProfilePopout, Slot::AfterName));
         let mut other = registration(Place::ProfilePopout, Slot::ProfileBadges);
         if let Call::Register { tag, .. } = &mut other { *tag = 2; }
         state.apply(other);
-        assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 2);
+        assert_eq!(state.decorators(at(1, Place::ProfilePopout), true).len(), 2);
     }
 
     static CLICKS: std::sync::Mutex<Vec<(u32, u64, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -489,7 +539,7 @@ mod tests {
             let Answer::Registered(key) = ctx.people.lock().unwrap().apply(registration(Place::DmList, Slot::AfterName)) else { panic!() };
             let click = |user| {
                 let mut row = InlineRow::new(Place::DmList);
-                append(&mut row, &ctx, vt, user, Place::DmList);
+                append(&mut row, &ctx, vt, at(user, Place::DmList));
                 let mut found = None;
                 row.insert(Slot::AfterName, &mut 100.0, 16.0, 3.0, |m| found = Some((m.click, m.popup.clone())));
                 found.expect("an icon")
@@ -516,6 +566,40 @@ mod tests {
         }
     }
 
+    struct Sent;
+    impl Plugin for Sent {
+        fn new(_: Evi) -> Self { Self }
+        fn extension(&self, event: Event) -> Reply {
+            let Event::RenderMessage { message, user, .. } = event else { return Reply::Pass };
+            let piece = Piece::small_text(format!("{user} {message}"), 12, "Their time when sent");
+            Reply::Render(Rendered { pieces: vec![piece], clickable: true, popup: Some(Node::text(1, "Open").press()), ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn a_text_over_each_message_is_its_own() {
+        let ctx = HostCtx::new("sent");
+        let host = crate::host::table(&ctx);
+        unsafe {
+            let vt = evi_plugin::__export::<Sent>(&*host);
+            ctx.people.lock().unwrap().revision = crate::discord::revision();
+            let resource = Resource::Decorator { target: Decorate::Message { slot: Slot::AfterName }, priority: 0 };
+            let Answer::Registered(_) = ctx.people.lock().unwrap().apply(Call::Register { tag: 1, resource }) else { panic!() };
+            let said = |place: Place, message: Option<u64>| {
+                let mut row = InlineRow::new(place);
+                append(&mut row, &ctx, vt, Asked { user: 42, place, message });
+                let mut found = vec![];
+                row.insert(Slot::AfterName, &mut 1000.0, 16.0, 3.0, |m| found.push((m.text.clone(), m.tip.clone(), m.click.is_some() || m.popup.is_some())));
+                found
+            };
+            let text = |t: &str| vec![(Some((t.into(), 12)), "Their time when sent".to_string(), false)];
+            assert_eq!(said(Place::ChatHeader, Some(7)), text("42 7"));
+            assert_eq!(said(Place::ChatHeader, Some(8)), text("42 8"), "no click: it's found again by the person alone");
+            assert!(said(Place::ChatHeader, None).is_empty() && said(Place::MemberList, Some(7)).is_empty());
+            ((*vt).stop)((*vt).state);
+        }
+    }
+
     struct EverywhereAndPopout;
     impl Plugin for EverywhereAndPopout {
         fn new(_: Evi) -> Self { Self }
@@ -538,7 +622,7 @@ mod tests {
             let mut row = InlineRow::new(Place::ProfilePopout);
             unsafe {
                 let vt = evi_plugin::__export::<EverywhereAndPopout>(&*host);
-                append(&mut row, &ctx, vt, 42, Place::ProfilePopout);
+                append(&mut row, &ctx, vt, at(42, Place::ProfilePopout));
                 ((*vt).stop)((*vt).state);
             }
             let (mut room, mut tips) = (100.0, Vec::new());
@@ -553,16 +637,16 @@ mod tests {
     #[test]
     fn a_row_cant_request_another_row() {
         BUILDING.set(true);
-        assert!(matches!(collect_row(42, Place::FriendsList, None), Err(Error::Refused)));
+        assert!(matches!(collect_row(at(42, Place::FriendsList), None), Err(Error::Refused)));
         assert!(BUILDING.replace(false));
-        assert!(matches!(collect_row(0, Place::ChatHeader, None), Err(Error::Invalid(_))));
+        assert!(matches!(collect_row(at(0, Place::ChatHeader), None), Err(Error::Invalid(_))));
     }
 
     #[test]
     fn settings_invalidate_in_flight_renders() {
         let mut state = People::default();
         let Answer::Registered(id) = state.apply(registration(Place::Profile, Slot::ProfileBadges)) else { panic!() };
-        let Render::Request(job) = state.registry.render(id, 42).unwrap() else { panic!() };
+        let Render::Request(job) = state.registry.render(id, 42, None).unwrap() else { panic!() };
         state.clear_cache();
         assert!(!state.registry.remember(job, Kept::default()));
     }

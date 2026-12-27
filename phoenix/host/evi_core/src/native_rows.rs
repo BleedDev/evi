@@ -20,7 +20,7 @@ pub(crate) mod places;
 pub(crate) mod tips;
 
 pub(crate) use lists::pin;
-pub(crate) use phoenix::{group, retained_pin};
+pub(crate) use phoenix::{group, retained_pin, text_group, texts};
 
 fn pin_color(priority: usize) -> u32 {
     if priority == 0 { 0xffc857 } else { 0x8995ff }
@@ -130,9 +130,36 @@ pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph) -> Option<Arc
 
 struct RowIcon {
     slot: Slot,
-    url: Arc<str>,
+    what: What,
     /// Names it while the mouse is on it (tips.rs), 0 if there's nothing to show
     tag: u32,
+    /// Shown by Phoenix itself, when it has no `tag`
+    tip: String,
+}
+
+enum What {
+    Picture(Arc<str>),
+    /// A muted text this many logical pixels high
+    Text(Arc<str>, u8),
+}
+
+impl RowIcon {
+    fn picture(&self) -> Option<&str> {
+        match &self.what {
+            What::Picture(url) => Some(url),
+            What::Text(..) => None,
+        }
+    }
+}
+
+/// Phoenix's own elements, which can have texts and tooltips of its own. Friends and the DM list are built of others.
+fn retained(place: Place) -> bool {
+    !matches!(place, Place::DmList | Place::FriendsList | Place::ActiveNow)
+}
+
+/// Whether Evi itself shows what's over it: Phoenix's tooltip can't be clicked and has only text
+fn tagged(place: Place, mark: &Mark) -> bool {
+    mark.popup.is_some() || mark.click.is_some() || !(retained(place) && phoenix::texts())
 }
 
 fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, &Mark)> {
@@ -149,25 +176,39 @@ fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, &Mark)> {
         }
         row.insert(slot, &mut budget, 16., 3., |m| out.push((slot, m)));
     }
+    if !(retained(place) && phoenix::texts()) {
+        out.retain(|(_, m)| m.text.is_none());
+    }
     out
 }
 
 /// What opens over a hovered icon
 pub(crate) fn popup(icon: tips::Icon) -> Option<people::Popup> {
-    ordered(&people::row(icon.user, icon.place), icon.place).get(icon.nth)?.1.popup()
+    ordered(&people::row(icon.user, icon.place), icon.place).into_iter().filter(|(_, m)| tagged(icon.place, m)).nth(icon.nth)?.1.popup()
 }
 
 fn size(place: Place, slot: Slot) -> f32 {
     match (place, slot) {
         (_, Slot::Actions) if actions::ready() => unsafe { actions::picture() },
-        (Place::ChatHeader, _) => phoenix::HEADER_ICON,
+        _ if retained(place) => ICON * unsafe { phoenix::zoom() },
         _ => ICON,
     }
 }
 
 /// What goes on the row's name line
 fn marks(user: u64, place: Place) -> Vec<RowIcon> {
-    let mut icons = all_marks(user, place);
+    inline(all_marks(user, place))
+}
+
+/// Over a message
+fn header_marks(user: u64, message: u64) -> Vec<RowIcon> {
+    if user == 0 || !owns(Place::ChatHeader) {
+        return vec![];
+    }
+    inline(drawn(&people::message_row(user, message), user, Place::ChatHeader))
+}
+
+fn inline(mut icons: Vec<RowIcon>) -> Vec<RowIcon> {
     icons.retain(|i| i.slot != Slot::Actions || !actions::ready());
     icons
 }
@@ -176,11 +217,25 @@ fn all_marks(user: u64, place: Place) -> Vec<RowIcon> {
     if user == 0 || !owns(place) {
         return vec![];
     }
-    let row = people::row(user, place);
-    let icons = ordered(&row, place).into_iter().enumerate();
-    icons.filter_map(|(nth, (slot, mark))| {
-        let tag = if mark.tip.is_empty() || !crate::frame::on() { 0 } else { tips::tag(tips::Icon { user, place, nth, click: mark.click }) };
-        Some(RowIcon { slot, url: artwork(mark, size(place, slot)).url()?, tag })
+    drawn(&people::row(user, place), user, place)
+}
+
+fn drawn(row: &InlineRow<Mark>, user: u64, place: Place) -> Vec<RowIcon> {
+    let mut nth = 0;
+    let icons = ordered(row, place).into_iter();
+    icons.filter_map(|(slot, mark)| {
+        let mut tag = 0;
+        if tagged(place, mark) {
+            if !mark.tip.is_empty() && crate::frame::on() {
+                tag = tips::tag(tips::Icon { user, place, nth, click: mark.click });
+            }
+            nth += 1;
+        }
+        let what = match &mark.text {
+            Some((text, px)) => What::Text(text.clone(), *px),
+            None => What::Picture(artwork(mark, size(place, slot)).url()?),
+        };
+        Some(RowIcon { slot, what, tag, tip: if tag == 0 { mark.tip.clone() } else { String::new() } })
     }).collect()
 }
 

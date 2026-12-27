@@ -351,6 +351,7 @@ fn groups() -> Vec<Group> {
     vec![
         menu::group(),
         crate::native_rows::group(),
+        crate::native_rows::text_group(),
         crate::native_rows::actions::group(),
         crate::native_rows::places::popout_group(),
         crate::native_rows::places::profile_group(),
@@ -603,6 +604,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_voice_rows"
                 | "native_active_now"
                 | "native_line_text"
+                | "native_row_text"
                 | "native_member_line"
                 | "native_panel_line"
                 | "native_above_composer"
@@ -631,6 +633,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
     crate::host::able("discord_ops", any_discord_ops);
     crate::host::able("ext.discord_ops", any_discord_ops);
     if rows_ready {
+        crate::host::able("row_text", crate::native_rows::texts());
         crate::native_rows::finalize();
     }
 }

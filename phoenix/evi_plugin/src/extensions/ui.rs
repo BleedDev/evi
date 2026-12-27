@@ -47,6 +47,22 @@ pub struct Piece {
     pub text: String,
     pub argb: Option<u32>,
     pub icons: Vec<Glyph>,
+    /// Draws the text in the row, muted and this many pixels high (10 to 16), instead of keeping it for the
+    /// icons' tooltip. Discord's own small texts by a name are 12 in chat and 11 in the member list.
+    /// `Feature::RowText`: an older Evi draws nothing, and Friends and the DM list have icons only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub px: Option<u8>,
+    /// The tooltip of a text that's drawn (`px`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
+}
+
+impl Piece {
+    /// A muted text in a row, `px` pixels high, with a tooltip unless `tip` is empty
+    pub fn small_text(text: impl Into<String>, px: u8, tip: impl Into<String>) -> Self {
+        let tip = Some(tip.into()).filter(|t| !t.is_empty());
+        Self { text: text.into(), px: Some(px), tip, ..Self::default() }
+    }
 }
 
 /// The most boxes a popup can have, the cards in it included: it's made for every row
@@ -54,7 +70,7 @@ pub const MAX_POPUP_NODES: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rendered {
-    /// Rows draw icons only. Their piece's text is their tooltip.
+    /// Rows draw their icons, with the piece's text as the tooltip, and the texts that have a size (`Piece::px`)
     pub pieces: Vec<Piece>,
     pub tint: Option<u32>,
     /// Clicks on its icons in rows come as `Event::IconClick` instead of reaching the row. Only
@@ -75,6 +91,10 @@ pub struct Rendered {
 #[non_exhaustive]
 pub enum Decorate {
     Person { place: crate::Place, slot: crate::Slot },
+    /// The name over a message in chat, asked for each message with `Event::RenderMessage` instead of once for
+    /// each person. `Invalidate` takes the message's id. Its icons have plain tooltips: no clicks, no popups.
+    /// `Feature::RowText`
+    Message { slot: crate::Slot },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +241,7 @@ impl Node {
         let mut tags = HashSet::new();
         let mut keys = HashSet::new();
         let mut focused = false;
+        let mut options = false;
         let mut nodes = 0;
         while let Some((node, depth)) = pending.pop() {
             nodes += 1;
@@ -241,6 +262,9 @@ impl Node {
                     return Err(format!("{}: one text field starts with the focus", node.tag));
                 }
                 focused = true;
+            }
+            if node.widget.style().is_some_and(|s| s.options) && std::mem::replace(&mut options, true) {
+                return Err(format!("{}: a second list of options", node.tag));
             }
             let stack = matches!(node.widget.plain(), Widget::Stack { .. });
             if !stack && node.widget.style().is_some_and(Style::arranges) {
@@ -356,6 +380,9 @@ impl Mount {
         }
         if !matches!(self, Self::Dialog { .. }) && any(|n| n.widget.style().is_some_and(|s| s.focused)) {
             return Err("only a dialog's field can start with the focus".into());
+        }
+        if !matches!(self, Self::Dialog { .. }) && any(|n| n.widget.style().is_some_and(|s| s.options)) {
+            return Err("only a dialog can have options".into());
         }
         if matches!(self, Self::Card { .. }) && any(|n| matches!(n.widget.plain(), Widget::Input { .. } | Widget::Date { .. })) {
             return Err("a card takes no text fields or dates".into());

@@ -1,6 +1,6 @@
 //! `Query::Format`: dates, numbers and lists as `Intl` writes them, by the ICU that comes with Windows.
 //! Looked up while running: a Windows without it (before 1903) couldn't load Evi otherwise.
-use evi_plugin::extensions::intl::{Format, Unit, Width};
+use evi_plugin::extensions::intl::{Format, TimeZone, Unit, Width};
 use std::ffi::{c_char, c_void, CString};
 use std::mem::transmute;
 use std::ptr::null;
@@ -33,6 +33,12 @@ struct Icu {
     list_open: unsafe extern "C" fn(*const c_char, i32, i32, *mut Code) -> Handle,
     list_format: unsafe extern "C" fn(Handle, *const Text, *const i32, i32, *mut u16, i32, *mut Code) -> i32,
     list_close: Close,
+    zone_open: unsafe extern "C" fn(Text, i32, *const c_char, i32, *mut Code) -> Handle,
+    zone_id: unsafe extern "C" fn(Handle, *mut u16, i32, *mut Code) -> i32,
+    zone_set: unsafe extern "C" fn(Handle, f64, *mut Code),
+    zone_get: unsafe extern "C" fn(Handle, i32, *mut Code) -> i32,
+    zone_change: unsafe extern "C" fn(Handle, i32, *mut f64, *mut Code) -> i8,
+    zone_close: Close,
 }
 
 fn icu() -> Option<&'static Icu> {
@@ -59,6 +65,12 @@ fn icu() -> Option<&'static Icu> {
             list_open: transmute(find(s!("ulistfmt_openForType"))?),
             list_format: transmute(find(s!("ulistfmt_format"))?),
             list_close: transmute(find(s!("ulistfmt_close"))?),
+            zone_open: transmute(find(s!("ucal_open"))?),
+            zone_id: transmute(find(s!("ucal_getTimeZoneID"))?),
+            zone_set: transmute(find(s!("ucal_setMillis"))?),
+            zone_get: transmute(find(s!("ucal_get"))?),
+            zone_change: transmute(find(s!("ucal_getTimeZoneTransitionDate"))?),
+            zone_close: transmute(find(s!("ucal_close"))?),
         })
     })
     .as_ref()
@@ -194,6 +206,47 @@ impl Icu {
     }
 }
 
+impl Icu {
+    unsafe fn zone(&self, id: Option<&str>, since: i64, until: i64) -> Option<TimeZone> {
+        const GREGORIAN: i32 = 1;
+        const OFFSET: i32 = 15;
+        const SUMMER: i32 = 16;
+        const NEXT: i32 = 0;
+        const MOST: usize = 512;
+        let (mut code, asked) = (0, id.map(wide));
+        let (at, long) = asked.as_ref().map_or((null(), 0), |a| (a.as_ptr(), a.len() as i32));
+        let zone = Open::new((self.zone_open)(at, long, null(), GREGORIAN, &mut code), self.zone_close, code)?;
+        let id = text(|to, room, code| (self.zone_id)(zone.0, to, room, code)).filter(|id| id != "Etc/Unknown")?;
+        let mut offsets: Vec<(i64, i32)> = Vec::new();
+        let mut at = since;
+        while at <= until && offsets.len() < MOST {
+            (self.zone_set)(zone.0, at as f64, &mut code);
+            let ahead = (self.zone_get)(zone.0, OFFSET, &mut code) + (self.zone_get)(zone.0, SUMMER, &mut code);
+            if code > 0 {
+                return None;
+            }
+            let ahead = (f64::from(ahead) / 60_000.0).round() as i32;
+            if offsets.last().is_none_or(|(_, before)| *before != ahead) {
+                offsets.push((at, ahead));
+            }
+            let mut next = 0.0;
+            if (self.zone_change)(zone.0, NEXT, &mut next, &mut code) == 0 || code > 0 || next as i64 <= at {
+                break;
+            }
+            at = next as i64;
+        }
+        Some(TimeZone::new(id, offsets))
+    }
+}
+
+/// From then until two years from now
+pub(super) fn zone(id: Option<&str>, since_ms: i64) -> Option<TimeZone> {
+    const TWO_YEARS: i64 = 2 * 366 * 86_400_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+    // Before 1970 the oldest zones have odd seconds, which nobody asks for
+    unsafe { icu()?.zone(id, since_ms.clamp(0, now), now + TWO_YEARS) }
+}
+
 pub(super) fn write(language: &str, formats: &[Format]) -> Option<Vec<String>> {
     let (icu, locale) = (icu()?, CString::new(language).ok()?);
     formats.iter().map(|f| unsafe { icu.write(locale.as_ptr(), f) }).collect()
@@ -202,6 +255,23 @@ pub(super) fn write(language: &str, formats: &[Format]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zones_offsets_through_the_years() {
+        const Y2015: i64 = 1_420_070_400_000;
+        let zone = |id: &str| zone(Some(id), Y2015);
+        let berlin = zone("Europe/Berlin").unwrap();
+        assert_eq!((berlin.offsets[0], berlin.offsets[1]), ((Y2015, 60), (1_427_590_800_000, 120)), "March 29, 2015, 1:00 UTC");
+        assert!(berlin.offsets.len() > 20);
+        // For good since September 2016
+        let istanbul = zone("Europe/Istanbul").unwrap();
+        assert_eq!([1_450_000_000_000, 1_460_000_000_000, 1_798_372_800_000].map(|at| istanbul.offset(at)), [120, 180, 180]);
+        assert_eq!(zone("Asia/Calcutta").unwrap().offsets, [(Y2015, 330)]);
+        assert_eq!(zone("UTC").unwrap().offsets, [(Y2015, 0)]);
+        assert!(zone("Nowhere/Else").is_none());
+        let own = super::zone(None, Y2015).unwrap();
+        assert!(!own.id.is_empty() && !own.offsets.is_empty());
+    }
 
     #[test]
     fn writes_as_intl_does() {

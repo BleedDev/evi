@@ -379,12 +379,16 @@ pub enum Query {
     /// How far a time zone ("Europe/Berlin", or this PC's own without one) is ahead of UTC, from then until
     /// two years from now: an `intl::TimeZone`. `Error::Missing` for one Windows doesn't know.
     TimeZone { id: Option<String>, since_ms: i64 },
+    /// For each of up to 256 texts a key: keys compared as strings (`str::cmp`) sort as the desktop's
+    /// `Intl.Collator` does for names, with `sensitivity: "base"` and `numeric: true` ("a2" before "A10",
+    /// "\u{e9}" with "e"). `language` as for `Format`, and the same for every text you sort together.
+    SortKeys { language: Option<String>, texts: Vec<String> },
 }
 
 impl Query {
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) | Self::TimeZone { .. } => Capability::System,
+            Self::Version | Self::LocalOffset(_) | Self::Region | Self::Format { .. } | Self::KeysHeld | Self::PluginEnabled(_) | Self::TimeZone { .. } | Self::SortKeys { .. } => Capability::System,
             Self::StorageKeys => Capability::Storage,
             Self::Setting(_) => Capability::Settings,
             Self::Themes | Self::Fonts => Capability::Appearance,
@@ -402,6 +406,7 @@ impl Query {
         match self {
             Self::Format { language, formats } if !intl::valid(language.as_deref(), formats) => Err(Error::Invalid("a language, a date or a number Evi can't write".into())),
             Self::TimeZone { id: Some(id), .. } if !intl::zone_valid(id) => Err(Error::Invalid("not a time zone's name".into())),
+            Self::SortKeys { language, texts } if !intl::sortable(language.as_deref(), texts) => Err(Error::Invalid("a language or a text Evi can't sort by".into())),
             Self::Entity(lookup) => lookup.validate().map_err(Error::Invalid),
             Self::Entities(batch) => batch.validate().map_err(Error::Invalid),
             Self::StoreSnapshot(kind) => kind.validate().map_err(Error::Invalid),
@@ -491,6 +496,9 @@ pub enum Event {
         id: u64,
         /// On a message action, only IDs from the clicked target (`id`, `channel_id`, `guild_id`).
         message: Option<Value>,
+        /// The DM whose menu it is: for a person's or a group's, opened on it in the DM list
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dm: Option<u64>,
     },
     /// A named command returned by a dynamic Phoenix menu (key is never a row index).
     MenuCommand { tag: u32, target: Menu, id: u64, command: String, message: Option<Value> },
@@ -542,6 +550,8 @@ pub enum Reply {
     OpenChannelActions,
     Command(Outcome),
     Suggestions(Vec<(String, String)>),
+    /// As `MenuTree`, with the rows in the menu itself, up to 8, instead of a submenu with the entry's label
+    MenuRows(Vec<menus::Row>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -691,6 +701,11 @@ impl Evi {
     /// A time zone's offsets since then, this PC's own without an `id`. Not while something is drawn.
     pub fn time_zone(self, id: Option<&str>, since_ms: i64) -> Result<intl::TimeZone, Error> {
         self.query(Query::TimeZone { id: id.map(str::to_owned), since_ms })
+    }
+
+    /// See `Query::SortKeys`
+    pub fn sort_keys(self, language: Option<&str>, texts: Vec<String>) -> Result<Vec<String>, Error> {
+        self.query(Query::SortKeys { language: language.map(str::to_owned), texts })
     }
 
     /// Read a typed snapshot from the confirmed account's native stores.

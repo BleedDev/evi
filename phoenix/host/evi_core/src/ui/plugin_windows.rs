@@ -49,6 +49,8 @@ struct Window {
     /// How long it has been open
     age: f32,
     fresh: bool,
+    /// Its plugin showed it again while it was on top: only its field gets the focus back
+    again: bool,
 }
 
 impl Window {
@@ -123,12 +125,16 @@ pub(crate) fn ask_over(plugin: &str) -> bool {
 /// A dialog closes the popouts it was opened from.
 pub(super) fn adopt(plugin: &str, id: &str, popout: bool, scope: u64, key: NonZeroU64, root: Node) {
     let mut open = open();
+    if let Some(w) = open.windows.last_mut().filter(|w| !popout && !w.popout && w.plugin == plugin && w.id == id && w.key == key) {
+        (w.root, w.scope, w.again) = (Arc::new(root), scope, true);
+        return;
+    }
     let gone: Vec<Window> = open.windows.extract_if(.., |w| w.plugin != plugin || w.id == id || !popout && w.popout).collect();
     let press = last_press().filter(|(who, _, when)| popout && who == plugin && when.elapsed() < PRESS_KEPT);
     let named = !popout || has_field(&root) || press.as_ref().is_none_or(|(_, _, when)| when.elapsed() >= JUST_PRESSED);
     let anchor = press.map(|(_, at, _)| at);
     open.leaving.retain(|k| *k != key);
-    open.windows.push(Window { plugin: plugin.into(), id: id.into(), popout, scope, key, root: Arc::new(root), anchor, named, age: 0.0, fresh: true });
+    open.windows.push(Window { plugin: plugin.into(), id: id.into(), popout, scope, key, root: Arc::new(root), anchor, named, age: 0.0, fresh: true, again: false });
     drop(open);
     gone.iter().filter(|w| w.id != id || w.plugin != plugin).for_each(tell_closed);
 }
@@ -304,7 +310,7 @@ impl Ui {
             }
             open.windows.iter_mut().for_each(|w| w.age += self.dt);
             let shown = open.windows.iter().map(|w| Window { plugin: w.plugin.clone(), id: w.id.clone(), root: w.root.clone(), ..*w }).collect::<Vec<_>>();
-            open.windows.iter_mut().for_each(|w| w.fresh = false);
+            open.windows.iter_mut().for_each(|w| (w.fresh, w.again) = (false, false));
             shown
         };
         for w in shown.iter().filter(|w| w.fresh) {
@@ -316,6 +322,7 @@ impl Ui {
             self.menu = None;
             self.start_typing(w);
         }
+        shown.iter().filter(|w| w.again && !w.fresh).for_each(|w| self.start_typing(w));
         let question = question();
         if shown.iter().any(|w| !w.popout) {
             self.under = None;
@@ -442,8 +449,10 @@ impl Ui {
         }
         let Some((tag, value)) = focused_in(&w.root) else { return };
         let id = super::field::id(&w.name(), tag);
-        self.text.insert(id.clone(), value.into());
-        self.boxes.iter_mut().for_each(|b| b.edit = super::field::Edit::all_of(value));
+        if w.fresh {
+            self.text.insert(id.clone(), value.into());
+            self.boxes.iter_mut().for_each(|b| b.edit = super::field::Edit::all_of(value));
+        }
         (self.focus, self.caret_t) = (Some(id), 0.0);
     }
 
@@ -608,6 +617,9 @@ mod tests {
         assert_eq!(names(), ["a/list"], "with the popouts over it");
         add("b", "other", false, 5);
         assert_eq!(names(), ["b/other"], "one plugin at a time");
+        open().windows[0].age = 3.0;
+        add("b", "other", false, 5);
+        assert!(open().windows[0].age == 3.0 && open().windows[0].again, "shown again it stays as it is");
         add("b", "typed", true, 6);
         let popout = |root: Node, just: bool| {
             *PRESSED.lock().unwrap() = Some(("b".into(), Anchor::Css(Rect::default()), Instant::now() - if just { Duration::ZERO } else { JUST_PRESSED }));

@@ -70,7 +70,7 @@ fn items(language: &str, dm: Option<NonZeroU64>, developer: bool, theirs: Vec<(S
     let mut items = vec![own(profile, Act::Profile)];
     items.extend(dm.map(|channel| own(message, Act::Message(Destination { guild: None, channel, message: None }))));
     let first = items.len();
-    let plain = theirs.into_iter().filter(|(_, e)| e.children.is_empty() && e.destination.is_none());
+    let plain = theirs.into_iter().filter(|(_, e)| e.children.is_empty() && e.destination.is_none() && !e.disabled && !e.separator);
     items.extend(plain.take(MAX_ITEMS).map(|(id, e)| Item {
         subtext: e.item.subtext.clone(),
         danger: e.item.danger,

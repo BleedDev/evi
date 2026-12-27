@@ -187,8 +187,23 @@ fn ordered(row: &InlineRow<Mark>, place: Place) -> Vec<(Slot, &Mark)> {
     out
 }
 
+/// A picture as wide as `size` logical pixels
+pub(crate) fn svg_url(svg: &str, argb: u32, size: f32) -> Option<Arc<str>> {
+    let glyph = evi_plugin::extensions::ui::Glyph { image: evi_plugin::extensions::ui::Image::Svg(svg.into()), argb: Some(argb), fallback: None };
+    artwork(&Mark::glyph(&glyph, "")?, size).url()
+}
+
+/// The background of the box over which a DM list header's name shows in full (`tips`)
+pub(crate) fn name_tag(header: u64) -> Option<[f32; 4]> {
+    let tag = crate::frame::on().then(|| tips::tag(tips::Icon { user: header, place: Place::DmList, nth: 0, click: None }))?;
+    (tag != 0).then(|| tips::background(tag))
+}
+
 /// What opens over a hovered icon
 pub(crate) fn popup(icon: tips::Icon) -> Option<people::Popup> {
+    if let Some(name) = crate::native_ui::dm_headers::long_name(icon.user) {
+        return Some(people::Popup { tip: name.to_string(), tree: None, lit: None });
+    }
     ordered(&people::row(icon.user, icon.place), icon.place).into_iter().filter(|(_, m)| tagged(icon.place, m)).nth(icon.nth)?.1.popup()
 }
 

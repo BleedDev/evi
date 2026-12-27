@@ -74,8 +74,14 @@ pub(crate) fn colour(paint: &Paint, token: &dyn Fn(&str) -> Option<Colour>) -> C
         Paint::Token { name, or } => token(name).unwrap_or_else(|| colour(or, token)),
         Paint::Faded { colour: of, part } => colour(of, token).alpha(*part),
         Paint::Mix { colour: of, part, with } => blend(colour(with, token), colour(of, token), *part),
+        Paint::LightDark { light, dark } => colour(if is_light(token) { light } else { dark }, token),
         _ => Colour::TRANSPARENT,
     }
+}
+
+/// Whether the theme is a light one
+fn is_light(token: &dyn Fn(&str) -> Option<Colour>) -> bool {
+    token("background-surface-high").is_some_and(|Colour([r, g, b, _])| r + g + b > 1.5)
 }
 
 fn blend(from: Colour, to: Colour, t: f32) -> Colour {
@@ -442,8 +448,7 @@ impl Boxes {
 
     /// Discord's shadows are fainter and wider in light themes
     pub(super) fn light(&self) -> bool {
-        let [r, g, b, _] = self.token("background-surface-high", 0xff24_2429).0;
-        r + g + b > 1.5
+        is_light(&|name| self.tokens.maybe(name))
     }
 }
 
@@ -1075,7 +1080,8 @@ impl Ui {
             boxes.show_card(pass.plugin, pass.key, id, beside, r);
         }
         if let Some((around, corner, out)) = self.ringed(boxes, pass, node, i, content, framed) {
-            self.draw_ring(boxes, pass, around.map_or(snapped, |r| self.snap(r)), corner.unwrap_or(radius), out);
+            let colour = style.ring.as_ref().map_or_else(|| boxes.token("border-focus", 0xff00_a8fc), |c| boxes.paint(c));
+            self.draw_ring(pass, around.map_or(snapped, |r| self.snap(r)), corner.unwrap_or(radius), out, colour);
         }
         if opacity < 1.0 {
             self.p.unlayer();
@@ -1135,11 +1141,11 @@ impl Ui {
         }
     }
 
-    fn draw_ring(&self, boxes: &Boxes, pass: &Pass, r: Rect, radius: Round, out: f32) {
+    fn draw_ring(&self, pass: &Pass, r: Rect, radius: Round, out: f32, colour: Colour) {
         let whole = r.inset(-out, -out);
         // Inside where it would be cut off
         let out = if out > 1.0 && both(whole, pass.clip) != whole { 0.0 } else { out };
-        self.p.border(r.inset(-out, -out), radius.map(|v| v.min(r.h / 2.0) + out), [2.0; 4], boxes.token("border-focus", 0xff00_a8fc), false);
+        self.p.border(r.inset(-out, -out), radius.map(|v| v.min(r.h / 2.0) + out), [2.0; 4], colour, false);
     }
 
     fn tip(&mut self, boxes: &Boxes, pass: &Pass, style: &Style, id: u32, r: Rect) {
@@ -1376,6 +1382,7 @@ impl Ui {
                 text.clear();
             } else if pass.live {
                 let shown = boxes.texts.at(self, &spans_of(&text), &font, room);
+                boxes.edit.limit = node.widget.style().map_or(0, |s| s.limit);
                 sent = self.edit_field(&mut boxes.edit, &mut text, shown.as_ref(), r, multiline, started);
             }
             boxes.edit.note(matches!(sent, Some(Input::Submit(_))), text != before, value);

@@ -18,7 +18,7 @@ use std::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn ready() -> bool {
+pub(crate) fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
@@ -154,9 +154,17 @@ unsafe extern "C" fn friend(out: *mut Div, container: *mut Div, buttons: *mut c_
     children(out, container, buttons)
 }
 
-unsafe fn zoom() -> f32 {
+pub(crate) unsafe fn zoom() -> f32 {
     let thread_f32: unsafe extern "C" fn(usize) -> f32 = transmute(at(THREAD_F32));
     thread_f32(at(ZOOM))
+}
+
+/// The Div with another background (RGBA) while the mouse is on the one that has this group's name
+pub(crate) unsafe fn group_hover(div: &mut Div, group: &[u8], colour: u32) -> Div {
+    let group_hover: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize, u32) -> *mut Div = transmute(at(GROUP_HOVER));
+    let mut out = MaybeUninit::<Div>::uninit();
+    group_hover(out.as_mut_ptr(), div, group.as_ptr(), group.len(), colour);
+    out.assume_init()
 }
 
 /// How large the picture is, as in Phoenix's own buttons. Only on Phoenix's own thread, once `ready`
@@ -174,9 +182,7 @@ unsafe fn button(arena: &Arena, container: *mut Div, icon: &RowIcon, frame: &Fra
         px(s, CORNER_RADII + 8 * corner, side / 2.0);
     }
     fill(s, rgb_to_hsla(frame.colour(frame.resting()).to_be_bytes()));
-    let group_hover: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize, u32) -> *mut Div = transmute(at(GROUP_HOVER));
-    let mut hovering = MaybeUninit::<Div>::uninit();
-    group_hover(hovering.as_mut_ptr(), &mut circle, ROW.as_ptr(), ROW.len(), frame.colour(BACKGROUND_ACTIVE));
+    let mut circle = group_hover(&mut circle, ROW, frame.colour(BACKGROUND_ACTIVE));
     let s = arena.style_mut(&mut cell);
     *s.add(0x277) = 1;
     *s.add(0x279) = 4;
@@ -187,9 +193,8 @@ unsafe fn button(arena: &Arena, container: *mut Div, icon: &RowIcon, frame: &Fra
     if let Some(url) = icon.picture() {
         arena.image_box((&mut cell as *mut Div).cast(), url, picture(), 0.0);
     }
-    let circle = hovering.assume_init_mut();
-    arena.child((circle as *mut Div).cast(), &mut cell);
-    arena.child(container.cast(), circle);
+    arena.child((&mut circle as *mut Div).cast(), &mut cell);
+    arena.child(container.cast(), &mut circle);
 }
 
 /// Around the user's id in the frame of the function that builds the row

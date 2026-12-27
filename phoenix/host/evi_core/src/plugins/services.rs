@@ -15,7 +15,7 @@ pub(super) mod choices;
 pub(crate) use choices::alerts_on;
 pub(crate) mod consent;
 pub(crate) mod discord_ops;
-mod dms;
+pub(crate) mod dms;
 pub(crate) mod files;
 pub(in crate::plugins) mod native_menu;
 pub(crate) mod gifs;
@@ -332,6 +332,7 @@ fn operation(available: bool) -> Answer {
 
 const MAX_EXCHANGE_BYTES: usize = 64 * 1024;
 const MAX_SAVE_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DMS_EXCHANGE_BYTES: usize = 1024 * 1024;
 /// A window of 4096 nodes with short texts takes about 1 MB
 const MAX_VIEW_EXCHANGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -342,11 +343,17 @@ fn parse_call(request: &str) -> Option<Call> {
     if request.len() > MAX_SAVE_EXCHANGE_BYTES {
         return None;
     }
-    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON), and views (up to 4 MiB).
+    // Only Action::SaveFile payloads may exceed 64 KiB (up to 64 MiB JSON), views (up to 4 MiB) and
+    // DM lists (up to 1 MiB).
     let head = &request.as_bytes()[..request.len().min(256)];
     if request.len() <= MAX_VIEW_EXCHANGE_BYTES && head.windows(8).any(|w| w == b"\"view\":{") {
         return serde_json::from_str(request).ok().filter(|call| {
             matches!(call, Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } if matches!(r, Resource::View { .. }))
+        });
+    }
+    if request.len() <= MAX_DMS_EXCHANGE_BYTES && head.windows(11).any(|w| w == b"\"dm_list\":{") {
+        return serde_json::from_str(request).ok().filter(|call| {
+            matches!(call, Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } if matches!(r, Resource::DmList(_)))
         });
     }
     if !head.windows(9).any(|w| w == b"\"perform\"") || !head.windows(11).any(|w| w == b"\"save_file\"") {
@@ -409,6 +416,18 @@ fn redraws_phoenix(now: &super::registry::Registry, call: &Call) -> bool {
     }
 }
 
+/// Whether a call changes the DM list's sections, which are drawn with the next frame: it's what a click
+/// on a header leads to
+fn changes_dms(now: &super::registry::Registry, call: &Call) -> bool {
+    let had = |key: &NonZeroU64| now.entries().find(|(k, ..)| k == key).map(|(_, _, r)| r);
+    match call {
+        Call::Register { resource: Resource::DmList(_), .. } => true,
+        Call::Update { id, resource: resource @ Resource::DmList(_) } => had(id) != Some(resource),
+        Call::Release(id) => matches!(had(id), Some(Resource::DmList(_))),
+        _ => false,
+    }
+}
+
 /// Whether a call moves what's around such buttons
 fn shifts(now: &super::registry::Registry, call: &Call) -> bool {
     let pieces = |key: &NonZeroU64| {
@@ -455,7 +474,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 Answer::Ok
             }
         }
-        Some(Call::ProbeQuery(ref query @ (Query::Format { .. } | Query::TimeZone { .. }))) if query.validate().is_ok() => operation(intl::available()),
+        Some(Call::ProbeQuery(ref query @ (Query::Format { .. } | Query::TimeZone { .. } | Query::SortKeys { .. }))) if query.validate().is_ok() => operation(intl::available()),
         Some(Call::ProbeQuery(Query::StoreSnapshot(StoreKind::Unread))) => operation(crate::native_ui::unread::available()),
         Some(Call::ProbeQuery(Query::FavoriteGifs)) => operation(crate::native_ui::gifs::available()),
         Some(Call::ProbeQuery(query)) => {
@@ -481,9 +500,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             Ok(()) => {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
-                let mut redraws = false;
+                let (mut redraws, mut dms) = (false, false);
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
+                    dms = changes_dms(&state.registry, &call);
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
@@ -506,6 +526,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 if !matches!(ans, Answer::Error(_)) {
                     if redraws {
                         crate::redraw::soon();
+                    }
+                    if dms {
+                        crate::redraw::everything();
                     }
                     if let Some((dialog_id, scope, key, root)) = dialog_update {
                         crate::ui::dialogs::update_mount(&ctx.id, &dialog_id, scope, key, root);
@@ -541,6 +564,10 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
             json!(intl::write(&language, &formats).ok_or(Error::Missing)?)
         }
         Query::TimeZone { id, since_ms } => json!(intl::zone(id.as_deref(), since_ms).ok_or(Error::Missing)?),
+        Query::SortKeys { language, texts } => {
+            let language = language.or_else(region).ok_or(Error::Missing)?;
+            json!(intl::sort_keys(&language, &texts).ok_or(Error::Missing)?)
+        }
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
@@ -813,22 +840,27 @@ static LAYOUT: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn layout_generation() -> u64 { LAYOUT.load(Ordering::Acquire) }
 pub(crate) fn invalidate_layout() { LAYOUT.fetch_add(1, Ordering::AcqRel); }
 
-/// Snapshot the first active provider in stable plugin/key order.
-pub(crate) fn sidebar() -> Option<DmList> {
-    let account = crate::discord::confirmed()?;
+/// The first active provider's sections, in stable plugin/key order. The outer None: that can't be told
+/// right now, as a plugin is busy
+pub(crate) fn sidebar() -> Option<Option<(dms::Owner, DmList)>> {
+    let Some(account) = crate::discord::confirmed() else { return Some(None) };
     let loaded = LOADED.try_read().ok()?;
     let mut providers: Vec<_> = loaded.iter().collect();
     providers.sort_unstable_by_key(|p| &p.id);
     for plugin in providers {
-        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        let state = match plugin.ctx.people.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(_) => continue,
+        };
         if !state.current() || state.current_user != Some(account) { continue; }
         let candidate = state.registry.entries().filter_map(|(k, _, r)| match r {
             Resource::DmList(list) if !list.sections.is_empty() => Some((k, list)),
             _ => None,
         }).min_by_key(|(k, _)| *k);
-        if let Some((_, list)) = candidate { return Some(list.clone()); }
+        if let Some((key, list)) = candidate { return Some(Some((dms::Owner::new(plugin.id.clone(), state.scope.0, key), list.clone()))); }
     }
-    None
+    Some(None)
 }
 
 pub(crate) fn channel_pins() -> Option<Vec<evi_plugin::links::Destination>> {
@@ -1009,7 +1041,8 @@ fn valid_choice(choice: &Choice) -> bool {
 
 fn menu_event(vt: *const Vtable, tag: u32, target: &Menu, id: u64, event: MenuEvent, line: &str) -> Reply {
     let message = (*target == Menu::Message).then(|| message_ids(id, line));
-    unsafe { send(vt, &Event::Menu { tag, target: target.clone(), id, event, message }) }
+    let dm = dms::destination(line).filter(|d| d.guild.is_none()).map(|d| d.channel.get());
+    unsafe { send(vt, &Event::Menu { tag, target: target.clone(), id, event, message, dm }) }
 }
 
 fn message_ids(id: u64, line: &str) -> Value {

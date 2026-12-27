@@ -163,9 +163,6 @@ unsafe fn line_for(model: usize) -> Option<String> {
     let mut fast_user = None;
     if crate::native_ui::sidebar::available() {
         let channel = crate::gpui_abi::rd::<u64>(model as *const u8, crate::native_ui::offset(0x015a_dc65, 0x58) as usize);
-        if let Some(name) = crate::native_ui::sidebar::label(channel) {
-            return Some(name);
-        }
         fast_user = crate::discord::dm_user(channel);
     }
     let user = match fast_user {

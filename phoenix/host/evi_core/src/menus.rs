@@ -20,7 +20,7 @@ use crate::log;
 use crate::native_ui::menu as native;
 use crate::scan::Image;
 mod tree;
-pub(crate) use tree::Entry;
+pub(crate) use tree::{can_make, menu, Entry};
 
 type ToLeylineFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> *mut u8;
 static HOOK: OnceLock<GenericDetour<ToLeylineFn>> = OnceLock::new();
@@ -328,6 +328,8 @@ type RowNewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, u8) -> *mut u8;
 type WithIdFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8, usize) -> *mut u8;
 type WithSubFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
 type ToneFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
+/// Its last argument is 0 for an item that can't be chosen
+type EnabledFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
 type SmolNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 
 #[derive(Clone, Copy, Debug)]
@@ -504,13 +506,18 @@ fn find_tone(img: &Image) -> Option<usize> {
     })
 }
 
-/// The enabled setter (out, &item, enabled), the tone setter's twin: it stores the opposite of r8b
-/// (`xor r8b,1; mov [rdx+rax+..],r8b`)
+/// The enabled setter (out, &item, enabled): the one function that stores its argument the other way
+/// round into the item's row (`xor r8b,1; mov [rdx+rax+..],r8b`)
 fn find_enabled(img: &Image) -> Option<usize> {
-    match img.find_text_hex("41 80 f0 01 44 88 84 02")[..] {
-        [at] => img.function_start(at).filter(|f| at - f < 0x60),
-        _ => None,
-    }
+    const FLIP: [u8; 8] = [0x41, 0x80, 0xf0, 0x01, 0x44, 0x88, 0x84, 0x02];
+    let (start, _) = img.text;
+    let c = code(img);
+    let holds = |i: usize| c.get(i..).is_some_and(|c| c.starts_with(&FLIP)).then(|| img.function_start(start + i)).flatten();
+    witnessed(img, "menus:enabled1", |f, site| holds(site - start) == Some(f), || {
+        crate::scan::walk();
+        let mut all = (0..c.len()).filter_map(|i| if c[i] == FLIP[0] { holds(i).map(|f| (f, start + i)) } else { None });
+        all.next().filter(|_| all.next().is_none())
+    })
 }
 
 /// Where an inline SmolStr holding `s` sits in `buf`
@@ -557,7 +564,7 @@ unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, 
     }
     if let Some(enabled) = m.enabled.filter(|_| off) {
         let mut c = vec![0u64; words];
-        std::mem::transmute::<usize, ToneFn>(enabled)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, 0);
+        std::mem::transmute::<usize, EnabledFn>(enabled)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, 0);
         b = c;
     }
     b

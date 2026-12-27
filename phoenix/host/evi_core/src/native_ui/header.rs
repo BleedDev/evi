@@ -164,10 +164,15 @@ unsafe extern "C" fn on_mouse_up(
     }));
 }
 
+/// What a Div listens to and how it looks, for as long as the Div stays where it is
+pub(super) unsafe fn interactivity(div: &mut Div) -> *mut u8 {
+    let interactivity: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
+    interactivity(div)
+}
+
 pub(super) unsafe fn attach_mouse_up(div: &mut Div, press: Box<dyn Fn(HeaderAnchor)>) {
-    let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
     let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(at(VEC_GROW_DYN_FN));
-    let interactivity = interactivity_fn(div);
+    let interactivity = interactivity(div);
     if interactivity.is_null() {
         return;
     }

@@ -433,7 +433,7 @@ pub struct MenuEntry {
 }
 
 impl MenuEntry {
-    /// Ask for rows on open and again on selection (`Reply::MenuTree` or `Reply::Hidden`).
+    /// Ask for rows on open and again on selection (`Reply::MenuTree`, `Reply::MenuRows` or `Reply::Hidden`).
     pub fn dynamic(menu: Menu, label: impl Into<String>) -> Self {
         Self { conditional: true, ..Self::new(menu, label) }
     }
@@ -462,17 +462,37 @@ impl Shortcut {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// DMs together above Direct Messages, under a header of their own: a click on it is `DmEvent::Toggle`.
+/// A collapsed section still shows the DM that's open and those with unread messages. Of `channels`, those
+/// that aren't in the list are left out; a section without any there shows its header if it has a `DmHeader`.
+/// Without room for headers (an older Evi, or a Phoenix Evi doesn't know) the DMs are only put in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DmSection {
     pub id: String,
     pub name: String,
+    /// Not used any more
     pub rgb: Option<u32>,
     pub channels: Vec<u64>,
     pub collapsed: bool,
     pub recent_first: bool,
+    /// What else its header has. With one, Evi adds nothing of its own to a DM's menu: that's up to you
+    /// (`Menu::User` and `Menu::Channel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<DmHeader>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The header of a `DmSection`, besides its name
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DmHeader {
+    /// How many of its DMs are in the list, after the name
+    pub count: bool,
+    /// Its right-click menu, Phoenix's own: `Row::Command`, `Row::Disabled` and `Row::Separator`. What's
+    /// chosen comes as `DmEvent::Chosen`.
+    pub menu: Vec<super::menus::Row>,
+}
+
+/// Up to `MAX_DM_SECTIONS` sections with `MAX_DM_CHANNELS` channels together
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DmList {
     pub sections: Vec<DmSection>,
     pub collapsible: bool,
@@ -488,7 +508,12 @@ pub enum DmEvent {
     ToggleAll,
     MoveSection { id: String, target: String, after: bool },
     MoveChannel { id: u64, section: Option<String>, target: Option<u64>, after: bool },
+    /// The `Row::Command` with this key in the menu of this section's header
+    Chosen { section: String, key: String },
 }
+
+pub const MAX_DM_SECTIONS: usize = 64;
+pub const MAX_DM_CHANNELS: usize = 2048;
 
 /// Customize Phoenix's own image viewer (`first`: 110–800%, `wheel`: 10–500%).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,18 +1,17 @@
-//! The categories and what can be done to them. A DM is in one category at most. Ids of closed DMs
-//! are kept: a DM opened again has the same id, so it's back in its category.
+//! The categories and what can be done to them, by desktop's rules (categories.ts). A DM is in one category
+//! at most. Ids of closed DMs are kept: a DM opened again has the same id, so it's back in its category.
 
 use std::collections::HashSet;
 
-use evi_plugin::extensions::ui::{DmList, DmSection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// What Evi's DM list takes, in all
-pub const CATEGORIES: usize = 16;
-pub const DMS: usize = 64;
-const NAME: usize = 32;
+pub const NAME: usize = 32;
+pub const CATEGORIES: usize = 50;
+/// Across every category. Adding past it drops the oldest additions
+pub const DMS: usize = 2000;
 
-/// As Evi on desktop keeps it, each DM's id as text
+/// As Evi on desktop keeps it, each DM's id as text, the one added last first
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Category {
     pub id: String,
@@ -36,21 +35,34 @@ pub enum Wrong {
 }
 
 impl Wrong {
-    pub fn words(self) -> &'static str {
+    /// Its text in `strings`
+    pub fn key(self) -> &'static str {
         match self {
-            Wrong::Empty => "Give it a name.",
-            Wrong::Taken => "You already have a category with that name.",
-            Wrong::TooMany => "You can't make any more categories.",
+            Wrong::Empty => "error.empty",
+            Wrong::Taken => "error.taken",
+            Wrong::TooMany => "error.max",
         }
     }
 }
 
-/// Short, on one line, and without invisible characters: Evi takes no list with those in a name
+/// No longer than `units` as JavaScript counts
+fn cut(text: &str, units: usize) -> &str {
+    let mut left = units;
+    let end = text.char_indices().find(|(_, c)| left.checked_sub(c.len_utf16()).map(|rest| left = rest).is_none());
+    &text[..end.map_or(text.len(), |(at, _)| at)]
+}
+
+/// Trimmed, in one line and not too long, or "" when there's nothing usable
 pub fn clean(name: &str) -> String {
-    let hidden = |c: &char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let words: Vec<&str> = name.split(|c: char| c.is_whitespace() || c == '\u{feff}').filter(|w| !w.is_empty()).collect();
+    cut(&words.join(" "), NAME).into()
+}
+
+/// A name as Evi takes one in a list or a menu: without what can't be seen
+pub fn shown(name: &str) -> String {
+    let hidden = |c: &char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let name: String = name.chars().filter(|c| !hidden(c)).collect();
-    let words: Vec<&str> = name.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
-    words.join(" ").chars().take(NAME).collect::<String>().trim_end().into()
+    if name.trim().is_empty() { "\u{2026}".into() } else { name }
 }
 
 impl Categories {
@@ -59,15 +71,20 @@ impl Categories {
         let (mut ids, mut seen) = (HashSet::new(), HashSet::new());
         let list = v.get("categories").and_then(Value::as_array).into_iter().flatten();
         let mut categories = Vec::new();
-        for mut c in list.filter_map(|c| Category::deserialize(c).ok()) {
-            c.name = clean(&c.name);
-            if c.id.is_empty() || c.id.len() > 64 || c.name.is_empty() || !ids.insert(c.id.clone()) {
+        for c in list {
+            let text = |key: &str| c.get(key).and_then(Value::as_str).unwrap_or_default();
+            let (id, name) = (text("id"), clean(text("name")));
+            if categories.len() >= CATEGORIES || id.is_empty() || id.len() > 64 || name.is_empty() || !ids.insert(id) {
                 continue;
             }
-            c.channels.retain(|id| id.parse::<u64>().is_ok_and(|n| n != 0 && seen.insert(n)));
-            categories.push(c);
+            let mut channels = Vec::new();
+            for channel in c.get("channels").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                if seen.len() < DMS && channel.parse::<u64>().is_ok_and(|n| n != 0 && seen.insert(n)) {
+                    channels.push(channel.into());
+                }
+            }
+            categories.push(Category { id: id.into(), name, collapsed: c.get("collapsed") == Some(&Value::Bool(true)), channels });
         }
-        categories.truncate(CATEGORIES);
         Categories { categories }
     }
 
@@ -88,16 +105,18 @@ impl Categories {
         let name = clean(name).to_lowercase();
         if name.is_empty() {
             Some(Wrong::Empty)
-        } else if self.categories.iter().any(|c| Some(c.id.as_str()) != id && c.name.to_lowercase() == name) {
-            Some(Wrong::Taken)
         } else {
-            (id.is_none() && self.categories.len() >= CATEGORIES).then_some(Wrong::TooMany)
+            self.categories.iter().any(|c| Some(c.id.as_str()) != id && c.name.to_lowercase() == name).then_some(Wrong::Taken)
         }
     }
 
+    /// Its id, a new one from the time
     pub fn create(&mut self, name: &str, now: u64) -> Result<String, Wrong> {
         if let Some(wrong) = self.wrong(name, None) {
             return Err(wrong);
+        }
+        if self.categories.len() >= CATEGORIES {
+            return Err(Wrong::TooMany);
         }
         let id = (now..).map(|n| format!("{n:x}")).find(|id| self.get(id).is_none()).unwrap_or_default();
         self.categories.push(Category { id: id.clone(), name: clean(name), ..Default::default() });
@@ -126,12 +145,30 @@ impl Categories {
         }
     }
 
-    /// Into a category, out of any other
-    pub fn put(&mut self, channel: &str, id: &str) {
+    pub fn toggle(&mut self, id: &str) {
+        if let Some(c) = self.categories.iter_mut().find(|c| c.id == id) {
+            c.collapsed = !c.collapsed;
+        }
+    }
+
+    /// Into a category, out of any other; None takes it out
+    pub fn put(&mut self, channel: &str, id: Option<&str>) {
+        let current = self.of(channel).map(|c| c.id.as_str());
+        if current == id || id.is_some_and(|id| self.get(id).is_none()) {
+            return;
+        }
+        let full = current.is_none() && self.dms() >= DMS;
         for c in &mut self.categories {
             c.channels.retain(|ch| ch != channel);
-            if c.id == id {
+            if Some(c.id.as_str()) == id {
                 c.channels.insert(0, channel.into());
+            }
+        }
+        // Over the limit: the one added first goes, from whichever has the most
+        if full {
+            let most = self.categories.iter().map(|c| c.channels.len()).max();
+            if let Some(biggest) = self.categories.iter_mut().find(|c| Some(c.channels.len()) == most) {
+                biggest.channels.pop();
             }
         }
     }
@@ -140,33 +177,8 @@ impl Categories {
         self.categories.iter().map(|c| c.channels.len()).sum()
     }
 
-    /// For Evi, every DM in it
-    pub fn list(&self, recent_first: bool) -> DmList {
-        let section = |c: &Category| DmSection {
-            id: c.id.clone(),
-            name: c.name.clone(),
-            rgb: None,
-            channels: c.channels.iter().filter_map(|id| id.parse().ok()).collect(),
-            collapsed: c.collapsed,
-            recent_first,
-        };
-        DmList { sections: self.categories.iter().map(section).collect(), collapsible: false, collapsed: false }
-    }
-
-    /// As many as Evi takes
-    pub fn shown(&self, recent_first: bool) -> DmList {
-        let mut list = self.list(recent_first);
-        let mut room = DMS;
-        for s in &mut list.sections {
-            s.channels.truncate(room);
-            room -= s.channels.len();
-        }
-        list
-    }
-
-    pub fn take(&mut self, list: DmList) {
-        let category = |s: DmSection| Category { id: s.id, name: s.name, collapsed: s.collapsed, channels: s.channels.iter().map(u64::to_string).collect() };
-        self.categories = list.sections.into_iter().map(category).collect();
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.categories.iter().flat_map(|c| &c.channels).filter_map(|id| id.parse().ok())
     }
 }
 
@@ -182,54 +194,65 @@ mod tests {
     fn reads_what_desktop_saved_and_drops_what_is_broken() {
         let c = two();
         assert_eq!(Categories::read(&serde_json::from_str(&c.text()).unwrap()), c);
-        let odd = serde_json::json!({"categories":[{"id":"a","name":" A  b ","channels":["1","x","1","0"]},{"id":"a","name":"Twice"},{"id":"c","name":" "},{"id":"d","name":"D","channels":["1","4"]},5,{"id":"e","name":"E","channels":7}]});
+        let odd = serde_json::json!({"categories":[{"id":"a","name":" A  b ","collapsed":1,"channels":["1","x","1","0",7]},{"id":"a","name":"Twice"},{"id":"c","name":" "},{"id":"d","name":"D","channels":["1","4"]},5,{"id":"e","name":"E","channels":7}]});
         let odd = Categories::read(&odd);
         let read: Vec<_> = odd.categories.iter().map(|c| (c.name.as_str(), c.channels.join(" "))).collect();
-        assert_eq!(read, [("A b", "1".into()), ("D", "4".into())]);
+        assert_eq!(read, [("A b", "1".into()), ("D", "4".into()), ("E", "".into())]);
+        assert!(!odd.categories[0].collapsed);
         for nothing in ["null", "[]", r#"{"categories":3}"#] {
             assert_eq!(Categories::read(&serde_json::from_str(nothing).unwrap()), Categories::default());
         }
+        let many: Vec<Value> = (0..60).map(|n| serde_json::json!({"id": format!("c{n}"), "name": format!("C{n}"), "channels": (0..100).map(|m| (n * 100 + m + 1).to_string()).collect::<Vec<_>>()})).collect();
+        let many = Categories::read(&serde_json::json!({ "categories": many }));
+        assert_eq!((many.categories.len(), many.dms()), (CATEGORIES, DMS));
     }
 
     #[test]
     fn names() {
         let mut c = two();
         assert_eq!((c.wrong(" ", None), c.wrong("FRIENDS", None), c.wrong("friends", Some("a"))), (Some(Wrong::Empty), Some(Wrong::Taken), None));
-        assert_eq!(clean(&"é".repeat(40)).chars().count(), 32);
-        assert_eq!(clean("a\u{200d}b\u{202e}\n c\0"), "ab c");
+        assert_eq!(clean(&"\u{e9}".repeat(40)).chars().count(), 32);
+        assert_eq!(clean(&format!("{}\u{1f600}", "x".repeat(31))).len(), 31, "half an emoji is none");
+        assert_eq!(clean(" a\u{a0}\n b\t"), "a b");
+        assert_eq!((shown("a\u{202e}b\u{200d}"), shown("\u{200b}")), ("ab".into(), "\u{2026}".into()));
         let id = c.create("Gaming", 10).unwrap();
         assert_eq!((id.as_str(), c.rename(&id, "work")), ("c", Err(Wrong::Taken)));
         for n in 3..CATEGORIES {
             c.create(&format!("More {n}"), 10).unwrap();
         }
-        assert_eq!(c.create("One too many", 10), Err(Wrong::TooMany));
+        assert_eq!((c.create("One too many", 10), c.create("work", 10)), (Err(Wrong::TooMany), Err(Wrong::Taken)));
         assert_eq!(c.rename(&id, "Games"), Ok(()));
     }
 
     #[test]
     fn moving() {
         let mut c = two();
-        c.put("3", "a");
+        c.put("3", Some("a"));
         assert_eq!((c.of("3").unwrap().id.as_str(), c.get("a").unwrap().channels.join(" "), c.dms()), ("a", "3 1 2".into(), 3));
+        c.put("3", Some("gone"));
+        assert!(c.of("3").is_some());
+        c.put("3", None);
+        assert_eq!((c.of("3"), c.dms()), (None, 2));
         c.shift("a", -1);
         c.shift("a", 1);
         c.shift("a", 1);
         assert_eq!(c.categories.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        c.toggle("a");
+        assert!(!c.get("a").unwrap().collapsed);
         c.delete("a");
         assert_eq!(c.dms(), 0);
     }
 
     #[test]
-    fn evi_gets_what_fits() {
+    fn past_the_limit_the_oldest_of_the_biggest_goes() {
         let mut c = two();
-        for n in 100..200u64 {
-            c.put(&n.to_string(), "a");
+        for n in 0..DMS as u64 - 3 {
+            c.put(&(100 + n).to_string(), Some("a"));
         }
-        let shown = c.shown(true);
-        assert!(shown.valid() && shown.sections.iter().map(|s| s.channels.len()).sum::<usize>() == DMS);
-        assert_eq!(shown.sections[0].channels[0], 199, "the newest");
-        let before = c.clone();
-        c.take(c.list(true));
-        assert_eq!(c, before);
+        assert_eq!((c.dms(), c.of("2").is_some()), (DMS, true));
+        c.put("9", Some("b"));
+        assert_eq!((c.dms(), c.of("2"), c.get("b").unwrap().channels.join(" ")), (DMS, None, "9 3".into()));
+        c.put("9", Some("a"));
+        assert_eq!(c.dms(), DMS, "moving one adds none");
     }
 }

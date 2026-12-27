@@ -40,6 +40,7 @@ const STRING_INTO_ANY: usize = 0x0ce9_dfe0;
 const TEXT_STYLES: usize = 0x1759_9d88;
 pub(super) const BODY_XS_MEDIUM: u16 = 13;
 const BODY_XS_SEMIBOLD: u16 = 14;
+pub(super) const BODY_SM_MEDIUM: u16 = 16;
 const BODY_SM_SEMIBOLD: u16 = 17;
 
 pub(super) fn text_group() -> Group {
@@ -47,10 +48,11 @@ pub(super) fn text_group() -> Group {
         name: "native_line_text",
         active: &TEXT,
         layout: Layout {
-            // Size and line height, then weight, of the styles above: 12, 16 and 500; 12, 16 and 600; 14, 18 and 600
+            // Size and line height, then weight, of the styles above: 12, 16 and 500; 12, 16 and 600; 14, 18 and 500; 14, 18 and 600
             cells: &[
                 (TEXT_STYLES, 0x218, 0x4180_0000_4140_0000), (TEXT_STYLES, 0x220, 0x1f4_0000_0000),
                 (TEXT_STYLES, 0x240, 0x4180_0000_4140_0000), (TEXT_STYLES, 0x248, 0x258_0000_0000),
+                (TEXT_STYLES, 0x290, 0x4190_0000_4160_0000), (TEXT_STYLES, 0x298, 0x1f4_0000_0000),
                 (TEXT_STYLES, 0x2b8, 0x4190_0000_4160_0000), (TEXT_STYLES, 0x2c0, 0x258_0000_0000),
             ],
             ..Default::default()
@@ -111,7 +113,7 @@ pub(super) unsafe fn text(arena: &Arena, value: &str, variant: u16, argb: u32) -
     cut
 }
 
-unsafe fn flex(arena: &Arena, gap: f32, [top, right, bottom, left]: [f32; 4]) -> Div {
+pub(super) unsafe fn flex(arena: &Arena, gap: f32, [top, right, bottom, left]: [f32; 4]) -> Div {
     let mut row = arena.flex();
     let s = arena.style_mut(&mut row);
     for (at, value) in [(0x1b8, gap), (0x1c0, gap), (0x198, top), (0x1a0, right), (0x1a8, bottom), (0x1b0, left)] {
@@ -121,7 +123,7 @@ unsafe fn flex(arena: &Arena, gap: f32, [top, right, bottom, left]: [f32; 4]) ->
 }
 
 /// (a part of the parent's: all of it)
-unsafe fn whole_width(style: *mut u8) {
+pub(super) unsafe fn whole_width(style: *mut u8) {
     style.add(0x1e8).cast::<[u32; 2]>().write([2, 1f32.to_bits()]);
 }
 

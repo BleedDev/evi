@@ -39,6 +39,10 @@ struct Icu {
     zone_get: unsafe extern "C" fn(Handle, i32, *mut Code) -> i32,
     zone_change: unsafe extern "C" fn(Handle, i32, *mut f64, *mut Code) -> i8,
     zone_close: Close,
+    sort_open: unsafe extern "C" fn(*const c_char, *mut Code) -> Handle,
+    sort_set: unsafe extern "C" fn(Handle, i32, i32, *mut Code),
+    sort_key: unsafe extern "C" fn(Handle, Text, i32, *mut u8, i32) -> i32,
+    sort_close: Close,
 }
 
 fn icu() -> Option<&'static Icu> {
@@ -71,6 +75,10 @@ fn icu() -> Option<&'static Icu> {
             zone_get: transmute(find(s!("ucal_get"))?),
             zone_change: transmute(find(s!("ucal_getTimeZoneTransitionDate"))?),
             zone_close: transmute(find(s!("ucal_close"))?),
+            sort_open: transmute(find(s!("ucol_open"))?),
+            sort_set: transmute(find(s!("ucol_setAttribute"))?),
+            sort_key: transmute(find(s!("ucol_getSortKey"))?),
+            sort_close: transmute(find(s!("ucol_close"))?),
         })
     })
     .as_ref()
@@ -252,6 +260,36 @@ pub(super) fn write(language: &str, formats: &[Format]) -> Option<Vec<String>> {
     formats.iter().map(|f| unsafe { icu.write(locale.as_ptr(), f) }).collect()
 }
 
+/// `Query::SortKeys`: ICU's own keys, whose bytes sort as the texts do, written so that text does too
+pub(super) fn sort_keys(language: &str, texts: &[String]) -> Option<Vec<String>> {
+    const STRENGTH: (i32, i32) = (5, 0); // to letters alone, not accents or case
+    const NUMERIC: (i32, i32) = (7, 17);
+    let (icu, locale) = (icu()?, CString::new(language).ok()?);
+    let mut code = 0;
+    let sorter = Open::new(unsafe { (icu.sort_open)(locale.as_ptr(), &mut code) }, icu.sort_close, code)?;
+    for (what, value) in [STRENGTH, NUMERIC] {
+        unsafe { (icu.sort_set)(sorter.0, what, value, &mut code) };
+    }
+    if code > 0 {
+        return None;
+    }
+    let mut key = vec![0u8; 256];
+    texts
+        .iter()
+        .map(|t| {
+            let t = wide(t);
+            let write = |key: &mut Vec<u8>| usize::try_from(unsafe { (icu.sort_key)(sorter.0, t.as_ptr(), t.len() as i32, key.as_mut_ptr(), key.len() as i32) }).ok();
+            let mut len = write(&mut key)?;
+            if len > key.len() {
+                key.resize(len.min(1 << 20), 0);
+                len = write(&mut key)?;
+            }
+            // Its last byte is a 0 that ends it
+            Some(key.get(..len)?.split_last()?.1.iter().map(|b| format!("{b:02x}")).collect())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +309,21 @@ mod tests {
         assert!(zone("Nowhere/Else").is_none());
         let own = super::zone(None, Y2015).unwrap();
         assert!(!own.id.is_empty() && !own.offsets.is_empty());
+    }
+
+    #[test]
+    fn sorts_as_a_collator_does() {
+        let sorted = |language: &str, texts: &[&str]| {
+            let keys = sort_keys(language, &texts.iter().map(|t| t.to_string()).collect::<Vec<_>>()).unwrap();
+            let mut all: Vec<_> = keys.into_iter().zip(texts.iter().copied()).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join(" ")
+        };
+        // The same in Chromium: new Intl.Collator("en", { sensitivity: "base", numeric: true })
+        assert_eq!(sorted("en", &["b", "Zoe", "\u{e9}lan", "a10", "Elan", "A2", "\u{444}", ""]), " A2 a10 b \u{e9}lan Elan Zoe \u{444}");
+        assert_eq!(sorted("sv", &["\u{f6}", "z", "o"]), "o z \u{f6}");
+        let long = "x".repeat(1000);
+        assert_eq!(sort_keys("en", &[long.clone(), long]).unwrap().iter().map(|k| k.len()).min().unwrap() > 1000, true);
     }
 
     #[test]

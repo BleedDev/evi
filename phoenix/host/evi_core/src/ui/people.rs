@@ -1,16 +1,16 @@
 //! Draw in logical pixels. The PNG size has nothing to do with the row height.
 use super::{ts, Rect, Ui};
+use crate::paint::Bitmap;
 use crate::plugins::{self, people::Mark};
 use evi_plugin::{extensions::ui::Person, Slot};
 use resvg::tiny_skia::Pixmap;
 use std::{cell::{Cell, RefCell}, sync::{atomic::{AtomicU64, Ordering}, Arc}};
-use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM};
 
 static BITMAP_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn evict_large_bitmaps() { BITMAP_GEN.fetch_add(1, Ordering::Release); }
 
 #[derive(Default)]
-pub(super) struct Bitmaps { cache: RefCell<Vec<(Arc<Pixmap>, ID2D1Bitmap1)>>, generation: Cell<u64> }
+pub(super) struct Bitmaps { cache: RefCell<Vec<(Arc<Pixmap>, Bitmap)>>, generation: Cell<u64> }
 
 impl Bitmaps {
     pub(super) fn sweep(&self) {
@@ -21,7 +21,7 @@ impl Bitmaps {
         }
     }
 
-    fn get(&self, ui: &Ui, px: &Arc<Pixmap>) -> windows::core::Result<ID2D1Bitmap1> {
+    fn get(&self, ui: &Ui, px: &Arc<Pixmap>) -> Result<Bitmap, String> {
         self.sweep();
         let mut cache = self.cache.borrow_mut();
         if let Some((_, bitmap)) = cache.iter().find(|(pixels, _)| Arc::ptr_eq(pixels, px)) {
@@ -35,29 +35,22 @@ impl Bitmaps {
     }
 }
 
-pub(super) fn draw_icon(ui: &Ui, mark: &Mark, r: Rect) -> windows::core::Result<()> { draw_photo(ui, &mark.pixels, r) }
+pub(super) fn draw_icon(ui: &Ui, mark: &Mark, r: Rect) -> Result<(), String> { draw_photo(ui, &mark.pixels, r) }
 
-pub(super) fn draw_photo(ui: &Ui, pixels: &Arc<Pixmap>, r: Rect) -> windows::core::Result<()> {
+pub(super) fn draw_photo(ui: &Ui, pixels: &Arc<Pixmap>, r: Rect) -> Result<(), String> {
     let bmp = ui.mark_bitmaps.get(ui, pixels)?;
-    let dst = D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
-    unsafe { ui.p.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None); }
+    ui.p.draw_bitmap(&bmp, r);
     Ok(())
 }
 
-fn upload(ui: &Ui, px: &Pixmap) -> windows::core::Result<ID2D1Bitmap1> {
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-        dpiX: 96.0, dpiY: 96.0, ..Default::default()
-    };
-    unsafe {
-        ui.p.ctx.CreateBitmap(D2D_SIZE_U { width: px.width(), height: px.height() }, Some(px.data().as_ptr().cast()), px.width() * 4, &props)
-    }
+fn upload(ui: &Ui, px: &Pixmap) -> Result<Bitmap, String> {
+    ui.p.bitmap_rgba(px.width(), px.height(), px.data()).ok_or_else(|| "a picture couldn't be drawn".into())
 }
 
 pub(super) type Hover = Option<(Rect, String)>;
 
 impl Ui {
-    pub(crate) fn person(&self, person: &Person, r: Rect, mouse: Option<(f32, f32)>) -> windows::core::Result<(usize, Hover)> {
+    pub(crate) fn person(&self, person: &Person, r: Rect, mouse: Option<(f32, f32)>) -> Result<(usize, Hover), String> {
         let p = &self.p;
         let (name, time, tag) = (ts(16., 600, self.c.strong, 24.), ts(12., 400, self.c.muted, 24.), ts(12., 600, self.c.default, 18.));
         let (mut x, y) = (r.x, r.y + (r.h - 24.) / 2.);

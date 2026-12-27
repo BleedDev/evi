@@ -42,21 +42,16 @@ static UI_THREAD: AtomicU32 = AtomicU32::new(0);
 /// Slow calls written for each part in 5 minutes
 const SLOW_LINES: u32 = 6;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetCurrentThreadId() -> u32;
-}
-
 pub fn ui_thread_is_this() {
     if UI_THREAD.load(Ordering::Relaxed) == 0 {
-        UI_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        UI_THREAD.store(crate::sys::thread_id(), Ordering::Relaxed);
     }
 }
 
 /// Whether this is the thread Phoenix draws on (false until its first frame or window message)
 pub fn on_ui_thread() -> bool {
     let ui = UI_THREAD.load(Ordering::Relaxed);
-    ui != 0 && ui == unsafe { GetCurrentThreadId() }
+    ui != 0 && ui == crate::sys::thread_id()
 }
 
 pub fn time<R>(part: &'static Part, f: impl FnOnce() -> R) -> R {

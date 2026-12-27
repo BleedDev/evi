@@ -14,12 +14,13 @@ impl Drop for UnloadGuard {
 fn list_only_keys_written_by_the_host() {
     assert_eq!(key("41c3a9").as_deref(), Some("Aé"));
     for s in ["", "00.tmp", "ff", "123", "aaBB", "é"] { assert_eq!(key(s), None); }
-    assert!(offset(u64::MAX).is_none());
-    assert!((-840..=840).contains(&offset(1_700_000_000_000).unwrap()));
+    assert!(crate::sys::offset_at(u64::MAX).is_none());
+    assert!((-840..=840).contains(&crate::sys::offset_at(1_700_000_000_000).unwrap()));
 }
 
 #[test]
 fn host_and_plugin_must_both_allow_the_site() {
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("sample");
     ctx.hosts.set(vec!["sample.invalid".into()]).unwrap();
     let denied = |dest: &str, site: &str| {
@@ -70,6 +71,8 @@ fn message_menus_forward_only_target_ids() {
 
 #[test]
 fn resource_probes_do_not_mount_or_override_the_viewer() {
+    // (tests that put those hooks in hold this)
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("test");
     let mut state = ctx.people.lock().unwrap();
     if !crate::native_ui::viewer::available() {
@@ -88,6 +91,7 @@ fn resource_probes_do_not_mount_or_override_the_viewer() {
 
 #[test]
 fn exchange_rejects_non_release_when_unloading() {
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("unloading");
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
     let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: Resource::VoiceJoin }) else { panic!() };
@@ -99,6 +103,7 @@ fn exchange_rejects_non_release_when_unloading() {
 
 #[test]
 fn panel_items_are_scoped_and_hidden_during_account_switch() {
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("panel-scope");
     let expected_scope = {
         let mut s = ctx.people.lock().unwrap();
@@ -114,6 +119,7 @@ fn panel_items_are_scoped_and_hidden_during_account_switch() {
 
 #[test]
 fn voice_join_is_scoped_and_deduplicated() {
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("voice");
     let event = |user, channel: Option<u64>| {
         Payload::parse(&serde_json::to_vec(&json!({ "t": "VOICE_STATE_UPDATE", "d": { "user_id": user, "channel_id": channel } })).unwrap()).unwrap()
@@ -133,6 +139,7 @@ fn voice_join_is_scoped_and_deduplicated() {
 
 #[test]
 fn action_and_query_probes_never_queue_work() {
+    let _alone = crate::discord::fixture_alone();
     use evi_plugin::extensions::Voice;
     let ctx = HostCtx::new("probe");
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
@@ -152,6 +159,7 @@ fn action_and_query_probes_never_queue_work() {
 
 #[test]
 fn unknown_services_dont_claim_success() {
+    let _alone = crate::discord::fixture_alone();
     let ctx = HostCtx::new("sample");
     assert_eq!(read(&ctx, Query::FavoriteGifs), Err(Error::Unsupported));
     assert_eq!(perform(&ctx, 2, Action::OpenSharePicker), Err(Error::Unsupported));
@@ -306,6 +314,7 @@ fn rows_between_sample_dlls() {
 
 #[test]
 fn stage2c_features_probes_and_exchange_limits() {
+    let _alone = crate::discord::fixture_alone();
     use evi_plugin::extensions::{discord::DiscordOp, history::*, stores::*};
     use std::num::NonZeroU64;
 
@@ -437,6 +446,7 @@ fn stage2c_features_probes_and_exchange_limits() {
 
 #[test]
 fn wave3_composer_actions_and_mark_read_probes() {
+    let _alone = crate::discord::fixture_alone();
     use evi_plugin::extensions::discord::{CustomStatusInput, DiscordOp};
     use std::num::NonZeroU64;
 
@@ -509,6 +519,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
 
 #[test]
 fn wave4_identify_properties_and_quest_ops_probes() {
+    let _alone = crate::discord::fixture_alone();
     use evi_plugin::extensions::discord::DiscordOp;
     use std::num::NonZeroU64;
 
@@ -606,10 +617,10 @@ fn only_store_calls_keep_the_store() {
 #[ignore = "set EVI_PLUGIN to Last Seen's DLL"]
 fn last_seen_saves_through_its_dll() {
     let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
-    let before = std::env::var_os("APPDATA");
+    let before = std::env::var_os(crate::sys::EVI_DIR_VAR);
     let tmp = std::env::temp_dir().join(format!("evi-last-seen-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    std::env::set_var("APPDATA", &tmp);
+    std::env::set_var(crate::sys::EVI_DIR_VAR, &tmp);
     let dll = std::env::var_os("EVI_PLUGIN").unwrap();
     let id = "last-seen";
     let _unload = UnloadGuard::new([id]);
@@ -629,7 +640,7 @@ fn last_seen_saves_through_its_dll() {
     assert!(!saved("4002"));
     plugins::unload(id);
     assert!(saved("4001") && saved("4002"), "stopping saves the rest");
-    if let Some(v) = before { std::env::set_var("APPDATA", v); }
+    if let Some(v) = before { std::env::set_var(crate::sys::EVI_DIR_VAR, v); }
     let _ = std::fs::remove_dir_all(tmp);
 }
 

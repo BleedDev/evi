@@ -49,34 +49,20 @@ mod data {
         std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Evi")
     }
 }
-mod tabs {
-    pub mod store {
-        pub fn sha256(bytes: &[u8]) -> String {
-            use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-            let mut out = [0u8; 32];
-            // Not hashed: no release's sha256 is this
-            if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }.is_err() {
-                return "?".repeat(64);
-            }
-            out.iter().map(|b| format!("{b:02x}")).collect()
+mod rest {
+    pub fn sha256(bytes: &[u8]) -> String {
+        use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+        let mut out = [0u8; 32];
+        // Not hashed: no release's sha256 is this
+        if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }.is_err() {
+            return "?".repeat(64);
         }
+        out.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 /// evi_core's own finder: this program has it, as Evi can't start threads where it needs the answers
 #[allow(dead_code)]
-mod places {
-    #[path = "../../../evi_core/src/places/answers.rs"]
-    pub mod answers;
-    #[path = "../../../evi_core/src/places/atlas.rs"]
-    pub mod atlas;
-    #[path = "../../../evi_core/src/places/code.rs"]
-    pub mod code;
-    #[path = "../../../evi_core/src/places/find.rs"]
-    pub mod find;
-
-    /// Below nothing: Phoenix may be waiting for this
-    pub(crate) fn quiet() {}
-}
+mod places;
 
 pub use inject::log;
 
@@ -884,6 +870,6 @@ mod tests {
 
     #[test]
     fn sha256_is_sha256() {
-        assert_eq!(tabs::store::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(rest::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

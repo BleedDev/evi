@@ -1,7 +1,7 @@
 //! Plugins on Phoenix: Rust DLLs written against `evi_plugin`, loaded while Phoenix runs and unloaded
 //! the moment they're switched off.
 //!
-//! They live in `%APPDATA%\Evi\phoenix-plugins\<id>\` (a `manifest.json` and the DLL it names), apart
+//! They live in `phoenix-plugins\<id>\` in Evi's data folder (a `manifest.json` and the DLL it names), apart
 //! from Evi's JavaScript plugins for Discord's desktop app. Their settings are the same
 //! `plugins.<id>` entries in settings.json, so a plugin on both apps shares them.
 //!
@@ -17,20 +17,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use evi_plugin::{Colour as PColour, Host, RawCanvas, RawMessage, Rect as PRect, Str, TextStyle as PStyle, Vtable, ABI};
+use evi_plugin::{Host, Str, Vtable, ABI};
 use serde_json::Value;
-use windows::core::{HSTRING, PCSTR};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
+mod canvas;
+pub(crate) mod install;
 pub(crate) mod people;
 pub(crate) mod registry;
 pub(crate) mod services;
 
 use crate::host::HostCtx;
 use crate::log;
-use crate::paint::{Colour, Rect};
-use crate::ui::{ts, Ui};
+use crate::paint::Rect;
+use crate::sys;
+pub use canvas::draw_chat;
 
 /// An installed plugin's manifest
 #[derive(Clone, Debug)]
@@ -49,7 +49,7 @@ struct Loaded {
     id: String,
     /// The file it was loaded from: an update names a new one, and the plugin is swapped
     dll: PathBuf,
-    module: HMODULE,
+    module: sys::Library,
     vt: *const Vtable,
     events: Vec<String>,
     /// The settings JSON last passed on, so unchanged settings aren't sent again (its own lock, so
@@ -289,7 +289,7 @@ pub fn installed() -> Vec<Installed> {
     let Ok(entries) = std::fs::read_dir(dir()) else { return out };
     for e in entries.flatten() {
         let p = e.path();
-        let Some(m) = std::fs::read_to_string(p.join("manifest.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        let Some(m) = crate::data::read_text(&p.join("manifest.json"), crate::data::MOST_MANIFEST).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
         let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let (id, dll) = (s("id"), s("dll"));
         if id.is_empty() || dll.is_empty() || dll.contains(['/', '\\']) || !p.join(&dll).is_file() {
@@ -331,9 +331,9 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         return Ok(());
     }
     let loaded = unsafe {
-        let module = LoadLibraryW(&HSTRING::from(dll.as_os_str())).map_err(|e| format!("couldn't load {}: {e}", dll.display()))?;
-        let Some(entry) = GetProcAddress(module, PCSTR(b"evi_plugin\0".as_ptr())) else {
-            let _ = FreeLibrary(module);
+        let module = sys::load_library(dll).map_err(|e| format!("couldn't load {}: {e}", dll.display()))?;
+        let Some(entry) = sys::symbol(module, c"evi_plugin") else {
+            sys::free_library(module);
             return Err("it isn't an Evi plugin (no evi_plugin export)".into());
         };
         let entry: evi_plugin::Entry = std::mem::transmute(entry);
@@ -344,7 +344,7 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
             if !vt.is_null() && (*vt).abi == ABI {
                 called_by(Who::Id(id.to_string()), "stop", || ((*vt).stop)((*vt).state));
             }
-            let _ = FreeLibrary(module);
+            sys::free_library(module);
             return Err(format!("it was made for another version of Evi (plugin API {})", if vt.is_null() { 0 } else { (*vt).abi }));
         }
         let events = (*vt).events.get().split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
@@ -371,7 +371,7 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         drop(dropped_hotkey);
         unsafe {
             called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
-            let _ = FreeLibrary(l.module);
+            sys::free_library(l.module);
         }
         forget_table(l.vt);
         return Ok(());
@@ -436,7 +436,7 @@ fn unload_locked(id: &str) {
     *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
     unsafe {
         called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
-        let _ = FreeLibrary(l.module);
+        sys::free_library(l.module);
     }
     forget_table(l.vt);
     CRASHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != id);
@@ -566,14 +566,15 @@ fn sync_locked(settings: &Value) {
     sweep(&installed);
 }
 
-/// Deletes DLLs an update replaced, once nothing has them loaded (a locked one waits for next time)
+/// Deletes DLLs an update replaced, once nothing has them loaded (a locked one waits for next time), and
+/// what an install that was stopped left
 fn sweep(installed: &[Installed]) {
     for p in installed {
         let Some(folder) = p.dll.parent() else { continue };
         let Ok(entries) = std::fs::read_dir(folder) else { continue };
         for e in entries.flatten() {
             let f = e.path();
-            if f != p.dll && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+            if (f != p.dll && f.extension().is_some_and(|x| x.eq_ignore_ascii_case(sys::LIBRARY))) || install::left_over(&f) {
                 let _ = std::fs::remove_file(&f);
             }
         }
@@ -837,7 +838,7 @@ pub fn ui(id: &str) -> Vec<UiItem> {
     if !running {
         let cached = UI_CACHE.lock().ok().and_then(|c| c.get(id).cloned());
         let text = cached.unwrap_or_else(|| {
-            let disk = std::fs::read_to_string(ui_cache(id)).unwrap_or_default();
+            let disk = crate::data::read_text(&ui_cache(id), crate::data::MOST_MANIFEST).unwrap_or_default();
             if let Ok(mut cache) = UI_CACHE.lock() {
                 cache.insert(id.to_string(), disk.clone());
             }
@@ -856,8 +857,8 @@ pub fn ui(id: &str) -> Vec<UiItem> {
         .ok()
         .is_some_and(|c| c.get(id).map(String::as_str) == Some(options.as_str()));
     if !unchanged {
-        if std::fs::read_to_string(ui_cache(id)).ok().as_deref() != Some(options.as_str()) {
-            let _ = std::fs::write(ui_cache(id), &options);
+        if crate::data::read_text(&ui_cache(id), crate::data::MOST_MANIFEST).as_deref() != Some(options.as_str()) {
+            let _ = crate::data::write_atomic(&ui_cache(id), &options);
         }
         if let Ok(mut cache) = UI_CACHE.lock() {
             cache.insert(id.to_string(), options);
@@ -1047,151 +1048,13 @@ pub struct ChatMessage {
     pub content: Option<(Rect, String)>,
 }
 
-fn pr(r: Rect) -> PRect {
-    PRect::new(r.x, r.y, r.w, r.h)
-}
-fn er(r: PRect) -> Rect {
-    Rect::new(r.x, r.y, r.w, r.h)
-}
-
-/// Lets each plugin draw over the chat
-pub fn draw_chat(ui: &mut Ui, messages: &[ChatMessage], clip: Rect, mouse: Option<(f32, f32)>) {
-    let Ok(g) = LOADED.try_read() else { return };
-    if g.is_empty() {
-        return;
-    }
-    let raw: Vec<RawMessage> = messages
-        .iter()
-        .map(|m| RawMessage {
-            id: Str::new(&m.id),
-            row: pr(m.row),
-            has_content: m.content.is_some(),
-            content: m.content.as_ref().map_or(PRect::default(), |c| pr(c.0)),
-            text: m.content.as_ref().map_or(Str::new(""), |c| Str::new(&c.1)),
-        })
-        .collect();
-    let (has, mx, my) = mouse.map_or((false, 0.0, 0.0), |(x, y)| (true, x, y));
-    for l in g.iter() {
-        let mut cx = CanvasCtx { ui: &mut *ui, plugin: &l.id };
-        let canvas = RawCanvas {
-            ctx: &mut cx as *mut CanvasCtx as *mut c_void,
-            fill: c_fill,
-            stroke: c_stroke,
-            text: c_text,
-            measure: c_measure,
-            text_end: c_text_end,
-            colour: c_colour,
-            ease: c_ease,
-            clip: c_clip,
-            unclip: c_unclip,
-            push_layer: c_push,
-            pop_layer: c_pop,
-        };
-        called(l.vt, "chat drawing", || unsafe { ((*l.vt).draw_chat)((*l.vt).state, &canvas, raw.as_ptr(), raw.len(), pr(clip), has, mx, my) });
-    }
-}
-
-struct CanvasCtx<'a> {
-    ui: &'a mut Ui,
-    plugin: &'a str,
-}
-
-unsafe fn cx<'a>(c: *mut c_void) -> &'a mut CanvasCtx<'a> {
-    &mut *(c as *mut CanvasCtx)
-}
-
-fn style(s: &PStyle) -> crate::paint::TextStyle {
-    let t = ts(s.size, s.weight.clamp(100, 900) as u16, Colour(s.colour.0), s.line_height);
-    if s.mono {
-        t.mono()
-    } else {
-        t
-    }
-}
-
-unsafe extern "C" fn c_fill(c: *mut c_void, r: PRect, radius: f32, col: PColour) {
-    cx(c).ui.p.fill(er(r), radius, Colour(col.0));
-}
-unsafe extern "C" fn c_stroke(c: *mut c_void, r: PRect, radius: f32, width: f32, col: PColour) {
-    cx(c).ui.p.stroke(er(r), radius, width, Colour(col.0));
-}
-unsafe extern "C" fn c_text(c: *mut c_void, s: Str, x: f32, y: f32, w: f32, st: *const PStyle, wrap: bool) -> f32 {
-    cx(c).ui.p.text(s.get(), x, y, w, &style(&*st), wrap).1
-}
-unsafe extern "C" fn c_measure(c: *mut c_void, s: Str, st: *const PStyle, wrap: f32, ow: *mut f32, oh: *mut f32) {
-    let (_, w, h) = cx(c).ui.p.layout(s.get(), &style(&*st), if wrap > 0.0 { wrap } else { 100_000.0 }, wrap > 0.0);
-    *ow = w;
-    *oh = h;
-}
-unsafe extern "C" fn c_text_end(c: *mut c_void, s: Str, st: *const PStyle, width: f32, ox: *mut f32, oy: *mut f32) {
-    let text = s.get();
-    let (layout, _, _) = cx(c).ui.p.layout(text, &style(&*st), width.max(1.0), true);
-    let n = text.encode_utf16().count() as u32;
-    let (mut px, mut py) = (0f32, 0f32);
-    let mut hm = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-    let _ = layout.HitTestTextPosition(n.saturating_sub(1), true, &mut px, &mut py, &mut hm);
-    *ox = if n == 0 { 0.0 } else { px };
-    *oy = hm.top;
-}
-unsafe extern "C" fn c_colour(c: *mut c_void, name: Str) -> PColour {
-    let k = &cx(c).ui.c;
-    let col = match name.get() {
-        "strong" => k.strong,
-        "muted" => k.muted,
-        "subtle" => k.subtle,
-        "critical" => k.critical,
-        "danger" => k.danger,
-        "positive" => k.positive,
-        "warning" => k.warning,
-        "brand" => k.brand,
-        "pane" => k.pane,
-        "popout" => k.popout,
-        "popout_border" => k.popout_border,
-        "hover" => k.hover,
-        "divider" => k.divider,
-        _ => k.default,
-    };
-    PColour(col.0)
-}
-unsafe extern "C" fn c_ease(c: *mut c_void, key: Str, target: f32, secs: f32) -> f32 {
-    let x = cx(c);
-    let key = format!("plugin:{}:{}", x.plugin, key.get());
-    x.ui.ease(&key, target, secs)
-}
-unsafe extern "C" fn c_clip(c: *mut c_void, r: PRect) {
-    cx(c).ui.p.clip(er(r));
-}
-unsafe extern "C" fn c_unclip(c: *mut c_void) {
-    cx(c).ui.p.unclip();
-}
-unsafe extern "C" fn c_push(c: *mut c_void, b: PRect, opacity: f32, scale: f32, ox: f32, oy: f32) {
-    use windows::Foundation::Numerics::Matrix3x2;
-    let ui = &mut *cx(c).ui;
-    let s = scale;
-    ui.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: ox - s * ox, M32: oy - s * oy });
-    ui.p.ctx.PushLayer(
-        &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-            contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h },
-            opacity: opacity.clamp(0.0, 1.0),
-            maskTransform: Matrix3x2::identity(),
-            ..Default::default()
-        },
-        None,
-    );
-}
-unsafe extern "C" fn c_pop(c: *mut c_void) {
-    let ui = &mut *cx(c).ui;
-    ui.p.ctx.PopLayer();
-    ui.p.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
-}
-
 /// Ids of installed plugins, for the store (only these run on Phoenix)
 pub fn installed_ids() -> HashMap<String, String> {
     installed().into_iter().map(|p| (p.id, p.version)).collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use evi_plugin::{Evi, Plugin};
 
@@ -1264,13 +1127,21 @@ mod tests {
         assert!(MARKS_READ.lock().unwrap().is_some());
     }
 
+    /// As if the plugin had been told about the account that's shown
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sees_the_account(ctx: &HostCtx) {
+        let mut s = ctx.people.lock().unwrap();
+        s.current_user = crate::discord::confirmed();
+        s.revision = crate::discord::revision();
+    }
+
     /// Runs `f` with a plugin in the list, as if its DLL had been loaded
-    unsafe fn with_plugin<P: Plugin>(id: &str, events: &str, f: impl FnOnce(&Arc<HostCtx>)) {
+    pub(crate) unsafe fn with_plugin<P: Plugin>(id: &str, events: &str, f: impl FnOnce(&Arc<HostCtx>)) {
         let ctx = HostCtx::new(id);
         let host = crate::host::table(&ctx);
         let vt = evi_plugin::__export::<P>(&*host);
         let events = events.split(',').map(String::from).collect();
-        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: HMODULE::default(), vt, events, settings: Mutex::default(), _host: host, ctx: ctx.clone() });
+        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: sys::Library::default(), vt, events, settings: Mutex::default(), _host: host, ctx: ctx.clone() });
         f(&ctx);
         let l = {
             let mut g = LOADED.write().unwrap();

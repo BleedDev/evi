@@ -1,19 +1,22 @@
 //! Finds things inside the running Phoenix image: strings, the code that loads them,
-//! function bounds (from the exception directory), switch tables and calls.
+//! function bounds, switch tables and calls. How the image is laid out (its sections, which build it
+//! is, where functions start) and how its functions call each other is read by a file for each kind of
+//! program: pe.rs, elf.rs, macho.rs with code_arm64.rs. (`elf` and `mac`: build.rs)
 
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-
-#[repr(C)]
-struct RuntimeFunction {
-    begin: u32,
-    end: u32,
-    unwind: u32,
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut core::ffi::c_void) -> *const RuntimeFunction;
-}
+#[cfg(mac)]
+pub(crate) mod code_arm64;
+#[cfg(elf)]
+mod elf;
+#[cfg(elf)]
+pub(crate) use elf::{whole, whole_bytes};
+#[cfg(elf)]
+pub use elf::build_of;
+#[cfg(mac)]
+mod macho;
+#[cfg(mac)]
+pub(crate) use macho::whole;
+#[cfg(windows)]
+mod pe;
 
 pub struct Image {
     pub base: usize,
@@ -24,6 +27,10 @@ pub struct Image {
     size: usize,
     /// Which Phoenix build this is (scans.rs keeps each build's answers under it)
     pub id: u64,
+    #[cfg(elf)]
+    layout: elf::Layout,
+    #[cfg(mac)]
+    layout: macho::Layout,
 }
 
 /// Searches of Phoenix's whole code or data this run: 0 on a build Evi knows (scans.rs)
@@ -38,6 +45,12 @@ pub(crate) fn walk() {
     WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(elf)]
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::find(hay, needle)
+}
+
+#[cfg(not(elf))]
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut i = 0;
@@ -57,50 +70,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl Image {
-    pub unsafe fn current() -> Result<Image, String> {
-        Self::at(GetModuleHandleW(None).map_err(|e| e.to_string())?.0 as usize)
-    }
-
-    /// A mapped image at `base` (the running exe, or one mapped for inspection).
-    pub unsafe fn at(base: usize) -> Result<Image, String> {
-        let rd32 = |o: usize| std::ptr::read_unaligned((base + o) as *const u32) as usize;
-        let rd16 = |o: usize| std::ptr::read_unaligned((base + o) as *const u16) as usize;
-        let pe = rd32(0x3c);
-        if rd32(pe) != 0x4550 {
-            return Err("not a PE image".into());
-        }
-        let nsec = rd16(pe + 6);
-        let opt = rd16(pe + 20);
-        let size = rd32(pe + 24 + 56);
-        let mut text = None;
-        let mut data = Vec::new();
-        for i in 0..nsec {
-            let s = pe + 24 + opt + 40 * i;
-            let name = std::slice::from_raw_parts((base + s) as *const u8, 8);
-            let vsize = rd32(s + 8);
-            let va = rd32(s + 12);
-            let chars = rd32(s + 36) as u32;
-            if name.starts_with(b".text") {
-                text = Some((base + va, vsize));
-            } else if chars & 0x2000_0000 == 0 && chars & 0x4000_0000 != 0 {
-                data.push((base + va, vsize));
-            }
-        }
-        // The build: its timestamp, size, checksum and section table (not ImageBase, which the
-        // loader rewrites to where it loaded the image)
-        let mut id: u64 = 0xcbf29ce484222325;
-        let mut mix = |b: &[u8]| {
-            for &x in b {
-                id = (id ^ x as u64).wrapping_mul(0x100000001b3);
-            }
-        };
-        mix(&(rd32(pe + 8) as u32).to_le_bytes());
-        mix(&(size as u32).to_le_bytes());
-        mix(&(rd32(pe + 24 + 64) as u32).to_le_bytes());
-        mix(std::slice::from_raw_parts((base + pe + 24 + opt) as *const u8, 40 * nsec));
-        Ok(Image { base, text: text.ok_or("no .text")?, data, size, id })
-    }
-
     /// This build's scans are known (Evi shipped them, or this PC did them before)
     pub fn known(&self) -> bool {
         crate::scans::known(self.id)
@@ -140,13 +109,18 @@ impl Image {
         .collect()
     }
 
-    unsafe fn bytes_at(&self, a: usize, n: usize) -> Option<&'static [u8]> {
+    pub(crate) unsafe fn bytes_at(&self, a: usize, n: usize) -> Option<&'static [u8]> {
         (self.contains(a) && self.contains(a + n.max(1) - 1)).then(|| std::slice::from_raw_parts(a as *const u8, n))
     }
 
     /// (start, len) of each read-only data section
     pub fn data_sections(&self) -> Vec<(usize, usize)> {
         self.data.clone()
+    }
+
+    /// How much address space it takes, from `base`
+    pub(crate) fn size(&self) -> usize {
+        self.size
     }
 
     pub fn contains(&self, a: usize) -> bool {
@@ -186,6 +160,11 @@ impl Image {
     }
 
     fn find_qwords_scan(&self, v: u64) -> Vec<usize> {
+        // (an address in Phoenix is only where the loader put one)
+        #[cfg(elf)]
+        if self.contains(v as usize) {
+            return self.pointers_to(v as usize);
+        }
         walk();
         let mut out = Vec::new();
         for &(s, n) in &self.data {
@@ -334,12 +313,20 @@ impl Image {
         .copied()
     }
 
+    #[cfg(not(mac))]
     pub fn rel32_target(&self, at: usize) -> usize {
         let d = unsafe { std::ptr::read_unaligned(at as *const i32) };
         (at as isize + 4 + d as isize) as usize
     }
 
+    /// What the reference at `site` (from `find_leas`) points at
+    #[cfg(not(mac))]
+    pub(crate) fn points_to(&self, site: usize) -> usize {
+        self.rel32_target(site + 3)
+    }
+
     /// `lea/mov reg, [rip+disp]` (REX.W 8D/8B, modrm mod=00 rm=101) in [from, to) that points at `target`.
+    #[cfg(not(mac))]
     pub fn find_lea_in(&self, target: usize, from: usize, to: usize) -> Option<usize> {
         let (ts, tn) = self.text;
         let from = from.max(ts);
@@ -363,31 +350,26 @@ impl Image {
 
     pub fn find_lea(&self, target: usize) -> Option<usize> {
         let key = format!("lea:{}", self.key_addr(target));
-        self.memo_addrs(&key, |a| self.find_lea_in(target, a, a + 8) == Some(a), || {
-            walk();
-            self.find_lea_in(target, self.text.0, self.text.0 + self.text.1).into_iter().collect()
-        })
+        self.memo_addrs(&key, |a| self.find_lea_in(target, a, a + 8) == Some(a), || self.find_lea_scan(target).into_iter().collect())
         .first()
         .copied()
+    }
+
+    #[cfg(elf)]
+    fn find_lea_scan(&self, target: usize) -> Option<usize> {
+        self.find_leas_scan(&[target]).first().copied()
+    }
+
+    #[cfg(not(elf))]
+    fn find_lea_scan(&self, target: usize) -> Option<usize> {
+        walk();
+        self.find_lea_in(target, self.text.0, self.text.0 + self.text.1)
     }
 
     /// Every `lea/mov reg, [rip+disp]` that points at any of `targets`, in one pass over the code.
     pub fn find_leas(&self, targets: &[usize]) -> Vec<usize> {
         let key = format!("leas:{}", targets.iter().map(|&t| self.key_addr(t)).collect::<Vec<_>>().join("_"));
         self.memo_addrs(&key, |a| targets.iter().any(|&t| self.find_lea_in(t, a, a + 8) == Some(a)), || self.find_leas_scan(targets))
-    }
-
-    fn find_leas_scan(&self, targets: &[usize]) -> Vec<usize> {
-        walk();
-        let (ts, _) = self.text;
-        let b = self.text_bytes();
-        let mut out = Vec::new();
-        for i in 0..b.len().saturating_sub(7) {
-            if (b[i] & 0xFB) == 0x48 && (b[i + 1] == 0x8D || b[i + 1] == 0x8B) && (b[i + 2] & 0xC7) == 0x05 && targets.contains(&self.rel32_target(ts + i + 3)) {
-                out.push(ts + i);
-            }
-        }
-        out
     }
 
     /// Rust's panic locations (`core::panic::Location`: file ptr, file len, line, column) whose
@@ -398,7 +380,7 @@ impl Image {
         let flat = crate::scans::get(
             self.id,
             &key,
-            |v| v.chunks(2).all(|c| c.len() == 2 && (c[0] as usize) < self.size && unsafe { std::ptr::read((base + c[0] as usize + 16) as *const u32) } as u64 == c[1]),
+            |v| v.chunks(2).all(|c| c.len() == 2 && (c[0] as usize) < self.size && unsafe { self.bytes_at(base + c[0] as usize + 16, 4) }.is_some_and(|l| u32::from_le_bytes(l.try_into().unwrap()) as u64 == c[1])),
             || self.panic_locations_scan(suffix).into_iter().flat_map(|(a, l)| [(a - base) as u64, l as u64]).collect(),
         );
         flat.chunks(2).map(|c| (base + c[0] as usize, c[1] as u32)).collect()
@@ -419,7 +401,12 @@ impl Image {
         if ends.is_empty() {
             return out;
         }
-        for &(s, n) in &self.data {
+        // (Linux: they have a pointer in them, so they're where those are)
+        #[cfg(elf)]
+        let data = &self.layout.pointers;
+        #[cfg(not(elf))]
+        let data = &self.data;
+        for &(s, n) in data {
             let mut a = (s + 7) & !7;
             while a + 24 <= s + n {
                 let (p, l) = unsafe { (std::ptr::read(a as *const usize), std::ptr::read((a + 8) as *const usize)) };
@@ -439,37 +426,6 @@ impl Image {
         })
     }
 
-    /// First direct call (E8) after the instruction at `from`, within `max` bytes, landing in .text.
-    pub fn next_call(&self, from: usize, max: usize) -> Option<usize> {
-        let (ts, tn) = self.text;
-        (from + 1..from + max).find_map(|a| unsafe {
-            if *(a as *const u8) == 0xE8 {
-                let t = self.rel32_target(a + 1);
-                (t >= ts && t < ts + tn).then_some(t)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Every direct call target (E8 rel32) inside `[from, to)` landing in `.text`.
-    pub fn calls_in(&self, from: usize, to: usize) -> Vec<usize> {
-        let (ts, tn) = self.text;
-        let from = from.max(ts);
-        let to = to.min(ts + tn).saturating_sub(5);
-        let b = self.text_bytes();
-        let mut out = Vec::new();
-        for a in from..to {
-            if b[a - ts] == 0xE8 {
-                let t = self.rel32_target(a + 1);
-                if t >= ts && t < ts + tn {
-                    out.push(t);
-                }
-            }
-        }
-        out
-    }
-
     /// Every function containing a `lea/mov [rip+disp]` to any occurrence of `needle` in read-only data.
     pub fn fns_referencing(&self, needle: &[u8]) -> std::collections::HashSet<usize> {
         let at = self.find_bytes_anywhere(needle);
@@ -479,88 +435,21 @@ impl Image {
         self.find_leas(&at).into_iter().filter_map(|a| self.function_start(a)).collect()
     }
 
-    /// Every direct call site (E8 rel32) to any of `targets`, as (site, target), in one pass
-    /// (not kept: whoever asks keeps what it was for)
-    pub fn calls_to_any(&self, targets: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
-        walk();
-        let (ts, _) = self.text;
-        let b = self.text_bytes();
-        let mut out = Vec::new();
-        for i in 0..b.len().saturating_sub(5) {
-            if b[i] == 0xE8 {
-                let d = i32::from_le_bytes([b[i + 1], b[i + 2], b[i + 3], b[i + 4]]);
-                let t = (ts as isize + i as isize + 5 + d as isize) as usize;
-                if targets.contains(&t) {
-                    out.push((ts + i, t));
-                }
-            }
-        }
-        out
-    }
-
-    /// Every direct call site (E8 rel32) to `target`. Of a function called all over, only the first
-    /// scans::MOST or so: nothing Evi looks for has that many, and such a list isn't kept.
-    pub fn find_calls(&self, target: usize) -> Vec<usize> {
-        let key = format!("calls:{}", self.key_addr(target));
-        let ok = |a: usize| unsafe { self.bytes_at(a, 5) }.is_some_and(|b| b[0] == 0xE8 && self.rel32_target(a + 1) == target);
-        self.memo_addrs(&key, ok, || self.find_calls_scan(target))
-    }
-
-    fn find_calls_scan(&self, target: usize) -> Vec<usize> {
-        walk();
-        let (ts, _) = self.text;
-        let b = self.text_bytes();
-        let mut out = Vec::new();
-        for i in 0..b.len().saturating_sub(5) {
-            if b[i] == 0xE8 {
-                let d = i32::from_le_bytes([b[i + 1], b[i + 2], b[i + 3], b[i + 4]]);
-                if (ts as isize + i as isize + 5 + d as isize) as usize == target {
-                    out.push(ts + i);
-                    if out.len() > crate::scans::MOST {
-                        break;
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// (start, end) of the function containing `pc`, following chained unwind entries
-    /// back to the primary one.
-    pub fn function_bounds(&self, pc: usize) -> Option<(usize, usize)> {
-        unsafe {
-            let mut base = 0u64;
-            let mut rf = RtlLookupFunctionEntry(pc as u64, &mut base, std::ptr::null_mut());
-            if rf.is_null() {
-                return None;
-            }
-            let end = base as usize + (*rf).end as usize;
-            for _ in 0..8 {
-                let ui = base as usize + ((*rf).unwind as usize & !1);
-                let flags = *(ui as *const u8) >> 3;
-                if flags & 0x4 == 0 {
-                    break;
-                }
-                // UNW_FLAG_CHAININFO: the primary RUNTIME_FUNCTION follows the unwind codes.
-                let count = *((ui + 2) as *const u8) as usize;
-                let chained = ui + 4 + ((count + 1) & !1) * 2;
-                rf = chained as *const RuntimeFunction;
-            }
-            Some((base as usize + (*rf).begin as usize, end))
-        }
-    }
-
     pub fn function_start(&self, pc: usize) -> Option<usize> {
         self.function_bounds(pc).map(|b| b.0)
     }
 
-    /// For a function that starts by switching on its 2nd argument (`movzx eax, dl;
-    /// lea rcx, [table]; movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax`), the address of
+    /// For a function that starts by switching on its 2nd argument (`movzx eax, dl` (Linux: `sil`);
+    /// `lea rcx, [table]; movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax`), the address of
     /// each case, in case order.
+    #[cfg(not(mac))]
     pub fn switch_cases(&self, func: usize) -> Option<Vec<usize>> {
         let (start, end) = self.function_bounds(func)?;
         let head = unsafe { std::slice::from_raw_parts(start as *const u8, 48) };
+        #[cfg(windows)]
         let i = find(head, &[0x0f, 0xb6, 0xc2, 0x48, 0x8d, 0x0d])?;
+        #[cfg(not(windows))]
+        let i = find(head, &[0x0f, 0xb6, 0xc6, 0x48, 0x8d, 0x0d])?;
         if head.get(i + 10..i + 18)? != [0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff] {
             return None;
         }

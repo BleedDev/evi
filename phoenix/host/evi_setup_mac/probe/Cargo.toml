@@ -1,0 +1,12 @@
+# Not for users: a stand-in libevi.dylib that only writes down whether it was loaded and may change code
+[package]
+name = "evi_mac_probe"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+name = "evi"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

@@ -1,15 +1,28 @@
 //! Phoenix 2.0.101989, media viewer/view.rs: adjust zoom inputs without retaining viewer state.
-use super::*;
+//! On Linux (phoenix/views.rs) what sets the zoom is called directly by all that do, so Evi is in the
+//! two it calls first: how far this viewer can be zoomed in (which tells it the zoom it's at), then
+//! the zoom that's asked for, kept within that.
+#[cfg(windows)]
+use super::{at, offset, Check, Group, Layout, Site};
+#[cfg(target_os = "linux")]
+use crate::{phoenix::views, scan::Image};
 use evi_plugin::extensions::ui::ViewerZoom;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_os = "linux")]
+use std::{cell::Cell, sync::OnceLock};
 
 static READY: AtomicBool = AtomicBool::new(false);
 static POLICY: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
 const ZOOM: usize = 0x0549_74f0;
+#[cfg(windows)]
 const TOGGLE: usize = 0x0548_7db6;
+#[cfg(windows)]
 const WHEEL: usize = 0x0f3e_e776;
+#[cfg(windows)]
 const MINUS: usize = 0x0f3e_ecc0;
 
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     const DATA: &[Check] = &[
         (0x1410_d6a4, &1f32.to_le_bytes()),
@@ -89,18 +102,23 @@ fn delta(z: ViewerZoom, input: f32) -> f32 {
     if !scaled.is_finite() { input } else if z.inverted { -scaled } else { scaled }
 }
 
+#[cfg(windows)]
 type SetZoom = unsafe extern "C" fn(*mut u8, f32, *const u8, *mut u8);
+#[cfg(windows)]
 unsafe fn zoom() -> SetZoom {
     std::mem::transmute(at(ZOOM))
 }
+#[cfg(windows)]
 unsafe fn current(viewer: *const u8) -> f32 {
     if viewer.is_null() { 1.0 } else { viewer.add(offset(0x0547_0a5b, 0x55c) as usize).cast::<f32>().read_unaligned() }
 }
 
+#[cfg(windows)]
 unsafe extern "C" fn click(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
     let factor = std::panic::catch_unwind(|| policy().filter(|_| requested == 2.5).map_or(requested, first)).unwrap_or(requested);
     zoom()(viewer, factor, cursor, cx);
 }
+#[cfg(windows)]
 unsafe extern "C" fn toggle(viewer: *mut u8, cursor: *const u8, cx: *mut u8) {
     if let Ok(Some(factor)) = std::panic::catch_unwind(|| policy().filter(|_| !viewer.is_null() && current(viewer) <= 1.001).map(first)) {
         return zoom()(viewer, factor, cursor, cx);
@@ -108,6 +126,7 @@ unsafe extern "C" fn toggle(viewer: *mut u8, cursor: *const u8, cx: *mut u8) {
     let original: unsafe extern "C" fn(*mut u8, *const u8, *mut u8) = std::mem::transmute(at(TOGGLE));
     original(viewer, cursor, cx);
 }
+#[cfg(windows)]
 unsafe extern "C" fn keyboard(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {
     let factor = std::panic::catch_unwind(|| policy().map_or(requested, |z| step_up(z, current(viewer), requested))).unwrap_or(requested);
     zoom()(viewer, factor, cursor, cx);
@@ -116,18 +135,150 @@ unsafe extern "C" fn minus(current: f32) -> f32 {
     if let Ok(Some(next)) = std::panic::catch_unwind(|| policy().filter(|z| z.first != 250 && current.is_finite()).map(|z| step_down(z, current))) {
         return next;
     }
+    #[cfg(windows)]
     let original: unsafe extern "C" fn(f32) -> f32 = std::mem::transmute(at(MINUS));
+    #[cfg(target_os = "linux")]
+    let Some(original) = HOOKS.minus.get() else { return current };
     original(current)
 }
 unsafe extern "C" fn wheel(current: f32, input: f32) -> f32 {
+    #[cfg(windows)]
     let original: unsafe extern "C" fn(f32, f32) -> f32 = std::mem::transmute(at(WHEEL));
+    #[cfg(target_os = "linux")]
+    let Some(original) = HOOKS.wheel.get() else { return current };
     let adjusted = std::panic::catch_unwind(|| policy().map_or(input, |z| delta(z, input))).unwrap_or(input);
     original(current, adjusted)
+}
+
+#[cfg(target_os = "linux")]
+struct Hooks {
+    limit: OnceLock<unsafe extern "C" fn(*const u8) -> f32>,
+    clamp: OnceLock<unsafe extern "C" fn(f32, f32) -> f32>,
+    wheel: OnceLock<unsafe extern "C" fn(f32, f32) -> f32>,
+    minus: OnceLock<unsafe extern "C" fn(f32) -> f32>,
+    /// Where a viewer keeps its zoom
+    zoom: OnceLock<usize>,
+}
+#[cfg(target_os = "linux")]
+static HOOKS: Hooks = Hooks { limit: OnceLock::new(), clamp: OnceLock::new(), wheel: OnceLock::new(), minus: OnceLock::new(), zoom: OnceLock::new() };
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The zoom of the viewer whose limit was asked for last, until a zoom is kept within one
+    static AT: Cell<f32> = const { Cell::new(f32::NAN) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
+    put_in(img, views::viewer(img)?)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn put_in(img: &Image, v: views::Viewer) -> Result<(), String> {
+    // All or none: with some of them, zooming in would go by the plugin and zooming out not
+    for f in [v.limit, v.clamp, v.wheel, v.minus] {
+        img.only_pointer(f)?;
+    }
+    let _ = HOOKS.zoom.set(v.zoom);
+    crate::hook::install(&HOOKS.limit, img, v.limit, limit as unsafe extern "C" fn(*const u8) -> f32)?;
+    crate::hook::install(&HOOKS.clamp, img, v.clamp, clamp as unsafe extern "C" fn(f32, f32) -> f32)?;
+    crate::hook::install(&HOOKS.wheel, img, v.wheel, wheel as unsafe extern "C" fn(f32, f32) -> f32)?;
+    crate::hook::install(&HOOKS.minus, img, v.minus, minus as unsafe extern "C" fn(f32) -> f32)?;
+    READY.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn limit(viewer: *const u8) -> f32 {
+    let Some(original) = HOOKS.limit.get() else { return 1.0 };
+    let most = original(viewer);
+    if let Some(zoom) = HOOKS.zoom.get().filter(|_| !viewer.is_null()) {
+        let _ = AT.try_with(|at| at.set(viewer.add(*zoom).cast::<f32>().read_unaligned()));
+    }
+    most
+}
+
+/// A click, a key or a double click asks for 2.5 when the picture isn't zoomed in. A pinch asks here
+/// too, for something in between
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn clamp(requested: f32, most: f32) -> f32 {
+    let Some(original) = HOOKS.clamp.get() else { return requested };
+    let current = AT.try_with(|at| at.replace(f32::NAN)).unwrap_or(f32::NAN);
+    let factor = std::panic::catch_unwind(|| policy().map_or(requested, |z| step_up(z, current, requested))).unwrap_or(requested);
+    original(factor, most)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A viewer that zooms as Phoenix's does, calling the four through pointers
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plugins_steps_reach_phoenixs_viewer() {
+        #[repr(C)]
+        struct Viewer {
+            other: [f32; 3],
+            zoom: f32,
+        }
+        #[inline(never)]
+        unsafe extern "C" fn most(viewer: *const u8) -> f32 {
+            std::hint::black_box(viewer);
+            8.0
+        }
+        #[inline(never)]
+        unsafe extern "C" fn within(requested: f32, most: f32) -> f32 {
+            std::hint::black_box(requested).max(1.0).min(most)
+        }
+        #[inline(never)]
+        unsafe extern "C" fn turned(current: f32, by: f32) -> f32 {
+            std::hint::black_box(current) * (by * 0.01).exp()
+        }
+        #[inline(never)]
+        unsafe extern "C" fn less(current: f32) -> f32 {
+            if std::hint::black_box(current) > 2.51 { (current / 1.25).max(2.5) } else { 1.0 }
+        }
+        static LIMIT: [unsafe extern "C" fn(*const u8) -> f32; 1] = [most];
+        static STEPS: [unsafe extern "C" fn(f32, f32) -> f32; 2] = [within, turned];
+        static LESS: [unsafe extern "C" fn(f32) -> f32; 1] = [less];
+        let through = |i: usize| unsafe { std::ptr::read_volatile(&STEPS[i]) };
+        let limit = || unsafe { std::ptr::read_volatile(&LIMIT[0]) };
+        let less_now = || unsafe { std::ptr::read_volatile(&LESS[0]) };
+
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("evi-viewer-test-{}", std::process::id()));
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, &root);
+        let found = views::Viewer { limit: limit() as usize, clamp: through(0) as usize, wheel: through(1) as usize, minus: less_now() as usize, zoom: std::mem::offset_of!(Viewer, zoom) };
+        unsafe { put_in(&Image::current().unwrap(), found) }.unwrap();
+        assert!(available());
+
+        let set = |v: &mut Viewer, requested: f32| unsafe {
+            let most = limit()((&raw const *v).cast());
+            v.zoom = through(0)(requested, most);
+        };
+        let mut v = Viewer { other: [0.0; 3], zoom: 1.0 };
+        set(&mut v, 2.5);
+        assert_eq!(v.zoom, 2.5, "no plugin");
+        configure(Some(ViewerZoom { first: 150, wheel: 50, inverted: true }));
+        v.zoom = 1.0;
+        set(&mut v, 2.5);
+        assert_eq!(v.zoom, 1.5, "a click");
+        set(&mut v, 1.5 * 1.25);
+        assert_eq!(v.zoom, 1.875, "the plus key");
+        set(&mut v, 2.5);
+        assert_eq!(v.zoom, 2.5, "already zoomed in");
+        // A pinch, whose limit was asked for some other time
+        assert_eq!(unsafe { through(0)(2.5, 8.0) }, 2.5);
+        assert_eq!(unsafe { less_now()(1.75) }, 1.5);
+        assert_eq!(unsafe { less_now()(1.5) }, 1.0);
+        assert_eq!(unsafe { through(1)(2.0, 10.0) }, 2.0 * (-0.05f32).exp());
+        configure(None);
+        assert_eq!(unsafe { less_now()(3.0) }, 2.5);
+        assert_eq!(unsafe { through(1)(2.0, 10.0) }, 2.0 * 0.1f32.exp());
+        assert_eq!(v.other, [0.0; 3]);
+        READY.store(false, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn viewer_leaves_reset_and_followup_steps_to_phoenix() {
@@ -146,6 +297,7 @@ mod tests {
         assert_eq!(delta(ViewerZoom::default(), 0.32), 0.32);
         let clamped = unpack(pack(ViewerZoom { first: 0, wheel: 0xffff, inverted: false })).unwrap();
         assert_eq!((clamped.first, clamped.wheel, clamped.inverted), (100, 0x7fff, false));
+        #[cfg(windows)]
         assert_eq!(unsafe { current(std::ptr::null()) }, 1.0);
     }
 }

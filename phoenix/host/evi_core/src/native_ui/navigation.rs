@@ -1,8 +1,16 @@
 //! Navigation in the active GPUI app. Found via Phoenix's deep-link strings (scans.rs);
 //! only a validated numeric destination opens synchronously.
-use super::*;
+use crate::scan::Image;
 use evi_plugin::links::Destination;
+#[cfg(windows)]
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) use crate::phoenix::views::open_link as find;
 
 static READY: AtomicBool = AtomicBool::new(false);
 static OPEN_FN: OnceLock<usize> = OnceLock::new();
@@ -11,6 +19,7 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
 pub(crate) fn find(img: &Image) -> Result<usize, String> {
     let mut err = String::new();
     let found = img.memo_found(
@@ -30,6 +39,7 @@ pub(crate) fn find(img: &Image) -> Result<usize, String> {
     }
 }
 
+#[cfg(windows)]
 fn scan_open(img: &Image) -> Result<usize, String> {
     let bg = img.fns_referencing(b"a background launch: the app stays as it is");
     let dl = img.fns_referencing(b"deep link: nothing in the app");
@@ -74,7 +84,7 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
     if cfg!(test) || !available() || app == 0 || crate::discord::confirmed().is_none() {
         return;
     }
-    let current = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize;
+    let current = crate::sys::foreground();
     if current == 0 || crate::pages::MAIN.try_lock().ok().and_then(|m| *m) != Some(current) {
         return;
     }

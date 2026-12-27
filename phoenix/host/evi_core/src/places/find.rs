@@ -7,7 +7,7 @@
 //! that isn't exactly as it was is held against every other function in the build (`rivals`).
 use super::{
     atlas::Atlas,
-    code::{align, leads_to, memory, run, Memory, Program, Step, RUN},
+    code::{align, memory, run, Memory, Program, Step, RUN},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -126,7 +126,7 @@ fn read(atlas: &Atlas, p: &Program) -> Read {
         let mut steps: Vec<Step> = Vec::new();
         for &(start, end, own) in &p.functions[which] {
             steps.clear();
-            p.decode(start, end, |i| steps.push(Step::of(i)));
+            p.decode(start, end, |i| steps.push(p.step(i)));
             kinds.push((own, Kinds::of(&steps)));
             for w in steps.windows(RUN) {
                 let m = run(w);
@@ -267,7 +267,7 @@ pub fn find(atlas: &Atlas, p: &Program) -> Answer {
             if m.steps[j as usize].shape != atlas.functions[e.function as usize].steps[e.step as usize].shape {
                 continue;
             }
-            let to = p.instruction(m.steps[j as usize].rva).as_ref().and_then(leads_to);
+            let to = p.instruction(m.steps[j as usize].rva).as_ref().and_then(|i| p.leads_to(i));
             if let Some(to) = if e.slot == 0 { to } else { to.and_then(|t| p.pointer(t as usize + 8 * (e.slot as usize - 1))) } {
                 *votes.entry(e.to).or_default().entry(to).or_default() += 1;
             }

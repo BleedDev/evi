@@ -1,0 +1,13 @@
+# libevi.dylib: Evi for Phoenix as the Mac's Discord loads it (evi_setup_mac adds it to Discord's own
+# libraries). Empty on other systems.
+[package]
+name = "evi_mac"
+version = "0.4.0"
+edition = "2021"
+
+[lib]
+name = "evi"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+evi_core = { path = "../evi_core" }

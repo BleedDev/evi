@@ -1,12 +1,24 @@
 //! Intercepts Phoenix message notification sound submissions. Found via Phoenix's
-//! "notification sound: playing" log string (scans.rs) and detoured directly.
-use super::*;
+//! "notification sound: playing" log string (scans.rs) and hooked directly. What it plays is laid out
+//! the same on Linux.
+use crate::scan::Image;
 use evi_plugin::extensions::MessageTone;
+#[cfg(windows)]
 use retour::GenericDetour;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
 use std::{mem::MaybeUninit, ptr};
 
+#[cfg(target_os = "linux")]
+pub(crate) use crate::phoenix::views::message_sound as find;
+
 type SubmitFn = unsafe extern "C" fn(*const u8, *mut u8);
+#[cfg(windows)]
 static HOOK: OnceLock<GenericDetour<SubmitFn>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static HOOK: OnceLock<SubmitFn> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn available() -> bool {
@@ -14,12 +26,14 @@ pub(crate) fn available() -> bool {
 }
 
 /// Checks that the function body contains `cmp qword [rcx+0x18], -1` (the no-sound sentinel).
+#[cfg(windows)]
 fn has_record_check(img: &Image, func: usize) -> bool {
     let Some((s, e)) = img.function_bounds(func) else { return false };
     let body = unsafe { std::slice::from_raw_parts(s as *const u8, e - s) };
     body.windows(5).any(|w| w == [0x48, 0x83, 0x79, 0x18, 0xff])
 }
 
+#[cfg(windows)]
 pub(crate) fn find(img: &Image) -> Result<usize, String> {
     let mut err = String::new();
     let found = img.memo_found(
@@ -39,6 +53,7 @@ pub(crate) fn find(img: &Image) -> Result<usize, String> {
     }
 }
 
+#[cfg(windows)]
 fn scan_submit(img: &Image) -> Result<usize, String> {
     if img.find_rdata(b"sounds/message1.mp3").is_none() {
         return Err("missing sounds/message1.mp3".into());
@@ -55,8 +70,15 @@ fn scan_submit(img: &Image) -> Result<usize, String> {
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
-    let target = find(img)?;
+    put_in(img, find(img)?)
+}
+
+#[cfg_attr(windows, allow(unused_variables))]
+unsafe fn put_in(img: &Image, target: usize) -> Result<(), String> {
+    #[cfg(windows)]
     crate::hook::install(&HOOK, std::mem::transmute::<usize, SubmitFn>(target), submit as SubmitFn).map_err(|e| format!("notification {e}"))?;
+    #[cfg(target_os = "linux")]
+    crate::hook::install(&HOOK, img, target, submit as SubmitFn).map_err(|e| format!("notification {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }
@@ -104,7 +126,7 @@ unsafe fn adapt(source: *const u8, choice: MessageTone, level: u8) -> Option<Rec
 }
 
 unsafe extern "C" fn submit(record: *const u8, app: *mut u8) {
-    let orig = HOOK.get().unwrap();
+    let Some(orig) = HOOK.get() else { return };
     let changed = std::panic::catch_unwind(|| {
         READY.load(Ordering::Acquire)
             .then(crate::plugins::services::sounds::notification)
@@ -113,7 +135,67 @@ unsafe extern "C" fn submit(record: *const u8, app: *mut u8) {
     })
     .ok()
     .flatten();
-    orig.call(changed.as_ref().map_or(record, |r| r.0.as_ptr().cast()), app);
+    let record = changed.as_ref().map_or(record, |r| r.0.as_ptr().cast());
+    #[cfg(windows)]
+    orig.call(record, app);
+    #[cfg(target_os = "linux")]
+    orig(record, app);
+}
+
+/// From a plugin to what Phoenix plays, its function called through a pointer
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plugins_tone_is_what_phoenix_plays() {
+    use crate::plugins::{services::exchange, tests::{sees_the_account, with_plugin}};
+    use evi_plugin::extensions::{Answer, Call, Resource, SoundMode};
+
+    /// What it was asked to play: nothing, or a name and how loud
+    static PLAYED: std::sync::Mutex<Vec<Option<(String, f32)>>> = std::sync::Mutex::new(Vec::new());
+    #[inline(never)]
+    unsafe extern "C" fn phoenix(record: *const u8, app: *mut u8) {
+        assert_eq!(app as usize, 0x77);
+        let r = &*record.cast::<[usize; 8]>();
+        PLAYED.lock().unwrap().push((r[3] != usize::MAX).then(|| (String::from_utf8(std::slice::from_raw_parts(r[4] as *const u8, r[5]).to_vec()).unwrap(), f32::from_bits(r[7] as u32))));
+    }
+    static THROUGH: [SubmitFn; 1] = [phoenix];
+    struct Quiet;
+    impl evi_plugin::Plugin for Quiet {
+        fn new(_: evi_plugin::Evi) -> Self { Self }
+    }
+    let play = |name: &str| {
+        let record = [0usize, 0, 0, name.len().max(8), name.as_ptr() as usize, name.len(), 775, 0.4f32.to_bits() as usize];
+        unsafe { std::ptr::read_volatile(&THROUGH[0])(record.as_ptr().cast(), 0x77 as *mut u8) };
+        PLAYED.lock().unwrap().pop().unwrap()
+    };
+
+    let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("evi-sound-test-{}", std::process::id()));
+    std::env::set_var(crate::sys::EVI_LOCAL_VAR, &root);
+    unsafe { put_in(&Image::current().unwrap(), std::ptr::read_volatile(&THROUGH[0]) as usize) }.unwrap();
+    crate::discord::fixture_accounts();
+    crate::pages::fixture_panel(Some("first"), None);
+    assert_eq!(play("message1"), Some(("message1".into(), 0.4)), "no plugin");
+    unsafe {
+        with_plugin::<Quiet>("sound-test", "", |ctx| {
+            sees_the_account(ctx);
+            let set = |mode| {
+                let call = Call::Register { tag: 1, resource: Resource::Sound { name: "message1".into(), mode } };
+                let said = exchange(ctx, &serde_json::to_string(&call).unwrap());
+                let Answer::Registered(id) = serde_json::from_str(&said).unwrap() else { panic!("{said}") };
+                id
+            };
+            let id = set(SoundMode::Notification { tone: MessageTone::Success, volume: 25 });
+            assert_eq!(play("message1"), Some(("success".into(), 0.1)));
+            assert_eq!(play("mention1"), Some(("mention1".into(), 0.4)), "another sound");
+            exchange(ctx, &serde_json::to_string(&Call::Release(id)).unwrap());
+            set(SoundMode::Mute);
+            assert_eq!(play("message1"), None);
+        });
+    }
+    assert_eq!(play("message1"), Some(("message1".into(), 0.4)), "stopped");
+    READY.store(false, Ordering::Release);
+    crate::discord::fixture_nobody();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

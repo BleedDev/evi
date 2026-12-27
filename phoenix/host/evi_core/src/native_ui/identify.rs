@@ -4,16 +4,28 @@
 //! monomorphized function (`serialize_identify_frame`, RVA `0xf178920` on 2.0.101989) whose sole
 //! caller (`build_identify_action`, `0xf1c7ed0`) immediately inspects the returned JSON buffer for
 //! `,"d":` and queues it as a WebSocket Text frame. Discovered dynamically through `scans.rs` so
-//! it survives Phoenix updates without hardcoded RVAs.
-use super::*;
+//! it survives Phoenix updates without hardcoded RVAs. On Linux (phoenix/views.rs) it takes, gives back
+//! and lays out the same.
+use crate::scan::Image;
+#[cfg(windows)]
 use retour::GenericDetour;
 use serde_json::Value;
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::{
-    collections::HashSet,
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
 };
+
+#[cfg(windows)]
+use super::menu as memory;
+#[cfg(target_os = "linux")]
+use crate::phoenix::memory;
 
 /// Return slot of `serialize_identify_frame(out, op, payload) -> out`:
 /// Rust `Vec<u8>` (`cap`, `ptr`, `len`) plus the 1-byte opcode class (`2` for `IDENTIFY`, `0xff` on error).
@@ -28,9 +40,14 @@ struct OutboundFrame {
 
 type SerializeIdentifyFn =
     unsafe extern "C" fn(*mut OutboundFrame, u8, *const c_void) -> *mut OutboundFrame;
+#[cfg(windows)]
 type DeallocFn = unsafe extern "C" fn(*mut u8, usize, usize);
 
+#[cfg(windows)]
 static HOOK: OnceLock<GenericDetour<SerializeIdentifyFn>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static HOOK: OnceLock<SerializeIdentifyFn> = OnceLock::new();
+#[cfg(windows)]
 static DEALLOC: OnceLock<DeallocFn> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -38,6 +55,7 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
 fn unique_callers(img: &Image, callee: usize) -> Vec<usize> {
     let mut out: Vec<usize> = img
         .find_calls(callee)
@@ -50,6 +68,7 @@ fn unique_callers(img: &Image, callee: usize) -> Vec<usize> {
     out
 }
 
+#[cfg(windows)]
 fn scan_serialize_identify(img: &Image) -> Result<usize, String> {
     let qos_fns = img.fns_referencing(b"qos_token");
     if qos_fns.is_empty() {
@@ -81,6 +100,7 @@ fn scan_serialize_identify(img: &Image) -> Result<usize, String> {
 }
 
 /// Extracts Phoenix's `__rust_dealloc(ptr, size, align)` from `mov r8d, 1; call rel32` inside `func`.
+#[cfg(windows)]
 unsafe fn find_dealloc_in(img: &Image, func: usize) -> Option<usize> {
     const PATTERN: [u8; 7] = [0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xe8];
     let (start, end) = img.function_bounds(func)?;
@@ -106,6 +126,7 @@ unsafe fn find_dealloc_in(img: &Image, func: usize) -> Option<usize> {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn find(img: &Image) -> Result<(usize, Option<usize>), String> {
     let mut err = String::new();
     let found = img.memo_found(
@@ -130,6 +151,7 @@ pub(crate) fn find(img: &Image) -> Result<(usize, Option<usize>), String> {
     Ok((*func, dealloc))
 }
 
+#[cfg(windows)]
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let (func_addr, dealloc_addr) = find(img)?;
     if let Some(d) = dealloc_addr {
@@ -139,6 +161,30 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     crate::hook::install(&HOOK, target, serialize_identify_hook as SerializeIdentifyFn).map_err(|e| format!("identify {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
+    put_in(img, crate::phoenix::views::identify(img)?)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn put_in(img: &Image, f: usize) -> Result<(), String> {
+    crate::hook::install(&HOOK, img, f, serialize_identify_hook as SerializeIdentifyFn).map_err(|e| format!("identify {e}"))?;
+    READY.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// What gives a buffer of Phoenix's back (where it is, its size). Nothing may take a buffer's place
+/// while that isn't known
+#[cfg(windows)]
+unsafe fn frees() -> Option<impl Fn(*mut u8, usize)> {
+    let dealloc = *DEALLOC.get()?;
+    Some(move |p, cap| dealloc(p, cap, 1))
+}
+#[cfg(target_os = "linux")]
+unsafe fn frees() -> Option<impl Fn(*mut u8, usize)> {
+    memory::available().then_some(|p, cap| memory::release(p, cap, 1))
 }
 
 fn skip_ws(raw: &[u8], mut i: usize) -> usize {
@@ -365,13 +411,13 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
         return;
     }
     // Only grow when both Phoenix's allocator and verified __rust_dealloc are available.
-    if !super::menu::available() {
+    if !memory::available() {
         return;
     }
-    let Some(&dealloc) = DEALLOC.get() else {
+    let Some(free) = frees() else {
         return;
     };
-    let new_ptr = super::menu::allocate_aligned(rewritten.len(), 1);
+    let new_ptr = memory::allocate_aligned(rewritten.len(), 1);
     if new_ptr.is_null() {
         return;
     }
@@ -380,7 +426,7 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
     frame.cap = rewritten.len();
     frame.ptr = new_ptr;
     frame.len = rewritten.len();
-    dealloc(old_ptr, old_cap, 1);
+    free(old_ptr, old_cap);
     crate::log(&format!(
         "identify: rewrote IDENTIFY browser={:?} ({old_len} -> {} bytes, in_place=false)",
         browser,
@@ -393,7 +439,11 @@ unsafe extern "C" fn serialize_identify_hook(
     op: u8,
     payload: *const c_void,
 ) -> *mut OutboundFrame {
-    let res = HOOK.get().unwrap().call(out, op, payload);
+    let Some(orig) = HOOK.get() else { return out };
+    #[cfg(windows)]
+    let res = orig.call(out, op, payload);
+    #[cfg(target_os = "linux")]
+    let res = orig(out, op, payload);
     if op == 2 && !res.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| apply_rewrite(&mut *res)));
     }
@@ -404,6 +454,69 @@ unsafe extern "C" fn serialize_identify_hook(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// From a plugin to the frame Phoenix sends, its function called through a pointer
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_plugin_says_is_what_discord_hears() {
+        use crate::plugins::{services::exchange, tests::with_plugin};
+        use evi_plugin::extensions::{Answer, Call, Resource};
+
+        /// `payload`: the text, and how much more room its buffer has
+        #[inline(never)]
+        unsafe extern "C" fn phoenix(out: *mut OutboundFrame, op: u8, payload: *const c_void) -> *mut OutboundFrame {
+            let (text, more) = *payload.cast::<(&str, usize)>();
+            let to = memory::allocate_aligned(text.len() + more, 1);
+            to.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            out.write(OutboundFrame { cap: text.len() + more, ptr: to, len: text.len(), op_class: op, _pad: [0; 7] });
+            out
+        }
+        static THROUGH: [SerializeIdentifyFn; 1] = [phoenix];
+        struct Quiet;
+        impl evi_plugin::Plugin for Quiet {
+            fn new(_: evi_plugin::Evi) -> Self { Self }
+        }
+        fn frame(op: u8, browser: &str, more: usize) -> String {
+            let text = format!(r#"{{"op":{op},"d":{{"token":"t","properties":{{"os":"Linux","browser":"{browser}"}}}}}}"#);
+            let payload = (text.as_str(), more);
+            unsafe {
+                let mut out = std::mem::MaybeUninit::<OutboundFrame>::uninit();
+                let through = std::ptr::read_volatile(&THROUGH[0]);
+                assert_eq!(through(out.as_mut_ptr(), op, (&raw const payload).cast()), out.as_mut_ptr());
+                let out = out.assume_init();
+                assert_eq!(out.op_class, op);
+                let said = String::from_utf8(std::slice::from_raw_parts(out.ptr, out.len).to_vec()).unwrap();
+                memory::release(out.ptr, out.cap, 1);
+                said
+            }
+        }
+
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("evi-identify-test-{}", std::process::id()));
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, &root);
+        memory::for_tests();
+        unsafe { put_in(&Image::current().unwrap(), std::ptr::read_volatile(&THROUGH[0]) as usize) }.unwrap();
+        assert!(frame(2, "Discord Client", 0).contains(r#""browser":"Discord Client""#), "no plugin");
+        unsafe {
+            with_plugin::<Quiet>("identify-test", "", |ctx| {
+                let says = |browser: &str| {
+                    let call = Call::Register { tag: 1, resource: Resource::IdentifyProperties { browser: Some(browser.into()), os: None, device: None } };
+                    let Answer::Registered(id) = serde_json::from_str(&exchange(ctx, &serde_json::to_string(&call).unwrap())).unwrap() else { panic!() };
+                    id
+                };
+                // Shorter, longer with room for it, longer than its buffer
+                for (browser, more) in [("Discord iOS", 0), ("Discord Embedded", 64), ("Discord Embedded", 0)] {
+                    let id = says(browser);
+                    assert_eq!(frame(2, "Discord Client", more), format!(r#"{{"op":2,"d":{{"token":"t","properties":{{"os":"Linux","browser":"{browser}"}}}}}}"#));
+                    assert!(frame(6, "Discord Client", more).contains("Discord Client"), "another kind of message");
+                    exchange(ctx, &serde_json::to_string(&Call::Release(id)).unwrap());
+                }
+            });
+        }
+        assert!(frame(2, "Discord Client", 0).contains("Discord Client"), "stopped");
+        READY.store(false, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn rewrites_selected_identify_properties_and_preserves_other_fields() {

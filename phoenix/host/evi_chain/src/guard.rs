@@ -11,12 +11,17 @@
 //!
 //! The file is a line per event, and only ever a hint: if it's missing, locked or nonsense, Discord
 //! starts with Evi as always.
+//!
+//! Linux has no starter: there a start that ends without saying so is the crash (evi_core's
+//! start/crashes.rs), and the rest is the same.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows::Win32::System::Threading::PROCESS_INFORMATION;
 
+#[cfg(windows)]
 use super::inject;
 
 /// This many crashes in a row leave Evi out
@@ -100,9 +105,14 @@ pub fn since(dir: &Path, pair: Pair, event: Event) -> Option<Duration> {
 
 /// Returns whether it's written down (if it isn't, it counts as not having happened)
 pub fn note(dir: &Path, pair: Pair, event: Event) -> bool {
+    note_at(dir, pair, event, now())
+}
+
+/// The same for what happened at `at` (Unix seconds)
+pub fn note_at(dir: &Path, pair: Pair, event: Event, at: u64) -> bool {
     use std::io::Write;
     let name = NAMES.iter().find(|n| n.0 == event).unwrap().1;
-    let line = format!("{name} {} {:016x} {:016x}\n", now(), pair.evi, pair.phoenix);
+    let line = format!("{name} {at} {:016x} {:016x}\n", pair.evi, pair.phoenix);
     std::fs::OpenOptions::new().create(true).append(true).open(file(dir)).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
 }
 
@@ -122,6 +132,7 @@ pub fn crashed(code: u32) -> bool {
 
 /// Puts `core` (evi_core.dll) into the Phoenix `p`, just made and still suspended, and has its first
 /// minute watched; or, when Evi is to be left out, says why.
+#[cfg(windows)]
 pub unsafe fn load(p: &PROCESS_INFORMATION, core: &Path, exe: &Path) -> Result<(), String> {
     let dir = core.parent().ok_or("Evi has no folder")?;
     let pair = inject::build_of(core).zip(inject::build_of(exe)).map(|(evi, phoenix)| Pair { evi, phoenix });
@@ -141,6 +152,7 @@ pub unsafe fn load(p: &PROCESS_INFORMATION, core: &Path, exe: &Path) -> Result<(
 }
 
 /// Starts the program that waits for how `p` ends (the starter's `watch`)
+#[cfg(windows)]
 unsafe fn watch(p: &PROCESS_INFORMATION, dir: &Path, pair: Pair, with_evi: bool) -> Result<(), String> {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
@@ -232,12 +244,15 @@ mod tests {
         std::fs::write(&f, format!("cra\ncrash {0} 1 2\ncrash {0} 1 2\n", now())).unwrap();
         assert!(left_out(&d, A));
         // Locked by another program
-        use std::os::windows::fs::OpenOptionsExt;
-        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap();
-        assert!(!left_out(&d, A));
-        assert!(!note(&d, A, Event::Crash));
-        healthy(&d);
-        drop(lock);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap();
+            assert!(!left_out(&d, A));
+            assert!(!note(&d, A, Event::Crash));
+            healthy(&d);
+            drop(lock);
+        }
         // A folder in its place, and no folder at all
         std::fs::remove_file(&f).unwrap();
         std::fs::create_dir(&f).unwrap();

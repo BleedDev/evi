@@ -5,19 +5,34 @@
 //! chat with images stood still for up to a third of a second. This makes the same bytes, 4 floats
 //! at a time and with each preview row stretched once. The tests hold it to pixels made by Phoenix's
 //! own code. The code it stands in for is this group's evidence: if Discord changes it, this is off.
-use super::*;
+//! On Linux (phoenix/views.rs) it's the same function; there Evi compares a few pictures with it
+//! before taking its place.
+#[cfg(target_os = "linux")]
+use crate::{phoenix::memory, scan::Image};
+#[cfg(windows)]
+use super::{at, Check, Group, Layout, Site};
 use std::arch::x86_64::*;
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use std::sync::{atomic::Ordering, OnceLock};
 
 /// `(out: *mut Vec<u8>, rgba, len, width, height, to width, to height)`, returns `out`
 type ScaleFn = unsafe extern "C" fn(*mut [usize; 3], *const u8, usize, u32, u32, u32, u32) -> *mut [usize; 3];
 /// Phoenix's `RawVec::try_allocate_in(out, capacity, zeroed, align, size)`: 0, capacity, pointer
+#[cfg(windows)]
 type AllocateFn = unsafe extern "C" fn(*mut [usize; 3], usize, usize, usize, usize) -> *mut [usize; 3];
 
+#[cfg(windows)]
 const SCALE: usize = 0x0d2b_9158;
+#[cfg(windows)]
 const ALLOCATE: usize = 0x0a33_7213;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
+static HOOK: OnceLock<ScaleFn> = OnceLock::new();
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     const DATA: &[Check] = &[
         (0x1410_d684, &0.5f32.to_le_bytes()),
@@ -52,17 +67,73 @@ fn bytes(len: usize, from: [u32; 2], to: [u32; 2]) -> Option<usize> {
 
 unsafe extern "C" fn scale(out: *mut [usize; 3], rgba: *const u8, len: usize, w: u32, h: u32, to_w: u32, to_h: u32) -> *mut [usize; 3] {
     if let Some(n) = bytes(len, [w, h], [to_w, to_h]) {
-        let allocate: AllocateFn = std::mem::transmute(at(ALLOCATE));
-        let mut v = [1usize, 0, 0];
-        allocate(&mut v, n, 0, 1, 1);
-        if v[0] as u32 == 0 && v[1] == n && v[2] != 0 {
-            enlarge(std::slice::from_raw_parts(rgba, w as usize * h as usize * 4), [w, h], [to_w, to_h], std::slice::from_raw_parts_mut(v[2] as *mut u8, n));
-            *out = [v[1], v[2], n];
+        let to = room(n);
+        if !to.is_null() {
+            enlarge(std::slice::from_raw_parts(rgba, w as usize * h as usize * 4), [w, h], [to_w, to_h], std::slice::from_raw_parts_mut(to, n));
+            *out = [n, to as usize, n];
             return out;
         }
     }
+    #[cfg(windows)]
     let phoenixs: ScaleFn = std::mem::transmute(at(SCALE));
+    #[cfg(target_os = "linux")]
+    let Some(phoenixs) = HOOK.get() else { return out };
     phoenixs(out, rgba, len, w, h, to_w, to_h)
+}
+
+/// `n` bytes that Phoenix frees, or null
+#[cfg(windows)]
+unsafe fn room(n: usize) -> *mut u8 {
+    let allocate: AllocateFn = std::mem::transmute(at(ALLOCATE));
+    let mut v = [1usize, 0, 0];
+    allocate(&mut v, n, 0, 1, 1);
+    if v[0] as u32 == 0 && v[1] == n { v[2] as *mut u8 } else { std::ptr::null_mut() }
+}
+#[cfg(target_os = "linux")]
+unsafe fn room(n: usize) -> *mut u8 {
+    memory::allocate_aligned(n, 1)
+}
+
+/// Whether `phoenixs` makes the bytes this makes, of a few small previews
+#[cfg(target_os = "linux")]
+unsafe fn agrees(phoenixs: ScaleFn) -> Result<(), String> {
+    for (from, to) in [([4, 3], [37, 23]), ([1, 5], [6, 40]), ([20, 32], [11, 8]), ([32, 18], [90, 51])] {
+        // Every kind of pixel: clear, see-through and solid
+        let rgba: Vec<u8> = (0..from[0] * from[1] * 4).map(|i: u32| if i % 4 == 3 { [0, 255, 90, 255, 201][(i / 4 % 5) as usize] } else { (i.wrapping_mul(2_654_435_761) >> 24) as u8 }).collect();
+        let n = bytes(rgba.len(), from, to).ok_or("odd sizes")?;
+        let mut own = vec![0u8; n];
+        enlarge(&rgba, from, to, &mut own);
+        let mut out = [0usize; 3];
+        phoenixs(&mut out, rgba.as_ptr(), rgba.len(), from[0], from[1], to[0], to[1]);
+        let [cap, at, len] = out;
+        if len != n || cap < len || at == 0 {
+            return Err("Phoenix's previews aren't made as expected".into());
+        }
+        let same = std::slice::from_raw_parts(at as *const u8, len) == own;
+        memory::release(at as *mut u8, cap, 1);
+        if !same {
+            return Err("Phoenix makes its previews differently".into());
+        }
+    }
+    Ok(())
+}
+
+/// After phoenix/memory.rs
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
+    if !memory::available() {
+        return Err("Phoenix's allocator isn't known".into());
+    }
+    put_in(img, crate::phoenix::views::preview(img)?)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn put_in(img: &Image, f: usize) -> Result<(), String> {
+    img.only_pointer(f)?;
+    agrees(std::mem::transmute::<usize, ScaleFn>(f))?;
+    crate::hook::install(&HOOK, img, f, scale as ScaleFn)?;
+    READY.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// The two pixels of the preview around a pixel of the picture, and how far it is to the second.
@@ -224,6 +295,56 @@ mod tests {
                 assert!(made(&rgba, from, to) == phoenixs(&rgba, from, to), "{from:?} to {to:?}");
             }
         }
+    }
+
+    /// Its pictures instead of Phoenix's, once they're known to be the same
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takes_phoenixs_place_only_with_the_same_pictures() {
+        static CAME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe fn give(out: *mut [usize; 3], made: &[u8]) -> *mut [usize; 3] {
+            let to = memory::allocate_aligned(made.len() + 5, 1);
+            to.copy_from_nonoverlapping(made.as_ptr(), made.len());
+            *out = [made.len() + 5, to as usize, made.len()];
+            out
+        }
+        #[inline(never)]
+        unsafe extern "C" fn phoenix(out: *mut [usize; 3], rgba: *const u8, len: usize, w: u32, h: u32, tw: u32, th: u32) -> *mut [usize; 3] {
+            CAME.fetch_add(1, Ordering::Relaxed);
+            give(out, &phoenixs(std::slice::from_raw_parts(rgba, len & !3), [w, h], [tw, th]))
+        }
+        #[inline(never)]
+        unsafe extern "C" fn other(out: *mut [usize; 3], rgba: *const u8, len: usize, w: u32, h: u32, tw: u32, th: u32) -> *mut [usize; 3] {
+            let mut made = phoenixs(std::slice::from_raw_parts(rgba, len & !3), [w, h], [tw, th]);
+            *made.last_mut().unwrap() ^= 1;
+            give(out, &made)
+        }
+        static THROUGH: [ScaleFn; 2] = [phoenix, other];
+        let through = |i: usize| unsafe { std::ptr::read_volatile(&THROUGH[i]) };
+        let picture = |rgba: &[u8], len: usize, [w, h]: [u32; 2], [tw, th]: [u32; 2]| unsafe {
+            let mut out = [0usize; 3];
+            assert_eq!(through(0)(&mut out, rgba.as_ptr(), len, w, h, tw, th), &raw mut out);
+            let made = std::slice::from_raw_parts(out[1] as *const u8, out[2]).to_vec();
+            memory::release(out[1] as *mut u8, out[0], 1);
+            made
+        };
+
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("evi-blur-test-{}", std::process::id()));
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, &root);
+        memory::for_tests();
+        let img = unsafe { Image::current() }.unwrap();
+        assert!(unsafe { put_in(&img, through(1) as usize) }.unwrap_err().contains("differently"));
+        unsafe { put_in(&img, through(0) as usize) }.unwrap();
+        CAME.store(0, Ordering::Relaxed);
+        let rgba = noise(32 * 24, 3, false);
+        assert!(picture(&rgba, rgba.len(), [32, 24], [300, 225]) == phoenixs(&rgba, [32, 24], [300, 225]));
+        assert_eq!(CAME.load(Ordering::Relaxed), 0);
+        // More pixels than it was told of: Phoenix's own business
+        assert!(picture(&rgba, rgba.len(), [32, 20], [30, 20]) == phoenixs(&rgba, [32, 20], [30, 20]));
+        assert_eq!(CAME.load(Ordering::Relaxed), 1);
+        READY.store(false, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

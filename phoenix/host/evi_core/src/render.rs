@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::comp;
 use crate::in_frame::Which;
 use crate::log;
-use crate::paint::{Painter, Rect};
+use crate::paint::{self, Painter, Rect};
 use crate::scan::Image;
 use crate::ui::{Input, Ui};
 use crate::pages;
@@ -37,6 +37,11 @@ pub(crate) fn open_plugin_dialog(id: String) {
     if let Ok(mut pending) = PENDING_DIALOG.lock() {
         *pending = Some(id);
     }
+    wake();
+}
+
+/// A plugin opened a dialog of its own
+pub(crate) fn dialog_opened() {
     wake();
 }
 
@@ -578,28 +583,19 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             _ if moving_with.is_some() => {
                 let (page, lay, s, opacity, c, r) = moving_with.unwrap();
-                use windows::Foundation::Numerics::Matrix3x2;
                 *PANE.lock().unwrap() = None;
                 TYPING.store(false, Ordering::Relaxed);
                 MODAL.store(false, Ordering::Relaxed);
                 shown_on = open.map(|o| o.hwnd).or(shown_on);
                 // Where Phoenix has it: scaled by s about its centre at rest, moved to where its centre is now
                 let (cx, cy, rx, ry) = (c[0] / scale, c[1] / scale, r[0] / scale, r[1] / scale);
-                ui.p.base.set(Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * rx, M32: cy - s * ry });
-                ui.p.set_transform(&Matrix3x2::identity());
-                ui.p.ctx.PushLayer(
-                    &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: lay.x, top: lay.y, right: lay.right(), bottom: lay.y + lay.h },
-                        opacity,
-                        maskTransform: Matrix3x2::identity(),
-                        ..Default::default()
-                    },
-                    None,
-                );
+                ui.p.base.set([s, 0.0, 0.0, s, cx - s * rx, cy - s * ry]);
+                ui.p.set_transform(&paint::IDENTITY);
+                ui.p.push_layer(lay, opacity);
                 ui.frame(page, lay, window, &Input::new(), dt);
-                ui.p.ctx.PopLayer();
-                ui.p.base.set(Matrix3x2::identity());
-                ui.p.set_transform(&Matrix3x2::identity());
+                ui.p.pop_layer();
+                ui.p.base.set(paint::IDENTITY);
+                ui.p.set_transform(&paint::IDENTITY);
                 followed = true;
             }
             Some(o) if closing.is_none() || o.page != closing.as_ref().unwrap().page || closing_cancelled(&o, scale, &mut last_s) => {
@@ -639,18 +635,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                     draw_closing(&mut ui, &mut closing, window, now, dt);
                 } else {
                 if moving {
-                    use windows::Foundation::Numerics::Matrix3x2;
-                    ui.p.base.set(Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-                    ui.p.set_transform(&Matrix3x2::identity());
-                    ui.p.ctx.PushLayer(
-                        &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                            contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: lay.x, top: lay.y, right: lay.right(), bottom: lay.y + lay.h },
-                            opacity: ((s - 0.9) / 0.1).clamp(0.0, 1.0),
-                            maskTransform: Matrix3x2::identity(),
-                            ..Default::default()
-                        },
-                        None,
-                    );
+                    ui.p.base.set(paint::scaled(s, cx, cy));
+                    ui.p.set_transform(&paint::IDENTITY);
+                    ui.p.push_layer(lay, ((s - 0.9) / 0.1).clamp(0.0, 1.0));
                 }
                 if !moving {
                     if lines_page != Some(o.page) {
@@ -663,9 +650,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 }
                 ui.frame(o.page, if moving || follow { lay } else { pane }, window, &input, dt);
                 if moving {
-                    ui.p.ctx.PopLayer();
-                    ui.p.base.set(windows::Foundation::Numerics::Matrix3x2::identity());
-                    ui.p.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
+                    ui.p.pop_layer();
+                    ui.p.base.set(paint::IDENTITY);
+                    ui.p.set_transform(&paint::IDENTITY);
                 }
                 HAND.store(ui.hand(), Ordering::Relaxed);
                 TYPING.store(ui.typing(), Ordering::Relaxed);
@@ -845,7 +832,6 @@ fn closing_cancelled(o: &pages::Open, scale: f32, last_s: &mut f32) -> bool {
 
 /// One frame of the close: the page scaled about its centre and faded, untouchable
 unsafe fn draw_closing(ui: &mut Ui, closing: &mut Option<Closing>, window: Rect, now: Instant, dt: f32) {
-    use windows::Foundation::Numerics::Matrix3x2;
     let Some(c) = closing.as_ref() else { return };
     let x = (now - c.start).as_secs_f32() / CLOSE;
     if x >= 1.0 {
@@ -855,19 +841,11 @@ unsafe fn draw_closing(ui: &mut Ui, closing: &mut Option<Closing>, window: Rect,
     let s = 1.0 - 0.1 * p;
     let lay = c.lay;
     let (cx, cy) = (lay.x + lay.w / 2.0, lay.y + lay.h / 2.0);
-    ui.p.base.set(Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-    ui.p.set_transform(&Matrix3x2::identity());
-    ui.p.ctx.PushLayer(
-        &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-            contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: lay.x, top: lay.y, right: lay.right(), bottom: lay.y + lay.h },
-            opacity: 1.0 - p,
-            maskTransform: Matrix3x2::identity(),
-            ..Default::default()
-        },
-        None,
-    );
+    ui.p.base.set(paint::scaled(s, cx, cy));
+    ui.p.set_transform(&paint::IDENTITY);
+    ui.p.push_layer(lay, 1.0 - p);
     ui.frame(c.page, lay, window, &Input::new(), dt);
-    ui.p.ctx.PopLayer();
-    ui.p.base.set(Matrix3x2::identity());
-    ui.p.set_transform(&Matrix3x2::identity());
+    ui.p.pop_layer();
+    ui.p.base.set(paint::IDENTITY);
+    ui.p.set_transform(&paint::IDENTITY);
 }

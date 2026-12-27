@@ -9,6 +9,7 @@
 //! url.ptr, url.len)`, which copies the URL. Found by what calls it: the media fetch's poll
 //! functions (panic locations in `crates/media/src\fetch.rs`) call it with `mov r8b,1` right after
 //! loading the method (`lea rdx,[rip+..]`), and it moves its URL pointer away first (`mov rdi,r9`).
+//! (Linux: `mov edx,1`, `lea rsi,[rip+..]`, and the URL in rcx and r8.)
 //!
 //! A kept file stands in for an attachment when its name is the attachment's id and an extension
 //! (`1583115334402048190.jpg`), in any plugin's kept files.
@@ -17,20 +18,25 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use retour::GenericDetour;
-
 use crate::log;
 use crate::scan::Image;
 
 type NewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, *const u8, usize) -> *mut u8;
-static HOOK: OnceLock<GenericDetour<NewFn>> = OnceLock::new();
+#[cfg(windows)]
+static HOOK: OnceLock<retour::GenericDetour<NewFn>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static HOOK: OnceLock<NewFn> = OnceLock::new();
+#[cfg(windows)]
+const FETCH: &[u8] = b"crates/media/src\\fetch.rs";
+#[cfg(target_os = "linux")]
+const FETCH: &[u8] = b"crates/media/src/fetch.rs";
 
 /// Attachment id -> (plugin, kept file's name)
 static INDEX: RwLock<Option<HashMap<u64, (String, String)>>> = RwLock::new(None);
 static SWAPPED: AtomicU64 = AtomicU64::new(0);
 
 fn search(img: &Image) -> Result<usize, String> {
-    let locs: Vec<usize> = img.panic_locations(b"crates/media/src\\fetch.rs").into_iter().map(|l| l.0).collect();
+    let locs: Vec<usize> = img.panic_locations(FETCH).into_iter().map(|l| l.0).collect();
     if locs.is_empty() {
         return Err("the media fetch's panic locations weren't found".into());
     }
@@ -41,6 +47,14 @@ fn search(img: &Image) -> Result<usize, String> {
     for f in fns {
         let Some((start, end)) = img.function_bounds(f) else { continue };
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+        #[cfg(target_os = "linux")]
+        for i in 0x20..code.len().saturating_sub(5) {
+            // mov edx,1; call, with lea rsi,[rip+..] (the method) shortly before
+            if code[i..i + 5] == [0xba, 1, 0, 0, 0] && code[i - 0x20..i].windows(3).any(|w| w == [0x48, 0x8d, 0x35]) {
+                targets.extend(img.goes_to(start + i + 5));
+            }
+        }
+        #[cfg(windows)]
         for i in 0x20..code.len().saturating_sub(8) {
             // mov r8b,1; call rel32, with lea rdx,[rip+..] (the method) shortly before
             if code[i..i + 4] != [0x41, 0xb0, 0x01, 0xe8] || !code[i - 0x20..i].windows(3).any(|w| w == [0x48, 0x8d, 0x15]) {
@@ -63,7 +77,12 @@ fn search(img: &Image) -> Result<usize, String> {
 fn is_new(img: &Image, f: usize) -> bool {
     let Some((start, end)) = img.function_bounds(f) else { return false };
     let head = unsafe { std::slice::from_raw_parts(start as *const u8, 0x40.min(end - start)) };
-    start == f && head.windows(3).any(|w| w == [0x4c, 0x89, 0xcf])
+    #[cfg(windows)]
+    let moves = head.windows(3).any(|w| w == [0x4c, 0x89, 0xcf]);
+    // Both the URL's pointer (rcx) and its length (r8) go elsewhere (`mov r,rcx`, `mov r,r8`)
+    #[cfg(target_os = "linux")]
+    let moves = [(0x48, 0xc8), (0x4c, 0xc0)].iter().all(|&(rex, from)| head.windows(3).any(|w| w[0] & 0xfe == rex && w[1] == 0x89 && w[2] & 0xf8 == from));
+    start == f && moves
 }
 
 pub fn find(img: &Image) -> Result<usize, String> {
@@ -73,7 +92,10 @@ pub fn find(img: &Image) -> Result<usize, String> {
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     load_index();
+    #[cfg(windows)]
     crate::hook::install(&HOOK, std::mem::transmute::<usize, NewFn>(f), hook as NewFn)?;
+    #[cfg(target_os = "linux")]
+    crate::hook::install(&HOOK, img, f, hook as NewFn)?;
     let n = INDEX.read().ok().and_then(|g| g.as_ref().map(|m| m.len())).unwrap_or(0);
     log(&format!("stand-in: Phoenix's requests are built at {:#x}; {n} kept attachments stand in for Discord's", f - img.base));
     Ok(())
@@ -129,8 +151,15 @@ pub fn attachment_id(url: &[u8]) -> Option<u64> {
     std::str::from_utf8(id).ok()?.parse().ok()
 }
 
+unsafe fn request_new(out: *mut u8, method: *const u8, flag: u8, ptr: *const u8, len: usize) -> *mut u8 {
+    #[cfg(windows)]
+    let r = HOOK.get().unwrap().call(out, method, flag, ptr, len);
+    #[cfg(target_os = "linux")]
+    let r = HOOK.get().unwrap()(out, method, flag, ptr, len);
+    r
+}
+
 unsafe extern "C" fn hook(out: *mut u8, method: *const u8, flag: u8, ptr: *const u8, len: usize) -> *mut u8 {
-    let orig = HOOK.get().unwrap();
     if !ptr.is_null() && (40..2048).contains(&len) {
         let url = std::slice::from_raw_parts(ptr, len);
         if let Some(id) = attachment_id(url) {
@@ -141,11 +170,11 @@ unsafe extern "C" fn hook(out: *mut u8, method: *const u8, flag: u8, ptr: *const
                     log(&format!("stand-in: Phoenix asked for attachment {id}; Evi's copy answers"));
                 }
                 // Request::new copies the URL: the local one only lives for the call
-                return orig.call(out, method, flag, local.as_ptr(), local.len());
+                return request_new(out, method, flag, local.as_ptr(), local.len());
             }
         }
     }
-    orig.call(out, method, flag, ptr, len)
+    request_new(out, method, flag, ptr, len)
 }
 
 #[cfg(test)]

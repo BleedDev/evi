@@ -17,7 +17,7 @@
 //! profile with too few fields) is used by UserProfile's map visitor, through a &str in a table;
 //! the visitor's one caller is the deserializer over text, whose one caller is the function hooked.
 //! Phoenix 2.0.102203 has no such function any more, for profiles or anything else: one function
-//! reads every answer, and Evi hooks that (seeds.rs).
+//! reads every answer, and Evi hooks that (seeds.rs). Linux's still has one for each type (linux.rs).
 //!
 //! Phoenix's badge directory ("Your badges", with levels and progress) is another request,
 //! GET /users/{id}/badges?with_progress (or /users/@me/badges), read by a function of the same shape
@@ -38,17 +38,27 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use retour::GenericDetour;
 use serde_json::{json, Value};
 
 use crate::log;
+use crate::rest::base64;
 use crate::scan::Image;
 
+mod reads;
+#[cfg(windows)]
 mod seeds;
-pub use seeds::{Kind, Seeds};
+// Where Phoenix reads its answers and asks for badges, and Evi's hooks there
+#[cfg(target_os = "linux")]
+#[path = "badges/linux.rs"]
+mod places;
+#[cfg(windows)]
+#[path = "badges/windows.rs"]
+mod places;
+pub use places::{find, find_path, Way};
+pub use reads::Kind;
 
 /// Each person's badges, as Phoenix's JSON wants them, keyed by Discord id
 static BY_USER: RwLock<Option<HashMap<String, Vec<Value>>>> = RwLock::new(None);
@@ -78,9 +88,6 @@ pub(crate) fn instead(json: *const u8, len: usize, change: impl FnOnce() -> Opti
 
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
-type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-static HOOK: OnceLock<GenericDetour<ReadFn>> = OnceLock::new();
-
 const NEEDLE: &[u8] = b"struct UserProfile with ";
 /// A check at least this often, in case evi.rest's event stream is down
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -109,19 +116,6 @@ fn key(id: &str) -> &str {
     }
 }
 
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
-
 /// A picture's type from its first bytes (evi.rest's are PNGs)
 fn mime(b: &[u8]) -> Option<&'static str> {
     match b {
@@ -140,7 +134,7 @@ fn wording(id: &str, info: &Value, since: Option<u64>) -> (String, String) {
     }
     if let Some((_, level)) = LEVELS.iter().find(|l| l.0 == id) {
         let line = match since {
-            Some(ms) => format!("Supporting Evi since {}", crate::tabs::store::format_day(crate::tabs::store::local_day(ms as f64))),
+            Some(ms) => format!("Supporting Evi since {}", crate::rest::format_day(crate::sys::local_day(ms as f64))),
             None => "Supports Evi. The badge levels up the longer they do.".into(),
         };
         return (format!("{level} Supporter"), line);
@@ -187,6 +181,14 @@ fn build(doc: &Value, icons: &HashMap<String, String>) -> HashMap<String, Vec<Va
     out
 }
 
+/// Evi's badges from now on: evi.rest's list, and its pictures by their URLs
+pub fn take(doc: Value, icons: &HashMap<String, String>) {
+    let by = build(&doc, icons);
+    log(&format!("badges: {} people have Evi badges ({} pictures)", by.len(), icons.len()));
+    *BY_USER.write().unwrap() = Some(by);
+    *DOC.write().unwrap() = Some(doc);
+}
+
 /// Fetches the list and its pictures, again when evi.rest says it changed; once, on a thread of its own
 pub fn start() {
     if STARTED.swap(1, Ordering::SeqCst) != 0 {
@@ -194,7 +196,7 @@ pub fn start() {
     }
     std::thread::spawn(|| {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build();
-        let url = format!("{}/badges", crate::tabs::store::api_base());
+        let url = format!("{}/badges", crate::rest::api_base());
         let mut icons: HashMap<String, String> = HashMap::new();
         let mut etag = String::new();
         let mut seen = u64::MAX;
@@ -245,10 +247,7 @@ pub fn start() {
                     Err(e) => log(&format!("badges: a badge's picture didn't load: {e}")),
                 }
             }
-            let by = build(&doc, &icons);
-            log(&format!("badges: {} people have Evi badges ({} pictures)", by.len(), icons.len()));
-            *BY_USER.write().unwrap() = Some(by);
-            *DOC.write().unwrap() = Some(doc);
+            take(doc, &icons);
             etag = tag;
         }
     });
@@ -315,71 +314,14 @@ unsafe fn profile_text(json: *const u8, len: usize) -> Option<(*const u8, usize)
     Some(keep(new))
 }
 
-unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let (json, len) = instead(json, len, || profile_text(json, len));
-    HOOK.get().unwrap().call(out, json, len)
-}
-
-/// How this Phoenix reads its answers' JSON
-pub enum Way {
-    /// A function for each type; this is the profile's
-    Readers(usize),
-    /// One function for every type (from 2.0.102203 on)
-    Seeds(Seeds),
-}
-
-impl Way {
-    /// Where profiles are read
-    pub fn profiles(&self) -> Result<Vec<usize>, String> {
-        match self {
-            Way::Readers(f) => Ok(vec![*f]),
-            Way::Seeds(s) => s.of(Kind::Profile),
-        }
-    }
-
-    /// Where the badge directory and single badges are read
-    pub fn badges(&self, img: &Image) -> Result<Vec<usize>, String> {
-        match self {
-            Way::Readers(f) => find_readers(img, *f),
-            Way::Seeds(s) => s.of(Kind::Badges),
-        }
+/// The JSON Phoenix reads as `kind` in place of the one that came, when Evi or a plugin changes it
+unsafe fn changed(kind: Kind, json: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    match kind {
+        Kind::Profile => profile_text(json, len),
+        Kind::Badges => directory_text(json, len),
+        Kind::Messages => crate::history::loaded_text(json, len),
     }
 }
-
-/// The older way first: the other is looked for only where there's no profile reader
-pub fn find(img: &Image) -> Result<Way, String> {
-    match find_reader(img) {
-        Ok(f) => Ok(Way::Readers(f)),
-        Err(old) => seeds::find(img).map(Way::Seeds).map_err(|e| format!("{old}; {e}")),
-    }
-}
-
-/// The function Phoenix reads a profile's JSON with
-fn find_reader(img: &Image) -> Result<usize, String> {
-    let s = img.find_rdata(NEEDLE).ok_or("no \"struct UserProfile with\" text")?;
-    // A &str to it: (ptr, len) in a table
-    let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(NEEDLE.len()) < 16).collect();
-    let mut visitors: Vec<usize> = entries.iter().filter_map(|&e| img.find_lea(e)).filter_map(|at| img.function_start(at)).collect();
-    visitors.dedup();
-    let [visitor] = visitors[..] else { return Err(format!("{} profile readers", visitors.len())) };
-    let one_caller = |f: usize, what: &str| -> Result<usize, String> {
-        match img.find_calls(f)[..] {
-            [c] => img.function_start(c).ok_or_else(|| format!("{what}: no function")),
-            ref l => Err(format!("{what}: {} callers", l.len())),
-        }
-    };
-    let text = one_caller(visitor, "the profile deserializer")?;
-    let read = one_caller(text, "the profile reader")?;
-    // The reader is small: text from the bytes, then the deserializer
-    let (start, end) = img.function_bounds(read).ok_or("no bounds")?;
-    if end - start > 0x100 {
-        return Err(format!("the profile reader is {} bytes, not a small one", end - start));
-    }
-    reader_shape(img, read).map(|_| read)
-}
-
-/// The profile reader's first bytes before Evi's hook replaced them (`reader_shape` compares with them)
-static PROFILE_HEAD: OnceLock<(usize, [u8; 0x20])> = OnceLock::new();
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     // On its own: the list Phoenix has kept can hold Evi's badges even when Evi can't add them now,
@@ -396,14 +338,35 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
 }
 
 unsafe fn install_profiles(img: &Image, way: &Way) -> Result<(), String> {
-    match way {
-        Way::Readers(f) => {
-            let _ = PROFILE_HEAD.set((*f, std::ptr::read(*f as *const [u8; 0x20])));
-            crate::hook::install(&HOOK, std::mem::transmute::<usize, ReadFn>(*f), read_hook)?;
-        }
-        Way::Seeds(s) => s.install(Kind::Profile)?,
+    let at = way.of(img, Kind::Profile)?;
+    way.install(img, Kind::Profile, &at)?;
+    log(&format!("badges: reading profiles at {}", offsets(img, &at)));
+    Ok(())
+}
+
+/// Phoenix asks for a badge list: `tag` 1 is someone's (`id`), else yours
+pub fn asked(tag: usize, id: u64) {
+    ASKED.store(if tag == 1 { id } else { ME }, Ordering::SeqCst);
+}
+
+/// The function writing a badges request's path, from its `/users/{}/badges` pieces
+fn path_writer(img: &Image) -> Result<usize, String> {
+    let s = img.find_rdata(PATH_PIECES).ok_or("no /users/{}/badges path")?;
+    let at = img.find_lea(s).ok_or("nothing writes the /users/{}/badges path")?;
+    let f = img.function_start(at).ok_or("no function")?;
+    let (start, end) = img.function_bounds(f).ok_or("no bounds")?;
+    if end - start > 0x200 {
+        return Err(format!("the badges path writer is {} bytes, not a small one", end - start));
     }
-    log(&format!("badges: reading profiles at {}", offsets(img, &way.profiles()?)));
+    Ok(f)
+}
+
+unsafe fn install_directory(img: &Image, way: &Way) -> Result<(), String> {
+    let readers = way.of(img, Kind::Badges)?;
+    let path = find_path(img)?;
+    places::install_path(img, path).map_err(|e| format!("path {e}"))?;
+    way.install(img, Kind::Badges, &readers).map_err(|e| format!("reader {e}"))?;
+    log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", offsets(img, &readers), path - img.base));
     Ok(())
 }
 
@@ -415,14 +378,17 @@ pub fn offsets(img: &Image, at: &[usize]) -> String {
 // ---- Saving the directory's order and hidden badges
 
 type ListFn = unsafe extern "C" fn(*mut c_void, *const u32, *const u32) -> *mut c_void;
-static LIST_HOOK: OnceLock<GenericDetour<ListFn>> = OnceLock::new();
 /// Where the "display_order" and "hidden_badges" calls return to
 static ORDER_RET: AtomicUsize = AtomicUsize::new(0);
 static HIDDEN_RET: AtomicUsize = AtomicUsize::new(0);
 /// What goes to evi.rest next: (order, hidden), sent together a moment after the save
 static PENDING: Mutex<(Option<Vec<Value>>, Option<Vec<Value>>)> = Mutex::new((None, None));
 static SENDING: AtomicUsize = AtomicUsize::new(0);
+/// (on Windows texts end; on Linux another follows)
+#[cfg(windows)]
 const SETTINGS_PATH: &[u8] = b"/users/@me/badges/settings\x00";
+#[cfg(target_os = "linux")]
+const SETTINGS_PATH: &[u8] = b"/users/@me/badges/settings";
 /// "display_" and "hidden_b", as the code writes them (8 bytes at a time)
 const DISPLAY_IMM: u64 = u64::from_le_bytes(*b"display_");
 const HIDDEN_IMM: u64 = u64::from_le_bytes(*b"hidden_b");
@@ -487,7 +453,7 @@ fn send_soon() {
                 }
             }
         }
-        match crate::tabs::store::api_request("PUT", "/me/badges", Some(body)) {
+        match crate::rest::api_request("PUT", "/me/badges", Some(body)) {
             Ok(_) => {
                 log("badges: your Evi badges' order and hidden ones saved");
                 crate::stream::BADGES_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -498,7 +464,6 @@ fn send_soon() {
 }
 
 unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const u32, ret: usize) -> *mut c_void {
-    let orig = LIST_HOOK.get().unwrap();
     let which = if ret == ORDER_RET.load(Ordering::Relaxed) {
         Some(false)
     } else if ret == HIDDEN_RET.load(Ordering::Relaxed) {
@@ -507,7 +472,7 @@ unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const 
         None
     };
     let n = if begin.is_null() || end < begin { 0 } else { end.offset_from(begin) as usize };
-    let (Some(hidden), true) = (which, n < 4096) else { return orig.call(out, begin, end) };
+    let (Some(hidden), true) = (which, n < 4096) else { return places::make_list(out, begin, end) };
     let list = std::slice::from_raw_parts(begin, n);
     let theirs: Vec<u32> = list.iter().copied().filter(|&id| id < FIRST_ID).collect();
     // Only when Evi's badges are in play (as on desktop): a Discord-only save leaves evi.rest alone
@@ -522,25 +487,17 @@ unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const 
         send_soon();
     }
     if theirs.len() == n {
-        return orig.call(out, begin, end);
+        return places::make_list(out, begin, end);
     }
     let r = theirs.as_ptr_range();
-    orig.call(out, r.start, r.end)
-}
-
-/// Passes where the call returns to (the caller's [rsp]) as a 4th argument
-#[unsafe(naked)]
-unsafe extern "C" fn list_entry(_out: *mut c_void, _begin: *const u32, _end: *const u32) -> *mut c_void {
-    core::arch::naked_asm!("mov r9, [rsp]", "jmp {hook}", hook = sym list_hook)
+    places::make_list(out, r.start, r.end)
 }
 
 unsafe fn install_save(img: &Image) -> Result<(), String> {
     let (f, order, hidden) = find_save(img)?;
-    ORDER_RET.store(order + 5, Ordering::SeqCst);
-    HIDDEN_RET.store(hidden + 5, Ordering::SeqCst);
-    let d = GenericDetour::<ListFn>::new(std::mem::transmute::<usize, ListFn>(f), list_entry).map_err(|e| format!("hook: {e}"))?;
-    let _ = LIST_HOOK.set(d);
-    LIST_HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
+    ORDER_RET.store(order + places::CALL, Ordering::SeqCst);
+    HIDDEN_RET.store(hidden + places::CALL, Ordering::SeqCst);
+    places::install_list(img, f)?;
     log(&format!("badges: Phoenix's badge settings lists made at {:#x} (order {:#x}, hidden {:#x})", f - img.base, order - img.base, hidden - img.base));
     Ok(())
 }
@@ -551,24 +508,20 @@ pub fn find_save(img: &Image) -> Result<(usize, usize, usize), String> {
     let at = img.find_lea(s).ok_or("nothing uses /users/@me/badges/settings")?;
     let (start, end) = img.function_bounds(at).ok_or("no bounds")?;
     let code = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
-    // The two calls: each after its key's first 8 bytes (mov reg, imm64) and `lea r8,[base+index*4]`
+    // The two calls: each after its key's first 8 bytes (mov reg, imm64) and the list's end, a
+    // `lea reg,[base+index*4]`
     let imm_before = |site: usize, imm: u64| -> bool {
         let from = site.saturating_sub(0x60).max(start) - start;
         code[from..site - start].windows(8).any(|w| u64::from_le_bytes(w.try_into().unwrap()) == imm)
     };
     let lea_end_before = |site: usize| -> bool {
         let from = site.saturating_sub(0x20).max(start) - start;
-        // REX.W+R, 8D, modrm r8 with a SIB, SIB scale 4
-        code[from..site - start].windows(4).any(|w| (0x4C..=0x4F).contains(&w[0]) && w[1] == 0x8D && w[2] == 0x04 && (w[3] & 0xC0) == 0x80)
+        code[from..site - start].windows(4).any(places::is_list_end)
     };
     let mut sites: Vec<(usize, usize)> = Vec::new();
-    for i in 0..code.len().saturating_sub(5) {
-        if code[i] != 0xE8 {
-            continue;
-        }
-        let site = start + i;
-        let target = img.rel32_target(site + 1);
-        if !img.contains(target) || !lea_end_before(site) {
+    for site in start..end.saturating_sub(places::CALL) {
+        let Some(target) = places::list_call(img, site) else { continue };
+        if !lea_end_before(site) {
             continue;
         }
         sites.push((site, target));
@@ -596,10 +549,6 @@ const ME: u64 = 0;
 const NOBODY: u64 = u64::MAX;
 static DIR_ADDED: AtomicUsize = AtomicUsize::new(0);
 static ONE_READ: AtomicUsize = AtomicUsize::new(0);
-
-type PathFn = unsafe extern "C" fn(*mut c_void, usize, u64) -> *mut c_void;
-static PATH_HOOK: OnceLock<GenericDetour<PathFn>> = OnceLock::new();
-static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The first number of Evi's badges: Discord's are small
 const FIRST_ID: u32 = 4_000_000_000;
@@ -798,129 +747,6 @@ unsafe fn directory_text(json: *const u8, len: usize) -> Option<(*const u8, usiz
     }
     let asked = ASKED.load(Ordering::SeqCst);
     with_directory(std::slice::from_raw_parts(json, len), asked, crate::discord::me(), now_ms()).map(keep)
-}
-
-unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let (json, len) = instead(json, len, || directory_text(json, len));
-    READERS[slot].get().unwrap().call(out, json, len)
-}
-
-macro_rules! reader_hooks {
-    ($($name:ident = $slot:expr),*) => {
-        $(unsafe extern "C" fn $name(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void { dir_read($slot, out, json, len) })*
-        const READER_HOOKS: [ReadFn; 4] = [$($name),*];
-    };
-}
-reader_hooks!(dir_read_0 = 0, dir_read_1 = 1, dir_read_2 = 2, dir_read_3 = 3);
-
-/// The path of a badges request: `tag` 1 is someone's (`id`), else yours
-unsafe extern "C" fn path_hook(out: *mut c_void, tag: usize, id: u64) -> *mut c_void {
-    ASKED.store(if tag == 1 { id } else { ME }, Ordering::SeqCst);
-    PATH_HOOK.get().unwrap().call(out, tag, id)
-}
-
-/// The function writing a badges request's path, from its `/users/{}/badges` pieces
-pub fn find_path(img: &Image) -> Result<usize, String> {
-    let s = img.find_rdata(PATH_PIECES).ok_or("no /users/{}/badges path")?;
-    let at = img.find_lea(s).ok_or("nothing writes the /users/{}/badges path")?;
-    let f = img.function_start(at).ok_or("no function")?;
-    let (start, end) = img.function_bounds(f).ok_or("no bounds")?;
-    if end - start > 0x200 {
-        return Err(format!("the badges path writer is {} bytes, not a small one", end - start));
-    }
-    Ok(f)
-}
-
-/// Phoenix's readers of badge JSON (the directory's list and a single badge): functions shaped as the
-/// profile reader `profile` is, up Badge's visitor's callers
-fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
-    let s = img.find_rdata(BADGE_NEEDLE).ok_or("no \"struct Badge with\" text")?;
-    let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(BADGE_NEEDLE.len()) < 16).collect();
-    let mut visitors: Vec<usize> = entries.iter().filter_map(|&e| img.find_lea(e)).filter_map(|at| img.function_start(at)).collect();
-    visitors.dedup();
-    let [visitor] = visitors[..] else { return Err(format!("{} badge visitors", visitors.len())) };
-    let is_reader = reader_shape(img, profile)?;
-    let mut readers = Vec::new();
-    let mut seen = HashSet::from([visitor]);
-    let mut level = vec![visitor];
-    for _ in 0..8 {
-        let mut next = Vec::new();
-        for f in level {
-            for c in img.find_calls(f) {
-                let Some(g) = img.function_start(c) else { continue };
-                if !seen.insert(g) || seen.len() > 40 {
-                    continue;
-                }
-                if is_reader(g) {
-                    if g != profile {
-                        readers.push(g);
-                    }
-                } else {
-                    next.push(g);
-                }
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        level = next;
-    }
-    match readers.len() {
-        0 => Err("no badge readers".into()),
-        n if n > READERS.len() => Err(format!("{n} badge readers")),
-        _ => Ok(readers),
-    }
-}
-
-/// Whether a function is a JSON reader shaped as the profile reader `profile` is: its first bytes,
-/// up to its call turning the bytes into text, to the same function
-/// Any small function that starts by calling the text function the profile reader calls (its
-/// first call, in its first 0x20 bytes): readers of other types, whose prologue saves other
-/// registers (Phoenix 101989's message history reader pushes one register fewer)
-pub fn text_reader(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool + '_, String> {
-    let shape: [u8; 0x20] = match PROFILE_HEAD.get() {
-        Some((at, head)) if *at == profile => *head,
-        _ => unsafe { std::ptr::read(profile as *const [u8; 0x20]) },
-    };
-    let call = shape.iter().position(|&b| b == 0xE8).filter(|&i| (8..=0x18).contains(&i)).ok_or("the profile reader isn't the shape expected")?;
-    let text_fn = img.rel32_target(profile + call + 1);
-    Ok(move |f: usize| {
-        if !img.function_bounds(f).is_some_and(|(a, b)| a == f && b - a <= 0x100) {
-            return false;
-        }
-        let b = unsafe { std::slice::from_raw_parts(f as *const u8, 0x20) };
-        (5..0x1b).find(|&i| b[i] == 0xE8 && img.rel32_target(f + i + 1) == text_fn).is_some()
-    })
-}
-
-fn reader_shape(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool + '_, String> {
-    // Once hooked, its first bytes are a jump to Evi: the ones from before
-    let shape: [u8; 0x20] = match PROFILE_HEAD.get() {
-        Some((at, head)) if *at == profile => *head,
-        _ => unsafe { std::ptr::read(profile as *const [u8; 0x20]) },
-    };
-    let call = shape.iter().position(|&b| b == 0xE8).filter(|&i| (8..=0x18).contains(&i)).ok_or("the profile reader isn't the shape expected")?;
-    let text_fn = img.rel32_target(profile + call + 1);
-    Ok(move |f: usize| {
-        let b = unsafe { std::slice::from_raw_parts(f as *const u8, call + 5) };
-        b[..call] == shape[..call] && b[call] == 0xE8 && img.rel32_target(f + call + 1) == text_fn
-    })
-}
-
-unsafe fn install_directory(img: &Image, way: &Way) -> Result<(), String> {
-    let readers = way.badges(img)?;
-    let path = find_path(img)?;
-    crate::hook::install(&PATH_HOOK, std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path {e}"))?;
-    match way {
-        Way::Readers(_) => {
-            for (i, &r) in readers.iter().enumerate() {
-                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader {e}"))?;
-            }
-        }
-        Way::Seeds(s) => s.install(Kind::Badges)?,
-    }
-    log(&format!("badges: Phoenix's badge list read at {}, its path at {:#x}", offsets(img, &readers), path - img.base));
-    Ok(())
 }
 
 #[cfg(test)]

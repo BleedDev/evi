@@ -2,21 +2,31 @@
 use super::{lists, marks, READY};
 use crate::{
     gpui_abi::PhxString,
-    native_ui::{at, offset, Arg, Check, Extra, Group, Layout, Site},
+    native_ui::{at, offset},
 };
+#[cfg(windows)]
+use crate::native_ui::{Arg, Check, Extra, Group, Layout, Site};
 use evi_plugin::{Place, Slot};
 use std::{ffi::c_void, sync::atomic::Ordering};
 
+#[cfg(windows)]
 const MEMBER_SITE: usize = 0x0ddd_7c52;
+#[cfg(windows)]
 const MEMBER_NAME: usize = 0x0dde_0c5d;
 const DIV_NEW: usize = 0x06c3_f7f0;
+#[cfg(windows)]
 /// Phoenix has it several times over: the one the chat header calls
 const DIV_NEW_CALL: usize = 0x05f0_e56d;
+#[cfg(windows)]
 const DIV_SIZE: usize = 0x1253_13ea;
+#[cfg(windows)]
 const DIV_ROW: usize = 0x1254_dda2;
+#[cfg(windows)]
 const DIV_CENTER: usize = 0x1254_e0cb;
+#[cfg(windows)]
 const DIV_GAP: usize = 0x0824_36d5;
 const DIV_APPEND: usize = 0x1250_c5e7;
+#[cfg(windows)]
 const DIV_MIN_WIDTH: usize = 0x1253_46fd;
 
 const RVA_DIV_INNER: usize = 0x0b01_ece0;
@@ -24,8 +34,10 @@ const RVA_DIV_PUSH_CHILD: usize = 0x0ae2_e1a0;
 const RVA_ICON_BUILD: usize = 0x0a04_54ca;
 const RVA_ICON_INTO_ANY: usize = 0x0062_1a1a;
 const RVA_HEADER_FN: usize = 0x05f0_b874;
+#[cfg(windows)]
 const RVA_HEADER_SITE: usize = 0x05f0_e556;
 
+#[cfg(windows)]
 const EVIDENCE: &[Check] = &[
     // Chat header & retained div helpers
     (0x05f0_dc4c, &[0x48, 0x89, 0x8d, 0xd0, 5, 0, 0]),
@@ -87,6 +99,13 @@ const EVIDENCE: &[Check] = &[
     (lists::IMG_INTO_ANY_CALL - 0xb, &[0x48, 0x8d, 0x8d, 0x10, 5, 0, 0, 0x48, 0x8d, 0x55, 0xa8, 0xe8, 0xa4, 5, 0x85, 2]),
 ];
 
+#[cfg(not(windows))]
+#[path = "linux.rs"]
+pub(super) mod linux;
+#[cfg(not(windows))]
+pub(crate) use linux::group;
+
+#[cfg(windows)]
 pub(crate) fn group() -> Group {
     Group {
         name: "native_person_rows",
@@ -118,8 +137,12 @@ type DivPushChildFn = unsafe extern "C" fn(*mut c_void, *const [u8; 32]);
 type IconBuildFn = unsafe extern "C" fn(*mut [u8; 0xa8], *const PhxString, f32, u8) -> *mut [u8; 0xa8];
 type IconIntoAnyFn = unsafe extern "C" fn(*mut [u8; 32], *mut [u8; 0xa8]) -> *mut [u8; 32];
 
+#[cfg(not(windows))]
+use linux::kept::append_marks;
+
+#[cfg(windows)]
 unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], member: bool) {
-    if urls.is_empty() || (member && (*div_out).is_null()) || !crate::native_ui::menu::available() {
+    if urls.is_empty() || (member && (*div_out).is_null()) || !crate::gpui_abi::memory::available() {
         return;
     }
     let div_inner: DivInnerFn = std::mem::transmute(at(RVA_DIV_INNER));
@@ -158,7 +181,7 @@ unsafe fn append_marks(div_out: &mut *mut c_void, urls: &[std::sync::Arc<str>], 
 }
 
 pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
-    if div.is_null() || !READY.load(Ordering::Acquire) {
+    if div.is_null() || !super::kept_ready() {
         return div;
     }
     std::panic::catch_unwind(|| {
@@ -171,10 +194,16 @@ pub(crate) unsafe fn retained_pin(div: *mut u8, priority: usize) -> *mut u8 {
     .unwrap_or(div)
 }
 
+type MemberName = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+
+#[cfg(windows)]
 unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64) -> *mut c_void {
-    let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(at(MEMBER_NAME));
-    let mut name = original(div, tags);
-    if READY.load(Ordering::Acquire) {
+    let original: MemberName = std::mem::transmute(at(MEMBER_NAME));
+    named_member(original(div, tags), user)
+}
+
+unsafe fn named_member(mut name: *mut c_void, user: u64) -> *mut c_void {
+    if super::kept_ready() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let urls: Vec<_> = marks(user, Place::MemberList).into_iter().filter_map(|(_, m)| m.url()).collect();
             append_marks(&mut name, &urls, true);
@@ -183,23 +212,29 @@ unsafe extern "C" fn member_name(div: *mut c_void, tags: *mut c_void, user: u64)
     name
 }
 
+/// `children`: what's before the time, and the time
+unsafe fn header_marks(message: u64, children: *mut *mut c_void) {
+    let Some(user) = crate::discord::people::header_author(message) else { return };
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for (slot, icon) in marks(user, Place::ChatHeader) {
+        if let Some(url) = icon.url() {
+            if slot == Slot::AfterTimestamp { after.push(url); } else { before.push(url); }
+        }
+    }
+    append_marks(&mut *children, &before, false);
+    let timestamp = children.add(1);
+    if !(*timestamp).is_null() {
+        append_marks(&mut *timestamp, &after, false);
+    }
+}
+
+#[cfg(windows)]
 unsafe extern "C" fn header_detour(style: *mut c_void, name: *mut c_void, prefix: *mut c_void, children: *mut *mut c_void) -> *mut c_void {
     let orig: HeaderFn = std::mem::transmute(at(RVA_HEADER_FN));
     if !children.is_null() && READY.load(Ordering::Acquire) {
         let _ = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let msg = children.cast::<u8>().wrapping_offset((offset(0x05f0_dc4c, 0x5d0) - offset(0x05f0_e50b, 0x430)) as isize).cast::<u64>().read_unaligned();
-            let Some(user) = crate::discord::people::header_author(msg) else { return };
-            let (mut before, mut after) = (Vec::new(), Vec::new());
-            for (slot, icon) in marks(user, Place::ChatHeader) {
-                if let Some(url) = icon.url() {
-                    if slot == Slot::AfterTimestamp { after.push(url); } else { before.push(url); }
-                }
-            }
-            append_marks(&mut *children, &before, false);
-            let timestamp = children.add(1);
-            if !(*timestamp).is_null() {
-                append_marks(&mut *timestamp, &after, false);
-            }
+            header_marks(msg, children);
         }));
     }
     orig(style, name, prefix, children)

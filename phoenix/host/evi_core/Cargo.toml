@@ -16,11 +16,54 @@ serde = { version = "1", features = ["derive"] }
 evi_plugin = { path = "../../evi_plugin" }
 # Reading Phoenix's code to find the same places in every build (places/)
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
-retour = { version = "0.3", default-features = false }
 # Reading Phoenix's own message cache (messages.rs); bundled, so nothing to install
 rusqlite = { version = "0.37", features = ["bundled"] }
 
-[dependencies.windows]
+[target.'cfg(not(windows))'.dependencies]
+# Pictures, which Windows decodes itself (sys/pictures.rs)
+png = "0.18"
+zune-jpeg = "0.5"
+gif = "0.14"
+image-webp = "0.2"
+# Drawing text without DirectWrite (paint/soft.rs): shaping, glyphs, and which way it runs
+swash = "0.2.10"
+skrifa = "0.50"
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+retour = { version = "0.3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Finding bytes in 370 MB of program quickly (image/)
+memchr = "2"
+# Moving a function's first instructions elsewhere (hook/patch.rs)
+iced-x86 = { version = "1.22", default-features = false, features = ["encoder", "block_encoder"] }
+# A release's .tar.gz (update.rs)
+flate2 = "1"
+# The window Evi's pages are in (surface/x11.rs), and what's asked of the X server without one
+x11rb = { version = "0.13.2", features = ["cursor", "shm", "sync", "xinput", "xkb"] }
+# (rustls has it already)
+ring = "0.17"
+
+# To press keys in tests
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13.2", features = ["xtest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# The window Evi's pages are in (surface/cocoa.rs). These have Apple's own declarations, so what's called
+# there is checked as it's built
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "objc2-core-graphics", "NSAppearance", "NSApplication", "NSButton", "NSControl", "NSCursor", "NSDragging", "NSEvent", "NSFontManager", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSText", "NSTextInputClient", "NSTrackingArea", "NSView", "NSWindow", "NSSound"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSRange", "NSString", "NSThread", "NSURL"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Foundation_Numerics",
@@ -55,3 +98,10 @@ features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ]
+
+[dev-dependencies]
+# Discord's two ways to compress gateway messages (gateway/tests.rs)
+flate2 = "1"
+zstd = { version = "0.13", default-features = false }
+# Finding what was logged about a message (gateway/tests.rs)
+fancy-regex = "0.21"

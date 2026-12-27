@@ -26,6 +26,13 @@ pub(crate) fn available() -> bool {
         && crate::native_rows::owns(evi_plugin::Place::DmList)
 }
 
+#[cfg(not(windows))]
+#[path = "linux/composer_actions.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub(super) use linux::group;
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "native_composer_actions",
@@ -68,6 +75,7 @@ unsafe extern "C" fn detour(out: *mut Div, parent: *mut Div, button_strip: *mut 
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn group_structure() {
         let g = group();

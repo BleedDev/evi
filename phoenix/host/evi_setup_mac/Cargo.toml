@@ -1,0 +1,26 @@
+# evi: puts Evi into Discord Phoenix on a Mac and takes it out again. Its own workspace: the signing
+# library brings many crates nothing else needs.
+[workspace]
+members = ["probe"]
+
+[package]
+name = "evi_setup_mac"
+version = "0.4.0"
+edition = "2021"
+
+[[bin]]
+name = "evi"
+path = "src/main.rs"
+
+[dependencies]
+# Signs a Mac program without a Mac or Xcode. Without its features: no notarizing, no smart cards
+apple-codesign = { version = "=0.29.0", default-features = false }
+plist = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+strip = true

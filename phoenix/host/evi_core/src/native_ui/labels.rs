@@ -14,6 +14,13 @@ const ROW: usize = 0x03be_676b;
 const RETAINED: usize = 0x0004_3eb7;
 const FRIEND: usize = 0x0a41_b46e;
 
+#[cfg(not(windows))]
+#[path = "linux/labels.rs"]
+pub(super) mod linux;
+#[cfg(not(windows))]
+pub(super) use linux::group;
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "lookup",
@@ -299,6 +306,17 @@ unsafe extern "C" fn retained(row: *mut u8, text: *const u8, id: u64, name: *con
     original(row, text)
 }
 
+/// (the frame there has a friend's name and user apart)
+#[cfg(not(windows))]
+unsafe extern "C" fn friend(row: *mut u8, app: *const u8, user: u64, name: *const u8) -> *mut u8 {
+    let original: Builder = std::mem::transmute(at(FRIEND));
+    if READY.load(Ordering::Acquire) {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| arc(Kind::User, user, name.cast::<*const u8>().read_unaligned(), name.add(8).cast::<usize>().read_unaligned())));
+    }
+    original(row, app)
+}
+
+#[cfg(windows)]
 unsafe extern "C" fn friend(row: *mut u8, app: *const u8, info: *const u8) -> *mut u8 {
     let original: Builder = std::mem::transmute(at(FRIEND));
     if READY.load(Ordering::Acquire) {

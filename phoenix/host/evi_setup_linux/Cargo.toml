@@ -1,0 +1,20 @@
+# `evi`: puts Evi for Phoenix into Discord on Linux and takes it out again, without root. libevi.so is
+# inside, so a release is this one program. Does nothing on other systems.
+[package]
+name = "evi_setup_linux"
+version = "0.4.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "evi"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+serde_json = "1"
+# Looking for a newer Evi (evi_core's update.rs)
+ureq = { version = "2", features = ["json"] }
+flate2 = "1"
+# (what ureq has already) for its checksum
+ring = "0.17"

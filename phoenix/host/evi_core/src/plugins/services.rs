@@ -32,6 +32,9 @@ pub(crate) use panel::run;
 pub(crate) use panel::{flush, input, mount_icon_pressed, run_local, valid_arguments};
 
 pub(super) fn supported(resource: &Resource) -> bool {
+    if matches!(resource, Resource::Shortcut { global: false, .. }) && !crate::sys::IN_WINDOW {
+        return false;
+    }
     match resource {
         Resource::Sound { name, mode } => sounds::accepts(name, mode),
         Resource::Look(evi_plugin::extensions::Look::PhoenixFonts { .. }) => crate::native_ui::fonts::available(),
@@ -71,6 +74,8 @@ pub(super) fn supported(resource: &Resource) -> bool {
         Resource::MessageClick | Resource::DoubleTap(_) => false,
         Resource::Shortcut { keys, global: false } => gestures::supported(keys),
         Resource::Shortcut { keys, global: true } => hotkeys::supported(keys),
+        #[cfg(target_os = "linux")]
+        Resource::Command(_) if !crate::native_commands::available() => false,
         Resource::Command(c) => c.icon.is_none(),
         _ => false,
     }
@@ -313,7 +318,7 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::KeysHeld => gestures::modifiers()?,
         Query::OnlineFriends => json!(crate::discord::friends::online()),
         Query::Version => json!(env!("CARGO_PKG_VERSION")),
-        Query::LocalOffset(ms) => json!(offset(ms).ok_or_else(|| Error::Invalid("timestamp outside Windows range".into()))?),
+        Query::LocalOffset(ms) => json!(crate::sys::offset_at(ms).ok_or_else(|| Error::Invalid("timestamp out of range".into()))?),
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
@@ -400,20 +405,6 @@ fn key(s: &str) -> Option<String> {
     }
     let bytes = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)).collect::<Result<Vec<_>, _>>().ok()?;
     String::from_utf8(bytes).ok()
-}
-
-fn offset(ms: u64) -> Option<i64> {
-    use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::*};
-    let ticks = ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?;
-    let mut file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        FileTimeToSystemTime(&file, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
-        SystemTimeToFileTime(&local, &mut file).ok()?;
-    }
-    let here = ((file.dwHighDateTime as i64) << 32) | file.dwLowDateTime as i64;
-    Some(here.checked_sub(i64::try_from(ticks).ok()?)? / 600_000_000)
 }
 
 pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {

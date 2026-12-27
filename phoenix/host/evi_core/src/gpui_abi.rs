@@ -7,6 +7,12 @@ use std::{
     sync::Mutex,
 };
 
+// Phoenix's allocator
+#[cfg(windows)]
+pub(crate) use crate::native_ui::menu as memory;
+#[cfg(target_os = "linux")]
+pub(crate) use crate::phoenix::memory;
+
 pub(crate) unsafe fn rd<T: Copy>(p: *const u8, offset: usize) -> T {
     ptr::read_unaligned(p.add(offset).cast::<T>())
 }
@@ -33,7 +39,7 @@ pub(crate) unsafe fn read_smol_bytes<'a>(p: *const u8, max_len: usize) -> Option
     (len <= max_len).then(|| std::slice::from_raw_parts(ptr, len))
 }
 
-/// `read_smol_bytes` without asking Windows whether the memory is readable, for strings Phoenix
+/// `read_smol_bytes` without asking the system whether the memory is readable, for strings Phoenix
 /// itself hands to a function Evi wraps (they're live for the call). Those run for every text and
 /// row of every frame, and the two `VirtualQuery` calls took 40% of Phoenix's UI thread
 /// (2026-12-22). Never for an address Evi worked out or found by searching.
@@ -83,9 +89,9 @@ pub(crate) unsafe fn write_smol(
         ptr::copy_nonoverlapping(inline.as_ptr(), out, 24);
         return true;
     }
-    if use_native && crate::native_ui::menu::available() {
+    if use_native && memory::available() {
         ptr::write_bytes(out, 0, 24);
-        crate::native_ui::menu::smol(out, s);
+        memory::smol(out, s);
         return true;
     }
     let Some(static_s) = intern(s) else { return false };
@@ -110,7 +116,7 @@ pub(crate) fn intern_capped(store: &Mutex<Vec<&'static str>>, cap: usize, s: &st
     Some(leaked)
 }
 
-/// Phoenix's Rust `String` layout (`cap`, `ptr`, `len`) on Windows x64.
+/// Phoenix's Rust `String` layout (`cap`, `ptr`, `len`), the same on Windows and Linux x64.
 #[repr(C)]
 pub(crate) struct PhxString {
     pub cap: usize,
@@ -136,10 +142,10 @@ impl PhxString {
         if s.is_empty() {
             return Some(Self { cap: 0, ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 });
         }
-        if !crate::native_ui::menu::available() {
+        if !memory::available() {
             return None;
         }
-        let ptr = crate::native_ui::menu::allocate_aligned(s.len(), 1);
+        let ptr = memory::allocate_aligned(s.len(), 1);
         if ptr.is_null() {
             return None;
         }
@@ -183,10 +189,10 @@ pub(crate) struct OwnedRc<T> {
 
 impl<T> OwnedRc<T> {
     pub(crate) unsafe fn new(value: T) -> Option<Self> {
-        if !crate::native_ui::menu::available() {
+        if !memory::available() {
             return None;
         }
-        let owner = crate::native_ui::menu::allocate(size_of::<RcOwner<T>>()).cast::<RcOwner<T>>();
+        let owner = memory::allocate(size_of::<RcOwner<T>>()).cast::<RcOwner<T>>();
         if owner.is_null() {
             return None;
         }

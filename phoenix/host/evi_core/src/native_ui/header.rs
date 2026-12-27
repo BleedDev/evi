@@ -23,6 +23,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, LazyLock},
 };
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ScreenToClient,
@@ -69,6 +70,13 @@ impl IconMount {
     }
 }
 
+#[cfg(not(windows))]
+#[path = "linux/header.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub(super) use linux::group;
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "native_header_actions",
@@ -121,6 +129,25 @@ unsafe extern "C" fn drop_click(data: *mut c_void) {
     }));
 }
 
+/// Where the press was, in the window's pixels
+#[cfg(windows)]
+unsafe fn pressed_at(hwnd: isize, _event: *const u8) -> (i32, i32) {
+    let mut pt = POINT::default();
+    if hwnd != 0 && GetCursorPos(&mut pt).is_ok() && ScreenToClient(HWND(hwnd as _), &mut pt).as_bool() {
+        (pt.x, pt.y)
+    } else {
+        (0, 0)
+    }
+}
+
+/// The event says it, in the window's own measure
+#[cfg(not(windows))]
+unsafe fn pressed_at(window: *const c_void, event: *const u8) -> (i32, i32) {
+    let [x, y] = event.cast::<[f32; 2]>().read_unaligned();
+    let scale = crate::frame::window_size(window as usize).map_or(1.0, |s| s[2]);
+    ((x * scale) as i32, (y * scale) as i32)
+}
+
 unsafe extern "C" fn on_mouse_up(
     data: *mut c_void,
     event: *const u8,
@@ -144,15 +171,10 @@ unsafe extern "C" fn on_mouse_up(
         }
         let click = &*data.cast::<IconClick>();
         let hwnd = crate::pages::main_hwnd().unwrap_or(0);
-        let mut pt = POINT::default();
-        let (x, y) = if hwnd != 0
-            && GetCursorPos(&mut pt).is_ok()
-            && ScreenToClient(HWND(hwnd as _), &mut pt).as_bool()
-        {
-            (pt.x, pt.y)
-        } else {
-            (0, 0)
-        };
+        #[cfg(windows)]
+        let (x, y) = pressed_at(hwnd, event);
+        #[cfg(not(windows))]
+        let (x, y) = pressed_at(window, event);
         let anchor = HeaderAnchor {
             window: hwnd as u64,
             left: (x - 16).max(0),
@@ -167,6 +189,10 @@ unsafe extern "C" fn on_mouse_up(
 }
 
 unsafe fn attach_mouse_up(div: &mut Div, mount: IconMount, icon: HeaderIcon) {
+    listen(div, || Box::into_raw(Box::new(IconClick { mount, icon })) as usize)
+}
+
+unsafe fn listen(div: &mut Div, click: impl FnOnce() -> usize) {
     let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
     let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(at(VEC_GROW_DYN_FN));
     let interactivity = interactivity_fn(div);
@@ -184,8 +210,7 @@ unsafe fn attach_mouse_up(div: &mut Div, mount: IconMount, icon: HeaderIcon) {
         return;
     }
     let vt: *const gpui_abi::DynVt = &*MOUSE_UP_VT;
-    let boxed = Box::into_raw(Box::new(IconClick { mount, icon }));
-    buf.add(len).write([boxed as usize, vt as usize]);
+    buf.add(len).write([click(), vt as usize]);
     vec_ptr.add(16).cast::<usize>().write(len + 1);
 }
 
@@ -301,5 +326,40 @@ mod tests {
         assert_eq!(vt.0[2], 1);
         assert_ne!(vt.0[0], 0);
         assert_eq!(vt.0[3], vt.0[5]);
+    }
+    #[cfg(not(windows))]
+    mod linux {
+        use super::*;
+
+        unsafe extern "C" fn mouse(div: *mut Div) -> *mut u8 {
+            div.cast::<*mut u8>().read()
+        }
+        unsafe extern "C" fn grow(list: *mut u8) {
+            let more: &'static mut [[usize; 2]; 4] = Box::leak(Box::new([[0; 2]; 4]));
+            list.cast::<usize>().write(4);
+            list.add(8).cast::<*mut [usize; 2]>().write(more.as_mut_ptr());
+        }
+
+        #[test]
+        fn a_buttons_click_goes_in_the_elements_list() {
+            super::super::super::stand_in(&[(DIV_INTERACTIVITY, mouse as *const () as usize), (VEC_GROW_DYN_FN, grow as *const () as usize)]);
+            let mut element = [0usize; 0x100];
+            let mut div: Div = unsafe { std::mem::zeroed() };
+            unsafe {
+                (&mut div as *mut Div).cast::<*mut usize>().write(element.as_mut_ptr());
+                listen(&mut div, || 8);
+                listen(&mut div, || 16);
+            }
+            let [room, list, n] = [0, 1, 2].map(|i| element[MOUSE_UP_VEC_OFF / 8 + i]);
+            assert_eq!((room, n), (4, 2));
+            let calls = (&*MOUSE_UP_VT as *const gpui_abi::DynVt) as usize;
+            assert_eq!(unsafe { (list as *const [[usize; 2]; 2]).read() }, [[8, calls], [16, calls]]);
+        }
+
+        #[test]
+        fn a_press_is_where_the_event_says() {
+            let event = [12.6f32, 40.0, 0.0, 0.0];
+            assert_eq!(unsafe { pressed_at(std::ptr::null(), event.as_ptr().cast()) }, (12, 40));
+        }
     }
 }

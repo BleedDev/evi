@@ -4,6 +4,9 @@ use evi_plugin::extensions::Look;
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, RwLock};
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
+/// What Phoenix itself takes. Evi's window has it to itself here, and isn't drawn while it's closed
+#[cfg(not(windows))]
+static PHOENIX_DIRTY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static FONTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
@@ -13,6 +16,11 @@ pub(crate) fn append(to: &mut Vec<String>) {
 
 pub(crate) fn changed() {
     DIRTY.store(true, Ordering::Release);
+    #[cfg(not(windows))]
+    {
+        PHOENIX_DIRTY.store(true, Ordering::Release);
+        crate::pages::wake();
+    }
     crate::render::wake();
 }
 
@@ -20,29 +28,56 @@ pub(in crate::plugins) fn has_sheet(state: &crate::plugins::people::People) -> b
     state.registry.entries().any(|(_, _, r)| matches!(r, Resource::Look(_) | Resource::ViewerZoom(_)))
 }
 
-// Refresh once after a plugin finishes mutating handles.
-pub(crate) fn flush(painter: &mut crate::paint::Painter) {
-    if !DIRTY.swap(false, Ordering::AcqRel) { return; }
-    let (mut sheets, mut families, mut zoom, mut native_fonts) = (Vec::new(), None, None, None);
+/// What the plugins on ask for, the last one winning
+#[derive(Default)]
+struct Asked {
+    sheets: Vec<String>,
+    families: Option<[String; 2]>,
+    zoom: Option<evi_plugin::extensions::ui::ViewerZoom>,
+    native_fonts: Option<[[u8; 24]; 2]>,
+}
+
+fn asked() -> Option<Asked> {
+    let mut a = Asked::default();
     {
-        let Ok(loaded) = LOADED.read() else { return };
+        let loaded = LOADED.read().ok()?;
         for plugin in loaded.iter() {
             let Ok(state) = plugin.ctx.people.lock() else { continue };
             if !state.current() { continue; }
             for (_, _, r) in state.registry.entries() {
                 match r {
-                    Resource::Look(Look::Css(css)) => sheets.push(css.clone()),
-                    Resource::Look(Look::Fonts { main, mono }) => families = Some([main.clone(), mono.clone()]),
-                    Resource::Look(Look::PhoenixFonts { main, mono }) => native_fonts = crate::native_ui::fonts::pair(main, mono),
-                    Resource::ViewerZoom(z) => zoom = Some(*z),
+                    Resource::Look(Look::Css(css)) => a.sheets.push(css.clone()),
+                    Resource::Look(Look::Fonts { main, mono }) => a.families = Some([main.clone(), mono.clone()]),
+                    Resource::Look(Look::PhoenixFonts { main, mono }) => a.native_fonts = crate::native_ui::fonts::pair(main, mono),
+                    Resource::ViewerZoom(z) => a.zoom = Some(*z),
                     _ => {}
                 }
             }
         }
     }
+    Some(a)
+}
+
+// Refresh once after a plugin finishes mutating handles.
+pub(crate) fn flush(painter: &mut crate::paint::Painter) {
+    if !DIRTY.swap(false, Ordering::AcqRel) { return; }
+    let Some(asked) = asked() else { return };
+    painter.set_families(asked.families.clone());
+    #[cfg(windows)]
+    to_phoenix(asked);
+}
+
+/// The same for Phoenix, by the pages' worker
+#[cfg(not(windows))]
+pub(crate) fn flush_phoenix() {
+    if PHOENIX_DIRTY.swap(false, Ordering::AcqRel) {
+        if let Some(asked) = asked() { to_phoenix(asked); }
+    }
+}
+
+fn to_phoenix(Asked { sheets, zoom, native_fonts, .. }: Asked) {
     crate::native_ui::fonts::configure(native_fonts);
     crate::native_ui::viewer::configure(zoom);
-    painter.set_families(families);
     let Ok(mut active) = ACTIVE.write() else { return };
     if *active != sheets {
         *active = sheets;
@@ -85,24 +120,7 @@ pub(super) fn fonts() -> Result<Vec<String>, Error> {
     if let Ok(cache) = FONTS.lock() {
         if let Some(names) = cache.as_ref() { return Ok(names.clone()); }
     }
-    use windows::Win32::Graphics::DirectWrite::*;
-    let fail = || Error::Failed("can't list installed fonts".into());
-    let mut names = Vec::new();
-    unsafe {
-        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|_| fail())?;
-        let mut collection = None;
-        factory.GetSystemFontCollection(&mut collection, false).map_err(|_| fail())?;
-        let collection = collection.ok_or_else(fail)?;
-        for i in 0..collection.GetFontFamilyCount() {
-            let Ok(family) = collection.GetFontFamily(i).and_then(|f| f.GetFamilyNames()) else { continue };
-            let mut buf = [0u16; 256];
-            if family.GetString(0, &mut buf).is_ok() {
-                if let Some(len) = buf.iter().position(|&c| c == 0).filter(|&n| n > 0) {
-                    names.push(String::from_utf16_lossy(&buf[..len]));
-                }
-            }
-        }
-    }
+    let mut names = crate::sys::font_families().ok_or_else(|| Error::Failed("can't list installed fonts".into()))?;
     names.sort();
     names.dedup();
     if let Ok(mut cache) = FONTS.lock() { *cache = Some(names.clone()); }
@@ -115,6 +133,7 @@ mod tests {
 
     #[test]
     fn scoped_themes() {
+        let _alone = crate::discord::fixture_alone();
         let ctx = HostCtx::new("colours");
         let call = |c: Call| serde_json::from_str::<Answer>(&super::exchange(&ctx, &serde_json::to_string(&c).unwrap())).unwrap();
         let register = |css: &str| call(Call::Register { tag: 1, resource: Resource::Look(Look::Css(css.into())) });

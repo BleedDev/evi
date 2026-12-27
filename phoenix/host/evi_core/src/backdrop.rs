@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FO
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG};
 
 use crate::log;
-use crate::tabs::wallpaper::{image_rect, mul, Look, Wp};
+use crate::tabs::wallpaper::{image_rect, Look, Wp};
 
 /// One window's wallpaper layer
 #[derive(Clone)]
@@ -436,7 +436,7 @@ unsafe fn draw(ctx: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, natural: (f32, f
     // The bitmap's pixels to where they land: scaled to the box, centred, turned
     let place = Matrix3x2 { M11: dw / bw, M12: 0.0, M21: 0.0, M22: dh / bh, M31: cx - dw / 2.0, M32: cy - dh / 2.0 };
     let turn = Matrix3x2::rotation(w.look.rotation, cx, cy);
-    ctx.SetTransform(&mul(&place, &turn));
+    ctx.SetTransform(&(place * turn));
     if w.blur > 0.0 {
         if let Ok(effect) = ctx.CreateEffect(&CLSID_D2D1GaussianBlur) {
             effect.SetInput(0, bitmap, true);

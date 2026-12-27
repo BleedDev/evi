@@ -13,7 +13,7 @@ impl Mark {
     pub(crate) fn data_url(&self) -> Option<String> { Self::png(&self.pixels) }
 
     pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
-        Some(format!("data:image/png;base64,{}", crate::badges::base64(&pixels.encode_png().ok()?)))
+        Some(format!("data:image/png;base64,{}", crate::rest::base64(&pixels.encode_png().ok()?)))
     }
 
     pub(crate) fn named(name: &str, token: &str, tip: &str) -> Option<Self> {

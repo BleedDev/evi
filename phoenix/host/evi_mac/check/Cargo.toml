@@ -1,0 +1,11 @@
+[workspace]
+# Not for users: reads the Mac's Phoenix from its file, on any PC, with Evi's own code for it, and tries
+# Evi's hooks on it where there's an Apple-like processor (or qemu). See tools/mac/check.sh
+[package]
+name = "evi_mac_check"
+version = "0.0.0"
+edition = "2021"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+serde_json = "1"

@@ -20,10 +20,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::Foundation::Numerics::Matrix3x2;
 
 use crate::log;
-use crate::paint::{Colour, Rect};
+use crate::paint::{self, Colour, Rect};
 use crate::tabs::inbox::{kind_icon, parse_notes, Link, Note};
 use crate::ui::{ts, Input, Ui};
 
@@ -93,7 +92,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed { announcements: None, notes: None })
 static FEED_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn fetch_announcements() {
-    match crate::tabs::store::api_request("GET", "/announcements", None) {
+    match crate::rest::api_request("GET", "/announcements", None) {
         Ok(v) => {
             FEED.lock().unwrap().announcements = Some(parse_announcements(&v));
             FEED_GEN.fetch_add(1, Ordering::SeqCst);
@@ -104,7 +103,7 @@ fn fetch_announcements() {
 }
 
 fn fetch_inbox() {
-    let notes = match crate::tabs::store::api_request("GET", "/me/notifications", None) {
+    let notes = match crate::rest::api_request("GET", "/me/notifications", None) {
         Ok(v) => parse_notes(v.get("notifications")),
         // Not linked to an account, or offline: what it had stays, and a first answer counts as
         // nothing new (everything after it is)
@@ -220,6 +219,18 @@ pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool
     drop(queue);
     crate::render::wake();
     true
+}
+
+/// What plugins said while nothing showed it, taken: (title, body). None where the user wants no pop-ups
+#[cfg(target_os = "linux")]
+pub(crate) fn unseen() -> Vec<(String, String)> {
+    let said: Vec<Toast> = PLUGIN_TOASTS.try_lock().map_or(Vec::new(), |mut q| q.drain(..).collect());
+    if said.is_empty() {
+        return Vec::new();
+    }
+    let data = crate::data::Data::load();
+    let wanted = data.flag("liveToasts", true) && data.flag("phoenixPluginAlerts", true);
+    said.into_iter().filter(|_| wanted).map(|t| (t.title, t.body)).collect()
 }
 
 struct Current {
@@ -417,7 +428,7 @@ impl Ui {
         } else {
             // Oldest first
             for x in fresh.into_iter().rev() {
-                let from = format!("Evi \u{b7} {}", crate::tabs::store::time_ago(x.at));
+                let from = format!("Evi \u{b7} {}", crate::rest::time_ago(x.at));
                 let open = x.link.clone().map_or(Open::Inbox, Open::Note);
                 n.waiting.push_back(Toast::new(x.id.clone(), x.kind, from, x.title.clone(), x.body.clone(), open));
             }
@@ -438,7 +449,7 @@ impl Ui {
             }
             let on = self.data.settings.pointer(&format!("/plugins/{}/enabled", p.id)).and_then(Value::as_bool).unwrap_or(p.enabled_by_default);
             // Remembered even when it was off: turning it on later isn't news of a pull
-            kept.insert(key.clone(), json!(crate::tabs::store::now_ms()));
+            kept.insert(key.clone(), json!(crate::rest::now_ms()));
             if on {
                 let name = if p.name.is_empty() { p.id.clone() } else { p.name.clone() };
                 due.push(Toast::new(format!("pull:{key}"), "broken", "Evi".into(), format!("{name} was turned off by Evi"), pull.reason.clone(), Open::Plugins));
@@ -483,23 +494,15 @@ impl Ui {
         rects
     }
 
-    unsafe fn push_card(&self, r: Rect, opacity: f32, dx: f32, dy: f32, s: f32) {
+    fn push_card(&self, r: Rect, opacity: f32, dx: f32, dy: f32, s: f32) {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx + dx, M32: cy - s * cy + dy });
-        self.p.ctx.PushLayer(
-            &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: r.x - 16.0, top: r.y - 16.0, right: r.right() + 16.0, bottom: r.bottom() + 24.0 },
-                opacity,
-                maskTransform: Matrix3x2::identity(),
-                ..Default::default()
-            },
-            None,
-        );
+        self.p.set_transform(&paint::then(&paint::scaled(s, cx, cy), &[1.0, 0.0, 0.0, 1.0, dx, dy]));
+        self.p.push_layer(Rect::new(r.x - 16.0, r.y - 16.0, r.w + 32.0, r.h + 40.0), opacity);
     }
 
-    unsafe fn pop_card(&self) {
-        self.p.ctx.PopLayer();
-        self.p.set_transform(&Matrix3x2::identity());
+    fn pop_card(&self) {
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
     }
 
     /// A card as Discord's popouts are: its background, border and a soft shadow under it
@@ -556,7 +559,7 @@ impl Ui {
         if opacity < 1.0 || closing.is_some() {
             self.animating = true;
         }
-        unsafe { self.push_card(r, opacity, 0.0, dy, s) };
+        self.push_card(r, opacity, 0.0, dy, s);
         self.card(r);
         let icon_c = self.c.brand;
         self.p.circle(x + 12.0 + 16.0, y + 12.0 + 16.0, 16.0, icon_c.alpha(0.18));
@@ -583,7 +586,7 @@ impl Ui {
             log(&format!("notices: announcement {} closed", a.id));
             close = true;
         }
-        unsafe { self.pop_card() };
+        self.pop_card();
         if close {
             if let Some(c) = self.notices.current.as_mut() {
                 c.closing = Some(now);
@@ -664,7 +667,7 @@ impl Ui {
                     self.animating = true;
                 }
             }
-            unsafe { self.push_card(r, opacity, dx, 0.0, s) };
+            self.push_card(r, opacity, dx, 0.0, s);
             self.card(r);
             let live = t.closing.is_none();
             let main = if live { self.hit(Rect::new(x, y, w - 8.0 - 32.0 - 4.0, h)) } else { Default::default() };
@@ -691,7 +694,7 @@ impl Ui {
                 self.p.text_lines(&t.body, text_x, ty + 2.0, text_w, &body_s, 3);
             }
             let closed = self.icon_button(&format!("toast:{}:x", t.key), "close", x + w - 8.0 - 32.0, y + 8.0);
-            unsafe { self.pop_card() };
+            self.pop_card();
             if live {
                 if closed {
                     acted = Some((i, false));
@@ -707,6 +710,9 @@ impl Ui {
             self.notices.toasts[i].closing = Some(now);
             self.animating = true;
             if open {
+                if !matches!(t.open, Open::Note(_)) {
+                    self.go = Some(("plugins", None));
+                }
                 match t.open {
                     Open::Note(link) => self.inbox_open(&link),
                     Open::Inbox => {

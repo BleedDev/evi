@@ -11,13 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::DirectWrite::*;
 
 use crate::data;
-use crate::paint::{Colour, Rect};
+use crate::paint::{self, Colour, Rect};
 use crate::ui::{ts, Ui};
 
 // ---- the model (src/shared/themeEditor.ts) ----------------------------------------------------------
@@ -1096,27 +1092,9 @@ struct Shot {
     data: String,
 }
 
-/// Asks for an image with Windows' own open dialog, on its own thread
+/// Asks for an image with the system's own open dialog, on its own thread
 fn choose_image() -> Result<Option<Shot>, String> {
-    use windows::core::{w, HSTRING};
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::*;
-    let path = unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-        let filter = [COMDLG_FILTERSPEC { pszName: w!("Images"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp") }];
-        let _ = dialog.SetFileTypes(&filter);
-        let _ = dialog.SetTitle(&HSTRING::from("Choose image"));
-        if dialog.Show(None).is_err() {
-            return Ok(None);
-        }
-        let item = dialog.GetResult().map_err(|e| e.to_string())?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| e.to_string())?;
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
-    };
+    let Some(path) = crate::sys::pick_open(0, "Choose image", "Images", "*.png;*.jpg;*.jpeg;*.webp")? else { return Ok(None) };
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let starts = |m: &[u8]| bytes.starts_with(m);
     let kind = if starts(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
@@ -1136,57 +1114,11 @@ fn choose_image() -> Result<Option<Shot>, String> {
 }
 
 fn clipboard_text() -> String {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return String::new();
-        }
-        let mut out = String::new();
-        if let Ok(h) = GetClipboardData(13) {
-            let g = HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let max = GlobalSize(g) / 2;
-                let mut n = 0;
-                while n < max && *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                let _ = GlobalUnlock(g);
-            }
-        }
-        let _ = CloseClipboard();
-        out.replace("\r\n", "\n").replace('\r', "\n")
-    }
+    crate::sys::read_clipboard().replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn set_clipboard_text(text: &str) -> bool {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let mut ok = false;
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(g);
-                ok = SetClipboardData(13, HANDLE(g.0)).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(HGLOBAL(g.0));
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+    crate::sys::set_clipboard(&crate::sys::native_lines(text))
 }
 
 /// UTF-16 position of byte index `b` in `s`, and back
@@ -1291,7 +1223,7 @@ pub struct State {
     /// The page's scroll as this tab left it last frame: put back while something holds the wheel
     page_scroll: Option<(f32, f32)>,
     css_scroll: (f32, f32),
-    css_layout: Option<(String, IDWriteTextLayout, f32, f32)>,
+    css_layout: Option<(String, paint::Layout, f32, f32)>,
 }
 
 impl Default for State {
@@ -2046,24 +1978,7 @@ impl Ui {
         let subtle = mix_ok(col(TEXT), 0.5, col(MUTED));
         let r = Rect::new(x, y, w, h);
         // Everything inside the card's rounded corners
-        let mask = unsafe {
-            self.p.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }, radiusX: 12.0, radiusY: 12.0 }).ok()
-        };
-        if let Some(m) = &mask {
-            unsafe {
-                self.p.ctx.PushLayer(
-                    &D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() },
-                        geometricMask: std::mem::ManuallyDrop::new(Some(m.clone().into())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: 1.0,
-                        ..Default::default()
-                    },
-                    None,
-                );
-            }
-        }
+        self.p.push_rounded(r, 12.0);
         self.p.fill(r, 0.0, col(FRAME));
         // Servers
         let sx = x + 12.0;
@@ -2157,9 +2072,7 @@ impl Ui {
         let bs = ts(13.0, 500, Colour::hex("#ffffff"), 16.0);
         let bw = self.p.measure("Message", &bs);
         self.p.text("Message", btn.x + (btn.w - bw) / 2.0, btn.y + 5.0, btn.w, &bs, false);
-        if mask.is_some() {
-            unsafe { self.p.ctx.PopLayer() };
-        }
+        self.p.pop_layer();
         self.p.stroke(r, 12.0, 1.0, self.c.border_group);
         y + h
     }
@@ -2301,13 +2214,8 @@ impl Ui {
             caret -= 1;
         }
         let hit_pos = |mx: f32, my: f32| -> usize {
-            let mut trailing = windows::Win32::Foundation::BOOL(0);
-            let mut inside = windows::Win32::Foundation::BOOL(0);
-            let mut m = DWRITE_HIT_TEST_METRICS::default();
-            unsafe {
-                let _ = layout.HitTestPoint(mx - tx, my - ty, &mut trailing, &mut inside, &mut m);
-            }
-            let u = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+            let (at, behind, _) = layout.at(mx - tx, my - ty);
+            let u = at.start + if behind { at.length } else { 0 };
             byte_at(text, u).min(text.len())
         };
         if resp.clicked || (self.pressed && resp.hover) {
@@ -2322,12 +2230,8 @@ impl Ui {
         let mut out = text.to_string();
         let mut changed = false;
         if focused {
-            let caret_point = |s: &str, c: usize, layout: &IDWriteTextLayout| -> (f32, f32) {
-                let (mut px, mut py) = (0.0f32, 0.0f32);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                unsafe {
-                    let _ = layout.HitTestTextPosition(utf16_at(s, c), false, &mut px, &mut py, &mut m);
-                }
+            let caret_point = |s: &str, c: usize, layout: &paint::Layout| -> (f32, f32) {
+                let (px, py, _) = layout.caret(utf16_at(s, c), false);
                 (px, py)
             };
             for &ch in &self.input.chars.clone() {
@@ -2400,13 +2304,8 @@ impl Ui {
                         let (px, py) = caret_point(&out, caret, &l);
                         let ny = if k == 38 { py - s.line / 2.0 } else { py + s.line * 1.5 };
                         if ny >= 0.0 {
-                            let mut trailing = windows::Win32::Foundation::BOOL(0);
-                            let mut inside = windows::Win32::Foundation::BOOL(0);
-                            let mut m = DWRITE_HIT_TEST_METRICS::default();
-                            unsafe {
-                                let _ = l.HitTestPoint(px, ny, &mut trailing, &mut inside, &mut m);
-                            }
-                            let u = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+                            let (at, behind, _) = l.at(px, ny);
+                            let u = at.start + if behind { at.length } else { 0 };
                             caret = byte_at(&out, u).min(out.len());
                         } else {
                             caret = 0;
@@ -2435,11 +2334,7 @@ impl Ui {
                 self.p.draw_layout(&layout, tx, ty, self.c.strong);
             }
             if focused && (self.caret_t % 1.06) < 0.53 {
-                let (mut px, mut py) = (0.0f32, 0.0f32);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                unsafe {
-                    let _ = layout.HitTestTextPosition(utf16_at(&out, caret), false, &mut px, &mut py, &mut m);
-                }
+                let (px, py, _) = layout.caret(utf16_at(&out, caret), false);
                 self.p.fill(Rect::new(tx + px, ty + py, 1.0, s.line), 0.0, self.c.strong);
             }
         }
@@ -2481,18 +2376,8 @@ impl Ui {
         // Discord's popout motion: fades and grows from 95%, from the swatch's side
         let s = 0.95 + 0.05 * t;
         let (ox, oy) = (r.right() - 76.0, if py >= anchor.bottom() { r.y } else { r.bottom() });
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: ox - s * ox, M32: oy - s * oy });
-            self.p.ctx.PushLayer(
-                &D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F { left: r.x - 12.0, top: r.y - 12.0, right: r.right() + 12.0, bottom: r.bottom() + 16.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, ox, oy));
+        self.p.push_layer(Rect::new(r.x - 12.0, r.y - 12.0, r.w + 24.0, r.h + 28.0), t);
         for i in 0..6 {
             let f = i as f32;
             self.p.fill(Rect::new(r.x - f, r.y - f + 6.0, r.w + 2.0 * f, r.h + 2.0 * f), 8.0 + f, Colour([0.0, 0.0, 0.0, 0.05]));
@@ -2581,10 +2466,8 @@ impl Ui {
         } else {
             self.editor_hex("te:pick-hex", Rect::new(chip.right() + 8.0, fy, r.right() - 12.0 - chip.right() - 8.0, 40.0));
         }
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
 
         // The popover's hex field and the row's follow each other
         let typed = self.text.get("te:pick-hex").cloned().unwrap_or_default();
@@ -2610,21 +2493,8 @@ impl Ui {
 
     /// A rounded rect filled with a linear gradient, across (or down)
     fn editor_gradient(&self, r: Rect, radius: f32, stops: &[(f32, Colour)], across: bool) {
-        unsafe {
-            let stops: Vec<D2D1_GRADIENT_STOP> = stops
-                .iter()
-                .map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: c.0[0], g: c.0[1], b: c.0[2], a: c.0[3] } })
-                .collect();
-            let rt: &ID2D1RenderTarget = &self.p.ctx;
-            let Ok(collection) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: D2D_POINT_2F { x: r.x, y: r.y },
-                endPoint: if across { D2D_POINT_2F { x: r.right(), y: r.y } } else { D2D_POINT_2F { x: r.x, y: r.bottom() } },
-            };
-            let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &collection) else { return };
-            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }, radiusX: radius, radiusY: radius };
-            self.p.ctx.FillRoundedRectangle(&rr, &brush);
-        }
+        let (x1, y1) = if across { (r.right(), r.y) } else { (r.x, r.bottom()) };
+        self.p.gradient(r, radius, stops, paint::Gradient::Linear(r.x, r.y, x1, y1));
     }
 
     // ---- dialogs ----------------------------------------------------------------------------------
@@ -2698,18 +2568,8 @@ impl Ui {
         self.tabs.editor.dialog_rect = Some(r);
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let real = self.mouse;
         if !open {
             self.mouse = None;
@@ -2726,10 +2586,8 @@ impl Ui {
             Ask::Publish => self.editor_publish_body(x + 24.0, y + 16.0 + 36.0 + 12.0, w - 48.0, true),
         };
         self.p.unclip();
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         // A press on the backdrop closes it
         if open && !self.tabs.editor.ask_fresh && self.pressed && !r.contains(self.press_at.0, self.press_at.1) && view.contains(self.press_at.0, self.press_at.1) {
             self.tabs.editor.ask_open = false;

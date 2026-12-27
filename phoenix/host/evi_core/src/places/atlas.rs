@@ -1,6 +1,6 @@
 //! What Evi knows about Phoenix's code from the build it was written against: each function it needs
 //! (as steps, code.rs), and who calls or uses what. Made by `atlas` (bin/atlas.rs), kept in Evi.
-use super::code::{leads_to, memory, mix, run, Memory, Program, Step, RUN};
+use super::code::{memory, mix, run, Memory, Program, Step, RUN};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub struct Function {
@@ -199,7 +199,7 @@ impl Atlas {
             });
             for &(start, end, own) in &p.functions {
                 p.decode(start, end, |i| {
-                    let Some(to) = leads_to(i) else { return };
+                    let Some(to) = p.leads_to(i) else { return };
                     if new.contains(&to) {
                         users.get_mut(&to).unwrap().push((own, i.ip() as u32, 0));
                     }

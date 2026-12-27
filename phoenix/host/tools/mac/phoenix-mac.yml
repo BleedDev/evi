@@ -1,0 +1,88 @@
+# Evi for Phoenix on the Mac: not switched on. To use it, copy it to .github/workflows/ of the
+# repository, where this checkout is phoenix/host. Started by hand only; it publishes nothing.
+name: Phoenix on Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      discord:
+        description: Phoenix build to try Evi in (empty = don't)
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  HOST: phoenix/host
+
+jobs:
+  setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: $HOST/tools/mac/build.sh test --release
+      - run: $HOST/tools/mac/release.sh
+      # First whether macOS lets the load test do what hooks need, then Evi itself (Apple's processors only)
+      - name: Evi in Discord's own app
+        if: inputs.discord != ''
+        env:
+          VERSION: ${{ inputs.discord }}
+        run: |
+          $HOST/tools/mac/plugins.sh . "$RUNNER_TEMP/plugins" message-logger last-seen silent-typing
+          $HOST/tools/mac/real-app.sh "$VERSION" "$HOST/evi_setup_mac/target/mac" "$RUNNER_TEMP/plugins"
+      - uses: actions/upload-artifact@v7
+        if: matrix.os == 'macos-latest'
+        with:
+          name: evi-setup-mac-test
+          path: ${{ env.HOST }}/evi_setup_mac/target/mac/
+
+  # (Not on an Intel Mac: Evi reads Apple's processors' code only so far, and stays out of Phoenix there)
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --locked -p evi_core -p evi_chain
+        working-directory: ${{ env.HOST }}
+      - name: Hook engine, signed as Discord will be
+        if: "!cancelled()"
+        env:
+          CARGO: --locked
+        run: $HOST/tools/mac/hooks.sh
+
+  # Evi's hooks with the Mac's Phoenix's own code running through them, on a Linux with such a processor
+  code:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tests, and Phoenix's own code
+        env:
+          VERSION: ${{ inputs.discord }}
+        run: |
+          app=
+          [ -z "$VERSION" ] || app=$($HOST/tools/mac/get-app.sh "$VERSION" arm64 "$RUNNER_TEMP/app")
+          $HOST/tools/mac/check.sh $app
+
+  plugins:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: $HOST/tools/mac/plugins.sh . "$RUNNER_TEMP/plugins" message-logger last-seen silent-typing
+      - uses: actions/upload-artifact@v7
+        with:
+          name: evi-plugins-mac-test
+          path: ${{ runner.temp }}/plugins/

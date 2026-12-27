@@ -17,20 +17,15 @@
 //! handed on; a reader of anything else that holds messages leaves its JSON as it is. From
 //! 2.0.102203 on, one function reads every answer: badges/seeds.rs finds and hooks it.
 
-use std::collections::HashSet;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use retour::GenericDetour;
 use serde_json::Value;
 
-use crate::badges::{Kind, Way};
+use crate::badges::{offsets, Kind, Way};
 use crate::log;
 use crate::scan::Image;
 
-type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
 /// JSON handed to Phoenix in place of Discord's, kept for good: nothing tells Evi when Phoenix is
 /// done with what it borrows from it
 static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
@@ -39,9 +34,6 @@ static CHANGED: AtomicUsize = AtomicUsize::new(0);
 
 pub const NEEDLE: &[u8] = b"struct Message with ";
 pub const EVENT: &str = "LOAD_MESSAGES_SUCCESS";
-/// Functions on the way up are small (deserializers and their glue); the big ones are features
-const MAX_FN: usize = 0x400;
-
 /// The event plugins get for a list of messages, or None when it isn't one
 fn as_event(json: &[u8]) -> Option<Vec<u8>> {
     let start = json.iter().position(|b| !b.is_ascii_whitespace())?;
@@ -75,11 +67,6 @@ fn list_of(event: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(list).ok()
 }
 
-unsafe fn read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
-    let (json, len) = crate::badges::instead(json, len, || loaded_text(json, len));
-    READERS[slot].get().unwrap().call(out, json, len)
-}
-
 /// `to_plugins`, timed: only what plugins add, not Phoenix's own read
 pub unsafe fn loaded_text(json: *const u8, len: usize) -> Option<(*const u8, usize)> {
     crate::cost::time(&crate::cost::HISTORY, || to_plugins(json, len, crate::plugins::gateway))
@@ -108,76 +95,16 @@ unsafe fn to_plugins(json: *const u8, len: usize, ask: impl FnOnce(&mut [u8]) ->
     Some(at)
 }
 
-macro_rules! hooks {
-    ($($name:ident = $slot:expr),*) => {
-        $(unsafe extern "C" fn $name(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void { read($slot, out, json, len) })*
-        const HOOKS: [ReadFn; 4] = [$($name),*];
-    };
-}
-hooks!(read_0 = 0, read_1 = 1, read_2 = 2, read_3 = 3);
-
 /// Where Phoenix reads JSON holding messages
 pub fn find(img: &Image, way: &Way) -> Result<Vec<usize>, String> {
-    match way {
-        Way::Readers(profile) => find_readers(img, *profile),
-        Way::Seeds(s) => s.of(Kind::Messages),
-    }
-}
-
-/// Phoenix's readers of JSON holding messages: reader-shaped functions (as the profile reader
-/// `profile`), up Message's visitor's callers through small functions
-fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
-    let s = img.find_rdata(NEEDLE).ok_or("no \"struct Message with\" text")?;
-    let entries: Vec<usize> = img.find_qwords(s as u64).into_iter().filter(|e| unsafe { std::ptr::read((e + 8) as *const usize) }.wrapping_sub(NEEDLE.len()) < 16).collect();
-    let mut visitors: Vec<usize> = entries.iter().filter_map(|&e| img.find_lea(e)).filter_map(|at| img.function_start(at)).collect();
-    visitors.sort_unstable();
-    visitors.dedup();
-    let [visitor] = visitors[..] else { return Err(format!("{} message visitors", visitors.len())) };
-    let is_reader = crate::badges::text_reader(img, profile)?;
-    let found = img.memo_found("history-readers:4", |f| is_reader(f), || {
-        let mut readers = Vec::new();
-        let mut seen = HashSet::from([visitor]);
-        let mut level: HashSet<usize> = HashSet::from([visitor]);
-        for _ in 0..10 {
-            let mut next = HashSet::new();
-            for (site, _) in img.calls_to_any(&level) {
-                let Some(g) = img.function_start(site) else { continue };
-                if !seen.insert(g) || seen.len() > 400 {
-                    continue;
-                }
-                if is_reader(g) {
-                    readers.push(g);
-                } else if img.function_bounds(g).is_some_and(|(a, b)| b - a <= MAX_FN) {
-                    next.insert(g);
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            level = next;
-        }
-        readers.sort_unstable();
-        readers
-    });
-    match found.len() {
-        0 => Err("no readers of messages".into()),
-        n if n > READERS.len() => Err(format!("{n} readers of messages")),
-        _ => Ok(found),
-    }
+    way.of(img, Kind::Messages)
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let way = crate::badges::find(img)?;
     let readers = find(img, &way)?;
-    match &way {
-        Way::Readers(_) => {
-            for (i, &r) in readers.iter().enumerate() {
-                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), HOOKS[i])?;
-            }
-        }
-        Way::Seeds(s) => s.install(Kind::Messages)?,
-    }
-    log(&format!("history: Phoenix's loaded messages read at {}", crate::badges::offsets(img, &readers)));
+    way.install(img, Kind::Messages, &readers)?;
+    log(&format!("history: Phoenix's loaded messages read at {}", offsets(img, &readers)));
     Ok(())
 }
 

@@ -12,17 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use windows::core::{Interface, HSTRING, PWSTR};
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
+#[cfg(not(windows))]
+use crate::absent::backdrop;
+#[cfg(windows)]
+use crate::backdrop;
 use crate::data;
-use crate::paint::{Colour, Rect};
+use crate::paint::{self, Colour, Rect};
 use crate::tabs::themes::Tone;
 use crate::ui::{ts, Ui};
 
@@ -175,7 +171,7 @@ struct Decoded {
 
 struct Picture {
     file: String,
-    bitmap: Option<ID2D1Bitmap1>,
+    bitmap: Option<paint::Bitmap>,
     natural: (f32, f32),
     error: Option<String>,
 }
@@ -214,10 +210,12 @@ fn wallpaper_decode(path: &std::path::Path) -> Result<(u32, u32, f32, f32, Vec<u
 }
 
 /// The same, to fit `max` px (the wallpaper behind Phoenix: the window's size)
+#[cfg(windows)]
 pub(crate) fn wallpaper_decode_max(path: &std::path::Path, max: f32) -> Result<(u32, u32, f32, f32, Vec<u8>), String> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::core::{Interface, HSTRING};
     if !path.exists() {
         return Err("missing".into());
     }
@@ -249,35 +247,20 @@ pub(crate) fn wallpaper_decode_max(path: &std::path::Path, max: f32) -> Result<(
     }
 }
 
-/// The Windows file dialog (IFileOpenDialog), on the thread that calls it. None when canceled.
-fn wallpaper_pick_path(owner: isize) -> Result<Option<std::path::PathBuf>, String> {
-    use windows::core::w;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let e = |e: windows::core::Error| e.message();
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(e)?;
-        let _ = dialog.SetTitle(w!("Choose a wallpaper"));
-        let spec = [COMDLG_FILTERSPEC { pszName: w!("Images and videos"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm") }];
-        let _ = dialog.SetFileTypes(&spec);
-        let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        if let Err(err) = dialog.Show(HWND(owner as *mut _)) {
-            // ERROR_CANCELLED
-            if err.code().0 as u32 == 0x8007_04C7 {
-                return Ok(None);
-            }
-            return Err(err.message());
-        }
-        let item = dialog.GetResult().map_err(e)?;
-        let name: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(e)?;
-        let path = name.to_string().map_err(|e| e.to_string())?;
-        CoTaskMemFree(Some(name.0 as *const _));
-        Ok(Some(std::path::PathBuf::from(path)))
+/// The same: its natural size only counts for its shape
+#[cfg(not(windows))]
+pub(crate) fn wallpaper_decode_max(path: &std::path::Path, max: f32) -> Result<(u32, u32, f32, f32, Vec<u8>), String> {
+    if !path.exists() {
+        return Err("missing".into());
     }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (w, h, px) = crate::sys::decode_image(&bytes, 128 << 20, max as u32).ok_or("not a picture")?;
+    Ok((w, h, w as f32, h as f32, px))
+}
+
+/// The system's file dialog, on the thread that calls it. None when canceled.
+fn wallpaper_pick_path(owner: isize) -> Result<Option<std::path::PathBuf>, String> {
+    crate::sys::pick_open(owner, "Choose a wallpaper", "Images and videos", "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm")
 }
 
 /// copyIn (src/main/wallpaper.ts): checked, copied under a new name, the old one removed
@@ -313,17 +296,6 @@ fn wallpaper_clear_except(keep: Option<&str>) {
             let p = e.path();
             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
         }
-    }
-}
-
-pub(crate) fn mul(a: &Matrix3x2, b: &Matrix3x2) -> Matrix3x2 {
-    Matrix3x2 {
-        M11: a.M11 * b.M11 + a.M12 * b.M21,
-        M12: a.M11 * b.M12 + a.M12 * b.M22,
-        M21: a.M21 * b.M11 + a.M22 * b.M21,
-        M22: a.M21 * b.M12 + a.M22 * b.M22,
-        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
-        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
     }
 }
 
@@ -378,11 +350,14 @@ impl Ui {
         y += h + 20.0;
         // What Phoenix shows (backdrop.rs): an image under its panels; a video only on the desktop app
         let wp_now = Wp::from(self.data.settings.get("wallpaper"));
-        let note = if wp_now.kind == Some("video") {
+        let note = if cfg!(not(windows)) {
+            // (the page says so above)
+            None
+        } else if wp_now.kind == Some("video") {
             Some("Phoenix can\u{2019}t show a video wallpaper. Choose an image instead.")
         } else if wp_now.kind == Some("image") && wp_now.file.as_deref().is_some_and(|f| f.to_ascii_lowercase().ends_with(".gif")) {
             Some("GIFs show still on Phoenix.")
-        } else if wp_now.kind == Some("image") && wp_now.enabled && crate::backdrop::needs_restart() {
+        } else if wp_now.kind == Some("image") && wp_now.enabled && backdrop::needs_restart() {
             Some("Restart Discord to see your wallpaper.")
         } else if wp_now.kind == Some("image") && wp_now.enabled && crate::glass::failed() {
             Some("Your version of Discord can\u{2019}t show a wallpaper yet. An Evi update will bring it back.")
@@ -439,7 +414,7 @@ impl Ui {
         }
         self.tabs.wallpaper.busy = true;
         let slot = self.tabs.wallpaper.picked.clone();
-        let owner = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+        let owner = crate::sys::foreground();
         std::thread::spawn(move || {
             let r = match wallpaper_pick_path(owner) {
                 Ok(None) => Picked::Canceled,
@@ -508,16 +483,9 @@ impl Ui {
         self.tabs.wallpaper.decoding = None;
         let pic = match d.result {
             Ok((w, h, nw, nh, px)) => {
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    ..Default::default()
-                };
-                match unsafe { self.p.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props) } {
-                    Ok(b) => Picture { file: d.file, bitmap: Some(b), natural: (nw, nh), error: None },
-                    Err(_) => Picture { file: d.file, bitmap: None, natural: (16.0, 9.0), error: Some("This image couldn\u{2019}t be shown. Try another file.".into()) },
+                match self.p.bitmap(w, h, &px) {
+                    Some(b) => Picture { file: d.file, bitmap: Some(b), natural: (nw, nh), error: None },
+                    None => Picture { file: d.file, bitmap: None, natural: (16.0, 9.0), error: Some("This image couldn\u{2019}t be shown. Try another file.".into()) },
                 }
             }
             Err(e) => {
@@ -540,30 +508,11 @@ impl Ui {
 
     /// Clips to a rounded rectangle until `wallpaper_unclip`
     fn wallpaper_clip(&self, r: Rect, radius: f32) {
-        unsafe {
-            let Ok(geo) = self.p.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() },
-                radiusX: radius,
-                radiusY: radius,
-            }) else {
-                self.p.clip(r);
-                return;
-            };
-            let mut params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() },
-                geometricMask: std::mem::ManuallyDrop::new(geo.cast().ok()),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                ..Default::default()
-            };
-            self.p.ctx.PushLayer(&params, None);
-            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-        }
+        self.p.push_rounded(r, radius);
     }
 
     fn wallpaper_unclip(&self) {
-        unsafe { self.p.ctx.PopLayer() }
+        self.p.pop_layer();
     }
 
     /// The picture placed in `frame` as `look` places it (imageRect), turned about its middle
@@ -574,15 +523,10 @@ impl Ui {
         let (cx, cy) = (frame.x + l + w / 2.0, frame.y + t + h / 2.0);
         let turned = (look.rotation as i32) % 180 != 0;
         let (dw, dh) = if turned { (h, w) } else { (w, h) };
-        unsafe {
-            let mut before = Matrix3x2::identity();
-            self.p.ctx.GetTransform(&mut before);
-            let turn = Matrix3x2::rotation(look.rotation, cx, cy);
-            self.p.ctx.SetTransform(&mul(&turn, &before));
-            let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
-            self.p.ctx.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
-            self.p.ctx.SetTransform(&before);
-        }
+        let before = self.p.transform();
+        self.p.set_transform(&paint::then(&paint::turned(look.rotation, cx, cy), &before));
+        self.p.draw_bitmap(bmp, Rect::new(cx - dw / 2.0, cy - dh / 2.0, dw, dh));
+        self.p.set_transform(&before);
     }
 
     /// The wallpaper as the window shows it, small: the crop and the dim over it

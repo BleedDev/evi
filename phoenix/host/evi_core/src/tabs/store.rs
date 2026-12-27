@@ -12,30 +12,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::data::{self, Data};
 use crate::net::Fetch;
-use crate::paint::{Colour, Rect};
+use crate::paint::{self, Gradient, Colour, Rect};
+use crate::plugins::install::{self, download_verified, get_bytes, https, pretty4, read_json, write_atomic, STORE_MARKER};
+use crate::rest::{store_config, MONTHS};
+pub(crate) use crate::rest::{api_request, api_request_raw, format_day, is_version, now_ms, time_ago};
+pub(crate) use crate::sys::local_day;
 use crate::ui::{ts, Ui};
 
 // ---- constants --------------------------------------------------------------------------------
 
 const DEFAULT_REGISTRY: &str = "https://evi.rest/registry.json";
-const DEFAULT_API: &str = "https://evi.rest/v1";
 /// The Evi that runs what this installs (Evi on Discord's desktop app), for minEviVersion
 const EVI_VERSION: &str = "3.4.0";
-const STORE_MARKER: &str = ".evi-store.json";
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
-/// A Phoenix plugin's DLL, as evi.rest caps it
-const MAX_DLL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REGISTRY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
@@ -184,6 +180,8 @@ enum Action {
     Installed,
     Local,
     Incompatible,
+    /// On Phoenix, but not built for this system yet
+    NotHere,
     Pulled,
 }
 
@@ -293,7 +291,7 @@ impl Default for ListMemory {
 }
 
 enum Img {
-    Ready(ID2D1Bitmap1, f32, f32),
+    Ready(paint::Bitmap),
     Failed,
 }
 
@@ -354,10 +352,6 @@ struct Author {
 
 // ---- evi.rest -----------------------------------------------------------------------------------
 
-fn store_config() -> Value {
-    std::fs::read_to_string(data::dir().join("store.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
-}
-
 /// `registryUrl` in store.json, like Evi's main process, else evi.rest's
 fn registry_url() -> String {
     if std::env::var_os("EVI_STORE_PREVIEW_FAIL").is_some() {
@@ -366,85 +360,9 @@ fn registry_url() -> String {
     store_config().get("registryUrl").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| s.starts_with("https://")).unwrap_or_else(|| DEFAULT_REGISTRY.into())
 }
 
-pub(crate) fn api_base() -> &'static str {
-    static BASE: OnceLock<String> = OnceLock::new();
-    BASE.get_or_init(|| {
-        store_config()
-            .get("apiUrl")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("https://"))
-            .unwrap_or_else(|| DEFAULT_API.into())
-    })
-}
-
-/// This install's id (%APPDATA%\Evi\install-id): what evi.rest links to an account
-pub(crate) fn install_id() -> Option<String> {
-    let s = std::fs::read_to_string(data::dir().join("install-id")).ok()?;
-    let s = s.trim().to_string();
-    (s.len() >= 32 && s.len() <= 40 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(s)
-}
-
 /// evi.rest's refusal for an Evi that isn't linked starts like this
 pub(crate) fn is_unlinked(error: &str) -> bool {
     error.starts_with("Link this Evi to your Discord account")
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build()
-}
-
-fn describe(e: ureq::Error) -> String {
-    match e {
-        ureq::Error::Status(code, r) => {
-            let text = r.into_string().unwrap_or_default();
-            serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.chars().take(200).collect()))
-                .unwrap_or_else(|| format!("The server answered {code}"))
-        }
-        ureq::Error::Transport(t) => t.to_string(),
-    }
-}
-
-fn read_capped(r: ureq::Response, max: u64) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), max + 1), &mut out).map_err(|e| e.to_string())?;
-    if out.len() as u64 > max {
-        return Err(format!("It's larger than {} MB", max / 1024 / 1024));
-    }
-    Ok(out)
-}
-
-/// A request to evi.rest's API (`path` starts with /), sent as this install like Evi's main process
-pub(crate) fn api_request(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-    let mut r = agent().request(method, &format!("{}{path}", api_base())).set("Accept", "application/json");
-    if let Some(id) = install_id() {
-        r = r.set("X-Evi-Install", &id);
-    }
-    let resp = match body {
-        Some(b) => r.send_json(b),
-        None => r.call(),
-    }
-    .map_err(describe)?;
-    let bytes = read_capped(resp, 8 * 1024 * 1024)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The API answered without JSON".to_string())
-}
-
-/// A request to evi.rest's API with raw bytes as its body (a badge's icon), as this install
-pub(crate) fn api_request_raw(method: &str, path: &str, body: &[u8], content_type: &str) -> Result<Value, String> {
-    let mut r = agent().request(method, &format!("{}{path}", api_base())).set("Accept", "application/json").set("Content-Type", content_type);
-    if let Some(id) = install_id() {
-        r = r.set("X-Evi-Install", &id);
-    }
-    let resp = r.send_bytes(body).map_err(describe)?;
-    let bytes = read_capped(resp, 8 * 1024 * 1024)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The API answered without JSON".to_string())
-}
-
-fn get_bytes(url: &str, max: u64) -> Result<Vec<u8>, String> {
-    let resp = agent().get(url).call().map_err(describe)?;
-    read_capped(resp, max)
 }
 
 struct Cached {
@@ -575,15 +493,6 @@ fn is_id(s: &str) -> bool {
         && b[b.len() - 1] != b'-'
 }
 
-pub(crate) fn is_version(s: &str) -> bool {
-    let (core, pre) = s.split_once('-').map_or((s, None), |(a, b)| (a, Some(b)));
-    let parts: Vec<&str> = core.split('.').collect();
-    !parts.is_empty()
-        && parts.len() <= 4
-        && parts.iter().all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|c| c.is_ascii_digit()))
-        && pre.map_or(true, |p| !p.is_empty() && p.len() <= 32 && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
-}
-
 /// Dotted versions: 1.2 == 1.2.0 < 1.10.0, a prerelease before its release
 fn compare_versions(a: &str, b: &str) -> i32 {
     let (va, vb) = (is_version(a), is_version(b));
@@ -628,10 +537,6 @@ fn compare_versions(a: &str, b: &str) -> i32 {
 
 fn meets_min_evi(min: Option<&str>) -> bool {
     min.map_or(true, |m| compare_versions(EVI_VERSION, m) >= 0)
-}
-
-fn https(v: Option<&Value>) -> Option<String> {
-    v.and_then(|v| v.as_str()).filter(|s| s.starts_with("https://") && s.len() <= 2048 && !s.contains('@')).map(String::from)
 }
 
 fn strs(v: Option<&Value>) -> Vec<String> {
@@ -755,20 +660,10 @@ fn entry_of(kind: Kind, e: &Value) -> Option<Entry> {
     })
 }
 
-/// The build evi.rest made for Phoenix: `"phoenix": {version, abi, size, file: {url, sha256}}`.
-/// It stands in for the plugin's release, and there are no betas on Phoenix yet.
+/// The build evi.rest made for Phoenix (plugins/install.rs). It stands in for the plugin's release, and
+/// there are no betas on Phoenix yet. Without a file for this system, its release has none.
 fn phoenix_of(e: &Value, mut entry: Entry) -> Option<Entry> {
-    let p = e.get("phoenix")?;
-    if p.get("abi")?.as_u64()? != evi_plugin::ABI as u64 {
-        return None;
-    }
-    let version = p.get("version")?.as_str().filter(|v| is_version(v))?.to_string();
-    let f = p.get("file")?;
-    let url = https(f.get("url"))?;
-    let sha = f.get("sha256")?.as_str()?;
-    if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        return None;
-    }
+    let install::Build { version, file } = install::build_of(e, crate::sys::STORE_TARGET)?;
     let manifest = json!({
         "id": entry.id,
         "name": entry.name,
@@ -782,7 +677,7 @@ fn phoenix_of(e: &Value, mut entry: Entry) -> Option<Entry> {
         version,
         native: false,
         min_evi: None,
-        files: vec![("phoenix.dll".into(), url, sha.to_string())],
+        files: file.map(|(url, sha)| (crate::sys::STORE_FILE.to_string(), url, sha)).into_iter().collect(),
         // A store build can't reach sites, messages or settings beyond what Evi hands it
         perms: Some(Perms::default()),
         updated_at: entry.rel.updated_at.take(),
@@ -903,10 +798,6 @@ fn search_score(f: &Fields, query: &str) -> u32 {
 
 // ---- what's installed (main/store.ts listInstalled, listInstalledThemes) ---------------------------
 
-fn read_json(p: &std::path::Path) -> Option<Value> {
-    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok())
-}
-
 fn scan_installed() -> (HashMap<String, Installed>, HashMap<String, (String, String)>) {
     let dir = data::dir();
     let mut plugins = HashMap::new();
@@ -947,6 +838,9 @@ fn store_action(rel: &Release, installed: Option<&Installed>) -> Action {
     if !meets_min_evi(rel.min_evi.as_deref()) {
         return if installed.is_some() { Action::Installed } else { Action::Incompatible };
     }
+    if rel.files.is_empty() {
+        return if installed.is_some() { Action::Installed } else { Action::NotHere };
+    }
     match installed {
         None => Action::Install,
         Some(i) if compare_versions(&rel.version, i.version.as_deref().unwrap_or("0")) > 0 => Action::Update,
@@ -955,109 +849,6 @@ fn store_action(rel: &Release, installed: Option<&Installed>) -> Action {
 }
 
 // ---- installing (main/store.ts install, uninstall, installTheme, uninstallTheme) ---------------------
-
-pub(crate) fn sha256(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
-}
-
-/// JSON as Evi's main process writes its own files: four spaces
-fn pretty4(v: &Value) -> String {
-    // JSON strings never hold a raw newline, so a line's leading spaces are all indentation
-    serde_json::to_string_pretty(v)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| {
-            let n = l.len() - l.trim_start_matches(' ').len();
-            format!("{}{}", " ".repeat(n * 2), &l[n..])
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn write_atomic(p: &std::path::Path, text: &[u8]) -> Result<(), String> {
-    let tmp = p.with_extension(format!("{}tmp", p.extension().map_or(String::new(), |e| format!("{}.", e.to_string_lossy()))));
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
-}
-
-fn temp_name(id: &str, what: &str) -> std::path::PathBuf {
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    data::dir().join("store-staging").join(format!("{id}-{what}-{n:x}"))
-}
-
-/// The removed plugins list: Evi's updates don't put back a plugin the user removed
-fn set_removed(id: &str, removed: bool) {
-    let path = data::dir().join("removed-plugins.json");
-    let mut list: Vec<String> = read_json(&path).map(|v| strs(Some(&v))).unwrap_or_default();
-    if list.iter().any(|x| x == id) == removed {
-        return;
-    }
-    list.retain(|x| x != id);
-    if removed {
-        list.push(id.to_string());
-    }
-    list.sort();
-    let _ = write_atomic(&path, pretty4(&json!(list)).as_bytes());
-}
-
-fn download_verified(name: &str, url: &str, sha: &str, max: u64) -> Result<Vec<u8>, String> {
-    let body = get_bytes(url, max).map_err(|e| format!("{name}: {e}"))?;
-    let actual = sha256(&body);
-    if actual != sha.to_lowercase() {
-        return Err(format!(
-            "{name} doesn't match the registry (sha256 {}\u{2026}, expected {}\u{2026}). Nothing was installed.",
-            &actual[..12],
-            sha.get(..12).unwrap_or(sha)
-        ));
-    }
-    Ok(body)
-}
 
 /// Checks a downloaded manifest against its registry entry (shared/store.ts whyNotManifest)
 fn why_not_manifest(m: &Value, id: &str, rel: &Release) -> Option<String> {
@@ -1092,64 +883,20 @@ fn why_not_manifest(m: &Value, id: &str, rel: &Release) -> Option<String> {
     None
 }
 
+/// The version installed, and whether it's new here
 fn install_plugin(id: String, rel: Release, registry_url: String) -> Result<(String, bool), String> {
-    let Some((_, url, sha)) = rel.files.iter().find(|f| f.0 == "phoenix.dll") else {
-        return Err(format!("{id} has no build for Phoenix"));
+    let (Some((_, url, sha)), Some(manifest)) = (rel.files.first(), rel.manifest.as_ref()) else {
+        return Err(format!("{id} has no build for Phoenix on {} yet", crate::sys::NAME));
     };
-    // Download and check it in memory first: a failure leaves the disk untouched
-    set_op(&op_key(Kind::Plugin, &id), Op::Busy("Downloading\u{2026}".into()), After::Nothing);
-    let dll = download_verified("phoenix.dll", url, sha, MAX_DLL_BYTES)?;
-    install_dll(&id, &rel, &registry_url, &dll)
-}
-
-/// Puts a build whose hash matched in place; the settings sync after it starts (or swaps) it
-fn install_dll(id: &str, rel: &Release, registry_url: &str, dll: &[u8]) -> Result<(String, bool), String> {
-    let key = op_key(Kind::Plugin, id);
-    let (Some((_, _, sha)), Some(manifest)) = (rel.files.iter().find(|f| f.0 == "phoenix.dll"), rel.manifest.as_ref()) else {
-        return Err(format!("{id} has no build for Phoenix"));
-    };
-    let dir = crate::plugins::dir().join(id);
-    let existing = dir.join("manifest.json").exists();
-    if existing && read_json(&dir.join(STORE_MARKER)).and_then(|m| m.get("id").and_then(|v| v.as_str()).map(String::from)).as_deref() != Some(id) {
-        return Err(format!("A plugin named {id} is already there and wasn't installed from the store. Remove it to install this one."));
-    }
-    set_op(&key, Op::Busy("Checking files\u{2026}".into()), After::Nothing);
-    if !dll.starts_with(b"MZ") {
-        return Err("The download isn't a Windows DLL. Nothing was installed.".into());
-    }
-
-    set_op(&key, Op::Busy("Installing\u{2026}".into()), After::Nothing);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // A new file per build: the running one stays loaded (and locked) until Evi swaps it, and the
-    // manifest names the new one last, so a failure part way keeps the old version working
-    let file = format!("{id}-{}-{}.dll", rel.version, &sha[..8]);
-    let path = dir.join(&file);
-    if !path.exists() {
-        let tmp = dir.join(format!("{file}.tmp"));
-        std::fs::write(&tmp, dll).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    }
-    let mut manifest = manifest.clone();
-    manifest["dll"] = json!(file);
-    let marker = json!({ "id": id, "version": rel.version, "registryUrl": registry_url, "files": { "phoenix.dll": sha } });
-    write_atomic(&dir.join(STORE_MARKER), pretty4(&marker).as_bytes())?;
-    write_atomic(&dir.join("manifest.json"), pretty4(&manifest).as_bytes())?;
-    set_removed(id, false);
-    crate::log(&format!("pages: store {} {id} {} for Phoenix", if existing { "updated" } else { "installed" }, rel.version));
-    Ok((rel.version.clone(), !existing))
+    let key = op_key(Kind::Plugin, &id);
+    let wanted = install::Wanted { id: &id, version: &rel.version, file: (url, sha), manifest, registry_url: &registry_url };
+    let new = install::install(&wanted, &|step| set_op(&key, Op::Busy(step.into()), After::Nothing))?;
+    Ok((rel.version.clone(), new))
 }
 
 fn uninstall_plugin(id: String) -> Result<(), String> {
-    let key = op_key(Kind::Plugin, &id);
-    let dir = crate::plugins::dir().join(&id);
-    if !dir.exists() {
-        return Err(format!("{id} isn't installed"));
-    }
-    set_op(&key, Op::Busy("Removing\u{2026}".into()), After::Nothing);
-    crate::plugins::remove(&id)?;
-    set_removed(&id, true);
-    crate::log(&format!("pages: store removed {id} from Phoenix"));
-    Ok(())
+    set_op(&op_key(Kind::Plugin, &id), Op::Busy("Removing\u{2026}".into()), After::Nothing);
+    install::uninstall(&id)
 }
 
 fn install_theme(id: String, rel: Release) -> Result<(String, String, bool), String> {
@@ -1204,77 +951,10 @@ fn uninstall_theme(id: String) -> Result<String, String> {
 
 /// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px on either side
 fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    wic_decode_bounded(bytes, 64 * 1024 * 1024, 1600)
-}
-
-pub(crate) fn wic_decode_bounded(bytes: &[u8], max_pixels: u64, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    unsafe {
-        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = f.CreateStream().ok()?;
-        stream.InitializeFromMemory(bytes).ok()?;
-        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
-            return None;
-        }
-        let source: IWICBitmapSource = if w.max(h) > edge {
-            let scaler = f.CreateBitmapScaler().ok()?;
-            let scale = edge as f64 / w.max(h) as f64;
-            w = (w as f64 * scale).round().max(1.) as u32;
-            h = (h as f64 * scale).round().max(1.) as u32;
-            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant).ok()?;
-            windows::core::Interface::cast(&scaler).ok()?
-        } else {
-            windows::core::Interface::cast(&frame).ok()?
-        };
-        let conv = f.CreateFormatConverter().ok()?;
-        conv.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut buf).ok()?;
-        Some((w, h, buf))
-    }
+    crate::sys::decode_image(bytes, 64 * 1024 * 1024, 1600)
 }
 
 // ---- time and numbers ----------------------------------------------------------------------------------
-
-pub(crate) fn now_ms() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
-}
-
-/// "3 hours ago", "yesterday", "just now" (Intl.RelativeTimeFormat, numeric: auto)
-pub(crate) fn time_ago(at: f64) -> String {
-    let seconds = ((at - now_ms()) / 1000.0).round();
-    for (unit, size) in [("day", 86400.0), ("hour", 3600.0), ("minute", 60.0)] {
-        if seconds.abs() >= size {
-            let n = (seconds / size).round() as i64;
-            if unit == "day" && n == -1 {
-                return "yesterday".into();
-            }
-            if unit == "day" && n == 1 {
-                return "tomorrow".into();
-            }
-            let k = n.unsigned_abs();
-            let u = if k == 1 { unit.to_string() } else { format!("{unit}s") };
-            return if n < 0 { format!("{k} {u} ago") } else { format!("in {k} {u}") };
-        }
-    }
-    "just now".into()
-}
-
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// 2026-11-14 as "Nov 14, 2026" (dateStyle: medium)
 fn format_ymd(date: &str) -> String {
@@ -1283,36 +963,6 @@ fn format_ymd(date: &str) -> String {
         [y, m, d] if (1..=12).contains(m) => format!("{} {d}, {y}", MONTHS[*m as usize - 1]),
         _ => date.to_string(),
     }
-}
-
-/// The local calendar day of an epoch time: (year, month, day)
-pub(crate) fn local_day(ms: f64) -> (i32, u32, u32) {
-    use windows::Win32::Foundation::SYSTEMTIME;
-    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
-    let days = (ms / 86_400_000.0).floor() as i64;
-    let secs = (ms / 1000.0).floor() as i64 - days * 86400;
-    // civil from days (Howard Hinnant)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
-    let y = (yoe + era * 400 + (m <= 2) as i64) as u16;
-    let utc = SYSTEMTIME { wYear: y, wMonth: m, wDayOfWeek: 0, wDay: d, wHour: (secs / 3600) as u16, wMinute: ((secs % 3600) / 60) as u16, wSecond: (secs % 60) as u16, wMilliseconds: 0 };
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() {
-            return (local.wYear as i32, local.wMonth as u32, local.wDay as u32);
-        }
-    }
-    (y as i32, m as u32, d as u32)
-}
-
-pub(crate) fn format_day(day: (i32, u32, u32)) -> String {
-    format!("{} {}, {}", MONTHS[(day.1.clamp(1, 12) - 1) as usize], day.2, day.0)
 }
 
 fn thousands(n: u64) -> String {
@@ -1345,22 +995,6 @@ fn write_clipboard(text: &str) {
 /// Previews have no background thread: fetches block once instead (see `cached`)
 pub(crate) fn set_preview(on: bool) {
     PREVIEW.store(on, Ordering::Relaxed);
-}
-
-fn d2c(c: Colour) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: c.0[0], g: c.0[1], b: c.0[2], a: c.0[3] }
-}
-
-fn rrect(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-    D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }, radiusX: radius, radiusY: radius }
-}
-
-#[derive(Clone, Copy)]
-enum Grad {
-    /// From (x0, y0) to (x1, y1)
-    Linear(f32, f32, f32, f32),
-    /// Centre and radii
-    Radial(f32, f32, f32, f32),
 }
 
 /// Evi's CSS gold for supporter things
@@ -1711,14 +1345,14 @@ impl Ui {
         let mut action = store_action(rel, installed.as_ref());
         let (mut health, mut sunset, mut pulled) = (None, None, None);
         if let (Kind::Plugin, Some(h)) = (kind, &ctx.health) {
-            if let Some(p) = h.get("pulled").and_then(|p| p.get(&e.id)) {
+            for p in crate::pulls::said(h, "pulled", &e.id) {
                 let versions = p.get("versions");
                 let hit = versions.and_then(|v| v.as_str()) == Some("all") || versions.and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(rel.version.as_str())));
                 if hit || versions.is_none() {
                     pulled = Some((p.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string(), p.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0)));
                 }
             }
-            if let Some(p) = h.get("plugins").and_then(|p| p.get(&e.id)) {
+            if let Some(p) = crate::pulls::said(h, "plugins", &e.id).next() {
                 let state = p.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let version = p.get("version").and_then(|v| v.as_str());
                 let have = installed.as_ref().and_then(|i| i.version.clone()).unwrap_or_else(|| rel.version.clone());
@@ -1739,7 +1373,7 @@ impl Ui {
                     sunset = Some((note, s.get("since").and_then(|v| v.as_f64()).unwrap_or(0.0), s.get("setBy").and_then(|v| v.as_str()).map(String::from)));
                 }
             }
-            if pulled.is_some() && matches!(action, Action::Install | Action::Update) {
+            if pulled.is_some() && matches!(action, Action::Install | Action::Update | Action::NotHere) {
                 action = Action::Pulled;
             }
         }
@@ -1799,44 +1433,11 @@ impl Ui {
 
     // ---- drawing helpers ------------------------------------------------------------------------
 
-    fn store_gradient(&self, r: Rect, radius: f32, stops: &[(f32, Colour)], shape: Grad) {
-        unsafe {
-            let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: d2c(*c) }).collect();
-            let Ok(coll) = self.p.ctx.CreateGradientStopCollection(
-                &stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
-            ) else {
-                return;
-            };
-            let brush: ID2D1Brush = match shape {
-                Grad::Linear(x0, y0, x1, y1) => {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: x0, y: y0 }, endPoint: D2D_POINT_2F { x: x1, y: y1 } };
-                    match self.p.ctx.CreateLinearGradientBrush(&props, None, &coll) {
-                        Ok(b) => b.into(),
-                        Err(_) => return,
-                    }
-                }
-                Grad::Radial(cx, cy, rx, ry) => {
-                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: D2D_POINT_2F { x: cx, y: cy }, gradientOriginOffset: D2D_POINT_2F::default(), radiusX: rx, radiusY: ry };
-                    match self.p.ctx.CreateRadialGradientBrush(&props, None, &coll) {
-                        Ok(b) => b.into(),
-                        Err(_) => return,
-                    }
-                }
-            };
-            self.p.ctx.FillRoundedRectangle(&rrect(r, radius), &brush);
-        }
-    }
-
     /// An image from the web, decoded and kept as a bitmap: None while it loads, Some(None) if it can't be shown
-    fn store_image(&mut self, url: &str) -> Option<Option<(ID2D1Bitmap1, f32, f32)>> {
+    fn store_image(&mut self, url: &str) -> Option<Option<paint::Bitmap>> {
         if let Some(i) = self.tabs.store.images.get(url) {
             return Some(match i {
-                Img::Ready(b, w, h) => Some((b.clone(), *w, *h)),
+                Img::Ready(b) => Some(b.clone()),
                 Img::Failed => None,
             });
         }
@@ -1846,17 +1447,7 @@ impl Ui {
             Fetch::Ready(px) if px.len() > 8 => {
                 let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                 let h = u32::from_le_bytes([px[4], px[5], px[6], px[7]]);
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                match unsafe { self.p.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px[8..].as_ptr() as *const _), w * 4, &props) } {
-                    Ok(b) => Img::Ready(b, w as f32, h as f32),
-                    Err(_) => Img::Failed,
-                }
+                self.p.bitmap(w, h, &px[8..]).map_or(Img::Failed, Img::Ready)
             }
             Fetch::Ready(_) => Img::Failed,
         };
@@ -1873,23 +1464,15 @@ impl Ui {
     }
 
     /// Draws a bitmap covering `r` (object-fit: cover, or contain), its corners rounded or as a circle
-    #[allow(clippy::too_many_arguments)]
-    fn store_draw_bitmap(&self, b: &ID2D1Bitmap1, iw: f32, ih: f32, r: Rect, radius: f32, circle: bool, contain: bool) {
-        unsafe {
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
-            let Ok(brush) = self.p.ctx.CreateBitmapBrush(b, Some(&props), None) else { return };
-            let s = if contain { (r.w / iw).min(r.h / ih) } else { (r.w / iw).max(r.h / ih) };
-            let (dw, dh) = (iw * s, ih * s);
-            let (tx, ty) = (r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0);
-            brush.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: tx, M32: ty });
-            if circle {
-                self.p.ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, radiusX: r.w / 2.0, radiusY: r.h / 2.0 }, &brush);
-            } else if contain {
-                let d = Rect::new(tx.max(r.x), ty.max(r.y), dw.min(r.w), dh.min(r.h));
-                self.p.ctx.FillRectangle(&D2D_RECT_F { left: d.x, top: d.y, right: d.right(), bottom: d.bottom() }, &brush);
-            } else {
-                self.p.ctx.FillRoundedRectangle(&rrect(r, radius), &brush);
-            }
+    fn store_draw_bitmap(&self, b: &paint::Bitmap, r: Rect, radius: f32, circle: bool, contain: bool) {
+        let (iw, ih) = b.size();
+        let s = if contain { (r.w / iw).min(r.h / ih) } else { (r.w / iw).max(r.h / ih) };
+        let (dw, dh) = (iw * s, ih * s);
+        let over = Rect::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0, dw, dh);
+        if contain {
+            self.p.fill_bitmap(Rect::new(over.x.max(r.x), over.y.max(r.y), dw.min(r.w), dh.min(r.h)), 0.0, b, over);
+        } else {
+            self.p.fill_bitmap(r, if circle { r.w / 2.0 } else { radius }, b, over);
         }
     }
 
@@ -1906,7 +1489,7 @@ impl Ui {
         let r = Rect::new(x, y, size, size);
         let radius = if size > 40.0 { 12.0 } else { 8.0 };
         let ink = if gold {
-            self.store_gradient(r, radius, &gold_stops(), Grad::Linear(x, y, x, y + size));
+            self.p.gradient(r, radius, &gold_stops(), Gradient::Linear(x, y, x, y + size));
             self.p.fill(Rect::new(x + radius / 2.0, y, size - radius, 1.0), 0.0, Colour::hex("#ffffff").alpha(0.45));
             Colour::hex("#3d2600")
         } else {
@@ -2057,7 +1640,7 @@ impl Ui {
             Filter::New => fresh.contains(&star_key(i.kind, &e.id)),
             Filter::Updates => i.action == Action::Update,
             Filter::Installed => matches!(i.action, Action::Installed | Action::Update | Action::Local),
-            Filter::Uninstalled => matches!(i.action, Action::Install | Action::Incompatible) || (i.action == Action::Pulled && i.installed.is_none()),
+            Filter::Uninstalled => matches!(i.action, Action::Install | Action::Incompatible | Action::NotHere) || (i.action == Action::Pulled && i.installed.is_none()),
             Filter::Official => e.official(),
             Filter::Community => !e.official(),
         }
@@ -2297,10 +1880,15 @@ impl Ui {
         self.store_open(kind, id.map_or(View::List, |id| View::Item(id.into())));
     }
 
-    /// Readies a tab on another page and says where it is: Phoenix's pages are its own to switch
+    /// Readies a tab on another page and says where it is: Phoenix's pages are its own to switch.
+    /// (In Evi's own window it's shown)
     pub(crate) fn store_point_to(&mut self, page: &'static str, tab: usize, note: &str) {
         self.tab.insert(page, tab);
-        self.tabs.store.toast = Some((note.to_string(), Instant::now()));
+        if crate::sys::IN_WINDOW {
+            self.tabs.store.toast = Some((note.to_string(), Instant::now()));
+        } else {
+            self.go = Some((page, None));
+        }
         crate::render::wake();
     }
 
@@ -2422,7 +2010,7 @@ impl Ui {
         self.p.fill(r, 12.0, self.c.emphasis.mix(self.c.group, hover));
         let mut border = self.c.control.mix(self.c.border_group, hover);
         if hero {
-            self.store_gradient(r, 12.0, &[(0.0, self.c.brand.alpha(0.16 * (1.0 - hover))), (0.7, self.c.brand.alpha(0.0))], Grad::Linear(r.x, r.y, r.x + r.w * 0.5 + r.h * 0.5, r.y + r.h * 0.5 + r.w * 0.5));
+            self.p.gradient(r, 12.0, &[(0.0, self.c.brand.alpha(0.16 * (1.0 - hover))), (0.7, self.c.brand.alpha(0.0))], Gradient::Linear(r.x, r.y, r.x + r.w * 0.5 + r.h * 0.5, r.y + r.h * 0.5 + r.w * 0.5));
             border = self.c.control.mix(self.c.brand.alpha(0.28), hover);
         }
         if e.supporters {
@@ -2606,7 +2194,7 @@ impl Ui {
             }
             Tag::Supporters => {
                 let r = Rect::new(x, y, tw, th);
-                self.store_gradient(r, 10.0, &gold_stops(), Grad::Linear(x, y, x, y + th));
+                self.p.gradient(r, 10.0, &gold_stops(), Gradient::Linear(x, y, x, y + th));
                 self.p.fill(Rect::new(x + 8.0, y, tw - 16.0, 1.0), 0.0, Colour::hex("#ffffff").alpha(0.45));
                 let ink = Colour::hex("#3d2600");
                 self.icon("heart", x + 6.0, y + 4.0, 12.0, ink);
@@ -2639,11 +2227,11 @@ impl Ui {
         let hover = self.ease(&format!("{key}:h"), resp.hover as u8 as f32, 0.15);
         self.p.fill(r, 12.0, self.c.emphasis.mix(self.c.group, hover));
         if e.supporters {
-            self.store_gradient(
+            self.p.gradient(
                 r,
                 12.0,
                 &[(0.0, Colour::hex(GOLD).alpha(0.12 + 0.06 * hover)), (0.6, Colour::hex(GOLD).alpha(0.0))],
-                Grad::Radial(r.x, r.y, r.w * 1.2, r.h * 0.8),
+                Gradient::Radial(r.x, r.y, r.w * 1.2, r.h * 0.8),
             );
         }
         let border = match &it.health {
@@ -2856,6 +2444,7 @@ impl Ui {
                     true,
                 ),
                 Action::Incompatible => (Tone::Danger, format!("Needs Evi {} or newer", rel.min_evi.clone().unwrap_or_default()), false),
+                Action::NotHere => (Tone::Muted, format!("Not on {} yet", crate::sys::NAME), false),
                 Action::Pulled => (
                     Tone::Danger,
                     match (&have, short) {
@@ -3542,9 +3131,9 @@ impl Ui {
             let r = Rect::new(x, cy, pw, pw * 9.0 / 16.0);
             match self.store_image(&url) {
                 Some(None) => {}
-                Some(Some((b, iw, ih))) => {
+                Some(Some(b)) => {
                     self.p.fill(r, 12.0, Colour::hex("#000000"));
-                    self.store_draw_bitmap(&b, iw, ih, r, 12.0, false, true);
+                    self.store_draw_bitmap(&b, r, 12.0, false, true);
                     self.p.stroke(r, 12.0, 1.0, self.c.border_group);
                     cy += r.h + gap;
                 }
@@ -3568,9 +3157,9 @@ impl Ui {
                 let img = if visible { self.store_image(url) } else { None };
                 match img {
                     Some(None) => continue,
-                    Some(Some((b, iw, ih))) => {
+                    Some(Some(b)) => {
                         self.p.fill(r, 8.0, self.c.group);
-                        self.store_draw_bitmap(&b, iw, ih, r, 8.0, false, false);
+                        self.store_draw_bitmap(&b, r, 8.0, false, false);
                         self.p.stroke(r, 8.0, 1.0, self.c.border_group);
                     }
                     None => {
@@ -3910,10 +3499,10 @@ impl Ui {
         let h = (14.0 + 20.0 + 2.0 + bh + 14.0).max(68.0);
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 12.0, self.c.group);
-        self.store_gradient(r, 12.0, &[(0.0, Colour::hex(GOLD).alpha(0.2)), (0.7, Colour::hex(GOLD).alpha(0.0))], Grad::Radial(x, y + h / 2.0, w * 0.9, h * 1.4));
+        self.p.gradient(r, 12.0, &[(0.0, Colour::hex(GOLD).alpha(0.2)), (0.7, Colour::hex(GOLD).alpha(0.0))], Gradient::Radial(x, y + h / 2.0, w * 0.9, h * 1.4));
         self.p.stroke(r, 12.0, 1.0, Colour::hex(GOLD).alpha(0.45));
         let ir = Rect::new(x + 16.0, y + (h - 40.0) / 2.0, 40.0, 40.0);
-        self.store_gradient(ir, 20.0, &gold_stops(), Grad::Linear(ir.x, ir.y, ir.x, ir.bottom()));
+        self.p.gradient(ir, 20.0, &gold_stops(), Gradient::Linear(ir.x, ir.y, ir.x, ir.bottom()));
         self.icon("heart", ir.x + 10.0, ir.y + 10.0, 20.0, Colour::hex("#3d2600"));
         let tx = x + 16.0 + 40.0 + 14.0;
         let ty = y + (h - (20.0 + 2.0 + bh)) / 2.0;
@@ -4006,7 +3595,7 @@ impl Ui {
                 self.p.fill(Rect::new(x, cy, w, 1.0), 0.0, self.c.divider);
                 let ar = Rect::new(x, cy + 12.0, avatar_px, avatar_px);
                 match self.store_image(&avatar_url(uid, avatar.as_deref(), 64)) {
-                    Some(Some((b, iw, ih))) => self.store_draw_bitmap(&b, iw, ih, ar, 16.0, true, false),
+                    Some(Some(b)) => self.store_draw_bitmap(&b, ar, 16.0, true, false),
                     _ => self.p.circle(ar.x + 16.0, ar.y + 16.0, 16.0, self.c.emphasis),
                 }
                 let tx = x + avatar_px + 12.0;
@@ -4044,10 +3633,11 @@ impl Ui {
         cy += 34.0 + gap;
         if let Some(url) = &a.banner {
             match self.store_image(url) {
-                Some(Some((b, iw, ih))) => {
+                Some(Some(b)) => {
+                    let (iw, ih) = b.size();
                     let h = (w * ih / iw).min(180.0);
                     let r = Rect::new(x, cy, w, h);
-                    self.store_draw_bitmap(&b, iw, ih, r, 12.0, false, false);
+                    self.store_draw_bitmap(&b, r, 12.0, false, false);
                     self.p.stroke(r, 12.0, 1.0, Colour::hex("#ffffff").alpha(0.08));
                     cy += h + gap;
                 }
@@ -4073,7 +3663,7 @@ impl Ui {
         let ar = Rect::new(x, cy, 64.0, 64.0);
         let avatar = if a.user_id.is_empty() { None } else { self.store_image(&avatar_url(&a.user_id, a.avatar.as_deref(), 64)) };
         match avatar {
-            Some(Some((b, iw, ih))) => self.store_draw_bitmap(&b, iw, ih, ar, 32.0, true, false),
+            Some(Some(b)) => self.store_draw_bitmap(&b, ar, 32.0, true, false),
             _ => self.p.circle(ar.x + 32.0, ar.y + 32.0, 32.0, self.c.emphasis),
         }
         let me = ctx.me.as_deref() == Some(a.user_id.as_str());
@@ -4335,9 +3925,7 @@ impl Ui {
         let s = 0.95 + 0.05 * t;
         let r = Rect::new(pane.x + (pane.w - w) / 2.0, pane.y + (pane.h - h) / 2.0, w, h);
         let (cx, cy) = (r.x + w / 2.0, r.y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
         for i in 0..6 {
             let f = i as f32;
             self.p.fill(Rect::new(r.x - f, r.y - f + 8.0, r.w + 2.0 * f, r.h + 2.0 * f), 12.0 + f, Colour([0.0, 0.0, 0.0, 0.05 * t]));
@@ -4373,9 +3961,7 @@ impl Ui {
                 self.clicked_any |= self.released;
             }
         }
-        unsafe {
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.set_transform(&paint::IDENTITY);
         if let Some(yes) = choice {
             self.tabs.store.confirm_open = false;
             if yes {
@@ -4392,7 +3978,9 @@ impl Ui {
 mod phoenix_store_tests {
     use super::*;
 
-    /// Lists only Phoenix builds, then installs, updates (a live swap) and removes one
+    /// Lists only Phoenix builds, then installs, updates (a live swap) and removes one. With the other
+    /// systems' files in the registry too, which change nothing here
+    #[cfg(windows)]
     #[test]
     fn installs_updates_and_removes() {
         let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
@@ -4401,7 +3989,7 @@ mod phoenix_store_tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("APPDATA", &tmp);
         let dll = std::fs::read(std::env::var("EVI_PLUGIN").unwrap_or(r"C:\Users\Public\evi-phoenix\plugins\tgt\release\message_logger.dll".into())).unwrap();
-        let sha = sha256(&dll);
+        let sha = crate::rest::sha256(&dll);
         let files = json!({
             "manifest.json": { "url": "https://evi.rest/store/plugins/x/manifest.json", "sha256": "a".repeat(64) },
             "index.js": { "url": "https://evi.rest/store/plugins/x/index.js", "sha256": "b".repeat(64) },
@@ -4414,7 +4002,8 @@ mod phoenix_store_tests {
             }
             e
         };
-        let build = |version: &str, sha: &str| json!({ "version": version, "abi": 2, "size": 1, "file": { "url": "https://evi.rest/store/plugins/message-logger/phoenix.dll", "sha256": sha } });
+        let build = |version: &str, sha: &str| json!({ "version": version, "abi": 2, "size": 1, "file": { "url": "https://evi.rest/store/plugins/message-logger/phoenix.dll", "sha256": sha },
+            "files": { "linux-x64": { "url": "https://evi.rest/store/plugins/message-logger/phoenix-linux-x64.so", "sha256": "d".repeat(64), "size": 1 } } });
         let reg = json!({ "schema": 1, "themes": [], "plugins": [
             entry("message-logger", "1.1.0", Some(build("1.1.0", &sha))),
             entry("desktop-only", "1.0.0", None),
@@ -4425,8 +4014,14 @@ mod phoenix_store_tests {
         let rel = r.plugins[0].rel.clone();
         assert_eq!(rel.version, "1.1.0");
 
-        assert!(!install_dll("message-logger", &rel, &r.url, b"not a dll").is_ok());
-        assert_eq!(install_dll("message-logger", &rel, &r.url, &dll).unwrap(), ("1.1.0".into(), true));
+        assert_eq!(rel.files, [("phoenix.dll".to_string(), "https://evi.rest/store/plugins/message-logger/phoenix.dll".to_string(), sha.clone())]);
+        let place = |rel: &Release, dll: &[u8]| {
+            let (_, url, sha) = &rel.files[0];
+            install::place(&install::Wanted { id: "message-logger", version: &rel.version, file: (url, sha), manifest: rel.manifest.as_ref().unwrap(), registry_url: &r.url }, dll, &|_| {})
+        };
+
+        assert!(place(&rel, b"not a dll").is_err());
+        assert_eq!(place(&rel, &dll), Ok(true));
         let (p, _) = scan_installed();
         assert!(p.get("message-logger").is_some_and(|i| i.from_store && i.version.as_deref() == Some("1.1.0")));
         let settings = json!({ "plugins": { "message-logger": { "enabled": true } } });
@@ -4437,7 +4032,7 @@ mod phoenix_store_tests {
         let mut reg2 = reg.clone();
         reg2["plugins"][0]["phoenix"] = build("1.1.1", &"c".repeat(64));
         let rel2 = parse_registry(&reg2, &r.url).unwrap().plugins[0].rel.clone();
-        assert_eq!(install_dll("message-logger", &rel2, &r.url, &dll).unwrap(), ("1.1.1".into(), false));
+        assert_eq!(place(&rel2, &dll), Ok(false));
         crate::plugins::sync(&settings);
         assert!(crate::plugins::any());
         let folder = crate::plugins::dir().join("message-logger");
@@ -4449,5 +4044,26 @@ mod phoenix_store_tests {
         assert!(!crate::plugins::any());
         let _ = std::fs::remove_dir_all(&tmp);
     }
-}
 
+    /// A plugin without a file for this system is listed, and can't be installed or updated
+    #[test]
+    #[cfg(not(windows))]
+    fn not_here_yet() {
+        let file = |name: &str| json!({ "url": format!("https://evi.rest/store/plugins/x/{name}"), "sha256": "a".repeat(64), "size": 1 });
+        let entry = |id: &str, phoenix: Value| json!({ "id": id, "name": id, "description": "", "authors": ["Evi"], "authorIds": ["evi"], "version": "1.0.0", "native": false,
+            "files": { "manifest.json": file("manifest.json"), "index.js": file("index.js") }, "phoenix": phoenix });
+        let reg = json!({ "schema": 1, "themes": [], "plugins": [
+            entry("both", json!({ "version": "1.1.0", "abi": 2, "size": 1, "file": file("phoenix.dll"), "files": { crate::sys::STORE_TARGET: file(crate::sys::STORE_FILE) } })),
+            entry("windows-only", json!({ "version": "1.1.0", "abi": 2, "size": 1, "file": file("phoenix.dll") })),
+        ] });
+        let r = parse_registry(&reg, "https://evi.rest/registry.json").unwrap();
+        assert_eq!(r.problems, 0);
+        let (both, windows) = (&r.plugins[0].rel, &r.plugins[1].rel);
+        assert_eq!(both.files[0].0, crate::sys::STORE_FILE);
+        assert!(store_action(both, None) == Action::Install && store_action(windows, None) == Action::NotHere);
+        // The one that's installed stays: there's nothing to update to
+        let old = Installed { version: Some("1.0.0".into()), from_store: true };
+        assert!(store_action(both, Some(&old)) == Action::Update && store_action(windows, Some(&old)) == Action::Installed);
+        assert!(install_plugin("windows-only".into(), windows.clone(), String::new()).unwrap_err().ends_with(" yet"));
+    }
+}

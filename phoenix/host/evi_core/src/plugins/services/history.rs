@@ -2106,6 +2106,7 @@ mod tests {
 
     #[test]
     fn cancellation_and_job_limits() {
+        let _alone = crate::discord::fixture_alone();
         let ctx = HostCtx::new("test-hist-cancel");
         let (k1, c1) = register_job(&ctx, 1).unwrap();
         let (k2, c2) = register_job(&ctx, 2).unwrap();

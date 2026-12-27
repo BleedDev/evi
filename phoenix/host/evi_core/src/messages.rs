@@ -18,27 +18,19 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-/// Phoenix's data folder. For `%LOCALAPPDATA%\Discord\phoenix-<version>` it's either
-/// `%LOCALAPPDATA%\Discord\phoenix` or `%LOCALAPPDATA%\Discord-PhoenixData`: Phoenix has used both,
-/// and moves it on its own. Kept once found, since it can't move while Phoenix runs.
+/// Phoenix's data folder: the one of the places it can be in (`sys::phoenix_data`) that's in use.
+/// Kept once found, since it can't move while Phoenix runs.
 pub(crate) fn data_dir() -> Option<PathBuf> {
     static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(dir) = FOUND.get() {
         return Some(dir.clone());
     }
-    let exe = std::env::current_exe().ok()?;
-    let candidates = data_dirs(exe.parent()?.parent()?)?;
+    let candidates = crate::sys::phoenix_data()?;
     match in_use(&candidates) {
         Some(dir) => Some(FOUND.get_or_init(|| dir).clone()),
         // Nothing saved yet (a first start): asked again next time
         None => candidates.into_iter().next(),
     }
-}
-
-/// Where the data of the Phoenix in `install` can be
-fn data_dirs(install: &Path) -> Option<[PathBuf; 2]> {
-    let name = install.file_name()?.to_str()?;
-    Some([install.join("phoenix"), install.with_file_name(format!("{name}-PhoenixData"))])
 }
 
 /// The one Phoenix wrote messages to last (a move can leave the old folder behind)
@@ -160,8 +152,9 @@ mod tests {
     fn data_folder_in_either_place() {
         let root = std::env::temp_dir().join(format!("evi-data-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let dirs = data_dirs(&root.join("Discord")).unwrap();
-        assert_eq!(dirs, [root.join("Discord").join("phoenix"), root.join("Discord-PhoenixData")]);
+        let dirs = [root.join("Discord").join("phoenix"), root.join("Discord-PhoenixData")];
+        #[cfg(windows)]
+        assert_eq!(crate::sys::data_dirs(&root.join("Discord")).unwrap(), dirs);
         assert_eq!(in_use(&dirs), None);
         let write = |dir: &Path, secs: u64| {
             let account = dir.join("store").join("10");
@@ -216,7 +209,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod live {
     /// Against Phoenix's real cache: `cargo test --lib live_cache -- --ignored --nocapture`
     /// (prints sizes only)
@@ -224,7 +217,7 @@ mod live {
     #[ignore]
     fn live_cache() {
         let install = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Discord");
-        let store = super::in_use(&super::data_dirs(&install).unwrap()).expect("Phoenix's data folder").join("store");
+        let store = super::in_use(&crate::sys::data_dirs(&install).unwrap()).expect("Phoenix's data folder").join("store");
         let mut found = 0;
         for a in std::fs::read_dir(&store).unwrap().flatten() {
             let db = a.path().join("cache.sqlite");

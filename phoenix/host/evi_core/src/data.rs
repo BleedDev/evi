@@ -1,20 +1,51 @@
-//! Evi's data folder (%APPDATA%\Evi), shared with Evi on Discord's desktop app: the plugins and
-//! themes installed there, and settings.json, which both read and write.
+//! Evi's data folder (%APPDATA%\Evi, ~/.config/evi on Linux), shared with Evi on Discord's desktop
+//! app: the plugins and themes installed there, and settings.json, which both read and write.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-/// Held by tests that point APPDATA somewhere else, so they don't move each other's files
+/// Held by tests that point APPDATA (`sys::EVI_DIR_VAR`) somewhere else, so they don't move each other's files
 #[cfg(test)]
 pub static TEST_APPDATA: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Evi")
+    crate::sys::evi_dir()
+}
+
+/// The most that's read of a file in Evi's folders: a plugin's manifest and what else describes it, and
+/// anything else that's text
+pub(crate) const MOST_MANIFEST: u64 = 4 << 20;
+pub(crate) const MOST_TEXT: u64 = 32 << 20;
+
+/// A file somebody else may have put there, whole. Only a real file of `most` bytes or less: reading a
+/// named pipe waits for whoever writes to it, and holds up everything after it
+pub(crate) fn read_file(p: &Path, most: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // (opening a pipe waits too, without this. It means nothing to a file)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(p)?;
+    let is = file.metadata()?;
+    if !is.is_file() {
+        return Err(std::io::Error::other("it isn't a file"));
+    }
+    let mut bytes = Vec::new();
+    if is.len() > most || file.take(most + 1).read_to_end(&mut bytes)? as u64 > most {
+        return Err(std::io::Error::other("it's too big"));
+    }
+    Ok(bytes)
+}
+
+/// `read_file` for one with text in it
+pub(crate) fn read_text(p: &Path, most: u64) -> Option<String> {
+    String::from_utf8(read_file(p, most).ok()?).ok()
 }
 
 fn read(p: &Path) -> Option<String> {
-    std::fs::read_to_string(p).ok()
+    read_text(p, MOST_TEXT)
 }
 
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -79,6 +110,12 @@ pub struct Data {
     pub read_only: bool,
 }
 
+/// What settings.json says. Anything but an object is as good as none: writing a setting into it
+/// would end Discord
+fn settings_in(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().filter(Value::is_object)
+}
+
 /// A plugin defines settings when its definition has a `settings` key (a settings panel alone needs
 /// the plugin running, which it isn't on Phoenix).
 fn defines_settings(code: &str) -> bool {
@@ -132,7 +169,7 @@ impl Data {
     /// What's on disk now, without starting or stopping anything (any thread)
     fn read_all() -> Data {
         let dir = dir();
-        let settings: Value = read(&dir.join("settings.json")).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+        let settings: Value = read(&dir.join("settings.json")).and_then(|s| settings_in(&s)).unwrap_or(json!({}));
         let mut plugins = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("plugins")) {
             for e in entries.flatten() {
@@ -140,7 +177,7 @@ impl Data {
                 if !p.is_dir() {
                     continue;
                 }
-                let Some(m) = read(&p.join("manifest.json")).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+                let Some(m) = read_text(&p.join("manifest.json"), MOST_MANIFEST).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
                 let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let main = m.get("main").and_then(|v| v.as_str()).unwrap_or("index.js");
                 let code = read(&p.join(main)).unwrap_or_default();
@@ -366,12 +403,7 @@ pub fn open_path(p: &Path) {
 }
 
 pub(crate) fn try_open(p: &Path) -> bool {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
-    }
+    crate::sys::open(p)
 }
 
 // Another window may have saved settings since this panel opened.
@@ -397,6 +429,17 @@ pub(crate) fn save_plugin_changes(path: &Path, changes: &[(String, String, Value
 mod tests {
     use super::*;
 
+    #[test]
+    fn damaged_settings_can_still_be_written_to() {
+        for text in ["", "{\"plugins\":", "[]", "null", "7", "\"text\"", "{\"plugins\":[1],\"theme\":[]}", "{\"plugins\":{\"a\":7}}"] {
+            let settings = settings_in(text).unwrap_or(json!({}));
+            let mut data = Data { settings, plugins: Vec::new(), themes: Vec::new(), error: None, read_only: true };
+            data.set_enabled("a", true);
+            data.set_plugin_setting("a", "size", json!(3));
+            assert_eq!(data.settings.pointer("/plugins/a"), Some(&json!({ "enabled": true, "settings": { "size": 3 } })), "{text}");
+        }
+    }
+
     fn all(mut r: Reading, data: &mut Data) {
         let t = std::time::Instant::now();
         while !r.done(data) {
@@ -408,10 +451,12 @@ mod tests {
     #[test]
     fn a_page_gets_whats_on_disk_and_keeps_what_was_switched_meanwhile() {
         let _env = TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
-        let before = std::env::var_os("APPDATA");
+        // (where each system has a program's settings)
+        let name = if cfg!(windows) { "APPDATA" } else if cfg!(mac) { "HOME" } else { "XDG_CONFIG_HOME" };
+        let before = std::env::var_os(name);
         let root = std::env::temp_dir().join(format!("evi-reading-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("Evi")).unwrap();
-        std::env::set_var("APPDATA", &root);
+        std::env::set_var(name, &root);
+        std::fs::create_dir_all(dir()).unwrap();
         let file = dir().join("settings.json");
         let mut data = Data { settings: json!({ "a": 1 }), plugins: vec![], themes: vec![], error: None, read_only: true };
         // Another Evi wrote it: it's here a moment later
@@ -428,8 +473,8 @@ mod tests {
         all(r, &mut data);
         assert_eq!(data.settings, json!({ "a": 4 }));
         match before {
-            Some(v) => std::env::set_var("APPDATA", v),
-            None => std::env::remove_var("APPDATA"),
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
         }
         let _ = std::fs::remove_dir_all(&root);
     }

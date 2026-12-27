@@ -2,10 +2,14 @@
 //! for in it: what works on this build and what a Discord update broke. Without a path it checks
 //! the newest %LOCALAPPDATA%\Discord\phoenix-<version>. Exits 1 if anything is missing.
 //! `probe <exe> --sections` also prints the settings sidebar as it is and as Evi makes it.
+#[cfg(windows)]
 use evi_core::{check_build, evi_sections, locate, scan::Image, Section};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, DONT_RESOLVE_DLL_REFERENCES};
 
+#[cfg(windows)]
 unsafe fn show(tag: &str, sections: &[Section]) {
     for (i, s) in sections.iter().enumerate() {
         let heading = if s.heading[0] == 0 {
@@ -18,6 +22,7 @@ unsafe fn show(tag: &str, sections: &[Section]) {
 }
 
 /// The newest Phoenix install's exe
+#[cfg(windows)]
 fn newest() -> Option<std::path::PathBuf> {
     let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Discord");
     let mut v: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(&root)
@@ -34,6 +39,7 @@ fn newest() -> Option<std::path::PathBuf> {
     v.pop().map(|v| v.1)
 }
 
+#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // --update <version>: one update check as that Evi for Phoenix version would make it (update.rs)
@@ -92,11 +98,69 @@ fn main() {
                 println!("label {:#x}, visible {:#x}, sidebar {:#x}, String::from {:#x}, table {:#x}", f.label_fn - img.base, f.visible_fn - img.base, f.sidebar_fn - img.base, f.string_from - img.base, f.table - img.base);
                 println!("borrow pages {:?}, billing page {}", f.borrowed, f.billing_page);
                 show("now", std::slice::from_raw_parts(f.table as *const Section, 6));
-                if let Ok(new) = evi_sections(&img, &f) {
+                if let Ok(new) = evi_sections(&img, f.table, &f.borrowed, f.billing_page) {
                     show("evi", &new);
                 }
             }
         }
         std::process::exit(if checks.iter().all(|c| c.2.is_ok()) { 0 } else { 1 });
     }
+}
+
+/// probe <discord-phoenix>: the same for Linux's Phoenix (on a Mac: Discord.app/Contents/MacOS/Discord).
+/// EVI_SCAN_FRESH=1 leaves aside what's known of it. Its answers are in $XDG_DATA_HOME/evi/scans then:
+/// tools/linux/probes.sh makes what Evi ships of them
+#[cfg(not(windows))]
+fn main() {
+    let path = std::path::PathBuf::from(std::env::args_os().nth(1).expect("the path of a discord-phoenix"));
+    let img = unsafe { evi_core::scan::Image::map(&path) }.expect("map image");
+    println!("{} (build {:016x})", path.display(), img.id);
+    let t = std::time::Instant::now();
+    let checks = unsafe { evi_core::check_build(&img, &path) };
+    let mut broken = Vec::new();
+    for (what, features, r) in &checks {
+        let brings = if features.is_empty() { String::new() } else { format!(" (plugins: {features})") };
+        match r {
+            Ok(()) => println!("  ok      {what}{brings}"),
+            Err(e) => {
+                println!("  MISSING {what}{brings}: {e}");
+                broken.extend(features.split(", ").filter(|f| !f.is_empty()));
+            }
+        }
+    }
+    println!("checked in {} ms, {} searches of the whole image", t.elapsed().as_millis(), evi_core::scan::walks());
+    // What needs places named in another build (places/linux.rs)
+    let t = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    let unsure = named_elsewhere(&img);
+    #[cfg(not(target_os = "linux"))]
+    let unsure = false;
+    evi_core::scans::finish(img.id, &[]);
+    println!("places named in another build: {} ms", t.elapsed().as_millis());
+    if broken.is_empty() {
+        println!("every plugin feature this system has works on this build");
+    } else {
+        println!("plugins lose: {}", broken.join(", "));
+    }
+    std::process::exit(if checks.iter().all(|c| c.2.is_ok()) && !unsure { 0 } else { 1 });
+}
+
+/// Says whether each place named in another build is found here, and whether any isn't or could be two
+#[cfg(target_os = "linux")]
+fn named_elsewhere(img: &evi_core::scan::Image) -> bool {
+    let mut unsure = false;
+    for (hook, missing) in evi_core::places::known::missing(img) {
+        unsure |= !missing.is_empty();
+        println!("  {} {hook}'s places{}", if missing.is_empty() { "ok     " } else { "MISSING" }, missing.iter().map(|m| format!("; {m}")).collect::<String>());
+    }
+    for (what, named, ruled) in unsafe { evi_core::places::known::both_ways(img) } {
+        match (named, ruled) {
+            (Ok(a), Ok(b)) if a == b => println!("  ok      {what} is at {:#x}, by its rule and by its code", a - img.base),
+            (a, b) => {
+                unsure = true;
+                println!("  DIFFERS {what}: {:x?} by its rule, {:x?} by its code", b.map(|b| b - img.base), a.map(|a| a - img.base));
+            }
+        }
+    }
+    unsure
 }

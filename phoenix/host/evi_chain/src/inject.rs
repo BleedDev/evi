@@ -2,14 +2,21 @@
 //! LoadLibraryW queued as an APC on its first thread runs as the loader finishes the process's
 //! imports, before its entry point (an "early-bird" APC). Shared by the starter and evi_chain.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::Path;
 
+#[cfg(windows)]
 use windows::core::s;
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+#[cfg(windows)]
 use windows::Win32::System::Memory::{VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+#[cfg(windows)]
 use windows::Win32::System::Threading::QueueUserAPC;
 
 /// The first bytes of a program file or DLL: its headers
@@ -29,12 +36,44 @@ fn u16_at(f: &[u8], i: usize) -> Option<usize> {
 }
 
 /// Where the PE header is
+#[cfg(windows)]
 fn pe(f: &[u8]) -> Option<usize> {
     let pe = u32_at(f, 0x3c)?;
     (u32_at(f, pe)? == 0x4550).then_some(pe)
 }
 
+/// The build of a program file or library: as evi_core's `scan::Image` has it for the running Phoenix
+#[cfg(not(windows))]
+pub fn build_of(file: &Path) -> Option<u64> {
+    elf_build(&headers(file)?)
+}
+
+/// The first 8 bytes of a Linux program's GNU build id, in `f`, its first bytes
+#[cfg(any(not(windows), test))]
+fn elf_build(f: &[u8]) -> Option<u64> {
+    // 64-bit, little-endian
+    f.strip_prefix(b"\x7fELF\x02\x01")?;
+    let (first, each, count) = (u32_at(f, 0x20)?, u16_at(f, 0x36)?, u16_at(f, 0x38)?);
+    // Notes (4), at their place in the file and as long as they are
+    let segments = (0..count).filter_map(|n| first.checked_add(n * each)).filter(|&s| u32_at(f, s) == Some(4));
+    segments.filter_map(|s| build_id(f.get(u32_at(f, s + 8)?..)?, u32_at(f, s + 0x20)?)).next()
+}
+
+#[cfg(any(not(windows), test))]
+fn build_id(notes: &[u8], len: usize) -> Option<u64> {
+    let mut notes = &notes[..len.min(notes.len())];
+    loop {
+        let (name, desc) = (u32_at(notes, 0)?, u32_at(notes, 4)?);
+        let at = name.checked_add(15)? & !3;
+        if u32_at(notes, 8)? == 3 && desc >= 8 && notes.get(12..at)? == b"GNU\0" {
+            return Some(u64::from_be_bytes(notes.get(at..at + 8)?.try_into().ok()?));
+        }
+        notes = notes.get(at.checked_add(desc.checked_add(3)? & !3)?..)?;
+    }
+}
+
 /// The build of a program file or DLL: as evi_core's `scan::Image` has it for the running Phoenix
+#[cfg(windows)]
 pub fn build_of(file: &Path) -> Option<u64> {
     let f = headers(file)?;
     let pe = pe(&f)?;
@@ -49,6 +88,7 @@ pub fn build_of(file: &Path) -> Option<u64> {
 }
 
 /// A program file for x64, as Evi's DLLs are
+#[cfg(windows)]
 fn is_x64(exe: &Path) -> bool {
     headers(exe).and_then(|f| u16_at(&f, pe(&f)? + 4)) == Some(0x8664)
 }
@@ -56,6 +96,7 @@ fn is_x64(exe: &Path) -> bool {
 /// Queues LoadLibraryW(dll) on the suspended `thread` of `process`. Any but an x64 program is left
 /// untouched: Discord's Update.exe is a 32-bit one, where LoadLibraryW is at another address, and it
 /// crashed there at every sign-in.
+#[cfg(windows)]
 pub unsafe fn queue_dll(process: HANDLE, thread: HANDLE, dll: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     if !image_path(process).is_some_and(|exe| is_x64(&exe)) {
@@ -78,6 +119,7 @@ pub unsafe fn queue_dll(process: HANDLE, thread: HANDLE, dll: &Path) -> Result<(
 }
 
 /// The full path of a process's image
+#[cfg(windows)]
 pub unsafe fn image_path(process: HANDLE) -> Option<std::path::PathBuf> {
     use windows::core::PWSTR;
     use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
@@ -89,6 +131,7 @@ pub unsafe fn image_path(process: HANDLE) -> Option<std::path::PathBuf> {
 
 /// Discord's Phoenix: `<Discord>\phoenix-<version>\Discord.exe`, where `<Discord>` is the folder of
 /// Discord's launcher (`root`)
+#[cfg(windows)]
 pub fn is_phoenix(root: &Path, exe: &Path) -> bool {
     let name_ok = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Discord.exe"));
     let dir = exe.parent();
@@ -97,12 +140,38 @@ pub fn is_phoenix(root: &Path, exe: &Path) -> bool {
     name_ok && in_phoenix && under_root
 }
 
+/// Discord's Phoenix: `phoenix-<version>/bin/discord-phoenix` in the folder Discord's launcher keeps its
+/// clients in (`root`, ~/.config/discord), or the script beside `bin` that starts it
+#[cfg(not(windows))]
+pub fn is_phoenix(root: &Path, exe: &Path) -> bool {
+    let Ok(rest) = exe.strip_prefix(root) else { return false };
+    let parts: Vec<_> = rest.iter().map(|p| p.to_str().unwrap_or_default()).collect();
+    matches!(parts[..], [v, "bin", "discord-phoenix"] | [v, "Discord"] if v.starts_with("phoenix-"))
+}
+
+/// One of Discord's launchers, right in the folder it's installed in (/usr/share/discord)
+#[cfg(not(windows))]
+pub fn is_launcher(root: &Path, exe: &Path) -> bool {
+    let name = exe.file_name().and_then(|n| n.to_str());
+    matches!(name, Some("discord" | "Discord" | "updater_bootstrap")) && exe.parent().is_some_and(|p| same_dir(p, root))
+}
+
 /// One of Discord's launchers: an .exe right in `<Discord>` (Discord.exe, Update.exe, updater_bootstrap.exe)
+#[cfg(windows)]
 pub fn is_launcher(root: &Path, exe: &Path) -> bool {
     exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && exe.parent().is_some_and(|p| same_dir(p, root))
 }
 
+/// (names that differ only in case are two folders on Linux)
 pub fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(not(windows))]
+    return a.components().eq(b.components());
+    #[cfg(windows)]
+    same_name(a, b)
+}
+
+#[cfg(windows)]
+fn same_name(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     norm(a) == norm(b)
 }
@@ -119,6 +188,63 @@ pub fn log(line: &str) {
 }
 
 #[cfg(test)]
+mod elf_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_linux_programs_build() {
+        let mut f = vec![0u8; 0x200];
+        let mut put = |at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
+        put(0, b"\x7fELF\x02\x01");
+        put(0x20, &0x40u32.to_le_bytes());
+        put(0x36, &56u16.to_le_bytes());
+        put(0x38, &2u16.to_le_bytes());
+        // Something to load, then the notes: one that isn't the build id before the one that is
+        put(0x40, &1u32.to_le_bytes());
+        put(0x78, &4u32.to_le_bytes());
+        put(0x80, &0x100u32.to_le_bytes());
+        put(0x98, &0x40u32.to_le_bytes());
+        for (at, kind, len) in [(0x100, 5u32, 4u32), (0x114, 3, 20)] {
+            put(at, &4u32.to_le_bytes());
+            put(at + 4, &len.to_le_bytes());
+            put(at + 8, &kind.to_le_bytes());
+            put(at + 12, b"GNU\0");
+        }
+        put(0x124, &[0x67, 0x41, 0xc1, 0x72, 5, 0x9e, 0x14, 0xe0]);
+        assert_eq!(elf_build(&f), Some(0x6741c172059e14e0));
+        // Cut off or not a program: nothing, and never past its end
+        for n in 0..0x12c {
+            assert_eq!(elf_build(&f[..n]), None, "{n}");
+        }
+        f[0x98] = 0x14;
+        assert_eq!(elf_build(&f), None);
+        // Lengths that make no sense
+        f[0x98] = 0x40;
+        f[0x100..0x108].fill(0xff);
+        assert_eq!(elf_build(&f), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn knows_discords_programs() {
+        let at = Path::new("/home/a/.config/discord");
+        for exe in ["phoenix-2.0.102204/bin/discord-phoenix", "phoenix-2.0.102204/Discord"] {
+            assert!(is_phoenix(at, &at.join(exe)), "{exe}");
+        }
+        for exe in ["phoenix/bin/discord-phoenix", "phoenix-2/bin/other", "0.0.90/Discord", "phoenix-2/lib/bin/discord-phoenix", "Discord"] {
+            assert!(!is_phoenix(at, &at.join(exe)), "{exe}");
+        }
+        assert!(!is_phoenix(at, Path::new("/tmp/phoenix-2/Discord")));
+        let installed = Path::new("/usr/share/discord");
+        assert!(is_launcher(installed, &installed.join("discord")) && is_launcher(Path::new("/usr/share/discord/"), &installed.join("updater_bootstrap")));
+        assert!(!is_launcher(installed, &installed.join("libffmpeg.so")) && !is_launcher(installed, Path::new("/usr/bin/discord")));
+        assert!(!same_dir(Path::new("/home/a/Discord"), Path::new("/home/a/discord")));
+        // This test's own program has one, or it's no Linux program to Evi
+        assert_eq!(build_of(Path::new("/proc/self/environ")), None);
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use windows::core::{HSTRING, PWSTR};

@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::Foundation::Numerics::Matrix3x2;
 
-use crate::paint::Rect;
+use crate::paint::{self, Rect};
 use crate::tabs::developer::{date, get, json_body, list, n, reload, s, send, take, user_name, Action, Ask, Bit, Body, Confirm, Picked, BADGES};
 use crate::tabs::store::time_ago;
 use crate::ui::{ts, Ui};
@@ -105,34 +104,9 @@ fn duration_label(d: Option<u32>) -> String {
     }
 }
 
-/// The Windows file dialog for a badge icon, on its own thread
+/// The system's file dialog for a badge icon, on its own thread
 fn pick_image(owner: isize) -> Result<Option<std::path::PathBuf>, String> {
-    use windows::core::{w, PWSTR};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let e = |e: windows::core::Error| e.message();
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(e)?;
-        let _ = dialog.SetTitle(w!("Choose an image"));
-        let spec = [COMDLG_FILTERSPEC { pszName: w!("Images"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.gif;*.webp") }];
-        let _ = dialog.SetFileTypes(&spec);
-        let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        if let Err(err) = dialog.Show(HWND(owner as *mut _)) {
-            if err.code().0 as u32 == 0x8007_04C7 {
-                return Ok(None);
-            }
-            return Err(err.message());
-        }
-        let item = dialog.GetResult().map_err(e)?;
-        let name: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(e)?;
-        let path = name.to_string().map_err(|e| e.to_string())?;
-        CoTaskMemFree(Some(name.0 as *const _));
-        Ok(Some(std::path::PathBuf::from(path)))
-    }
+    crate::sys::pick_open(owner, "Choose an image", "Images", "*.png;*.jpg;*.jpeg;*.gif;*.webp")
 }
 
 impl Ui {
@@ -274,9 +248,7 @@ impl Ui {
     /// An icon button that can be off (dimmed, no clicks), or turned upside down (Move up)
     fn dev_icon_button(&mut self, id: &str, icon: &str, x: f32, y: f32, disabled: bool, flip: bool) -> bool {
         if flip {
-            let (cx, cy) = (x + 16.0, y + 16.0);
-            self.p.set_transform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: 2.0 * cy });
-            let _ = cx;
+            self.p.set_transform(&[1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * (y + 16.0)]);
         }
         let clicked = if disabled {
             self.icon(icon, x + 8.0, y + 8.0, 16.0, self.c.interactive.alpha(0.4));
@@ -285,7 +257,7 @@ impl Ui {
             self.icon_button(id, icon, x, y)
         };
         if flip {
-            self.p.set_transform(&Matrix3x2::identity());
+            self.p.set_transform(&paint::IDENTITY);
         }
         clicked
     }
@@ -870,7 +842,7 @@ impl Ui {
         let rh = th.max(40.0);
         if self.button("dev-badge-icon", label, Some("image"), x + w - bw, y + (rh - 34.0) / 2.0, false, false) && !preview {
             let slot: Picked = self.tabs.developer.picked.clone();
-            let owner = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+            let owner = crate::sys::foreground();
             std::thread::spawn(move || {
                 *slot.lock().unwrap() = Some(pick_image(owner));
                 crate::render::wake();

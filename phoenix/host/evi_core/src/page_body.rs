@@ -48,9 +48,9 @@ pub fn shows(page: u8) {
 
 extern "system" fn body_hook(body: *const u8, window: usize, cx: usize) -> Div {
     let page = PAGE.load(Ordering::Acquire);
-    if crate::evi_row(page).is_some() {
+    if crate::settings_section::evi_row(page).is_some() {
         // One Evi draws itself: Phoenix makes the box as for a page of its own, around Evi's element
-        if let Some(page) = crate::pages::of_row(crate::evi_row(page)).filter(|p| crate::in_frame::shows(p)) {
+        if let Some(page) = crate::pages::of_row(crate::settings_section::evi_row(page)).filter(|p| crate::in_frame::shows(p)) {
             if let Some(ours) = unsafe { crate::page_element::body(body, page) } {
                 return BODY.get().unwrap().call((&ours as *const crate::page_element::Body).cast(), window, cx);
             }

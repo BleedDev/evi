@@ -11,23 +11,37 @@
 //! paused" adds each event's size to the backpressure counter (`lock add [r+0x30],r`), then tags
 //! the event 7 and calls the send; every such place must call the same function, and that function
 //! must load the channel from its second argument and reach its semaphore (`mov rdi,[rdx]; lea
-//! rbx,[rdi+0x1c0]`). Anything else and Evi sends nothing.
+//! rbx,[rdi+0x1c0]`; on Linux `mov r15,[rsi]; lea r12,[r15+0x1c0]`). Anything else and Evi sends nothing.
+//! (On the Mac: phoenix/event_send.rs.)
+//!
+//! The event is laid out the same on all systems, and the channel on Windows and Linux (read on
+//! 2.0.102204, and on the Mac's 2.0.102170, in what makes the event, sends it, takes its size off the
+//! counter and drops it).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use retour::GenericDetour;
-
 use crate::log;
+use crate::phoenix::gateway::{clone_with, CloneFn};
 use crate::scan::Image;
 
 const EVENT: usize = 0x78;
 const DISPATCH: u64 = 7;
 
+/// `(out, holder, event)`
+#[cfg(not(mac))]
 type SendFn = unsafe extern "C" fn(*mut u8, *const usize, *const u8) -> *mut u8;
-static SEND: OnceLock<GenericDetour<SendFn>> = OnceLock::new();
-type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
+/// On the Mac `out` has a register of its own (x8): that's returning it whole
+#[cfg(mac)]
+type SendFn = unsafe extern "C" fn(*const usize, *const u8) -> std::mem::MaybeUninit<Event>;
+#[cfg(mac)]
+#[repr(C)]
+struct Event([u64; EVENT / 8]);
+#[cfg(windows)]
+static SEND: OnceLock<retour::GenericDetour<SendFn>> = OnceLock::new();
+#[cfg(not(windows))]
+static SEND: OnceLock<SendFn> = OnceLock::new();
 static CLONE: AtomicUsize = AtomicUsize::new(0);
 
 /// A client's event channel
@@ -45,6 +59,18 @@ struct Chan {
 
 static CHANS: Mutex<Vec<Chan>> = Mutex::new(Vec::new());
 
+/// `lock add [r+0x30],r` with what follows it, and the event's tag (7) written to the stack
+#[cfg(windows)]
+const COUNTS: &[&str] = &["f0 48 01 ?? 30 48 8b 85 ?? ?? ?? ?? 48 8b 90 ?? ?? ?? ??"];
+#[cfg(windows)]
+const TAGS: &str = "48 c7 85 ?? ?? ?? ?? 07 00 00 00";
+/// The same (the counter's register is one of either half), then the channel: `mov rsi,[rbx+..]`
+#[cfg(elf)]
+const COUNTS: &[&str] = &["f0 48 01 ?? 30 48 8b b3 ?? ?? ?? ??", "f0 49 01 ?? 30 48 8b b3 ?? ?? ?? ??"];
+#[cfg(elf)]
+const TAGS: &str = "48 c7 84 24 ?? ?? ?? ?? 07 00 00 00";
+
+#[cfg(not(mac))]
 fn search(img: &Image) -> Result<usize, String> {
     let s = img.find_rdata(b"gateway: client behind, reading paused").ok_or("the gateway's backpressure log line wasn't found")?;
     let mut fns: Vec<usize> = img.find_leas(&[s]).into_iter().filter_map(|l| img.function_start(l)).collect();
@@ -55,17 +81,20 @@ fn search(img: &Image) -> Result<usize, String> {
     let code = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
     let m = |w: &[u8], p: &[Option<u8>]| w.len() >= p.len() && p.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b));
     let h = |s: &str| -> Vec<Option<u8>> { s.split(' ').map(|b| if b == "??" { None } else { u8::from_str_radix(b, 16).ok() }).collect() };
-    let add = h("f0 48 01 ?? 30 48 8b 85 ?? ?? ?? ?? 48 8b 90 ?? ?? ?? ??");
-    let tag = h("48 c7 85 ?? ?? ?? ?? 07 00 00 00");
+    let counts: Vec<_> = COUNTS.iter().map(|c| h(c)).collect();
+    let tag = h(TAGS);
     let mut targets = Vec::new();
     for i in 0..code.len() {
-        if !m(&code[i..], &add) {
+        if !counts.iter().any(|c| m(&code[i..], c)) {
             continue;
         }
         let Some(t) = (i..(i + 0x200).min(code.len())).find(|&k| m(&code[k..], &tag)) else { return Err("an event's tag wasn't found after its size".into()) };
-        let call = img.next_call(start + t + 10, 0x100).ok_or("no send after an event's tag")?;
-        targets.push(call);
+        #[cfg(windows)]
+        targets.push(img.next_call(start + t + tag.len() - 1, 0x100).ok_or("no send after an event's tag")?);
+        #[cfg(elf)]
+        targets.extend(send_after(img, &code[t..(t + 0x100).min(code.len())], start + t)?);
     }
+    targets.sort_unstable();
     targets.dedup();
     let [send] = targets[..] else { return Err(format!("the event send: {} candidates", targets.len())) };
     if !is_send(img, send) {
@@ -74,22 +103,56 @@ fn search(img: &Image) -> Result<usize, String> {
     Ok(send)
 }
 
+/// Where the first call from `at` on goes. In a loop the send's address can be kept in a register: that
+/// says nothing, and the other places have to
+#[cfg(elf)]
+fn send_after(img: &Image, code: &[u8], at: usize) -> Result<Option<usize>, String> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+    let call = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).into_iter().find(|i| i.flow_control() != FlowControl::Next).ok_or("no send after an event's tag")?;
+    match call.flow_control() {
+        FlowControl::IndirectCall if call.op0_kind() == OpKind::Register => Ok(None),
+        FlowControl::Call | FlowControl::IndirectCall => img.goes_to(call.ip() as usize).map(Some).ok_or("an event's send can't be followed".into()),
+        _ => Err("no send after an event's tag".into()),
+    }
+}
+
 /// The tokio channel send Evi's events are made for, by how it starts
+#[cfg(not(mac))]
 fn is_send(img: &Image, f: usize) -> bool {
     let Some((start, end)) = img.function_bounds(f) else { return false };
     let head = unsafe { std::slice::from_raw_parts(start as *const u8, 0x100.min(end - start)) };
-    start == f && head.windows(10).any(|w| w == [0x48, 0x8b, 0x3a, 0x48, 0x8d, 0x9f, 0xc0, 0x01, 0x00, 0x00])
+    start == f && head.windows(10).any(loads_channel)
 }
 
+#[cfg(windows)]
+fn loads_channel(w: &[u8]) -> bool {
+    w == [0x48, 0x8b, 0x3a, 0x48, 0x8d, 0x9f, 0xc0, 0x01, 0x00, 0x00]
+}
+
+/// `mov r,[rsi]; lea r2,[r+0x1c0]`, whichever registers it keeps them in
+#[cfg(elf)]
+fn loads_channel(w: &[u8]) -> bool {
+    let &[rex, 0x8b, load, rex2, 0x8d, reach, 0xc0, 0x01, 0x00, 0x00] = w else { return false };
+    // The register loaded (its high bit is REX.R) is the one the other counts from (there REX.B)
+    let loaded = (load >> 3 & 7) | (rex & 4) << 1;
+    rex & 0xfb == 0x48 && load & 0xc7 == 0x06 && rex2 & 0xfa == 0x48 && reach & 0xc0 == 0x80 && loaded == (reach & 7) | (rex2 & 1) << 3
+}
+
+#[cfg(mac)]
+pub use crate::phoenix::event_send::find;
+#[cfg(not(mac))]
 pub fn find(img: &Image) -> Result<usize, String> {
     img.memo_one("inject:send1", "the event send", |f| is_send(img, f), || search(img))
 }
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let send = find(img)?;
-    let clone = crate::gateway::string_clone(img)?;
+    let clone = crate::phoenix::gateway::string_clone(img)?;
     CLONE.store(clone, Ordering::Relaxed);
+    #[cfg(windows)]
     crate::hook::install(&SEND, std::mem::transmute::<usize, SendFn>(send), send_hook as SendFn)?;
+    #[cfg(not(windows))]
+    crate::hook::install(&SEND, img, send, send_hook as SendFn)?;
     log(&format!("inject: Phoenix's gateway events go through {:#x}; Evi can send its own", send - img.base));
     Ok(())
 }
@@ -106,7 +169,22 @@ unsafe fn name_of(ev: *const u8) -> String {
     String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned()
 }
 
+#[cfg(not(mac))]
 unsafe extern "C" fn send_hook(out: *mut u8, holder: *const usize, ev: *const u8) -> *mut u8 {
+    look(holder, ev);
+    original(out, holder, ev)
+}
+
+#[cfg(mac)]
+unsafe extern "C" fn send_hook(holder: *const usize, ev: *const u8) -> std::mem::MaybeUninit<Event> {
+    look(holder, ev);
+    let mut out = std::mem::MaybeUninit::uninit();
+    original(out.as_mut_ptr() as *mut u8, holder, ev);
+    out
+}
+
+/// What an event on its way to a client says about its channel
+unsafe fn look(holder: *const usize, ev: *const u8) {
     if !holder.is_null() && !ev.is_null() && rd::<u64>(ev, 0) == DISPATCH {
         let arc = *holder;
         let name = name_of(ev);
@@ -142,7 +220,21 @@ unsafe extern "C" fn send_hook(out: *mut u8, holder: *const usize, ev: *const u8
             }
         }
     }
-    SEND.get().unwrap().call(out, holder, ev)
+}
+
+/// Phoenix's own send
+unsafe fn original(out: *mut u8, holder: *const usize, ev: *const u8) -> *mut u8 {
+    // (stored before the hook goes in, and nothing else gets here without it)
+    let Some(send) = SEND.get() else { return out };
+    #[cfg(windows)]
+    return send.call(out, holder, ev);
+    #[cfg(elf)]
+    return send(out, holder, ev);
+    #[cfg(mac)]
+    {
+        (out as *mut std::mem::MaybeUninit<Event>).write_unaligned(send(holder, ev));
+        out
+    }
 }
 
 /// A copy of `s` in Phoenix's own allocator: (cap, ptr, len), cap == len
@@ -151,9 +243,7 @@ unsafe fn phoenix_string(s: &str) -> Option<[usize; 3]> {
     if f == 0 || s.is_empty() {
         return None;
     }
-    let from = [s.len(), s.as_ptr() as usize, s.len()];
-    let mut out = [0usize; 3];
-    std::mem::transmute::<usize, CloneFn>(f)(&mut out, &from);
+    let out = clone_with(std::mem::transmute::<usize, CloneFn>(f), &[s.len(), s.as_ptr() as usize, s.len()]);
     (out[1] != 0 && out[2] == s.len() && out[0] == s.len()).then_some(out)
 }
 
@@ -165,7 +255,9 @@ pub fn ready() -> bool {
 /// Phoenix gets the dispatch `name` with `d` (JSON), for `user`'s account (or the one events came
 /// through last), as if Discord had sent it
 pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
-    let Some(send) = SEND.get() else { return Err("this Phoenix can't take Evi's events".into()) };
+    if SEND.get().is_none() {
+        return Err("this Phoenix can't take Evi's events".into());
+    }
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
         return Err(format!("{name:?} isn't an event name"));
     }
@@ -193,7 +285,7 @@ pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     let mut sent = 0;
     let mut last = Ok(());
     for arc in arcs {
-        match send_one(send, arc, user, name, d) {
+        match send_one(arc, user, name, d) {
             Ok(()) => sent += 1,
             Err(e) => last = Err(e),
         }
@@ -205,7 +297,7 @@ pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     }
 }
 
-fn send_one(send: &GenericDetour<SendFn>, arc: usize, user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
+fn send_one(arc: usize, user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     unsafe {
         let n = phoenix_string(name).ok_or("no memory for the event")?;
         let p = phoenix_string(d).ok_or("no memory for the event")?;
@@ -227,7 +319,7 @@ fn send_one(send: &GenericDetour<SendFn>, arc: usize, user: Option<&str>, name: 
         }
         let mut out = [0u8; EVENT];
         let holder = arc;
-        send.call(out.as_mut_ptr(), &holder, ev.as_ptr());
+        original(out.as_mut_ptr(), &holder, ev.as_ptr());
         if rd::<u64>(out.as_ptr(), 0) != u64::MAX {
             // The client is gone: the event came back (its strings are left; a few bytes)
             if let Ok(mut g) = CHANS.lock() {
@@ -240,3 +332,6 @@ fn send_one(send: &GenericDetour<SendFn>, arc: usize, user: Option<&str>, name: 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

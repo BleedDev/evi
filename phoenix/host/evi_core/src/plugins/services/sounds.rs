@@ -3,7 +3,6 @@
 use super::*;
 use evi_plugin::extensions::{MessageTone, SoundMode};
 use std::{io::Read, sync::atomic::{AtomicBool, Ordering}};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 pub(super) const ALERT: &str = "plugin-alert";
 const MESSAGE: &str = "message1";
@@ -66,24 +65,7 @@ fn pcm(wav: &[u8]) -> bool {
 }
 
 fn choose(owner: isize) -> Result<Vec<u8>, Error> {
-    use windows::core::w;
-    use windows::Win32::{Foundation::HWND, System::Com::*, UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH}};
-    struct Apartment;
-    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize() } } }
-    let failed = |_: windows::core::Error| Error::Refused;
-    let path = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(failed)?;
-        let _apartment = Apartment;
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
-        dialog.SetTitle(w!("Choose a short alert sound for this session")).map_err(failed)?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("16-bit PCM WAV"), pszSpec: w!("*.wav") }]).map_err(failed)?;
-        dialog.SetOptions(dialog.GetOptions().map_err(failed)? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).map_err(failed)?;
-        dialog.Show(HWND(owner as _)).map_err(failed)?;
-        let name = dialog.GetResult().map_err(failed)?.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
-        let path = name.to_string();
-        CoTaskMemFree(Some(name.0.cast()));
-        path.map_err(|_| Error::Refused)?
-    };
+    let path = crate::sys::pick_wav(owner)?;
     let path = Path::new(&path);
     if !path.is_absolute() || path.as_os_str().to_string_lossy().starts_with("\\\\") || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("wav")) {
         return Err(Error::Refused);
@@ -96,7 +78,7 @@ fn choose(owner: isize) -> Result<Vec<u8>, Error> {
 
 pub(super) fn import(ctx: &Arc<HostCtx>, tag: u32, token: u64, ticket: Ticket) -> Result<(), Error> {
     let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
-    if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner || PICKING.swap(true, Ordering::AcqRel) {
+    if owner == 0 || crate::sys::foreground() != owner || PICKING.swap(true, Ordering::AcqRel) {
         return Err(Error::Refused);
     }
     let (permit, ctx) = (Permit, ctx.clone());
@@ -124,7 +106,6 @@ pub(super) fn import(ctx: &Arc<HostCtx>, tag: u32, token: u64, ticket: Ticket) -
 }
 
 pub(crate) fn play(id: &str) -> bool {
-    use windows::{core::{w, PCWSTR}, Win32::Media::Audio::*};
     let samples = {
         let Ok(plugins) = LOADED.try_read() else { return false };
         let Some(plugin) = plugins.iter().find(|p| p.id == id) else { return false };
@@ -141,11 +122,9 @@ pub(crate) fn play(id: &str) -> bool {
         audio
     };
     if let Some(wav) = samples {
-        std::thread::Builder::new().name("Evi chime".into()).spawn(move || unsafe {
-            let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_NODEFAULT | SND_NOSTOP | SND_SYNC);
-        }).is_ok()
+        std::thread::Builder::new().name("Evi chime".into()).spawn(move || crate::sys::play_wav(&wav)).is_ok()
     } else {
-        unsafe { PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_NODEFAULT | SND_ASYNC | SND_NOSTOP).as_bool() }
+        crate::sys::play_notification()
     }
 }
 

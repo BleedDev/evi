@@ -130,8 +130,7 @@ pub fn me() -> Option<String> {
 /// <user id> <n>", written for this run): before Evi has read the user panel, Phoenix already asks
 /// for your badge list (2026-12-20)
 fn crash_reporter_user() -> Option<String> {
-    let dir = std::env::var_os("LOCALAPPDATA")?;
-    let text = std::fs::read_to_string(std::path::Path::new(&dir).join("Discord").join("phoenix").join("crashes").join("sentry-user")).ok()?;
+    let text = std::fs::read_to_string(crate::sys::crash_reporter_note()?).ok()?;
     let mut parts = text.split_whitespace();
     let pid: u32 = parts.next()?.parse().ok()?;
     let id = parts.next()?;
@@ -440,6 +439,22 @@ pub(crate) fn fixture_id(name: &str) -> Option<u64> {
     id(&g.as_ref()?.users.iter().find(|u| u.names.iter().any(|n| n == name))?.id)
 }
 
+/// For a test that goes by nobody being signed in: no other test signs in while this is held
+#[cfg(test)]
+pub(crate) fn fixture_alone() -> std::sync::MutexGuard<'static, ()> {
+    let alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    fixture_nobody();
+    alone
+}
+
+/// Nobody was ever signed in, as other tests expect
+#[cfg(test)]
+pub(crate) fn fixture_nobody() {
+    crate::pages::fixture_panel(None, None);
+    *STATE.write().unwrap() = None;
+    REVISION.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(test)]
 pub(crate) fn fixture_accounts() {
     crate::pages::fixture_panel(None, None);
@@ -466,6 +481,7 @@ mod tests {
 
     #[test]
     fn ready_and_after() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         crate::pages::fixture_panel(None, None);
         let ready = br#"{"t":"READY","s":1,"op":0,"d":{"v":9,"user":{"id":"42","username":"x"},"guilds":[{"id":"7","channels":[{"id":"70","type":0},{"id":"71"}],"threads":[{"id":"72"}]},{"id":"8","lazy":true,"channel_updates":[{"id":"82","last_message_id":"1"}]}],"private_channels":[{"id":"99"},{"id":"97","type":1,"recipient_ids":["501"]},{"id":"96","type":3,"recipient_ids":["1","2"]}]}}"#;
         read("READY", ready, 1).unwrap();

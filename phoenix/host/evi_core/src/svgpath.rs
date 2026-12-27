@@ -1,8 +1,15 @@
-//! SVG path data -> Direct2D geometry, so Evi's own icon paths (the same strings Evi's UI uses)
+//! SVG path data -> what the painter draws, so Evi's own icon paths (the same strings Evi's UI uses)
 //! draw exactly as they do on Discord's desktop app. Supports M L H V C S Q T A Z, both cases.
 
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
+/// Takes a path's parts; each goes on from where the last one ended
+pub trait Pen {
+    fn begin(&mut self, x: f32, y: f32);
+    fn line(&mut self, x: f32, y: f32);
+    fn quad(&mut self, x1: f32, y1: f32, x: f32, y: f32);
+    fn cubic(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32);
+    fn arc(&mut self, radii: (f32, f32), turned: f32, large: bool, clockwise: bool, x: f32, y: f32);
+    fn end(&mut self, closed: bool);
+}
 
 struct Tokens<'a> {
     s: &'a [u8],
@@ -60,13 +67,12 @@ impl<'a> Tokens<'a> {
     fn flag(&mut self) -> bool {
         self.skip();
         let c = self.s.get(self.i).copied().unwrap_or(b'0');
-        self.i += 1;
+        self.i = (self.i + 1).min(self.s.len());
         c == b'1'
     }
 }
 
-pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: f32, even_odd: bool) {
-    let p = |x: f32, y: f32| D2D_POINT_2F { x: ox + x * scale, y: oy + y * scale };
+pub fn build(d: &str, pen: &mut impl Pen) {
     let mut t = Tokens { s: d.as_bytes(), i: 0 };
     let (mut cx, mut cy) = (0.0f32, 0.0f32);
     let (mut sx, mut sy) = (0.0f32, 0.0f32);
@@ -74,7 +80,6 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
     let (mut lcx, mut lcy) = (0.0f32, 0.0f32);
     let mut last = b' ';
     let mut open = false;
-    sink.SetFillMode(if even_odd { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
     let mut cmd = match t.command() {
         Some(c) => c,
         None => return,
@@ -85,13 +90,13 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
         match cmd.to_ascii_uppercase() {
             b'M' => {
                 if open {
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    pen.end(false);
                 }
                 cx = bx + t.number();
                 cy = by + t.number();
                 sx = cx;
                 sy = cy;
-                sink.BeginFigure(p(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+                pen.begin(cx, cy);
                 open = true;
                 // Further pairs are line-tos
                 cmd = if rel { b'l' } else { b'L' };
@@ -110,21 +115,21 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
             b'L' => {
                 cx = bx + t.number();
                 cy = by + t.number();
-                sink.AddLine(p(cx, cy));
+                pen.line(cx, cy);
             }
             b'H' => {
                 cx = bx + t.number();
-                sink.AddLine(p(cx, cy));
+                pen.line(cx, cy);
             }
             b'V' => {
                 cy = (if rel { cy } else { 0.0 }) + t.number();
-                sink.AddLine(p(cx, cy));
+                pen.line(cx, cy);
             }
             b'C' => {
                 let (x1, y1) = (bx + t.number(), by + t.number());
                 let (x2, y2) = (bx + t.number(), by + t.number());
                 let (x, y) = (bx + t.number(), by + t.number());
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(x1, y1), point2: p(x2, y2), point3: p(x, y) });
+                pen.cubic(x1, y1, x2, y2, x, y);
                 lcx = x2;
                 lcy = y2;
                 cx = x;
@@ -134,7 +139,7 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
                 let (x1, y1) = if matches!(last, b'C' | b'S') { (2.0 * cx - lcx, 2.0 * cy - lcy) } else { (cx, cy) };
                 let (x2, y2) = (bx + t.number(), by + t.number());
                 let (x, y) = (bx + t.number(), by + t.number());
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(x1, y1), point2: p(x2, y2), point3: p(x, y) });
+                pen.cubic(x1, y1, x2, y2, x, y);
                 lcx = x2;
                 lcy = y2;
                 cx = x;
@@ -143,7 +148,7 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
             b'Q' => {
                 let (x1, y1) = (bx + t.number(), by + t.number());
                 let (x, y) = (bx + t.number(), by + t.number());
-                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p(x1, y1), point2: p(x, y) });
+                pen.quad(x1, y1, x, y);
                 lcx = x1;
                 lcy = y1;
                 cx = x;
@@ -152,7 +157,7 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
             b'T' => {
                 let (x1, y1) = if matches!(last, b'Q' | b'T') { (2.0 * cx - lcx, 2.0 * cy - lcy) } else { (cx, cy) };
                 let (x, y) = (bx + t.number(), by + t.number());
-                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p(x1, y1), point2: p(x, y) });
+                pen.quad(x1, y1, x, y);
                 lcx = x1;
                 lcy = y1;
                 cx = x;
@@ -165,19 +170,13 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
                 let large = t.flag();
                 let sweep = t.flag();
                 let (x, y) = (bx + t.number(), by + t.number());
-                sink.AddArc(&D2D1_ARC_SEGMENT {
-                    point: p(x, y),
-                    size: D2D_SIZE_F { width: rx * scale, height: ry * scale },
-                    rotationAngle: rot,
-                    sweepDirection: if sweep { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
-                    arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                });
+                pen.arc((rx, ry), rot, large, sweep, x, y);
                 cx = x;
                 cy = y;
             }
             b'Z' => {
                 if open {
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    pen.end(true);
                     open = false;
                 }
                 cx = sx;
@@ -188,7 +187,7 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
                         cmd = c;
                         // A path may continue after Z without an M: start a figure at the current point
                         if !matches!(c, b'M' | b'm') {
-                            sink.BeginFigure(p(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+                            pen.begin(cx, cy);
                             open = true;
                         }
                         continue;
@@ -207,6 +206,6 @@ pub unsafe fn build(d: &str, sink: &ID2D1GeometrySink, ox: f32, oy: f32, scale: 
         }
     }
     if open {
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        pen.end(false);
     }
 }

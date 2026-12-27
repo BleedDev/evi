@@ -29,6 +29,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use retour::GenericDetour;
 
 use crate::log;
@@ -51,8 +52,16 @@ const RUN_COLOR: usize = 0x10;
 /// shape_text(out, self, text: &SharedString, font_size, runs, runs_len, wrap_width: Option<Pixels>
 /// (tag, value), line_clamp: Option<usize> (two words), a flag): Rust's ABI on x64 Windows, the same
 /// slots as C's
+#[cfg(windows)]
 type ShapeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, f32, *const u8, usize, usize, usize, usize, usize, usize) -> *mut c_void;
+#[cfg(windows)]
 static HOOK: OnceLock<GenericDetour<ShapeFn>> = OnceLock::new();
+/// The same on Linux: the font size and the wrap width come in xmm0 and xmm1, the last three (line_clamp
+/// and the flag) on the stack, again as C's (read in 2.0.102204: 0x16651380 and its callers)
+#[cfg(target_os = "linux")]
+type ShapeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, f32, *const u8, usize, usize, f32, usize, usize, usize) -> *mut c_void;
+#[cfg(target_os = "linux")]
+static HOOK: OnceLock<ShapeFn> = OnceLock::new();
 static WARNED: AtomicBool = AtomicBool::new(false);
 /// For the log, once each: the hook runs, and it coloured marked text
 static RAN: AtomicBool = AtomicBool::new(false);
@@ -60,9 +69,13 @@ static COLOURED: AtomicBool = AtomicBool::new(false);
 
 /// GPUI's line painter: paint(window, args), args a block the callers fill: the line's paint runs
 /// (ptr, len) at 0x10, its text (ptr, len) at one of TEXT_AT (0x50 on 101652, 0x48 on 101989:
-/// the painter reads [args+0x48], [args+0x50] into the call that walks the wrap boundaries there)
+/// the painter reads [args+0x48], [args+0x50] into the call that walks the wrap boundaries there; as
+/// 101989 on Linux's 102204)
 type PaintFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
+#[cfg(windows)]
 static PAINT: OnceLock<GenericDetour<PaintFn>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static PAINT: OnceLock<PaintFn> = OnceLock::new();
 const ARGS_RUNS: usize = 0x10;
 const TEXT_AT: [usize; 2] = [0x48, 0x50];
 /// Where this build's painter has the line's text (set before the hook is enabled)
@@ -75,10 +88,16 @@ const DEC_SIZE: usize = 0x5c;
 const DEC_LEN: usize = 0x48;
 const DEC_COLOR: usize = 0x4c;
 /// GPUI's file with the line painter on 101652 (its panic locations)
+#[cfg(windows)]
 const LINE_RS: &[u8] = b"/src\\text_system\\line.rs";
+#[cfg(not(windows))]
+const LINE_RS: &[u8] = b"/src/text_system/line.rs";
 /// GPUI's text element, whose line loop calls the painter for each line (each call followed by
 /// its `.log_err()`, a text.rs location)
+#[cfg(windows)]
 const TEXT_RS: &[u8] = b"/src\\elements\\text.rs";
+#[cfg(not(windows))]
+const TEXT_RS: &[u8] = b"/src/elements/text.rs";
 static PAINT_RAN: AtomicBool = AtomicBool::new(false);
 static PAINTED: AtomicBool = AtomicBool::new(false);
 static PAINT_WARNED: AtomicBool = AtomicBool::new(false);
@@ -113,16 +132,22 @@ fn store(rbp: bool, disp: i32, reg: u8) -> Vec<u8> {
     v
 }
 
+/// The register the painter's block is in (its 2nd argument), as a `lea` of it has it
+#[cfg(windows)]
+const BLOCK: u8 = 2 << 3;
+#[cfg(not(windows))]
+const BLOCK: u8 = 6 << 3;
+
 /// A call of the painter puts the line's text (ptr from rax, len from rdx: what GPUI's SharedString
-/// gives back) at `text_at` of the block it passes in rdx
+/// gives back) at `text_at` of the block it passes in rdx (Linux: rsi)
 unsafe fn passes_text(call: usize, text_at: usize) -> bool {
     let code = std::slice::from_raw_parts(call.saturating_sub(0x200) as *const u8, 0x200);
     // lea rdx, [rsp+d8 | rsp+d32 | rbp+d8 | rbp+d32], at most 0x20 bytes before the call
-    let lea = (code.len() - 0x20..=code.len() - 4).rev().find_map(|i| match code[i..i + 3] {
-        [0x48, 0x8d, 0x54] if i + 5 <= code.len() && code[i + 3] == 0x24 => Some((i, false, code[i + 4] as i8 as i32)),
-        [0x48, 0x8d, 0x94] if code[i + 3] == 0x24 && i + 8 <= code.len() => Some((i, false, i32::from_le_bytes(code[i + 4..i + 8].try_into().ok()?))),
-        [0x48, 0x8d, 0x55] => Some((i, true, code[i + 3] as i8 as i32)),
-        [0x48, 0x8d, 0x95] if i + 7 <= code.len() => Some((i, true, i32::from_le_bytes(code[i + 3..i + 7].try_into().ok()?))),
+    let lea = (code.len() - 0x20..=code.len() - 4).rev().find_map(|i| match [code[i], code[i + 1], code[i + 2] ^ BLOCK] {
+        [0x48, 0x8d, 0x44] if i + 5 <= code.len() && code[i + 3] == 0x24 => Some((i, false, code[i + 4] as i8 as i32)),
+        [0x48, 0x8d, 0x84] if code[i + 3] == 0x24 && i + 8 <= code.len() => Some((i, false, i32::from_le_bytes(code[i + 4..i + 8].try_into().ok()?))),
+        [0x48, 0x8d, 0x45] => Some((i, true, code[i + 3] as i8 as i32)),
+        [0x48, 0x8d, 0x85] if i + 7 <= code.len() => Some((i, true, i32::from_le_bytes(code[i + 3..i + 7].try_into().ok()?))),
         _ => None,
     });
     let Some((at, rbp, x)) = lea else { return false };
@@ -150,7 +175,14 @@ fn fns_of(img: &Image, suffix: &[u8]) -> Vec<usize> {
     fns
 }
 
+/// The functions `f` calls
+#[cfg(not(windows))]
+fn callees(img: &Image, f: usize) -> Vec<usize> {
+    crate::frame::calls_in(img, f).into_iter().map(|c| c.1).collect()
+}
+
 /// The functions `f` calls directly (E8 rel32 to the start of a function)
+#[cfg(windows)]
 fn callees(img: &Image, f: usize) -> Vec<usize> {
     let Some((s, e)) = img.function_bounds(f) else { return vec![] };
     let (ts, tn) = img.text;
@@ -231,6 +263,21 @@ pub fn find_painter(img: &Image) -> Result<(usize, usize), String> {
     }
 }
 
+/// (each hook on its own: text that's shaped with its runs, and lines that are painted with theirs)
+#[cfg(target_os = "linux")]
+pub unsafe fn install(img: &Image) -> Result<(), String> {
+    match find(img).and_then(|f| crate::hook::install(&HOOK, img, f, shape_hook as ShapeFn).map(|_| f)) {
+        Ok(f) => log(&format!("pages: colouring plugins' text in GPUI's shape_text at {:#x}", f - img.base)),
+        Err(e) => log(&format!("pages: GPUI's shape_text isn't hooked: {e}")),
+    }
+    let (f, at) = find_painter(img)?;
+    ARGS_TEXT.store(at, Ordering::Relaxed);
+    crate::hook::install(&PAINT, img, f, paint_hook as PaintFn)?;
+    log(&format!("pages: colouring plugins' text in GPUI's line painter at {:#x} (text at {at:#x})", f - img.base));
+    Ok(())
+}
+
+#[cfg(windows)]
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     // shape_text: text shaped with its runs; colour counts as on when the painter is hooked
     match find(img).and_then(|f| {
@@ -289,14 +336,31 @@ unsafe fn reddened(text: &[u8], runs: *const u8, n: usize) -> Option<Vec<u8>> {
     (total == text.len()).then_some(v)
 }
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *const u8, size: f32, runs: *const u8, n: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize) -> *mut c_void {
-    let orig = HOOK.get().unwrap();
-    let replacement = crate::cost::ui(crate::cost::Group::Text, || std::panic::catch_unwind(|| {
+    let red = red_runs(text, runs, n);
+    // GPUI reads the runs during the call only (it copies what it keeps)
+    let runs = red.as_ref().map_or(runs, |v| v.as_ptr());
+    HOOK.get().unwrap().call(out, this, text, size, runs, n, a7, a8, a9, a10, a11)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *const u8, size: f32, runs: *const u8, n: usize, a7: usize, wrap: f32, a9: usize, a10: usize, a11: usize) -> *mut c_void {
+    let red = red_runs(text, runs, n);
+    let runs = red.as_ref().map_or(runs, |v| v.as_ptr());
+    HOOK.get().unwrap()(out, this, text, size, runs, n, a7, wrap, a9, a10, a11)
+}
+
+/// The runs GPUI gets instead, when the text to be shaped is marked
+unsafe fn red_runs(text: *const u8, runs: *const u8, n: usize) -> Option<Vec<u8>> {
+    crate::cost::ui(crate::cost::Group::Text, || std::panic::catch_unwind(|| {
         if !RAN.swap(true, Ordering::Relaxed) {
             log("pages: GPUI is shaping text through Evi");
         }
         let t = shared_str(text)?;
+        #[cfg(windows)]
         crate::trace::drawn("shape_text", t);
         if !has_marker(t) {
             return None;
@@ -317,12 +381,7 @@ unsafe extern "C" fn shape_hook(out: *mut c_void, this: *mut c_void, text: *cons
         }
     }))
     .ok()
-    .flatten();
-    if let Some(v) = replacement {
-        // GPUI reads the runs during the call only (it copies what it keeps)
-        return orig.call(out, this, text, size, v.as_ptr(), n, a7, a8, a9, a10, a11);
-    }
-    orig.call(out, this, text, size, runs, n, a7, a8, a9, a10, a11)
+    .flatten()
 }
 
 /// The line's paint runs, red, when they're what this GPUI's paint runs look like for this text
@@ -349,7 +408,10 @@ unsafe fn reddened_paint(text_len: usize, runs: *const u8, n: usize) -> Option<V
 }
 
 unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_void {
-    let orig = PAINT.get().unwrap();
+    #[cfg(windows)]
+    let orig = |window, args| PAINT.get().unwrap().call(window, args);
+    #[cfg(target_os = "linux")]
+    let orig = *PAINT.get().unwrap();
     let replacement = crate::cost::ui(crate::cost::Group::Text, || std::panic::catch_unwind(|| {
         if !PAINT_RAN.swap(true, Ordering::Relaxed) {
             log("pages: GPUI is painting lines through Evi");
@@ -361,6 +423,7 @@ unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_vo
         let text = *(args.add(at) as *const *const u8);
         let len = *(args.add(at + 8) as *const usize);
         if !text.is_null() && len < 1 << 24 {
+            #[cfg(windows)]
             crate::trace::drawn("the line painter", std::slice::from_raw_parts(text, len));
         }
         if text.is_null() || len < RED.len() || len >= 1 << 24 || !has_marker(std::slice::from_raw_parts(text, len)) {
@@ -390,11 +453,11 @@ unsafe extern "C" fn paint_hook(window: *mut c_void, args: *mut u8) -> *mut c_vo
         let runs = args.add(ARGS_RUNS) as *mut *const u8;
         let was = *runs;
         *runs = v.as_ptr();
-        let r = orig.call(window, args);
+        let r = orig(window, args);
         *runs = was;
         return r;
     }
-    orig.call(window, args)
+    orig(window, args)
 }
 
 #[cfg(test)]
@@ -422,7 +485,7 @@ mod tests {
         let mut code = vec![0x90u8; 0x200];
         code[0x100..0x108].copy_from_slice(&store(false, 0x90, 0));
         code[0x110..0x118].copy_from_slice(&store(false, 0x98, 2));
-        code[0x1f0..0x1f5].copy_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40]);
+        code[0x1f0..0x1f5].copy_from_slice(&[0x48, 0x8d, 0x44 | BLOCK, 0x24, 0x40]);
         assert!(unsafe { passes_text(code.as_ptr() as usize + code.len(), 0x50) });
         assert!(!unsafe { passes_text(code.as_ptr() as usize + code.len(), 0x48) });
         code[0x110 + 4] = 0xa0;
@@ -432,13 +495,13 @@ mod tests {
         code.fill(0x90);
         code[0x100..0x10c].copy_from_slice(&store_imm(false, 0x88, 1));
         code[0x110..0x11c].copy_from_slice(&store_imm(false, 0x90, 0));
-        code[0x1fb..0x200].copy_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x38]);
+        code[0x1fb..0x200].copy_from_slice(&[0x48, 0x8d, 0x44 | BLOCK, 0x24, 0x38]);
         assert!(unsafe { passes_text(code.as_ptr() as usize + code.len(), 0x50) });
         // 101989's ShapedLine::paint (0xcf58b00): block at rsp+0x48, text at rsp+0x90 (block+0x48)
         code.fill(0x90);
         code[0x100..0x108].copy_from_slice(&[0x48, 0x89, 0x84, 0x24, 0x90, 0, 0, 0]);
         code[0x108..0x110].copy_from_slice(&[0x48, 0x89, 0x94, 0x24, 0x98, 0, 0, 0]);
-        code[0x1f0..0x1f5].copy_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x48]);
+        code[0x1f0..0x1f5].copy_from_slice(&[0x48, 0x8d, 0x44 | BLOCK, 0x24, 0x48]);
         assert!(unsafe { passes_text(code.as_ptr() as usize + code.len(), 0x48) });
         assert!(!unsafe { passes_text(code.as_ptr() as usize + code.len(), 0x50) });
     }

@@ -15,12 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::BOOL;
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
 use crate::data;
-use crate::paint::{Rect, TextStyle};
+use crate::paint::{self, Rect, TextStyle};
 use crate::ui::{ts, Ui};
 
 /// The editor's line: Evi's code font at 14px, line-height 1.5
@@ -59,7 +55,7 @@ pub(crate) struct Editor {
     last_edit: Option<(EditKind, Instant)>,
     rev: u64,
     /// (rev, wrap width, layout, text height)
-    layout: Option<(u64, f32, IDWriteTextLayout, f32)>,
+    layout: Option<(u64, f32, paint::Layout, f32)>,
     dragging: bool,
     last_click: Option<(Instant, f32, f32)>,
 }
@@ -250,64 +246,19 @@ fn quickcss_save_later(css: String) {
     });
 }
 
-fn key_down(vk: i32) -> bool {
-    unsafe { GetAsyncKeyState(vk) < 0 }
+/// Whether Shift is held now
+fn shift_down() -> bool {
+    crate::sys::held_modifiers().2
 }
 
 /// The clipboard's text, all of it, with Windows line ends made "\n"
 fn quickcss_clipboard_get() -> String {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return String::new();
-        }
-        let mut out = String::new();
-        if let Ok(h) = GetClipboardData(13) {
-            let g = HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let max = GlobalSize(g) / 2;
-                let mut n = 0;
-                while n < max && *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                let _ = GlobalUnlock(g);
-            }
-        }
-        let _ = CloseClipboard();
-        out.replace("\r\n", "\n").replace('\r', "\n")
-    }
+    crate::sys::read_clipboard().replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Puts `s` on the clipboard (Ctrl+C, Ctrl+X)
+/// Puts `s` on the clipboard (Ctrl+C, Ctrl+X). It needs an owner window: the one the keys came from
 fn quickcss_clipboard_set(s: &str) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::Foundation::GlobalFree;
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    let wide: Vec<u16> = s.replace('\n', "\r\n").encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        // The clipboard needs an owner window for SetClipboardData: the window the keys came from
-        if OpenClipboard(GetForegroundWindow()).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(h) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(h);
-                if SetClipboardData(13, HANDLE(h.0)).is_err() {
-                    let _ = GlobalFree(h);
-                }
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    crate::sys::write_clipboard(&crate::sys::native_lines(s), crate::sys::foreground());
 }
 
 impl Ui {
@@ -428,7 +379,7 @@ impl Ui {
                 e.last_click = None;
             } else {
                 e.caret = pos;
-                if !key_down(0x10) {
+                if !shift_down() {
                     e.anchor = pos;
                 }
                 e.dragging = true;
@@ -477,8 +428,8 @@ impl Ui {
         // ---- keyboard
         let focused = self.focus.as_deref() == Some(focus_id.as_str());
         if focused {
-            let ctrl = key_down(0x11);
-            let shift = key_down(0x10);
+            let ctrl = crate::sys::held_modifiers().0;
+            let shift = shift_down();
             let keys = self.input.keys.clone();
             for vk in keys {
                 let before = e.caret;
@@ -567,7 +518,7 @@ impl Ui {
                         }
                     }
                     '\u{1a}' | '\u{19}' => {
-                        let redo = ch == '\u{19}' || key_down(0x10);
+                        let redo = ch == '\u{19}' || shift_down();
                         let (from, to) = if redo { (&mut e.redo, &mut e.undo) } else { (&mut e.undo, &mut e.redo) };
                         if let Some(s) = from.pop() {
                             to.push(Snap { text: e.text.clone(), caret: e.caret, anchor: e.anchor });
@@ -651,13 +602,9 @@ impl Ui {
             return;
         }
         let (layout, _, _) = self.themes_mono_layout(&e.text, style, wrap_w, 1.0e7, true);
-        let mut n = 0u32;
-        unsafe {
-            // Tabs in a file are 4 columns wide (tab-size: 4)
-            let _ = layout.SetIncrementalTabStop(4.0 * self.quickcss_column());
-            let _ = layout.GetLineMetrics(None, &mut n);
-        }
-        let h = (n.max(1) as f32) * LINE;
+        // Tabs in a file are 4 columns wide (tab-size: 4)
+        layout.tabs(4.0 * self.quickcss_column());
+        let h = layout.lines().len().max(1) as f32 * LINE;
         e.layout = Some((e.rev, wrap_w, layout, h));
     }
 
@@ -672,18 +619,10 @@ impl Ui {
         if y < 0.0 {
             return 0;
         }
-        let mut trailing = BOOL(0);
-        let mut inside = BOOL(0);
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            if layout.HitTestPoint(x, y, &mut trailing, &mut inside, &mut m).is_err() {
-                return e.caret;
-            }
-        }
-        let pos = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
-        let mut b = e.byte_at(pos);
+        let (at, behind, inside) = layout.at(x, y);
+        let mut b = e.byte_at(at.start + if behind { at.length } else { 0 });
         // A click past a line's end lands before its newline, not after it
-        if trailing.as_bool() && b > 0 && e.text[..b].ends_with('\n') && !inside.as_bool() {
+        if behind && b > 0 && e.text[..b].ends_with('\n') && !inside {
             b -= 1;
         }
         b
@@ -692,12 +631,7 @@ impl Ui {
     /// Where the caret for `byte` is drawn: (x, line top)
     fn quickcss_caret_xy(e: &Editor, byte: usize) -> (f32, f32) {
         let Some((_, _, layout, _)) = e.layout.as_ref() else { return (0.0, 0.0) };
-        let pos = e.u16_at(byte);
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = layout.HitTestTextPosition(pos, BOOL(0), &mut x, &mut y, &mut m);
-        }
+        let (x, y, m) = layout.caret(e.u16_at(byte), false);
         // After a final newline the caret is on the empty line below it
         if byte == e.text.len() && e.text.ends_with('\n') && m.top + LINE <= y + 0.5 {
             return (0.0, m.top + LINE);
@@ -706,19 +640,10 @@ impl Ui {
     }
 
     /// The selection's rectangles, one per line it touches
-    fn quickcss_ranges(e: &Editor, a: usize, b: usize) -> Vec<DWRITE_HIT_TEST_METRICS> {
+    fn quickcss_ranges(e: &Editor, a: usize, b: usize) -> Vec<paint::Hit> {
         let Some((_, _, layout, _)) = e.layout.as_ref() else { return Vec::new() };
         let (pa, pb) = (e.u16_at(a), e.u16_at(b));
-        let mut n = 0u32;
-        unsafe {
-            let _ = layout.HitTestTextRange(pa, pb - pa, 0.0, 0.0, None, &mut n);
-            let mut out = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
-            if n == 0 || layout.HitTestTextRange(pa, pb - pa, 0.0, 0.0, Some(&mut out), &mut n).is_err() {
-                return Vec::new();
-            }
-            out.truncate(n as usize);
-            out
-        }
+        layout.range(pa, pb - pa)
     }
 
     /// The caret `lines` visual lines up (negative) or down, keeping to its x
@@ -739,22 +664,14 @@ impl Ui {
     /// Home and End: the start or end of the visual line the caret is on
     fn quickcss_line_edge(e: &Editor, end: bool) -> usize {
         let Some((_, _, layout, _)) = e.layout.as_ref() else { return e.caret };
-        let mut n = 0u32;
-        let lines = unsafe {
-            let _ = layout.GetLineMetrics(None, &mut n);
-            let mut v = vec![DWRITE_LINE_METRICS::default(); n as usize];
-            if layout.GetLineMetrics(Some(&mut v), &mut n).is_err() {
-                return e.caret;
-            }
-            v
-        };
+        let lines = layout.lines();
         let pos = e.u16_at(e.caret);
         let mut start = 0u32;
         for (i, l) in lines.iter().enumerate() {
             let next = start + l.length;
             let last = i + 1 == lines.len();
-            if pos < next || last || (pos == next && l.newlineLength == 0 && pos == start + l.length && i + 1 == lines.len()) {
-                let p = if end { next - l.newlineLength } else { start };
+            if pos < next || last || (pos == next && l.newline == 0 && pos == start + l.length && i + 1 == lines.len()) {
+                let p = if end { next - l.newline } else { start };
                 return e.byte_at(p);
             }
             start = next;

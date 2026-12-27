@@ -111,7 +111,7 @@ pub(super) fn flags() -> impl Iterator<Item = (&'static str, bool, Grant)> {
 fn foreground() -> bool {
     if cfg!(test) { return false; }
     let Some(hwnd) = crate::pages::MAIN.lock().ok().and_then(|w| *w) else { return false };
-    hwnd != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize == hwnd
+    hwnd != 0 && crate::sys::foreground() == hwnd
 }
 
 pub(super) fn activate(l: &Loaded, scope: u64, request: Option<u64>, grant: Grant, mask: u32) {

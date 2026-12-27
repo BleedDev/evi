@@ -3,11 +3,16 @@
 //! registers and places on the stack move with every build; what an instruction does, the constants
 //! it uses and the fields it reads don't, unless Discord changed that code.
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use std::{collections::HashMap, fs::File, os::windows::io::AsRawHandle, path::Path};
+use std::{collections::HashMap, fs::File, path::Path};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY},
 };
+
+// (this file is the starter's too, where it has another name's folder)
+#[path = "elf.rs"]
+mod elf;
 
 struct Section {
     rva: usize,
@@ -25,14 +30,23 @@ pub struct Program {
     pub prefers: u64,
     /// (start, end, start of the function it belongs to)
     pub functions: Vec<(u32, u32, u32)>,
+    /// Linux's: every pointer in its data, as (where it is, where it points), and which of them are the
+    /// table that calls go through
+    links: Vec<(u32, u32)>,
+    table: std::ops::Range<u32>,
 }
 unsafe impl Send for Program {}
 unsafe impl Sync for Program {}
 
 impl Drop for Program {
     fn drop(&mut self) {
+        #[cfg(windows)]
         unsafe {
             let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ });
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.view as *mut _, self.len);
         }
     }
 }
@@ -41,16 +55,24 @@ impl Program {
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+        #[cfg(windows)]
         let view = unsafe {
+            use std::os::windows::io::AsRawHandle;
             let map = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).map_err(|e| e.to_string())?;
             let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
             let _ = CloseHandle(map);
             view.Value as *const u8
         };
+        #[cfg(unix)]
+        let view = unsafe {
+            use std::os::fd::AsRawFd;
+            let view = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
+            if view == libc::MAP_FAILED { std::ptr::null() } else { view as *const u8 }
+        };
         if view.is_null() {
             return Err("Phoenix's file can't be read".into());
         }
-        let mut p = Self { view, len, sections: Vec::new(), prefers: 0, functions: Vec::new() };
+        let mut p = Self { view, len, sections: Vec::new(), prefers: 0, functions: Vec::new(), links: Vec::new(), table: 0..0 };
         p.headers().ok_or("not a program file")?;
         Ok(p)
     }
@@ -61,6 +83,11 @@ impl Program {
 
     fn headers(&mut self) -> Option<()> {
         let f = self.file();
+        if f.starts_with(b"\x7fELF") {
+            let read = elf::read(f)?;
+            (self.sections, self.functions, self.links, self.table) = (read.sections, read.functions, read.links, read.table);
+            return Some(());
+        }
         let u16_at = |i: usize| Some(u16::from_le_bytes(f.get(i..i + 2)?.try_into().ok()?) as usize);
         let u32_at = |i: usize| Some(u32::from_le_bytes(f.get(i..i + 4)?.try_into().ok()?) as usize);
         let pe = u32_at(0x3c)?;
@@ -134,12 +161,19 @@ impl Program {
 
     /// The address kept in Phoenix's data at `rva` (a table of functions, say), as an offset
     pub fn pointer(&self, rva: usize) -> Option<u32> {
+        if !self.links.is_empty() {
+            let i = self.links.binary_search_by_key(&u32::try_from(rva).ok()?, |l| l.0).ok()?;
+            return Some(self.links[i].1);
+        }
         let v = u64::from_le_bytes(self.at(rva, 8)?.try_into().ok()?);
         u32::try_from(v.checked_sub(self.prefers)?).ok()
     }
 
     /// Every pointer in the data sections, as (where it is, where it points)
     pub fn pointers(&self, mut each: impl FnMut(u32, u32)) {
+        if !self.links.is_empty() {
+            return self.links.iter().for_each(|l| each(l.0, l.1));
+        }
         for s in self.sections.iter().filter(|s| !s.code) {
             let Some(bytes) = self.at(s.rva, s.len & !7) else { continue };
             for (k, b) in bytes.chunks_exact(8).enumerate() {
@@ -189,9 +223,26 @@ impl Program {
     pub fn stream(&self, parts: &[(u32, u32)]) -> Vec<Step> {
         let mut out = Vec::new();
         for &(start, end) in parts {
-            self.decode(start, end, |i| out.push(Step::of(i)));
+            self.decode(start, end, |i| out.push(self.step(i)));
         }
         out
+    }
+
+    /// Whether `i` calls, or goes on at, what a pointer in Linux's table leads to. Another program there
+    /// would name it directly, and the next build may too
+    fn goes_through(&self, i: &Instruction) -> bool {
+        !self.links.is_empty() && matches!(i.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) && matches!(memory(i), Memory::Address(_))
+    }
+
+    pub fn step(&self, i: &Instruction) -> Step {
+        if self.goes_through(i) { Step::direct(i) } else { Step::of(i) }
+    }
+
+    /// `leads_to`, up to the function (or the data) itself where that's through Linux's table
+    pub fn leads_to(&self, i: &Instruction) -> Option<u32> {
+        let to = leads_to(i)?;
+        let through = self.goes_through(i) || i.mnemonic() == Mnemonic::Mov && self.table.contains(&to);
+        Some(if through { self.pointer(to as usize).unwrap_or(to) } else { to })
     }
 
     /// The function at `rva` when it's one of the smallest: they aren't in the table (nothing to
@@ -209,7 +260,7 @@ impl Program {
             if ended {
                 return;
             }
-            steps.push(Step::of(i));
+            steps.push(self.step(i));
             let to = if is_branch(i) && i.mnemonic() != Mnemonic::Call { i.near_branch_target() } else { 0 };
             if to < next as u64 {
                 reach = reach.max(to);
@@ -312,6 +363,12 @@ impl Step {
     /// The same work, with the same constants and field offsets
     pub fn alike(&self, other: &Self) -> bool {
         self.full == other.full && self.shape == other.shape
+    }
+
+    /// A call or jump, however it's written, as `of` has the plain kind
+    fn direct(i: &Instruction) -> Self {
+        let h = mix(mix(1, i.mnemonic() as u64), 0x300);
+        Self { rva: i.ip() as u32, shape: (h >> 16) as u16, full: (h >> 24) as u16 }
     }
 
     pub fn of(i: &Instruction) -> Self {

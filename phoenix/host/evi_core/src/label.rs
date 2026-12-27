@@ -46,8 +46,8 @@
 //! is handed over inline (SmolStr keeps up to 23 bytes in place) or as a static str that Evi never
 //! frees, so nothing Evi owns is ever freed by Phoenix.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -55,9 +55,12 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use iced_x86::Register;
 use retour::GenericDetour;
 
-use crate::log;
+pub use crate::marks::{set_labels as set, set_notes};
+
+use crate::marks::smol;
 use crate::scan::Image;
 use crate::tint::{alloc_near, redirect, Asm, Flow};
+use crate::{log, marks};
 
 /// `mov rdx,[rbp+X]; mov byte [rbp+Y],1; lea rcx,[rbp+Z]; call clone; nop; cmp qword [rbp+Z],-1;
 /// je none; lea rdx,[rbp+Z+0x18]; mov byte [rbp+Y],1; lea rcx,[rbp+Z]`, then the context in r8 and
@@ -123,15 +126,6 @@ static SCRATCH: Slot = Slot(std::cell::UnsafeCell::new(Scratch { pair: [0; 6], s
 /// The same for the note marker being made (UI thread only)
 static NOTE: Slot = Slot(std::cell::UnsafeCell::new(Scratch { pair: [0; 6], smol: [0; 24], restyle: 2 }));
 
-/// Message id -> (label, or None to keep Phoenix's "(edited)"; tooltip), as strings Evi never frees
-static LABELS: RwLock<Vec<(u64, Option<&'static str>, &'static str)>> = RwLock::new(Vec::new());
-
-/// One line under a message: (text, tooltip, formatted)
-type NoteLine = (&'static str, &'static str, bool);
-
-/// Message id -> its notes, in order
-static NOTES: RwLock<Vec<(u64, Vec<NoteLine>)>> = RwLock::new(Vec::new());
-
 /// Phoenix's functions the notes call, and the flag and pointer patch D reads (set by install)
 struct Calls {
     /// Clones an Option<&(String, String)>: (out, the pair or null)
@@ -160,75 +154,6 @@ struct Calls {
 }
 static CALLS: std::sync::OnceLock<Calls> = std::sync::OnceLock::new();
 
-/// Every label text ever shown, kept for good: Phoenix may hold on to a static str
-fn intern(s: &str) -> &'static str {
-    static SEEN: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut g = SEEN.lock().unwrap();
-    let set = g.get_or_insert_with(HashSet::new);
-    if let Some(&k) = set.get(s) {
-        return k;
-    }
-    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
-    set.insert(k);
-    k
-}
-
-/// The labels plugins want now: (message id, text, tooltip)
-pub fn set(labels: Vec<(u64, String, String)>) {
-    let mut by_id: HashMap<u64, (String, String)> = HashMap::new();
-    for (id, text, tip) in labels {
-        if text.trim().is_empty() && tip.trim().is_empty() {
-            continue;
-        }
-        // A label with text wins over a tooltip-only one for the same message
-        if !by_id.get(&id).is_some_and(|(t, _)| !t.trim().is_empty()) {
-            by_id.insert(id, (text, tip));
-        }
-    }
-    let mut v: Vec<(u64, Option<&'static str>, &'static str)> = by_id
-        .into_iter()
-        .map(|(id, (t, tip))| {
-            let (t, tip) = (t.trim(), tip.trim_end());
-            (id, (!t.is_empty()).then(|| intern(t)), intern(if tip.trim().is_empty() { t } else { tip }))
-        })
-        .collect();
-    v.sort_unstable_by_key(|e| e.0);
-    if LABELS.read().is_ok_and(|g| *g == v) {
-        return;
-    }
-    if let Ok(mut g) = LABELS.write() {
-        *g = v;
-    }
-}
-
-/// The notes plugins want now: (message id, text, tooltip), each message's in order
-pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
-    let mut v: Vec<(u64, Vec<NoteLine>)> = Vec::new();
-    for (id, text, tip, formatted) in notes {
-        // A note is one line (Phoenix's marker draws its text as it is)
-        let text = text.replace(['\n', '\r', '\t'], " ");
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let tip = tip.trim_end();
-        let entry = (intern(text), intern(if tip.trim().is_empty() { text } else { tip }), formatted);
-        match v.last_mut() {
-            Some((last, lines)) if *last == id => lines.push(entry),
-            _ => v.push((id, vec![entry])),
-        }
-    }
-    v.sort_by_key(|e| e.0);
-    if NOTES.read().is_ok_and(|g| *g == v) {
-        return;
-    }
-    let summary: Vec<String> = v.iter().take(6).map(|(id, l)| format!("{id}: {} lines", l.len())).collect();
-    log(&format!("notes: plugins want lines under {} messages {summary:?}", v.len()));
-    if let Ok(mut g) = NOTES.write() {
-        *g = v;
-    }
-}
-
 /// Messages whose notes were drawn, each logged once (to see Phoenix asked for them)
 static DRAWN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
@@ -237,28 +162,11 @@ static DRAWN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// any other note is a line of its own. Gives `parent` back; never blocks Phoenix.
 unsafe fn add_notes(parent: usize, id: u64, ctx: usize) -> usize {
     let Some(c) = CALLS.get() else { return parent };
-    let lines = {
-        let Ok(g) = NOTES.try_read() else { return parent };
-        let Ok(i) = g.binary_search_by_key(&id, |e| e.0) else { return parent };
-        g[i].1.clone()
-    };
+    let Some(lines) = marks::notes(id) else { return parent };
     let first = DRAWN.try_lock().is_ok_and(|mut g| g.get_or_insert_with(HashSet::new).insert(id));
     let mut list = (c.column)((c.flex)((c.div)()));
-    let mut n = 0;
-    let mut i = 0;
-    while i < lines.len() {
-        let (text, tip, formatted) = lines[i];
-        let line = if !formatted && lines.get(i + 1).is_some_and(|l| l.2) {
-            // The time, then the text it had until then
-            let (body, _, _) = lines[i + 1];
-            i += 2;
-            marker(c, intern(&format!("{text}\u{a0}\u{a0}{body}")), tip, ctx, id, n)
-        } else {
-            i += 1;
-            marker(c, text, tip, ctx, id, n)
-        };
-        n += 1;
-        if let Some(line) = line {
+    for (n, (text, tip)) in marks::drawn(&lines).into_iter().enumerate() {
+        if let Some(line) = marker(c, text, tip, ctx, id, n) {
             list = (c.child)(list, line);
         }
     }
@@ -272,11 +180,11 @@ unsafe fn add_notes(parent: usize, id: u64, ctx: usize) -> usize {
 /// on hover, named "evi-note-<message>-<n>"
 unsafe fn marker(c: &Calls, text: &'static str, tip: &str, ctx: usize, id: u64, n: usize) -> Option<usize> {
     // Its tooltip and screen readers' label, and its ids, as Phoenix's own strings (moved in)
-    let src = [tip.len(), tip.as_ptr() as usize, tip.len(), text.len(), text.as_ptr() as usize, text.len()];
+    let src = marks::pair(tip, text);
     let mut pair = [0usize; 6];
     (c.clone)(pair.as_mut_ptr(), src.as_ptr());
     let name = format!("evi-note-{id}-{n}");
-    let src = [name.len(), name.as_ptr() as usize, name.len(), name.len(), name.as_ptr() as usize, name.len()];
+    let src = marks::pair(&name, &name);
     let mut ids = [0usize; 6];
     (c.clone)(ids.as_mut_ptr(), src.as_ptr());
     if pair[0] == usize::MAX || ids[0] == usize::MAX {
@@ -297,31 +205,13 @@ unsafe fn marker(c: &Calls, text: &'static str, tip: &str, ctx: usize, id: u64, 
     Some((c.automation_id)(m, ids.as_mut_ptr().add(3)))
 }
 
-/// A SmolStr of `s`: inline (length byte, then the bytes) up to 23 bytes, else static (tag 24)
-fn smol(s: &'static str) -> [u8; 24] {
-    let mut out = [0u8; 24];
-    if s.len() < 24 {
-        out[0] = s.len() as u8;
-        out[1..1 + s.len()].copy_from_slice(s.as_bytes());
-    } else {
-        out[0] = 0x18;
-        out[8..16].copy_from_slice(&(s.as_ptr() as usize).to_le_bytes());
-        out[16..24].copy_from_slice(&s.len().to_le_bytes());
-    }
-    out
-}
-
 /// Called by patch C for each message whose content Phoenix builds (never blocks it): Evi's pair
 /// for a labelled message, else null
 unsafe extern "C" fn label_for(id: u64) -> *const Scratch {
-    let Ok(g) = LABELS.try_read() else { return std::ptr::null() };
-    let Ok(i) = g.binary_search_by_key(&id, |e| e.0) else { return std::ptr::null() };
-    let (_, text, tip) = g[i];
-    drop(g);
+    let Some((text, tip)) = marks::label(id) else { return std::ptr::null() };
     let s = &mut *SCRATCH.0.get();
     // (tooltip, screen readers' label)
-    let a11y = text.unwrap_or(tip);
-    s.pair = [tip.len(), tip.as_ptr() as usize, tip.len(), a11y.len(), a11y.as_ptr() as usize, a11y.len()];
+    s.pair = marks::pair(tip, text.unwrap_or(tip));
     s.smol = smol(text.unwrap_or(""));
     s.restyle = text.is_some() as u8;
     s
@@ -332,7 +222,7 @@ unsafe extern "C" fn label_for(id: u64) -> *const Scratch {
 unsafe extern "win64" fn text_colour(id: u64, colour: *mut [f32; 4], ctx: usize) {
     let Some(c) = CALLS.get() else { return };
     // Not timed (cost.rs): the patch doesn't save the xmm registers
-    let labelled = LABELS.try_read().is_ok_and(|g| g.binary_search_by_key(&id, |e| e.0).is_ok_and(|i| g[i].1.is_some()));
+    let labelled = marks::label(id).is_some_and(|l| l.0.is_some());
     if labelled && ctx != 0 {
         (c.hsla)(colour, *((ctx + c.critical as usize) as *const u32));
     }
@@ -362,8 +252,7 @@ fn stack() -> String {
 
 /// Logs (once per site and message) that `site` handled a message with notes, and how it got there
 fn diag(site: char, id: u64) {
-    let wanted = NOTES.try_read().is_ok_and(|g| g.binary_search_by_key(&id, |e| e.0).is_ok());
-    if !wanted {
+    if !marks::has_notes(id) {
         return;
     }
     let first = TRACED.try_lock().is_ok_and(|mut g| g.get_or_insert_with(HashSet::new).insert((site, id)));
@@ -752,15 +641,6 @@ fn bytes_of(at: usize, n: usize) -> &'static [u8] {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn smol_inline_and_static() {
-        let s = super::smol("Deleted 6:17 AM");
-        assert_eq!(s[0], 15);
-        assert_eq!(&s[1..16], b"Deleted 6:17 AM");
-        let long: &'static str = "Deleted Saturday, December 13";
-        assert_eq!(super::smol(long)[0], 0x18);
-    }
-
     /// Writes the cave for a made-up layout to %TEMP%/evi_label_cave.bin (checked by disassembly)
     #[test]
     fn cave_assembles() {

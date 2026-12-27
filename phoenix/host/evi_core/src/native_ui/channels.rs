@@ -8,8 +8,16 @@ static READY: AtomicBool = AtomicBool::new(false);
 const ARENA_ANY: usize = 0x0cff_dc80;
 const ROW_BOX: usize = 0x0b52_25a0;
 const ROW_KEY: usize = 0x06c5_4879;
+#[cfg(windows)]
 const ROW_KEY_CALL: usize = 0x03c2_251e;
 
+#[cfg(not(windows))]
+#[path = "linux/channels.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub(super) use linux::group;
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "native_channel_pins",

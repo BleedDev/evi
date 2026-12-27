@@ -3,7 +3,9 @@ use super::*;
 use crate::{gpui_abi, native_ui::at};
 use std::mem::{transmute, MaybeUninit};
 
+#[cfg(windows)]
 pub(super) const FRIEND_SITE: usize = 0x02a8_70f9;
+#[cfg(windows)]
 pub(super) const DM_SITE: usize = 0x11de_ac85;
 pub(super) const FRIEND_TAG: usize = 0x0cf3_ea70;
 pub(super) const DM_TAG: usize = 0x0b1e_4ec0;
@@ -11,13 +13,17 @@ pub(crate) const NEW: usize = 0x0cfd_50a0;
 pub(crate) const STYLE: usize = 0x0cfe_9580;
 pub(crate) const INTO_ANY: usize = 0x0cff_dc80;
 pub(crate) const PUSH: usize = 0x0cf3_5b10;
+#[cfg(windows)]
 pub(crate) const SHARED_STR_NEW: usize = 0x0dce_5663;
 pub(crate) const IMG_NEW: usize = 0x0dcb_37a0;
 pub(crate) const IMG_SIZE_FULL: usize = 0x0b52_4090;
 pub(crate) const IMG_INTO_ANY: usize = 0x0d26_0f52;
 /// Where one function of Phoenix's calls the three of them, one after the other, for one image
+#[cfg(windows)]
 pub(super) const IMG_NEW_CALL: usize = 0x0aa1_096f;
+#[cfg(windows)]
 pub(super) const IMG_SIZE_FULL_CALL: usize = 0x0aa1_0998;
+#[cfg(windows)]
 pub(super) const IMG_INTO_ANY_CALL: usize = 0x0aa1_09a9;
 
 #[repr(C, align(8))]
@@ -45,6 +51,13 @@ type ImgNew = unsafe extern "C" fn(*mut Img, *const ImageSource) -> *mut Img;
 type ImgSizeFull = unsafe extern "C" fn(*mut Img, *const Img) -> *mut Img;
 type ImgIntoAny = unsafe extern "C" fn(*mut u8, *mut Img) -> *mut u8;
 
+/// As Phoenix's, by Evi (phoenix/memory.rs)
+#[cfg(not(windows))]
+unsafe extern "C" fn shared_str(out: *mut u8, text: *const u8, len: usize) -> *mut u8 {
+    gpui_abi::memory::smol(out, std::str::from_utf8_unchecked(std::slice::from_raw_parts(text, len)));
+    out
+}
+
 pub(crate) struct Arena {
     new: New,
     style: Style,
@@ -63,7 +76,10 @@ impl Arena {
             style: transmute::<usize, Style>(at(STYLE)),
             any_div: transmute::<usize, AnyDiv>(at(INTO_ANY)),
             push: transmute::<usize, Push>(at(PUSH)),
+            #[cfg(windows)]
             shared_str: transmute::<usize, SharedStrNew>(at(SHARED_STR_NEW)),
+            #[cfg(not(windows))]
+            shared_str,
             img_new: transmute::<usize, ImgNew>(at(IMG_NEW)),
             img_size_full: transmute::<usize, ImgSizeFull>(at(IMG_SIZE_FULL)),
             img_any: transmute::<usize, ImgIntoAny>(at(IMG_INTO_ANY)),
@@ -74,10 +90,15 @@ impl Arena {
         (self.style)(div)
     }
 
+    unsafe fn append(&self, parent: *mut u8, child: *mut u8) {
+        // Windows' takes the parent and finds its list itself; elsewhere it's given the list
+        (self.push)(if cfg!(windows) { parent } else { parent.add(0x40) }, child);
+    }
+
     pub(crate) unsafe fn child(&self, parent: *mut u8, div: &mut Div) {
         let mut element = MaybeUninit::<[u64; 4]>::uninit();
         let child = (self.any_div)(element.as_mut_ptr().cast(), div);
-        (self.push)(parent, child);
+        self.append(parent, child);
     }
 
     pub(crate) unsafe fn cell(&self, w: f32, h: f32) -> Div {
@@ -112,7 +133,7 @@ impl Arena {
         (self.img_size_full)(&mut full, &img);
         let mut element = MaybeUninit::<[u64; 4]>::uninit();
         let child = (self.img_any)(element.as_mut_ptr().cast(), &mut full);
-        (self.push)(parent, child);
+        self.append(parent, child);
     }
 
     pub(crate) unsafe fn image_box(&self, parent: *mut u8, uri: &str, size: f32, ml: f32) {
@@ -204,4 +225,70 @@ pub(super) unsafe extern "C" fn friend(out: *mut u8, row: *mut u8, tag: *mut u8,
 
 pub(super) unsafe extern "C" fn dm(out: *mut u8, row: *mut u8, tag: *mut u8, channel: u64) -> *mut u8 {
     name(out, row, tag, channel, true)
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// (whose list, what's put in it)
+        static PUT: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+        static SHOWN: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    // An element here starts with where its style is
+    unsafe extern "C" fn new(out: *mut Div) -> *mut Div {
+        out.cast::<*mut [u64; 0x100]>().write(Box::leak(Box::new([0; 0x100])));
+        out
+    }
+    unsafe extern "C" fn style(div: *mut Div) -> *mut u8 {
+        div.cast::<*mut u8>().read()
+    }
+    unsafe extern "C" fn any(out: *mut u8, div: *mut Div) -> *mut u8 {
+        out.cast::<usize>().write(style(div) as usize);
+        out
+    }
+    unsafe extern "C" fn push(list: *mut u8, child: *mut u8) {
+        PUT.with_borrow_mut(|p| p.push((list as usize, child.cast::<u64>().read())));
+    }
+    unsafe extern "C" fn image(out: *mut Img, source: *const ImageSource) -> *mut Img {
+        assert_eq!((*source).tag, 0);
+        SHOWN.set(gpui_abi::read_smol((*source).uri.as_ptr().cast(), 100).unwrap());
+        out
+    }
+    unsafe extern "C" fn full(out: *mut Img, _: *const Img) -> *mut Img {
+        out
+    }
+    unsafe extern "C" fn image_any(out: *mut u8, _: *mut Img) -> *mut u8 {
+        out.cast::<u64>().write(77);
+        out
+    }
+
+    #[test]
+    fn an_image_goes_in_a_box_in_the_rows_list() {
+        let at = [
+            (NEW, new as *const () as usize),
+            (STYLE, style as *const () as usize),
+            (INTO_ANY, any as *const () as usize),
+            (PUSH, push as *const () as usize),
+            (IMG_NEW, image as *const () as usize),
+            (IMG_SIZE_FULL, full as *const () as usize),
+            (IMG_INTO_ANY, image_any as *const () as usize),
+        ];
+        crate::native_ui::stand_in(&at);
+        let mut row = [0u8; 0x88];
+        let row = row.as_mut_ptr();
+        unsafe { Arena::get().image_box(row, "data:a", 16.0, 3.0) };
+        let put = PUT.take();
+        let [(_, shown), (list, boxed)] = put[..] else { panic!("{put:?}") };
+        assert_eq!((shown, list), (77, row as usize + 0x40));
+        assert_eq!(SHOWN.take(), "data:a");
+        let side = |at: usize| unsafe { (boxed as *const u8).add(at).cast::<[u32; 2]>().read() };
+        for at in [0x1e8, 0x1f0, 0x1f8] {
+            assert_eq!(side(at), [0, 16f32.to_bits()]);
+        }
+        assert_eq!(side(0x230), [0, 3f32.to_bits()]);
+    }
 }

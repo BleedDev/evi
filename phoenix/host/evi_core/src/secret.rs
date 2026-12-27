@@ -1,62 +1,19 @@
 //! Plugins' secret settings (`Opt::text(..).secret()`, an API key): kept in settings.json only as
 //! `{"dpapi":"<base64>"}`, encrypted with Windows' data protection for the signed-in Windows user
 //! (DPAPI, CryptProtectData), so the file never holds them as text and another Windows account or
-//! machine can't read them. Evi decrypts them only in memory, to hand a plugin its settings and to
+//! machine can't read them. On Linux the key is in the user's keyring, else in a file of theirs
+//! (sys/linux/secrets.rs). Evi decrypts them only in memory, to hand a plugin its settings and to
 //! know how many dots to show. Never logged.
 
 use serde_json::{json, Map, Value};
 
-#[repr(C)]
-struct Blob {
-    len: u32,
-    data: *mut u8,
-}
-
-#[link(name = "crypt32")]
-extern "system" {
-    fn CryptProtectData(input: *const Blob, desc: *const u16, entropy: *const Blob, reserved: *const u8, prompt: *const u8, flags: u32, out: *mut Blob) -> i32;
-    fn CryptUnprotectData(input: *const Blob, desc: *mut *mut u16, entropy: *const Blob, reserved: *const u8, prompt: *const u8, flags: u32, out: *mut Blob) -> i32;
-}
-#[link(name = "kernel32")]
-extern "system" {
-    fn LocalFree(mem: *mut u8) -> *mut u8;
-}
-
-/// No UI, ever (a prompt would block whichever thread asked)
-const UI_FORBIDDEN: u32 = 0x1;
-/// Mixed in, so a blob some other program protected for this user doesn't decrypt as Evi's
-const ENTROPY: &[u8] = b"Evi for Phoenix plugin setting";
-
-fn run(f: unsafe extern "system" fn(*const Blob, *const Blob, *mut Blob) -> i32, data: &[u8]) -> Option<Vec<u8>> {
-    let input = Blob { len: data.len() as u32, data: data.as_ptr() as *mut u8 };
-    let entropy = Blob { len: ENTROPY.len() as u32, data: ENTROPY.as_ptr() as *mut u8 };
-    let mut out = Blob { len: 0, data: std::ptr::null_mut() };
-    unsafe {
-        if f(&input, &entropy, &mut out) == 0 || out.data.is_null() {
-            return None;
-        }
-        let v = std::slice::from_raw_parts(out.data, out.len as usize).to_vec();
-        // Wiped before it's freed: it may be the secret itself
-        std::ptr::write_bytes(out.data, 0, out.len as usize);
-        LocalFree(out.data);
-        Some(v)
-    }
-}
-
-unsafe extern "system" fn protect_raw(i: *const Blob, e: *const Blob, o: *mut Blob) -> i32 {
-    CryptProtectData(i, std::ptr::null(), e, std::ptr::null(), std::ptr::null(), UI_FORBIDDEN, o)
-}
-unsafe extern "system" fn unprotect_raw(i: *const Blob, e: *const Blob, o: *mut Blob) -> i32 {
-    CryptUnprotectData(i, std::ptr::null_mut(), e, std::ptr::null(), std::ptr::null(), UI_FORBIDDEN, o)
-}
-
-/// What settings.json keeps for a secret value; None when Windows won't protect it (then it isn't
+/// What settings.json keeps for a secret value; None when the system won't protect it (then it isn't
 /// saved at all, rather than saved as text)
 pub fn protect(plain: &str) -> Option<Value> {
     if plain.is_empty() {
         return Some(json!(""));
     }
-    run(protect_raw, plain.as_bytes()).map(|b| json!({ "dpapi": b64(&b) }))
+    crate::sys::protect(plain.as_bytes()).map(|b| json!({ "dpapi": b64(&b) }))
 }
 
 /// A secret value as text: a protected one decrypted, a plain string as it is (from before it was
@@ -66,7 +23,7 @@ pub fn reveal(v: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Object(o) => {
             let b = unb64(o.get("dpapi")?.as_str()?)?;
-            String::from_utf8(run(unprotect_raw, &b)?).ok()
+            String::from_utf8(crate::sys::unprotect(&b)?).ok()
         }
         _ => None,
     }
@@ -117,7 +74,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn round_trip_and_never_plain() {
+        // (on Linux the key is in a folder other tests move)
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let v = protect("sk-live-123456").unwrap();
         assert!(is_protected(&v));
         assert!(!v.to_string().contains("sk-live"), "settings.json never holds the text");
@@ -134,6 +94,12 @@ mod tests {
         assert_eq!(p["apiKey"], "sk-live-123456");
         assert!(!p.contains_key("broken"));
         assert_eq!(p["on"], true);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn nothing_is_kept_as_text() {
+        assert_eq!(protect("sk-live-123456"), None);
     }
 
     #[test]

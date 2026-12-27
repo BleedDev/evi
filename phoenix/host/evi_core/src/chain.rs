@@ -131,7 +131,7 @@ pub unsafe fn install() -> Result<(), String> {
     let Some(root) = discord_root_from_exe(&exe) else {
         return Ok(());
     };
-    let core = crate::own_path().ok_or("no evi_core path")?;
+    let core = crate::sys::own_path().ok_or("no evi_core path")?;
     let chain = core.with_file_name("evi_chain.dll");
     let self_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let _ = PATHS.set(Paths { root, core, chain, self_name });

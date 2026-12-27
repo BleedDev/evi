@@ -1,10 +1,14 @@
 //! Match on the window thread, resolve a message on the UIA thread. Neither calls into DLLs under the queue lock.
 use super::*;
 use std::{sync::{Mutex, Weak}, time::{Duration, Instant}};
+#[cfg(windows)]
 use windows::Win32::{Foundation::HWND, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gesture { Global(u64), Chord(u16, bool, bool, bool) }
+
+/// F1's key code, as Windows numbers keys. Evi keeps shortcuts by these numbers
+pub(super) const F1: u16 = 0x70;
 
 pub(super) fn vk(key: &str) -> Option<u16> {
     let key = key.to_ascii_uppercase();
@@ -12,16 +16,16 @@ pub(super) fn vk(key: &str) -> Option<u16> {
         [c] if c.is_ascii_alphanumeric() => Some(*c as u16),
         _ => {
             let number = key.strip_prefix('F')?.parse::<u16>().ok()?;
-            (1..=24).contains(&number).then(|| VK_F1.0 + number - 1)
+            (1..=24).contains(&number).then(|| F1 + number - 1)
         }
     }
 }
 
 pub(super) fn modifiers() -> Result<Value, Error> {
     let main = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
-    if main == 0 || unsafe { GetForegroundWindow() }.0 as isize != main { return Err(Error::Refused); }
-    let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) < 0 };
-    Ok(json!({ "ctrl": held(VK_CONTROL), "alt": held(VK_MENU), "shift": held(VK_SHIFT) }))
+    if main == 0 || crate::sys::foreground() != main { return Err(Error::Refused); }
+    let (ctrl, alt, shift) = crate::sys::held_modifiers();
+    Ok(json!({ "ctrl": ctrl, "alt": alt, "shift": shift }))
 }
 
 pub(super) fn supported(keys: &Shortcut) -> bool { keys.valid() && vk(&keys.key).is_some() }
@@ -68,6 +72,8 @@ pub(super) fn queue(window: isize, gesture: Gesture) -> bool {
     true
 }
 
+/// A window message on its way to Phoenix: a key press with Ctrl or Alt may be a plugin's shortcut
+#[cfg(windows)]
 pub(crate) unsafe fn observe(hwnd: HWND, msg: u32, key: usize, param: isize) {
     if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || GetForegroundWindow() != hwnd {
         return;
@@ -122,7 +128,7 @@ mod tests {
         assert!(Gesture::Chord(75, true, false, true).matches(&r));
         assert!(!Gesture::Chord(75, true, false, false).matches(&r));
         assert!(!Gesture::Chord(75, true, false, true).matches(&Resource::Shortcut { keys, global: true }));
-        assert_eq!(vk("F24"), Some(VK_F24.0));
+        assert_eq!(vk("F24"), Some(F1 + 23));
         for key in ["F0", "F25", "", "Hello"] { assert_eq!(vk(key), None); }
     }
 }

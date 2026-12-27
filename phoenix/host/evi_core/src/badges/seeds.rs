@@ -17,11 +17,12 @@
 //! answer goes straight on: a jump, with nothing of Evi's on the stack (Phoenix's own panics, say,
 //! pass as before). What Phoenix reads keeps none of the text: it frees the answer right after.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use super::reads::{few, leas, reads, whole, Kind, EACH, KINDS};
 use crate::scan::Image;
 
 /// `mov rax,r8; mov r8,[rcx]; mov r9,[rcx+8]; mov rcx,rdx; mov rdx,rax; jmp`: called with where the
@@ -33,23 +34,6 @@ const JMP: usize = 16;
 const TEXT: &str = "4c 89 cf 4c 89 c6 49 89 d0 48 89 ca 48 8d 4d ?? e8 ?? ?? ?? ?? 83 7d ?? 01";
 /// `mov rax,[rdi+0x18]; lea rdx,[rbp-x]; mov rcx,rsi`: the table's `decode`, with the slot
 const DECODE: &str = "48 8b 47 18 48 8d 55 ?? 48 89 f1";
-/// Calls between a `decode` and the visitor
-const MAX_CALLS: usize = 10;
-
-/// What Evi changes answers of
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Profile,
-    Badges,
-    Messages,
-}
-/// Each with its visitor's text and how big the functions between `decode` and the visitor can be:
-/// bigger ones are other types' visitors (a profile's first one looks into the JSON itself, in
-/// 0x6d2 bytes on 102203)
-const KINDS: [(Kind, &[u8], usize); 3] =
-    [(Kind::Profile, super::NEEDLE, 0x800), (Kind::Badges, super::BADGE_NEEDLE, 0x400), (Kind::Messages, crate::history::NEEDLE, 0x400)];
-/// The most types read as one kind
-const EACH: usize = 4;
 
 pub struct Seeds {
     /// The function every answer's JSON goes through
@@ -61,28 +45,8 @@ pub struct Seeds {
 impl Seeds {
     /// The `decode`s reading `kind`; a profile has only one
     pub fn of(&self, kind: Kind) -> Result<Vec<usize>, String> {
-        let of: Vec<usize> = self.decoders.iter().filter(|d| d.0 == kind).map(|d| d.1).collect();
-        let most = if kind == Kind::Profile { 1 } else { EACH };
-        if of.is_empty() || of.len() > most {
-            return Err(format!("{} types read as {kind:?}", of.len()));
-        }
-        Ok(of)
+        few(kind, self.decoders.iter().filter(|d| d.0 == kind).map(|d| d.1).collect())
     }
-}
-
-/// All of the function starting at `f`: its code can be in parts, each with its own unwind info
-fn whole(img: &Image, f: usize) -> Option<(usize, usize)> {
-    let (start, mut end) = img.function_bounds(f)?;
-    if start != f {
-        return None;
-    }
-    while let Some((s, e)) = img.function_bounds(end) {
-        if s != f || e <= end {
-            break;
-        }
-        end = e;
-    }
-    Some((f, end))
 }
 
 /// Whether the function at `f` is the one that reads any answer's JSON
@@ -105,12 +69,6 @@ fn decode_of(img: &Image, t: usize) -> Option<usize> {
     (drop == 0 && size > 0 && size < 0x10000 && align == 8 && img.function_start(decode) == Some(decode)).then_some(decode)
 }
 
-/// Where the `lea reg,[rip+x]`s in [from, to) point
-fn leas(img: &Image, from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
-    let b = unsafe { std::slice::from_raw_parts(from as *const u8, to - from) };
-    b.windows(7).enumerate().filter(|(_, w)| w[0] & 0xfb == 0x48 && w[1] == 0x8d && w[2] & 0xc7 == 0x05).map(move |(i, _)| img.rel32_target(from + i + 3))
-}
-
 /// The type a call at `site` waits for: the one table loaded just before it
 fn table_before(img: &Image, site: usize) -> Option<usize> {
     let start = img.function_start(site)?;
@@ -120,48 +78,6 @@ fn table_before(img: &Image, site: usize) -> Option<usize> {
         [d] => Some(d),
         _ => None,
     }
-}
-
-/// What a function on the way down does, read once
-struct Step {
-    size: usize,
-    /// It's the visitor of a type Evi changes
-    visits: Option<Kind>,
-    calls: Vec<usize>,
-}
-
-fn step(img: &Image, f: usize) -> Option<Step> {
-    let (start, end) = whole(img, f)?;
-    let visits = leas(img, start, end).find_map(|t| {
-        // (a &str in a table: where its text is, and how long)
-        if t % 8 != 0 || img.rdata_left(t) < 16 {
-            return None;
-        }
-        let [at, len] = unsafe { std::ptr::read(t as *const [usize; 2]) };
-        KINDS.iter().find(|(_, needle, _)| {
-            len.wrapping_sub(needle.len()) < 16 && img.rdata_left(at) >= len && unsafe { std::slice::from_raw_parts(at as *const u8, needle.len()) } == *needle
-        }).map(|k| k.0)
-    });
-    let calls = img.calls_in(start, end).into_iter().collect::<HashSet<_>>().into_iter().filter(|&t| img.function_start(t) == Some(t)).collect();
-    Some(Step { size: end - start, visits, calls })
-}
-
-/// Whether `decode` reads `kind`, looking through functions of up to `most` bytes
-fn reads(img: &Image, decode: usize, kind: Kind, most: usize, steps: &mut HashMap<usize, Option<Step>>) -> bool {
-    let mut seen = HashSet::from([decode]);
-    let mut level = vec![decode];
-    for _ in 0..=MAX_CALLS {
-        for f in std::mem::take(&mut level) {
-            let Some(s) = steps.entry(f).or_insert_with(|| step(img, f)) else { continue };
-            if s.visits == Some(kind) {
-                return true;
-            }
-            if s.size <= most {
-                level.extend(s.calls.iter().copied().filter(|&c| seen.insert(c)));
-            }
-        }
-    }
-    false
 }
 
 type TextFn = unsafe extern "C" fn(*const u8, usize, *mut c_void, *const [usize; 4]) -> *mut c_void;
@@ -198,11 +114,7 @@ unsafe extern "C" fn text_hook(json: *const u8, len: usize, slot: *mut c_void, t
     let original: TextFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
     let decode = (*table)[3];
     let kind = WANTED.iter().position(|w| w.load(Ordering::Relaxed) == decode).map(|i| KINDS[i / EACH].0);
-    let (json, len) = super::instead(json, len, || match kind? {
-        Kind::Profile => super::profile_text(json, len),
-        Kind::Badges => super::directory_text(json, len),
-        Kind::Messages => crate::history::loaded_text(json, len),
-    });
+    let (json, len) = super::instead(json, len, || super::changed(kind?, json, len));
     original(json, len, slot, table)
 }
 

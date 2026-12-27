@@ -19,14 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use windows::core::Interface;
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout1, DWRITE_TEXT_RANGE};
 
 use crate::data::{self, Data};
-use crate::paint::{Colour, Rect};
+use crate::paint::{self, Colour, Rect};
 use crate::ui::{ts, Ui};
 
 /// An answer from a worker thread: None until it arrives
@@ -125,7 +120,7 @@ enum PollEnd {
 
 enum Img {
     Loading(Slot<Result<(u32, u32, Vec<u8>), String>>),
-    Ready(ID2D1Bitmap1, ID2D1BitmapBrush1, f32, f32),
+    Ready(paint::Bitmap),
     Failed,
 }
 
@@ -250,7 +245,6 @@ pub struct State {
     confirm_shown: bool,
     // Pictures (avatars, badges), by URL
     images: HashMap<String, Img>,
-    outline: Option<ID2D1SolidColorBrush>,
 }
 
 // ---- workers -------------------------------------------------------------------------------
@@ -497,7 +491,7 @@ fn general_install_id(dir: &Path) -> Option<String> {
 
 /// A new random install id (a v4 UUID), as Evi makes one
 fn general_new_install_id() -> String {
-    let n = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map(|g| g.to_u128()).unwrap_or_else(|_| {
+    let n = crate::sys::random_id().unwrap_or_else(|| {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         t ^ ((std::process::id() as u128) << 64)
     });
@@ -604,35 +598,21 @@ fn general_days(since: f64) -> f64 {
 
 // ---- pictures ------------------------------------------------------------------------------
 
-/// Downloads an image and decodes it to premultiplied BGRA with WIC (on the worker thread)
+/// Downloads an image and decodes it to premultiplied BGRA (on the worker thread)
 fn general_fetch_image(url: &str) -> Result<(u32, u32, Vec<u8>), String> {
     // "file:<path>": a picture on this PC (a badge icon chosen on the Developers page, before it's uploaded)
     if let Some(path) = url.strip_prefix("file:") {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        return unsafe { general_decode(&bytes) }.map_err(|e| e.message().to_string());
+        return general_decode(&bytes);
     }
     let resp = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build().get(url).call().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     resp.into_reader().take(4 * 1024 * 1024).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    unsafe { general_decode(&bytes) }.map_err(|e| e.message().to_string())
+    general_decode(&bytes)
 }
 
-unsafe fn general_decode(bytes: &[u8]) -> windows::core::Result<(u32, u32, Vec<u8>)> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let stream = f.CreateStream()?;
-    stream.InitializeFromMemory(bytes)?;
-    let decoder = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-    let frame = decoder.GetFrame(0)?;
-    let conv = f.CreateFormatConverter()?;
-    conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-    let (mut w, mut h) = (0, 0);
-    conv.GetSize(&mut w, &mut h)?;
-    let mut px = vec![0u8; (w * h * 4) as usize];
-    conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-    Ok((w, h, px))
+fn general_decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    crate::sys::decode_image(bytes, 64 * 1024 * 1024, 4096).ok_or_else(|| "it isn't a picture".into())
 }
 
 // ---- time ----------------------------------------------------------------------------------
@@ -661,28 +641,23 @@ fn general_iso_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z", t / 3600, t / 60 % 60, t % 60)
 }
 
+/// A moment on the wall clock here
+struct Local {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: i64,
+    minute: i64,
+}
+
 /// UTC milliseconds to the local wall clock
-fn general_local(ms: f64) -> windows::Win32::Foundation::SYSTEMTIME {
-    use windows::Win32::Foundation::SYSTEMTIME;
+fn general_local(ms: f64) -> Local {
     let ms = ms as i64;
-    let secs = ms.div_euclid(1000);
-    let (y, m, d) = general_civil(secs.div_euclid(86_400));
+    let offset = u64::try_from(ms).ok().and_then(crate::sys::offset_at).unwrap_or(0);
+    let secs = ms.div_euclid(1000).saturating_add(offset * 60);
+    let (year, month, day) = general_civil(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
-    let utc = SYSTEMTIME {
-        wYear: y as u16,
-        wMonth: m as u16,
-        wDay: d as u16,
-        wHour: (t / 3600) as u16,
-        wMinute: (t / 60 % 60) as u16,
-        wSecond: (t % 60) as u16,
-        wMilliseconds: ms.rem_euclid(1000) as u16,
-        wDayOfWeek: 0,
-    };
-    let mut local = utc;
-    unsafe {
-        let _ = windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
-    }
-    local
+    Local { year, month, day, hour: t / 3600, minute: t / 60 % 60 }
 }
 
 /// "2026-12-11T20:40:00.000Z" to UTC milliseconds
@@ -708,20 +683,20 @@ fn general_parse_iso(s: &str) -> Option<f64> {
 fn general_date_time(iso: &str) -> String {
     let Some(ms) = general_parse_iso(iso) else { return iso.to_string() };
     let t = general_local(ms);
-    let h12 = if t.wHour % 12 == 0 { 12 } else { t.wHour % 12 };
-    format!("{} {}, {}, {}:{:02} {}", &MONTHS[(t.wMonth as usize).clamp(1, 12) - 1][..3], t.wDay, t.wYear, h12, t.wMinute, if t.wHour < 12 { "AM" } else { "PM" })
+    let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
+    format!("{} {}, {}, {}:{:02} {}", &MONTHS[(t.month as usize).clamp(1, 12) - 1][..3], t.day, t.year, h12, t.minute, if t.hour < 12 { "AM" } else { "PM" })
 }
 
 /// "November 6, 2026" (dateStyle long)
 fn general_long_date(ms: f64) -> String {
     let t = general_local(ms);
-    format!("{} {}, {}", MONTHS[(t.wMonth as usize).clamp(1, 12) - 1], t.wDay, t.wYear)
+    format!("{} {}, {}", MONTHS[(t.month as usize).clamp(1, 12) - 1], t.day, t.year)
 }
 
 /// evi-backup-2026-09-26.json, in local time
 fn general_backup_name() -> String {
     let t = general_local(general_now_ms());
-    format!("evi-backup-{:04}-{:02}-{:02}.json", t.wYear, t.wMonth, t.wDay)
+    format!("evi-backup-{:04}-{:02}-{:02}.json", t.year, t.month, t.day)
 }
 
 // ---- backups: Evi's format (src/shared/backup.ts) ------------------------------------------
@@ -756,7 +731,7 @@ fn general_read_settings(dir: &Path) -> Value {
 /// What a backup is made from, and restored over
 fn general_source(dir: &Path) -> Source {
     let settings = general_read_settings(dir);
-    let quick_css = std::fs::read_to_string(dir.join("quick.css")).unwrap_or_default();
+    let quick_css = data::read_text(&dir.join("quick.css"), data::MOST_TEXT).unwrap_or_default();
     let mut themes = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir.join("themes")) {
         for e in entries.flatten() {
@@ -764,7 +739,7 @@ fn general_source(dir: &Path) -> Source {
             if !general_is_theme_file(&file) || e.metadata().map_or(true, |m| !m.is_file() || m.len() > MAX_THEME_BYTES) {
                 continue;
             }
-            if let Ok(css) = std::fs::read_to_string(e.path()) {
+            if let Some(css) = data::read_text(&e.path(), MAX_THEME_BYTES) {
                 themes.push((file, css));
             }
         }
@@ -772,7 +747,7 @@ fn general_source(dir: &Path) -> Source {
     let mut plugins = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir.join("plugins")) {
         for e in entries.flatten() {
-            let Some(m) = std::fs::read_to_string(e.path().join("manifest.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+            let Some(m) = data::read_text(&e.path().join("manifest.json"), data::MOST_MANIFEST).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
             let Some(id) = m.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
             let native = m.get("native").is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_str().is_some_and(|s| !s.is_empty()));
             let switches = m.get("chromiumSwitches").and_then(|v| v.as_object()).is_some_and(|o| !o.is_empty());
@@ -1182,62 +1157,15 @@ fn general_read_backup(path: &Path) -> Result<Backup, String> {
     general_parse_backup(&text)
 }
 
-/// Windows' own Save or Open dialog for a backup file, owned by Phoenix's window. Runs on a worker
-/// thread with COM of its own. None when it's closed without a file. EVI_TEST_BACKUP_PATH answers
-/// both instead, as in Evi's tests.
+/// The system's own Save or Open dialog for a backup file, owned by Phoenix's window, on a worker
+/// thread. None when it's closed without a file. EVI_TEST_BACKUP_PATH answers both instead, as in
+/// Evi's tests.
 fn general_pick(save: bool, name: &str) -> Result<Option<PathBuf>, String> {
     if let Some(p) = std::env::var_os("EVI_TEST_BACKUP_PATH") {
         return Ok(Some(PathBuf::from(p)));
     }
-    use windows::core::{w, HSTRING};
-    use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND};
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::*;
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let result = (|| -> windows::core::Result<Option<PathBuf>> {
-            let dialog: IFileDialog = if save {
-                CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?.cast()?
-            } else {
-                CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?.cast()?
-            };
-            let backup = COMDLG_FILTERSPEC { pszName: w!("Evi backup"), pszSpec: w!("*.json") };
-            let all = COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") };
-            if save {
-                dialog.SetTitle(w!("Save Evi backup"))?;
-                dialog.SetFileTypes(&[backup])?;
-                dialog.SetFileName(&HSTRING::from(name))?;
-                if let Ok(docs) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, HANDLE::default()) {
-                    let _ = dialog.SetFolder(&docs);
-                }
-            } else {
-                dialog.SetTitle(w!("Restore Evi backup"))?;
-                dialog.SetFileTypes(&[backup, all])?;
-            }
-            dialog.SetFileTypeIndex(1)?;
-            dialog.SetDefaultExtension(w!("json"))?;
-            let options = dialog.GetOptions()?;
-            let extra = if save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST };
-            dialog.SetOptions(options | FOS_FORCEFILESYSTEM | extra)?;
-            let owner = (*crate::pages::MAIN.lock().unwrap()).map_or(HWND::default(), |h| HWND(h as _));
-            if let Err(e) = dialog.Show(owner) {
-                if e.code() == ERROR_CANCELLED.to_hresult() {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
-            let item = dialog.GetResult()?;
-            let p = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let path = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as _));
-            Ok(Some(PathBuf::from(path)))
-        })();
-        if init.is_ok() {
-            CoUninitialize();
-        }
-        result.map_err(|e| e.message().to_string())
-    }
+    let owner = (*crate::pages::MAIN.lock().unwrap()).unwrap_or(0);
+    crate::sys::pick_backup(save, name, owner)
 }
 
 /// One line per kind of change, in plain words (BackupTab's describe)
@@ -1265,10 +1193,6 @@ fn general_describe(p: &Preview) -> Vec<String> {
         lines.push(if on { "Turns Quick CSS on" } else { "Turns Quick CSS off" }.into());
     }
     lines
-}
-
-fn general_d2d(c: Colour) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: c.0[0], g: c.0[1], b: c.0[2], a: c.0[3] }
 }
 
 // ---- drawing -------------------------------------------------------------------------------
@@ -1379,7 +1303,7 @@ impl Ui {
     }
 
     /// A picture from `url`, fetched and decoded off the render thread
-    fn general_image(&mut self, url: &str) -> Option<(ID2D1Bitmap1, ID2D1BitmapBrush1, f32, f32)> {
+    fn general_image(&mut self, url: &str) -> Option<paint::Bitmap> {
         let blocking = self.data.read_only;
         let g = &mut self.tabs.general;
         let entry = g.images.entry(url.to_string()).or_insert_with(|| {
@@ -1389,37 +1313,13 @@ impl Ui {
         if let Img::Loading(slot) = entry {
             let answer = slot.lock().unwrap().take();
             match answer {
-                Some(Ok((w, h, px))) => unsafe {
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                        ..Default::default()
-                    };
-                    let made = self.p.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as _), w * 4, &props).and_then(|bmp| {
-                        let bp = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                        };
-                        let brush = self.p.ctx.CreateBitmapBrush(&bmp, Some(&bp), None)?;
-                        Ok((bmp, brush))
-                    });
-                    *entry = match made {
-                        Ok((bmp, brush)) => Img::Ready(bmp, brush, w as f32, h as f32),
-                        Err(_) => Img::Failed,
-                    };
-                },
+                Some(Ok((w, h, px))) => *entry = self.p.bitmap(w, h, &px).map_or(Img::Failed, Img::Ready),
                 Some(Err(_)) => *entry = Img::Failed,
                 None => {}
             }
         }
         match entry {
-            Img::Ready(b, br, w, h) => Some((b.clone(), br.clone(), *w, *h)),
+            Img::Ready(b) => Some(b.clone()),
             _ => None,
         }
     }
@@ -1428,30 +1328,23 @@ impl Ui {
     pub(crate) fn general_avatar(&mut self, url: &str, x: f32, y: f32, d: f32) {
         let r = d / 2.0;
         let (cx, cy) = (x + r, y + r);
-        let ellipse = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
         match self.general_image(url) {
-            Some((_, brush, w, h)) => unsafe {
-                brush.SetTransform(&Matrix3x2 { M11: d / w, M12: 0.0, M21: 0.0, M22: d / h, M31: x, M32: y });
-                self.p.ctx.FillEllipse(&ellipse, &brush);
-                if self.tabs.general.outline.is_none() {
-                    self.tabs.general.outline = self.p.ctx.CreateSolidColorBrush(&general_d2d(Colour([1.0, 1.0, 1.0, 0.08])), None).ok();
-                }
-                if let Some(o) = &self.tabs.general.outline {
-                    let inner = D2D1_ELLIPSE { point: ellipse.point, radiusX: r - 0.5, radiusY: r - 0.5 };
-                    self.p.ctx.DrawEllipse(&inner, o, 1.0, None);
-                }
-            },
+            Some(picture) => {
+                let all = Rect::new(x, y, d, d);
+                self.p.fill_bitmap(all, r, &picture, all);
+                self.p.stroke(all, r - 0.5, 1.0, Colour([1.0, 1.0, 1.0, 0.08]));
+            }
             None => self.p.circle(cx, cy, r, self.c.emphasis),
         }
     }
 
     /// A picture fitted into a square (badges)
     pub(crate) fn general_picture(&mut self, url: &str, x: f32, y: f32, size: f32) {
-        if let Some((bmp, _, w, h)) = self.general_image(url) {
+        if let Some(picture) = self.general_image(url) {
+            let (w, h) = picture.size();
             let s = (size / w).min(size / h);
             let (dw, dh) = (w * s, h * s);
-            let dest = D2D_RECT_F { left: x + (size - dw) / 2.0, top: y + (size - dh) / 2.0, right: x + (size + dw) / 2.0, bottom: y + (size + dh) / 2.0 };
-            unsafe { self.p.ctx.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+            self.p.draw_bitmap(&picture, Rect::new(x + (size - dw) / 2.0, y + (size - dh) / 2.0, dw, dh));
         }
     }
 
@@ -1974,11 +1867,7 @@ impl Ui {
                 ty += self.p.text(confirm, ix, ty, iw, &sub_s, true).1 + 10.0;
                 let code_s = ts(28.0, 600, self.c.strong, 34.0).mono();
                 let (layout, _, _) = self.p.layout(&code, &code_s, iw, false);
-                if let Ok(l1) = layout.cast::<IDWriteTextLayout1>() {
-                    unsafe {
-                        let _ = l1.SetCharacterSpacing(0.0, 28.0 * 0.14, 0.0, DWRITE_TEXT_RANGE { startPosition: 0, length: code.len() as u32 });
-                    }
-                }
+                layout.spacing(28.0 * 0.14, 0, code.len() as u32);
                 self.p.draw_layout(&layout, ix, ty, self.c.strong);
                 ty += 34.0 + 10.0;
                 self.general_status(Tone::Muted, false, "Waiting for you to confirm\u{2026}", ix, ty, iw);
@@ -2115,15 +2004,7 @@ impl Ui {
     }
 
     fn general_gradient(&self, r: Rect, from: Colour, to: Colour) {
-        unsafe {
-            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: general_d2d(from) }, D2D1_GRADIENT_STOP { position: 1.0, color: general_d2d(to) }];
-            let rt: &ID2D1RenderTarget = &self.p.ctx;
-            let Ok(collection) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: r.x, y: r.y }, endPoint: D2D_POINT_2F { x: r.right(), y: r.y } };
-            let Ok(brush) = self.p.ctx.CreateLinearGradientBrush(&props, None, &collection) else { return };
-            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }, radiusX: 4.0, radiusY: 4.0 };
-            self.p.ctx.FillRoundedRectangle(&rr, &brush);
-        }
+        self.p.gradient(r, 4.0, &[(0.0, from), (1.0, to)], paint::Gradient::Linear(r.x, r.y, r.right(), r.y));
     }
 
     // ---- Backup -----------------------------------------------------------------------------
@@ -2290,11 +2171,9 @@ impl Ui {
         self.general_card(r);
 
         // Head: the file, and when and with what it was made
-        unsafe {
-            self.p.ctx.PushAxisAlignedClip(&D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.y + 1.0 + head_h }, D2D1_ANTIALIAS_MODE_ALIASED);
-        }
+        self.p.clip(Rect::new(r.x, r.y, r.w, 1.0 + head_h));
         self.p.fill(r.inset(1.0, 1.0), 11.0, Colour([151.0 / 255.0, 151.0 / 255.0, 159.0 / 255.0, 0.08]));
-        unsafe { self.p.ctx.PopAxisAlignedClip() };
+        self.p.unclip();
         self.p.fill(Rect::new(x + 1.0, y + 1.0 + head_h, w - 2.0, 1.0), 0.0, self.c.divider);
         let hy = y + 1.0 + (head_h - head_text_h) / 2.0;
         self.p.text(&opened.file_name, ix, hy, iw, &ts(16.0, 500, self.c.strong, 20.0).mono(), false);
@@ -2455,18 +2334,8 @@ impl Ui {
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
         let r = Rect::new(x, y, w, h);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         self.p.fill(r, 12.0, self.c.popout);
         self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
         self.p.text(title, x + 16.0, y + 16.0, inner - 40.0, &ts(20.0, 600, self.c.strong, 24.0), false);
@@ -2491,10 +2360,8 @@ impl Ui {
         if open && self.button("general-confirm-cancel", "Cancel", None, x + w - 16.0 - lw - 8.0 - cw, fy, false, false) {
             close = true;
         }
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         if open {
             if keys.contains(&'\u{1b}') {
                 close = true;

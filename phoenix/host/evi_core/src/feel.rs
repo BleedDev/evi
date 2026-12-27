@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::log;
+use crate::sys::{usage, Usage};
 
 /// A frame at 30 a second: from here a stutter shows
 const SLOW_MS: f64 = 33.0;
@@ -90,26 +91,6 @@ fn near(what: &str, ago: f64, ms: f64) -> Option<String> {
     }
 }
 
-/// CPU time so far in 100 ns: the whole PC's idle and in all, and this thread's
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Usage {
-    idle: u64,
-    all: u64,
-    thread: u64,
-}
-
-fn usage() -> Option<Usage> {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentThread, GetSystemTimes, GetThreadTimes};
-    let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-    let [mut idle, mut kernel, mut user, mut made, mut gone, mut own_kernel, mut own_user] = [FILETIME::default(); 7];
-    unsafe {
-        GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
-        GetThreadTimes(GetCurrentThread(), &mut made, &mut gone, &mut own_kernel, &mut own_user).ok()?;
-    }
-    // Windows counts idle time as kernel time too
-    Some(Usage { idle: n(idle), all: n(kernel) + n(user), thread: n(own_kernel) + n(own_user) })
-}
 
 /// How busy the PC was between two readings (%), and the ms this thread ran
 fn busy(a: Usage, b: Usage) -> (f64, f64) {

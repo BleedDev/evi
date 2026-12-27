@@ -48,11 +48,11 @@ fn once() -> Result<(), String> {
         .user_agent("Evi-Phoenix")
         .build();
     let mut r = agent
-        .get(&format!("{}/badges/events", crate::tabs::store::api_base()))
+        .get(&format!("{}/badges/events", crate::rest::api_base()))
         .set("Accept", "text/event-stream")
         .set("X-Evi-Version", env!("CARGO_PKG_VERSION"))
         .set("X-Evi-Client", "phoenix");
-    if let Some(id) = crate::tabs::store::install_id() {
+    if let Some(id) = crate::rest::install_id() {
         r = r.set("X-Evi-Install", &id);
     }
     let resp = r.call().map_err(|e| match e {

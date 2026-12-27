@@ -2,34 +2,53 @@
 //! while the boxed binding and strings stay in this DLL. No plugin fn pointer outlives registration.
 use super::*;
 use crate::gpui_abi::{self, DynVt, OwnedRc};
-use evi_plugin::{links::Destination, MenuItem};
-use std::{ops::Deref, panic::catch_unwind, sync::OnceLock};
-
-#[derive(Clone, Debug)]
-pub(crate) struct Entry {
-    pub(crate) item: MenuItem,
-    pub(crate) children: Vec<Entry>,
-    pub(crate) destination: Option<Destination>,
-}
-impl From<MenuItem> for Entry {
-    fn from(item: MenuItem) -> Self {
-        Self { item, children: Vec::new(), destination: None }
-    }
-}
-impl Deref for Entry {
-    type Target = MenuItem;
-    fn deref(&self) -> &MenuItem {
-        &self.item
-    }
-}
-impl Entry {
-    pub(crate) fn group(item: MenuItem, children: Vec<Entry>) -> Self {
-        Self { item, children, destination: None }
-    }
-}
+use std::{panic::catch_unwind, sync::OnceLock};
 
 pub(super) fn ready(m: &Make, size: usize) -> bool {
     native::available() && size == native::ITEM && m.row_size == native::ROW && m.row_at == 0x20
+}
+
+/// Tries Phoenix's way of freeing an item on two of Evi's own, one of them with a submenu. Until it
+/// has freed both, plugins only get plain items
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn prepare(img: &Image, m: &Make, size: usize) {
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+    struct Tried;
+    impl Drop for Tried {
+        fn drop(&mut self) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let try_it = || {
+        if size != native::ITEM || m.row_size != native::ROW || m.row_at != 0x20 {
+            return Err(format!("items have {size:#x} bytes"));
+        }
+        if !places::opens_submenus(img) {
+            return Err("submenus aren't opened as Evi's are made for".into());
+        }
+        let drop = std::mem::transmute::<usize, native::DropFn>(places::find_drop(img, size)?);
+        static TABLE: OnceLock<DynVt> = OnceLock::new();
+        let never = drop_noop as *const () as usize;
+        let table = TABLE.get_or_init(|| gpui_abi::make_vtable::<Tried>(never, never)) as *const DynVt as usize;
+        for branch in [false, true] {
+            let owner = OwnedRc::new(Tried).ok_or("Phoenix's allocator isn't known")?;
+            let mut item = make(m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, owner.as_ptr() as usize, table);
+            finish(&mut item, branch);
+            let _ = owner.into_raw();
+            drop(item.as_mut_ptr().cast());
+        }
+        match FREED.load(Ordering::Relaxed) {
+            2 => Ok(drop),
+            n => Err(format!("Phoenix freed {n} of Evi's 2")),
+        }
+    };
+    match try_it() {
+        Ok(drop) => {
+            native::frees_with(drop);
+            log(&format!("menus: items and submenus of Evi's own are freed by Phoenix at {:#x}", drop as usize - img.base));
+        }
+        Err(e) => log(&format!("menus: plugins' submenus are off on this Phoenix: {e}")),
+    }
 }
 
 pub(super) unsafe fn release(more: &[Vec<u64>]) {
@@ -182,6 +201,15 @@ fn branch_layout(item: &mut [u64]) {
     item[5] = 0;
 }
 
+/// What `make` made, for an owned binding: a submenu, or an action whose handler takes no workspace
+fn finish(item: &mut [u64], branch: bool) {
+    if branch {
+        branch_layout(item);
+    } else {
+        item[1] = 1;
+    }
+}
+
 unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
     let branch = !binding.entry.children.is_empty();
     let owner = OwnedRc::new(binding)?;
@@ -197,11 +225,7 @@ unsafe fn owned(m: &Make, binding: Binding) -> Option<Vec<u64>> {
         owner.as_ptr() as usize,
         table(branch),
     );
-    if branch {
-        branch_layout(&mut item);
-    } else {
-        item[1] = 1;
-    }
+    finish(&mut item, branch);
     let _ = owner.into_raw();
     Some(item)
 }
@@ -250,5 +274,91 @@ mod tests {
         branch_layout(&mut item);
         assert_eq!(item[..6], [1, 2, 3, 2, 0, 0]);
         assert_eq!(item[6..], original[4..4 + native::ROW / 8]);
+    }
+
+    /// Stand-ins for Phoenix's functions, that put things where 2.0.102204's do
+    #[cfg(target_os = "linux")]
+    mod phoenix {
+        use super::*;
+
+        pub(super) const LABEL: usize = 0x20 + 0x90;
+
+        unsafe extern "C" fn row_new(out: *mut u8, label: *const u8, tick_box: u8, ticked: u8) -> *mut u8 {
+            out.write_bytes(0, native::ROW);
+            out.add(0x90).copy_from_nonoverlapping(label, 24);
+            out.add(0x1e0).cast::<[u8; 2]>().write([tick_box, ticked]);
+            out
+        }
+        unsafe extern "C" fn with_id(out: *mut u8, item: *mut u8, id: *const u8, len: usize) -> *mut u8 {
+            out.copy_from_nonoverlapping(item, native::ITEM);
+            crate::phoenix::memory::smol(out.add(0x20 + 0xa8), std::str::from_utf8(std::slice::from_raw_parts(id, len)).unwrap());
+            out
+        }
+        unsafe extern "C" fn with_sub(out: *mut u8, item: *mut u8, text: *const u8) -> *mut u8 {
+            out.copy_from_nonoverlapping(item, native::ITEM);
+            out.add(0x20 + 0xf0).copy_from_nonoverlapping(text, 24);
+            out
+        }
+        unsafe extern "C" fn tone(out: *mut u8, item: *mut u8, tone: u8) -> *mut u8 {
+            out.copy_from_nonoverlapping(item, native::ITEM);
+            *out.add(0x20 + 0x1ee) = tone;
+            out
+        }
+        /// Its Rc: an action's is after the kind of its handler, a submenu's after the kind of its builder
+        unsafe extern "C" fn free(item: *mut u8) {
+            let item = item.cast::<usize>();
+            let (rc, vt) = if *item == 2 { (*item.add(2), *item.add(3)) } else { (*item.add(1), *item.add(2)) };
+            let rc = rc as *mut usize;
+            *rc -= 1;
+            assert_eq!(*rc, 0, "one owner");
+            std::mem::transmute::<usize, unsafe extern "C" fn(*mut usize)>(*(vt as *const usize))(rc.add(2));
+            crate::phoenix::memory::release(rc.cast(), 24, 8);
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        pub(super) static FREED: AtomicUsize = AtomicUsize::new(0);
+
+        pub(super) fn make() -> &'static Make {
+            crate::phoenix::memory::for_tests();
+            native::frees_with(free);
+            ITEM.store(native::ITEM, Ordering::Relaxed);
+            let [row_new, with_id, with_sub, tone] = [row_new as *const (), with_id as *const (), with_sub as *const (), tone as *const ()].map(|f| f as usize);
+            MAKE.get_or_init(|| Make { row_new, with_id, with_sub, tone, row_at: 0x20, row_size: native::ROW, label: 0x90, id: 0xa8, sub: 0xf0 })
+        }
+    }
+
+    /// As Phoenix opens a submenu (Linux 2.0.102204, 0x11bb06d1), and frees its items and itself
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_submenu_opens_and_is_freed() {
+        use evi_plugin::MenuItem;
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        crate::discord::fixture_accounts();
+        let m = phoenix::make();
+        let long = "A label that's longer than fits in itself";
+        let children = vec![MenuItem::new("a", "One").into(), MenuItem::new("b", long).danger().into()];
+        unsafe {
+            let mut item = build(m, "plugin".into(), 0, Entry::group(MenuItem::new("more", "More"), children), "message".into()).unwrap();
+            let [kind, rc, vt, click] = [0, 1, 2, 3].map(|k| item[k] as usize);
+            assert_eq!((kind, click), (1, 2));
+            let mut out = Rows::empty();
+            let open: unsafe extern "C" fn(*mut Rows, usize, usize) -> *mut Rows = std::mem::transmute(*(vt as *const usize).add(5));
+            open(&mut out, rc + 16, 0);
+            assert_eq!((out.cap, out.len), (2, 2));
+            for (k, label) in ["One", long].into_iter().enumerate() {
+                let row = out.ptr.add(k * native::ITEM);
+                assert_eq!((rd::<u64>(row, 0), rd::<u64>(row, 8)), (2, 1));
+                assert_eq!(read_smol(row.add(phoenix::LABEL), 100).as_deref(), Some(label));
+                assert_eq!(read_smol(row.add(0x20 + 0xa8), 100), Some(child_id("evi:plugin:0", k)));
+                assert_eq!(*row.add(0x20 + 0x1ee), if k == 1 { RED } else { 0 });
+            }
+            let before = phoenix::FREED.load(Ordering::Relaxed);
+            native::drop_items(out.ptr, out.len);
+            native::drop_items(item.as_mut_ptr().cast(), 1);
+            assert_eq!(phoenix::FREED.load(Ordering::Relaxed) - before, 3);
+            crate::phoenix::memory::release(out.ptr, out.cap * native::ITEM, 8);
+        }
+        // Another account: nothing of the one before opens
+        crate::pages::fixture_panel(None, None);
+        assert!(unsafe { build(m, "plugin".into(), 0, MenuItem::new("a", "One").into(), "message".into()) }.is_none());
     }
 }

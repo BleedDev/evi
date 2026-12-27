@@ -3,7 +3,6 @@
 //! Discovered dynamically via `scan.rs` + `scans.rs` (no hardcoded build RVAs).
 use crate::{log, plugins::services, scan::Image};
 use evi_plugin::extensions::commands::{Children, Command, Kind, Outcome, Parameter, Shape};
-use retour::GenericDetour;
 use std::{
     collections::{HashMap, HashSet},
     mem::size_of,
@@ -18,13 +17,26 @@ const LIMIT: usize = 32;
 const FIRST_ID: usize = 200;
 const KEY: &str = "EVI_LOCAL_COMMAND_DESCRIPTION";
 /// Pattern inside `classify` matching its slot-lookup / sentinel check.
+#[cfg(windows)]
 const CLASSIFY_PAT: &str = "49 83 ff ff 74 0a 48 8d 4c 24 ?? e8 ?? ?? ?? ?? 49 83 ff ff 0f 95";
+/// On Linux that check goes straight into an argument (`cmp reg,-1; setne r9b`), which other functions
+/// have too: the one meant is small and calls into SUBMIT_PATH
+#[cfg(target_os = "linux")]
+const CLASSIFY_PAT: &str = "48 83 ?? ff 41 0f 95 c1";
+#[cfg(target_os = "linux")]
+const SUBMIT_PATH: &[u8] = b"crates/client/src/ops/submit.rs";
 /// `lea rcx, [rax-3]; cmp rcx, 4` confirming variant 3 jumps straight to cleanup on submit.
 const SUBMIT_DISPATCH: &[u8] = &[0x48, 0x8d, 0x48, 0xfd, 0x48, 0x83, 0xf9, 0x04];
 
 /// The composer's trigger finder, from its 3rd instruction: the word at the cursor that opens the
 /// list of commands (or people, channels, emoji), -1 in `out[0]` when there's none.
+#[cfg(windows)]
 const TRIGGER_PAT: &str = "48 81 ec 88 00 00 00 48 89 ce 48 8d 7c 24 28 48 89 f9 e8 ?? ?? ?? ?? 48 8b 07 48 83 f8 ff 74 ?? 48 8b 4c 24 50 48 8d 54 24 58";
+/// The same from its 4th; and where the function it asks comes from
+#[cfg(target_os = "linux")]
+const TRIGGER_PAT: &str = "48 89 fb 4c 8d 74 24 08 4c 89 f7 ff 15 ?? ?? ?? ?? 49 8b 06 48 83 f8 ff 74 ?? 48 8b 4c 24 30 48 8d 74 24 38 48 89 4e 28";
+#[cfg(target_os = "linux")]
+const TRIGGER_PATH: &[u8] = b"crates/markup/src/editor.rs";
 /// What submit does with a classified line: 3 only cleans up, 4 empties the message box first
 /// (what Phoenix does before its own commands run). Neither has a payload.
 const LEAVE: usize = 3;
@@ -36,9 +48,26 @@ type Collect = unsafe extern "C" fn(*mut usize, *mut Iter) -> *mut usize;
 type Classify = unsafe extern "C" fn(*mut usize, *const u8, u64, *const u8, usize) -> *mut usize;
 type Trigger = unsafe extern "C" fn(*mut usize, *const u8, usize, usize) -> *mut usize;
 
-static COLLECT_HOOK: OnceLock<GenericDetour<Collect>> = OnceLock::new();
-static CLASSIFY_HOOK: OnceLock<GenericDetour<Classify>> = OnceLock::new();
-static TRIGGER_HOOK: OnceLock<GenericDetour<Trigger>> = OnceLock::new();
+/// What calls the function a hook is in front of
+#[cfg(windows)]
+type Original<F> = retour::GenericDetour<F>;
+#[cfg(target_os = "linux")]
+type Original<F> = F;
+
+macro_rules! original {
+    ($hook:ident($($arg:expr),*)) => {{
+        let f = $hook.get().unwrap();
+        #[cfg(windows)]
+        let r = f.call($($arg),*);
+        #[cfg(target_os = "linux")]
+        let r = f($($arg),*);
+        r
+    }};
+}
+
+static COLLECT_HOOK: OnceLock<Original<Collect>> = OnceLock::new();
+static CLASSIFY_HOOK: OnceLock<Original<Classify>> = OnceLock::new();
+static TRIGGER_HOOK: OnceLock<Original<Trigger>> = OnceLock::new();
 static TABLE_INFO: OnceLock<(usize, usize)> = OnceLock::new();
 static SUBMIT_RET: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
@@ -63,6 +92,7 @@ pub(crate) struct Found {
 /// Whether submit's variant 4 is the step that empties the message box: its case is one call (the
 /// composer, the window, the context) to a function that runs the composer's 4th callback, and then
 /// where variant 3 goes.
+#[cfg(windows)]
 fn empties(img: &Image, submit_site: usize) -> bool {
     let Some((start, end)) = img.function_bounds(submit_site) else { return false };
     let body = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
@@ -93,6 +123,65 @@ fn empties(img: &Image, submit_site: usize) -> bool {
     e - s <= 0x80 && unsafe { std::slice::from_raw_parts(s as *const u8, e - s) }.windows(5).any(|w| w == [0x48, 0x8b, 0x44, 0x24, 0x38])
 }
 
+/// The same in Linux's registers. The call goes through a pointer, and that function gives its arguments
+/// on to the callback by jumping to it, once the stack is as it found it.
+#[cfg(target_os = "linux")]
+fn empties(img: &Image, submit_site: usize) -> bool {
+    let Some((start, end)) = img.function_bounds(submit_site) else { return false };
+    let body = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+    // lea rcx,[table]; movsxd rdx,[rcx+rdx*4]; add rdx,rcx
+    let tables: Vec<usize> = (0..body.len().saturating_sub(14))
+        .filter(|&i| body[i..i + 3] == [0x48, 0x8d, 0x0d] && body[i + 7..i + 14] == [0x48, 0x63, 0x14, 0x91, 0x48, 0x01, 0xca])
+        .map(|i| img.rel32_target(start + i + 3))
+        .collect();
+    let [table] = tables[..] else { return false };
+    if !img.contains(table) || !img.contains(table + 7) {
+        return false;
+    }
+    let case = |i: usize| table.wrapping_add_signed(unsafe { std::ptr::read_unaligned((table + 4 * i) as *const i32) } as isize);
+    let (leave, empty) = (case(0), case(1));
+    if !(start..end).contains(&leave) || !(start..end).contains(&empty) {
+        return false;
+    }
+    // mov rdi,r15; mov rsi,[rsp+?]; mov rdx,[rsp+?]; call [slot]; jmp
+    let at = empty - start;
+    let Some(i) = body[at..(at + 48).min(body.len())].windows(3).position(|w| w == [0x4c, 0x89, 0xff]).map(|i| at + i) else { return false };
+    let Some(code) = body.get(i..i + 24) else { return false };
+    if code[3..7] != [0x48, 0x8b, 0x74, 0x24] || code[8..12] != [0x48, 0x8b, 0x54, 0x24] || code[13..15] != [0xff, 0x15] || code[19] != 0xe9 || img.rel32_target(start + i + 20) != leave {
+        return false;
+    }
+    let [f] = img.calls_in(start + i + 13, start + i + 14)[..] else { return false };
+    let Some((s, e)) = img.function_bounds(f).filter(|b| b.0 == f) else { return false };
+    e - s <= 0x80 && jumps_to(unsafe { std::slice::from_raw_parts(s as *const u8, e - s) }) == Some(0x18)
+}
+
+/// Which callback this function goes on to: the callbacks are copied to the bottom of its stack
+/// (`sub rsp,n; .. mov r12,rsp; mov rdi,r12; call`), and it ends with `add rsp,n; pop ..; jmp [rsp+d]`,
+/// where that place has another distance.
+#[cfg(target_os = "linux")]
+fn jumps_to(code: &[u8]) -> Option<isize> {
+    // How many registers are saved (`push`, 0x50) or restored (`pop`, 0x58) from `at`, and where it goes on
+    let registers = |mut at: usize, op: u8| {
+        let mut n = 0;
+        loop {
+            let long = usize::from(code.get(at) == Some(&0x41));
+            if code.get(at + long)? & 0xf8 != op {
+                return Some((n, at));
+            }
+            (n, at) = (n + 1, at + long + 1);
+        }
+    };
+    let (saved, at) = registers(0, 0x50)?;
+    let &[0x48, 0x83, 0xec, room] = code.get(at..at + 4)? else { return None };
+    code.windows(6).position(|w| w == [0x49, 0x89, 0xe4, 0x4c, 0x89, 0xe7])?;
+    let at = code.windows(4).position(|w| w == [0x48, 0x83, 0xc4, room])?;
+    let (restored, at) = registers(at + 4, 0x58)?;
+    match code.get(at..at + 4)? {
+        &[0xff, 0x64, 0x24, d] if saved == restored => Some(d as i8 as isize + saved * 8 + room as isize),
+        _ => None,
+    }
+}
+
 fn find_trigger(img: &Image) -> Option<usize> {
     let found = crate::scans::get(
         img.id,
@@ -104,10 +193,37 @@ fn find_trigger(img: &Image) -> Option<usize> {
         },
         || {
             let fns: HashSet<usize> = img.find_text_hex(TRIGGER_PAT).into_iter().filter_map(|a| img.function_start(a).filter(|&f| a - f <= 8)).collect();
+            #[cfg(target_os = "linux")]
+            let fns: HashSet<usize> = {
+                let editor = using(img, TRIGGER_PATH);
+                // What it asks only adds an argument and goes on there, through a pointer
+                let on = |f: usize| img.function_bounds(f).filter(|b| b.1 - b.0 <= 0x20).map_or(Vec::new(), |(s, e)| img.passes_in(s, e));
+                fns.into_iter().filter(|&f| img.next_call(f, 0x20).is_some_and(|c| on(c).iter().any(|t| editor.contains(t)))).collect()
+            };
             if fns.len() == 1 { fns.into_iter().map(|f| (f - img.base) as u64).collect() } else { Vec::new() }
         },
     );
     found.first().map(|&f| img.base + f as usize)
+}
+
+/// The functions that name this source file in a panic
+#[cfg(target_os = "linux")]
+fn using(img: &Image, path: &[u8]) -> HashSet<usize> {
+    let locations: Vec<usize> = img.panic_locations(path).into_iter().map(|(at, _)| at).collect();
+    if locations.is_empty() {
+        return HashSet::new();
+    }
+    img.find_leas(&locations).into_iter().filter_map(|a| img.function_start(a)).collect()
+}
+
+/// Where the call at `site` returns to: `call f`, or `call [slot]`, a byte longer
+fn returns_to(img: &Image, site: usize) -> Option<usize> {
+    let b = unsafe { img.bytes_at(site, 6) }?;
+    match b[..2] {
+        [0xe8, _] => Some(site + 5),
+        [0xff, 0x15] => Some(site + 6),
+        _ => None,
+    }
 }
 
 unsafe fn valid_row(img: &Image, addr: usize) -> Option<&'static [u8]> {
@@ -187,13 +303,19 @@ fn scan_all(img: &Image) -> Result<Found, String> {
     let [collect] = collect_cands[..] else {
         return Err(format!("command collector ambiguous ({} candidates)", collect_cands.len()));
     };
-    let classify_cands: Vec<usize> = img
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut classify_cands: Vec<usize> = img
         .find_text_hex(CLASSIFY_PAT)
         .into_iter()
         .filter_map(|a| img.function_start(a))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
+    #[cfg(target_os = "linux")]
+    {
+        let submit = using(img, SUBMIT_PATH);
+        classify_cands.retain(|&f| img.function_bounds(f).is_some_and(|(s, e)| e - s <= 0x80 && img.calls_in(s, e).iter().any(|c| submit.contains(c))));
+    }
     let [classify] = classify_cands[..] else {
         return Err(format!("command classifier ambiguous ({} candidates)", classify_cands.len()));
     };
@@ -237,9 +359,8 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
                 && builtins < 64
                 && img.function_start(collect) == Some(collect)
                 && img.function_start(classify) == Some(classify)
-                && img.contains(submit + 5)
-                && unsafe { *(submit as *const u8) == 0xE8 }
-                && img.rel32_target(submit + 1) == classify
+                && returns_to(img, submit).is_some()
+                && img.calls_in(submit, submit + 6).first() == Some(&classify)
                 && (0..builtins).all(|i| unsafe { valid_row(img, table + i * size_of::<Descriptor>()) }.is_some())
         },
         || match scan_all(img) {
@@ -268,6 +389,20 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
         trigger: find_trigger(img),
         empties: empties(img, base + vals[4] as usize),
     })
+}
+
+#[cfg(target_os = "linux")]
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether plugins' commands are in Phoenix's list, or will be: the plugins start before the hooks go in
+#[cfg(target_os = "linux")]
+pub(crate) fn available() -> bool {
+    !OFF.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_off() {
+    OFF.store(true, Ordering::Release);
 }
 
 fn is_live(c: &services::LocalCommand) -> bool {
@@ -449,7 +584,7 @@ unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, curso
             return out;
         }
     }
-    TRIGGER_HOOK.get().unwrap().call(out, text, len, cursor)
+    original!(TRIGGER_HOOK(out, text, len, cursor))
 }
 
 fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
@@ -539,7 +674,7 @@ unsafe extern "C" fn classify_passthrough(
     if let Some(&orig) = TEST_ORIGINAL.get() {
         return orig(out, client, channel, data, len);
     }
-    CLASSIFY_HOOK.get().unwrap().call(out, client, channel, data, len)
+    original!(CLASSIFY_HOOK(out, client, channel, data, len))
 }
 
 fn after(runs: bool, empties: bool) -> usize {
@@ -659,11 +794,10 @@ fn descriptor(command: &Command, id: usize, options: &[Descriptor]) -> Descripto
 }
 
 unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
-    let original = COLLECT_HOOK.get().unwrap();
-    let Some(&(start, builtins)) = TABLE_INFO.get() else { return original.call(out, iter) };
+    let Some(&(start, builtins)) = TABLE_INFO.get() else { return original!(COLLECT_HOOK(out, iter)) };
     let end = start + builtins * size_of::<Descriptor>();
     if iter.is_null() || (*iter)[0] != start || (*iter)[1] != end {
-        return original.call(out, iter);
+        return original!(COLLECT_HOOK(out, iter));
     }
     let built = catch_unwind(|| {
         let commands = services::local_commands()?;
@@ -692,19 +826,42 @@ unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
     })
     .ok()
     .flatten();
-    let Some((_commands, entries, _args)) = built else { return original.call(out, iter) };
+    let Some((_commands, entries, _args)) = built else { return original!(COLLECT_HOOK(out, iter)) };
     let first = entries.as_ptr() as usize;
     iter.write([first, first + entries.len() * size_of::<Descriptor>()]);
-    let result = original.call(out, iter);
+    let result = original!(COLLECT_HOOK(out, iter));
     iter.write([end, end]);
     result
+}
+
+/// Whether all of it is there and the hooks could go in (probe)
+#[cfg(target_os = "linux")]
+pub(crate) fn check(img: &Image) -> Result<(), String> {
+    let f = find(img)?;
+    let at = |a: usize| a - img.base;
+    log(&format!(
+        "commands: table {:#x} ({}), collect {:#x}, classify {:#x}, submit {:#x}, trigger {}, empties {}",
+        at(f.table), f.builtins, at(f.collect), at(f.classify), at(f.submit_site), f.trigger.map_or("none".into(), |t| format!("{:#x}", at(t))), f.empties
+    ));
+    for f in [Some(f.collect), Some(f.classify), f.trigger].into_iter().flatten() {
+        img.only_pointer(f)?;
+    }
+    if f.trigger.is_some() && f.empties { Ok(()) } else { Err(format!("list closes: {}, message box empties: {}", f.trigger.is_some(), f.empties)) }
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     TABLE_INFO.set((f.table, f.builtins)).map_err(|_| "already installed")?;
-    SUBMIT_RET.store(f.submit_site + 5, Ordering::Release);
+    SUBMIT_RET.store(returns_to(img, f.submit_site).ok_or("submit's call isn't one")?, Ordering::Release);
+    // Classify first: plugins' commands in the list need it
+    #[cfg(target_os = "linux")]
+    {
+        crate::hook::install(&CLASSIFY_HOOK, img, f.classify, classify_entry as Classify).map_err(|e| format!("classify {e}"))?;
+        crate::hook::install(&COLLECT_HOOK, img, f.collect, collect as Collect).map_err(|e| format!("collect {e}"))?;
+    }
+    #[cfg(windows)]
     crate::hook::install(&COLLECT_HOOK, std::mem::transmute::<usize, Collect>(f.collect), collect as Collect).map_err(|e| format!("collect {e}"))?;
+    #[cfg(windows)]
     if let Err(e) = crate::hook::install(&CLASSIFY_HOOK, std::mem::transmute::<usize, Classify>(f.classify), classify_entry as Classify) {
         let _ = COLLECT_HOOK.get().unwrap().disable();
         return Err(format!("classify {e}"));
@@ -712,6 +869,9 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     EMPTIES.store(f.empties, Ordering::Release);
     READY.store(true, Ordering::Release);
     let shuts = match f.trigger {
+        #[cfg(target_os = "linux")]
+        Some(at) => crate::hook::install(&TRIGGER_HOOK, img, at, trigger as Trigger),
+        #[cfg(windows)]
         Some(at) => crate::hook::install(&TRIGGER_HOOK, std::mem::transmute::<usize, Trigger>(at), trigger as Trigger),
         None => Err("not found".into()),
     };
@@ -927,6 +1087,8 @@ mod tests {
         crate::plugins::load(id, std::path::Path::new(&path)).unwrap();
         crate::plugins::sync_preview(id, "{}");
         let registered = || services::local_commands().unwrap().into_iter().find(|e| e.plugin == id).unwrap();
+        #[cfg(target_os = "linux")]
+        its_row_goes_to_phoenix();
         let slot = reserve(&registered()).unwrap();
         let (entry, tail) = local("/count input: Total: ").unwrap();
         let args = arguments(&entry.command, tail).unwrap();
@@ -949,6 +1111,102 @@ mod tests {
         assert!(local("/count").is_none());
         assert!(!fresh.current());
         assert!(run(&fresh, 101).is_err());
+    }
+
+    /// Phoenix's list is built from its own rows and then the plugin's, and only from its whole table
+    #[cfg(target_os = "linux")]
+    fn its_row_goes_to_phoenix() {
+        static GOT: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn phoenix(out: *mut usize, iter: *mut Iter) -> *mut usize {
+            let mut got = GOT.lock().unwrap();
+            got.clear();
+            while (*iter)[0] != (*iter)[1] {
+                let row = &*((*iter)[0] as *const Descriptor);
+                got.push((String::from_utf8(std::slice::from_raw_parts(row[2] as *const u8, row[3]).to_vec()).unwrap(), row[9], row[10]));
+                (*iter)[0] += size_of::<Descriptor>();
+            }
+            out
+        }
+        let table: &'static [Descriptor] = Box::leak(Box::new(["gif", "shrug"].map(|n| [0, 0, n.as_ptr() as usize, n.len(), 0, 0, 0, 0, 0, 0, 0x101])));
+        let start = table.as_ptr() as usize;
+        let end = start + size_of_val(table);
+        let _ = COLLECT_HOOK.set(phoenix as Collect);
+        let _ = TABLE_INFO.set((start, table.len()));
+        let ask = |from: usize| {
+            let (mut out, mut iter) = ([0usize; 3], [from, end]);
+            unsafe { collect(out.as_mut_ptr(), &mut iter) };
+            assert_eq!(iter, [end, end]);
+            GOT.lock().unwrap().clone()
+        };
+        let own = [("gif".to_string(), 0, 0x101), ("shrug".to_string(), 0, 0x101)];
+        assert_eq!(ask(start + size_of::<Descriptor>()), own[1..]);
+        let got = ask(start);
+        assert_eq!(got[..2], own);
+        assert_eq!((got.len(), got[2].0.as_str(), got[2].1), (3, "count", 1));
+        assert!(got[2].2 >> 8 >= FIRST_ID && got[2].2 & 1 == 1);
+    }
+
+    /// Only the call from the message box's own place is Evi's, and whoever calls, the arguments arrive
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_the_message_box_is_followed() {
+        let _guard = SUBMIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = TEST_ORIGINAL.set(ordinary);
+        let mut quiet = sample();
+        quiet.name = "from-the-box".into();
+        assert!(reserve(&services::test_command(quiet)).is_some());
+        let line = "/from-the-box";
+        let ask = |known: bool| {
+            let mut out = [0usize; 2];
+            unsafe {
+                std::arch::asm!(
+                    "lea rax, [rip + 2f]",
+                    "test r10, r10",
+                    "cmovz rax, r10",
+                    "mov [r11], rax",
+                    "call {entry}",
+                    "2:",
+                    entry = sym classify_entry,
+                    in("r10") known as usize,
+                    in("r11") SUBMIT_RET.as_ptr(),
+                    in("rdi") out.as_mut_ptr(),
+                    in("rsi") 8usize,
+                    in("rdx") 42u64,
+                    in("rcx") line.as_ptr(),
+                    in("r8") line.len(),
+                    clobber_abi("C"),
+                );
+            }
+            out[0]
+        };
+        assert_eq!(ask(false), 99);
+        assert_eq!(ask(true), LEAVE);
+        assert_eq!(ask(false), 99);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_which_callback_is_run() {
+        // As 2.0.102204's: four registers and 0x68 bytes, the callbacks at the bottom, the 4th is run
+        let code = |room: u8, d: u8| {
+            let mut c = vec![0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, room, 0x48, 0x89, 0xd3];
+            c.extend([0x49, 0x89, 0xe4, 0x4c, 0x89, 0xe7, 0xff, 0x15, 0, 0, 0, 0]);
+            c.extend([0x48, 0x83, 0xc4, room, 0x5b, 0x41, 0x5c, 0x41, 0x5e, 0x41, 0x5f, 0xff, 0x64, 0x24, d]);
+            c
+        };
+        assert_eq!(jumps_to(&code(0x68, 0x90)), Some(0x18));
+        assert_eq!(jumps_to(&code(0x68, 0x80)), Some(8));
+        assert_eq!(jumps_to(&code(0x68, 0x90)[2..]), None);
+        for n in 0..code(0x68, 0x90).len() {
+            assert_eq!(jumps_to(&code(0x68, 0x90)[..n]), None);
+        }
+    }
+
+    static SUBMIT_TEST: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn ordinary(out: *mut usize, _: *const u8, _: u64, _: *const u8, _: usize) -> *mut usize {
+        out.write(99);
+        out
     }
 
     #[test]
@@ -979,10 +1237,7 @@ mod tests {
 
     #[test]
     fn submit_only_consumes_registered_names() {
-        unsafe extern "C" fn ordinary(out: *mut usize, _: *const u8, _: u64, _: *const u8, _: usize) -> *mut usize {
-            out.write(99);
-            out
-        }
+        let _guard = SUBMIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let selected = services::test_command(sample());
         assert!(reserve(&selected).is_some());
         let mut other = selected.clone();

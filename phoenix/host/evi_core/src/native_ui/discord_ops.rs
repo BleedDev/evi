@@ -3,16 +3,25 @@
 //! Dispatches `ops::read_ack` (`0x0c92_5c80` cancel debounce timer + `0x0c92_4ce0` apply local
 //! `ReadStates` update and spawn `POST /channels/{id}/messages/{msg_id}/ack` on Phoenix's Tokio
 //! runtime) using the confirmed account's pinned `Client` from `native_ui::history_ops`.
-//! Pure `.text` verification group (0 patched sites).
+//! Pure `.text` verification group (0 patched sites). On Linux: `phoenix::client::mark_read`.
+#[cfg(windows)]
 use super::*;
 use std::mem::transmute;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "linux")]
+use crate::phoenix::client;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
+#[cfg(windows)]
 const CANCEL_ACK_TIMER_FN: usize = 0x0c92_5c80;
+#[cfg(windows)]
 const APPLY_AND_DISPATCH_ACK_FN: usize = 0x0c92_4ce0;
+#[cfg(windows)]
 const MARK_READ_WRAPPER_FN: usize = 0x0c92_5e20;
+#[cfg(windows)]
 const CACHE_ACK_CHECK_FN: usize = 0x0feb_bfa0;
 
 /// Verified 24-byte Copy POD out-param of `APPLY_AND_DISPATCH_ACK_FN` (`0x0c92_4ce0`):
@@ -38,6 +47,27 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && super::history_ops::available()
 }
 
+#[cfg(target_os = "linux")]
+static FOUND: std::sync::OnceLock<client::MarkRead> = std::sync::OnceLock::new();
+
+/// Nothing of Phoenix's is changed: only where what marks a channel read is
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn install(img: &crate::scan::Image) -> Result<(), String> {
+    let found = client::mark_read(img)?;
+    FOUND.set(found).map_err(|_| "already known")?;
+    READY.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Phoenix's (stop the timer, mark and tell Discord)
+fn functions() -> Option<(usize, usize)> {
+    #[cfg(windows)]
+    return Some((at(CANCEL_ACK_TIMER_FN), at(APPLY_AND_DISPATCH_ACK_FN)));
+    #[cfg(target_os = "linux")]
+    FOUND.get().map(|f| (f.stop_timer, f.apply))
+}
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "native_discord_ops",
@@ -82,11 +112,12 @@ pub(crate) fn mark_read(channel_id: u64, message_id: Option<u64>) -> Result<Mark
         Some(_) => return Err("invalid message id"),
         None => (0u64, 0u64),
     };
+    let (stop_timer, apply) = functions().ok_or("native Discord ops unavailable")?;
     let out = super::history_ops::with_pinned_client(|client| unsafe {
         let cancel_timer: unsafe extern "C" fn(*const *const u8, u64) -> u64 =
-            transmute(at(CANCEL_ACK_TIMER_FN));
+            transmute(stop_timer);
         let apply_ack: unsafe extern "C" fn(*mut AckResult, *const *const u8, u64, u64, u64) =
-            transmute(at(APPLY_AND_DISPATCH_ACK_FN));
+            transmute(apply);
         let _ = cancel_timer(client, channel_id);
         let mut result = AckResult { tag: 2, ..Default::default() };
         apply_ack(&mut result, client, channel_id, msg_tag, msg_id);
@@ -107,12 +138,17 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_discord_ops");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
         assert_eq!(g.evidence.len(), 5);
+    }
+
+    #[test]
+    fn nothing_is_marked_before_its_found() {
         assert!(!available());
         assert!(mark_read(42, None).is_err());
         assert!(mark_read(42, Some(100)).is_err());

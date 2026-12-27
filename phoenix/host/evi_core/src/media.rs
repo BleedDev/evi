@@ -28,7 +28,8 @@ pub fn port() -> Option<u16> {
     *PORT.get_or_init(|| {
         // The same port every start: kept files' addresses are saved in deleted messages, in
         // Phoenix's cache, and must still work after a restart
-        let saved = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Evi").join("phoenix-data").join("media-port"));
+        let dir = crate::data::dir();
+        let saved = dir.is_absolute().then(|| dir.join("phoenix-data").join("media-port"));
         let last = saved.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p != 0);
         for k in 0..9 {
             let want = if k == 0 { last } else { None };
@@ -243,7 +244,7 @@ mod tests {
     fn serves_kept_files() {
         let _g = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("evi-media-test-{}", std::process::id()));
-        std::env::set_var("APPDATA", &dir);
+        std::env::set_var(crate::sys::EVI_DIR_VAR, &dir);
         keep("media-test", "a.png", Some(b"0123456789")).unwrap();
         let url = url("media-test", "a.png").unwrap();
         let addr = url.trim_start_matches("http://").split('/').next().unwrap().to_string();

@@ -2,17 +2,16 @@
 //! Discord.exe, so they can be looked at without restarting Phoenix.
 
 mod people;
+#[cfg(windows)]
+#[path = "preview/windows.rs"]
+mod stage;
+#[cfg(not(windows))]
+#[path = "preview/memory.rs"]
+mod stage;
 
 use std::path::Path;
 
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
-
-use crate::in_frame::Which;
-use crate::paint::{Painter, Rect};
+use crate::paint::Rect;
 use crate::scan::Image;
 use crate::ui::{Input, Ui};
 
@@ -26,28 +25,8 @@ pub struct Step {
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, steps: &[Step], window: (f32, f32), pane: Rect, scale: f32, out: &Path) -> Result<(), String> {
-    let e = |e: windows::core::Error| e.to_string();
     let (pw, ph) = ((window.0 * scale).round() as u32, (window.1 * scale).round() as u32);
-    let mut dev = None;
-    let mut ctx = None;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).map_err(e)?;
-    let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: pw,
-        Height: ph,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        ..Default::default()
-    };
-    let mut tex = None;
-    dev.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(e)?;
-    let tex = tex.unwrap();
-    let surface: IDXGISurface = tex.cast().map_err(e)?;
-    let painter = Painter::new(img, &dev.cast::<IDXGIDevice>().map_err(e)?).map_err(e)?;
+    let (mut stage, painter) = stage::Stage::new(img, pw, ph, scale)?;
     let tokens = crate::paint::tokens(img, theme);
     let _sample = match page {
         "people" | "counter" | "row" => Some(people::Sample::load(&tokens, page)?),
@@ -69,30 +48,18 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         ui.open_dialog(crate::ui::Dialog::Settings(people::ID.into()));
     } else if page == "chat" {
         preview_plugin();
+    } else if page == "card" {
+        // Drawn below
     } else if page == "notices" {
         ui.preview_notices();
     } else {
         ui.show_tab(page, tab);
     }
-    // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs)
-    let mut canvas = match std::env::var_os("EVI_IN_FRAME") {
-        Some(_) => {
-            let c = crate::in_frame::Canvas::new(&dev, ((pane.w * scale).round() as u32, (pane.h * scale).round() as u32), Which::Page).map_err(e)?;
-            ui.canvas = Some(ui.painter().bitmap_of(&c.texture, 96.0 * scale).map_err(e)?);
-            Some(c)
-        }
-        None => None,
-    };
-    // ... and a dialog into another, over all of it
-    let over = match canvas {
-        Some(_) => {
-            let c = crate::in_frame::Canvas::new(&dev, (pw, ph), Which::Over).map_err(e)?;
-            ui.over = Some(ui.painter().bitmap_of(&c.texture, 96.0 * scale).map_err(e)?);
-            ui.over_apart = true;
-            Some(c)
-        }
-        None => None,
-    };
+    // EVI_IN_FRAME: the page into a texture of its own, put in its place after, as GPUI does (in_frame.rs),
+    // and a dialog into another, over all of it
+    if std::env::var_os("EVI_IN_FRAME").is_some() {
+        stage.apart(&mut ui, pane)?;
+    }
     let win = Rect::new(0.0, 0.0, window.0, window.1);
     let settle = Step { mouse: None, click: false, chars: Vec::new(), wheel: 0.0 };
     let mut all: Vec<&Step> = vec![&settle];
@@ -116,7 +83,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
                     input.released = true;
                 }
             }
-            ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
+            stage.begin(ui.painter())?;
             // Phoenix's sidebar, roughly, so the page sits where it does
             ui.painter().fill(Rect::new(0.0, 0.0, pane.x, window.1), 0.0, crate::paint::Colour::hex("#000000"));
             if page == "people" {
@@ -124,6 +91,8 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             } else if page == "chat" {
                 // A plugin's drawing over a stand-in for Phoenix's chat
                 preview_chat(&mut ui, step.mouse, if f == 0 && i > 0 { 0.0 } else { 1.0 });
+            } else if page == "card" {
+                card(&ui);
             } else if page == "notices" {
                 // Evi's pop-ups over a stand-in for Phoenix's chat (window CSS px, not the pane's)
                 ui.painter().fill(win, 0.0, ui.c.pane);
@@ -135,7 +104,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             } else {
                 ui.frame(page, pane, win, &input, if f == 0 && i > 0 { 0.0 } else { 1.0 });
             }
-            ui.painter().end().map_err(e)?;
+            stage.end(ui.painter())?;
         }
     }
     // EVI_BENCH=n: n more frames with the mouse moving over the page, timed like the live renderer
@@ -148,30 +117,27 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
                 input.wheel = if (i / 20) % 2 == 0 { -120.0 } else { 120.0 };
             }
             let t = std::time::Instant::now();
-            ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
+            stage.begin(ui.painter())?;
             ui.frame(page, pane, win, &input, 1.0 / 60.0);
-            ui.painter().end().map_err(e)?;
-            ctx.Flush();
+            stage.end(ui.painter())?;
+            stage.flush();
             times.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("frames {n}: median {:.2} ms, p90 {:.2} ms, max {:.2} ms", times[n / 2], times[n * 9 / 10], times[n - 1]);
     }
     // EVI_BENCH_SWITCH=n: every page opened n times in turn, timed as the live renderer opens one
-    if let Some(n) = std::env::var("EVI_BENCH_SWITCH").ok().and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = std::env::var("EVI_BENCH_SWITCH").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
         let mut times = vec![Vec::new(); crate::pages::PAGES.len()];
         for _ in 0..n {
             for (i, (_, page)) in crate::pages::PAGES.iter().enumerate() {
                 // (as long after the last one as a quick click)
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 let t = std::time::Instant::now();
-                ui.painter().begin_surface(&surface, 96.0 * scale).map_err(e)?;
+                stage.begin(ui.painter())?;
                 ui.frame(page, pane, win, &Input::new(), 1.0 / 60.0);
-                ui.painter().end().map_err(e)?;
-                match canvas.as_mut() {
-                    Some(c) => drop(c.publish(page)),
-                    None => ctx.Flush(),
-                }
+                stage.end(ui.painter())?;
+                stage.publish(page);
                 times[i].push(t.elapsed().as_secs_f64() * 1000.0);
             }
         }
@@ -181,37 +147,65 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
             println!("{page}: first {first:.1} ms, median {:.1} ms, worst {:.1} ms", t[n / 2], t[n - 1]);
         }
     }
-    if let Some(c) = canvas {
-        ctx.CopySubresourceRegion(&tex, 0, (pane.x * scale).round() as u32, (pane.y * scale).round() as u32, 0, &c.texture, 0, None);
-    }
-    let mut px = read_back(&dev, &ctx, &tex, desc).map_err(e)?;
-    if let Some(c) = over.filter(|_| ui.modal()) {
-        // As GPUI's shader and blending do it: premultiplied, over what's there
-        for (under, over) in px.chunks_mut(4).zip(read_back(&dev, &ctx, &c.texture, desc).map_err(e)?.chunks(4)) {
-            for i in 0..3 {
-                under[i] = (over[i] as f32 + under[i] as f32 * (1.0 - over[3] as f32 / 255.0)).round().min(255.0) as u8;
-            }
-        }
-    }
-    let rgba: Vec<u8> = px.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    let rgba = stage.rgba(ui.painter(), ui.modal())?;
     std::fs::write(out, png(pw, ph, &rgba)).map_err(|e| e.to_string())
 }
 
-/// A texture's pixels, BGRA
-unsafe fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, mut sd: D3D11_TEXTURE2D_DESC) -> windows::core::Result<Vec<u8>> {
-    (sd.Usage, sd.BindFlags, sd.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
-    let mut staging = None;
-    dev.CreateTexture2D(&sd, None, Some(&mut staging))?;
-    let staging = staging.unwrap();
-    ctx.CopyResource(&staging, tex);
-    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-    let mut out = Vec::with_capacity((sd.Width * sd.Height * 4) as usize);
-    for y in 0..sd.Height {
-        out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), (sd.Width * 4) as usize));
+/// All that the painter can do, to compare one system's with another's
+fn card(ui: &Ui) {
+    use crate::paint::{turned, Colour, Gradient, IDENTITY};
+    use crate::ui::ts;
+    let p = &ui.p;
+    p.fill(Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, ui.c.pane);
+    let texts = [
+        "Plain text, office fi fl, \u{201c}quotes\u{201d} \u{2014} and 0123456789",
+        "Emoji \u{1f600} \u{1f44d}\u{1f3fd} \u{2764}\u{fe0f} \u{1f469}\u{200d}\u{1f4bb} \u{1f1f9}\u{1f1f7} between words",
+        "\u{65e5}\u{672c}\u{8a9e} \u{d55c}\u{ad6d}\u{c5b4} \u{4e2d}\u{6587} \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{3b5}\u{3bb}\u{3bb}\u{3b7}\u{3bd}\u{3b9}\u{3ba}\u{3ac}",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} (abc) 123 \u{645}\u{631}\u{62d}\u{628}\u{627} \u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35} \u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let y = 20.0 + i as f32 * 90.0;
+        for (j, weight) in [400, 700].into_iter().enumerate() {
+            p.text(text, 20.0, y + j as f32 * 26.0, 640.0, &ts(16.0, weight, ui.c.strong, 22.0), false);
+        }
+        p.text(text, 20.0, y + 54.0, 640.0, &ts(16.0, 400, ui.c.subtle, 22.0).mono(), false);
+        p.text_lines(text, 700.0, y, 150.0, &ts(14.0, 500, ui.c.default, 0.0), 2);
+        p.text(text, 700.0, y + 48.0, 150.0, &ts(14.0, 400, ui.c.default, 18.0), false);
     }
-    ctx.Unmap(&staging, 0);
-    Ok(out)
+    let (red, blue) = (Colour::hex("#ff4060"), Colour::hex("#4060ff80"));
+    p.gradient(Rect::new(900.0, 20.0, 200.0, 80.0), 12.0, &[(0.0, red), (0.6, blue), (1.0, Colour::hex("#ffffff"))], Gradient::Linear(900.0, 20.0, 1100.0, 100.0));
+    p.gradient(Rect::new(1120.0, 20.0, 200.0, 80.0), 0.0, &[(0.0, red), (1.0, blue)], Gradient::Radial(1220.0, 60.0, 100.0, 40.0));
+    let picture: Vec<u8> = (0..32 * 32).flat_map(|i| if (i % 32 / 8 + i / 32 / 8) % 2 == 0 { [255, 160, 40, 255] } else { [20, (i / 4) as u8, 90, 255] }).collect();
+    if let Some(b) = p.bitmap(32, 32, &picture) {
+        p.draw_bitmap(&b, Rect::new(900.0, 120.0, 100.0, 100.0));
+        p.draw_bitmap(&b, Rect::new(1020.0, 120.0, 13.0, 13.0));
+        p.fill_bitmap(Rect::new(1060.0, 120.0, 120.0, 100.0), 30.0, &b, Rect::new(1080.0, 130.0, 60.0, 60.0));
+        p.set_transform(&turned(30.0, 1260.0, 170.0));
+        p.draw_bitmap(&b, Rect::new(1220.0, 130.0, 80.0, 80.0));
+        p.set_transform(&IDENTITY);
+    }
+    for (i, angle) in [0.0, 15.0, 45.0].into_iter().enumerate() {
+        let x = 900.0 + i as f32 * 140.0;
+        p.set_transform(&turned(angle, x + 50.0, 300.0));
+        p.fill(Rect::new(x, 260.0, 100.0, 80.0), 14.0, red);
+        p.stroke(Rect::new(x + 10.0, 270.0, 80.0, 60.0), 8.0, 3.0, ui.c.strong);
+        p.icon("settings", x + 34.0, 284.0, 32.0, ui.c.strong);
+        p.set_transform(&IDENTITY);
+    }
+    p.push_layer(Rect::new(900.0, 380.0, 200.0, 100.0), 0.5);
+    p.circle(950.0, 430.0, 45.0, red);
+    p.circle(1000.0, 430.0, 45.0, blue);
+    p.pop_layer();
+    p.push_rounded(Rect::new(1120.0, 380.0, 160.0, 100.0), 30.0);
+    p.fill(Rect::new(1100.0, 360.0, 300.0, 300.0), 0.0, ui.c.default);
+    p.line(1100.0, 380.0, 1300.0, 490.0, 6.0, red);
+    p.pop_layer();
+    for i in 0..12 {
+        let k = i as f32;
+        p.circle(910.0 + k * 34.0, 520.0, 1.0 + k, ui.c.strong);
+        p.stroke(Rect::new(900.0 + k * 34.0, 550.0, 24.0, 24.0), k, 0.5 + k / 4.0, ui.c.strong);
+        p.line(900.0 + k * 34.0, 600.0, 900.0 + k * 38.0, 640.0, 0.5 + k / 4.0, ui.c.strong);
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -312,12 +306,8 @@ fn preview_chat(ui: &mut Ui, mouse: Option<(f32, f32)>, dt: f32) {
         ui.p.text("1:39 AM", 450.0 + nw + 8.0, y + 2.0, 100.0, &time, false);
         ui.p.text(text, content.x, content.y, content.w, &body, true);
         if edited {
-            let (mut px, mut py) = (0f32, 0f32);
-            let mut hm = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            unsafe {
-                let _ = lay.HitTestTextPosition(text.encode_utf16().count() as u32 - 1, true, &mut px, &mut py, &mut hm);
-            }
-            ui.p.text("(edited)", content.x + px + 4.0, content.y + hm.top + 4.0, 60.0, &ts(10.0, 400, ui.c.muted, 16.0), false);
+            let (px, _, last) = lay.caret(text.encode_utf16().count() as u32 - 1, true);
+            ui.p.text("(edited)", content.x + px + 4.0, content.y + last.top + 4.0, 60.0, &ts(10.0, 400, ui.c.muted, 16.0), false);
         }
         if watched.iter().any(|w| w == id) {
             list.push(crate::plugins::ChatMessage { id: id.to_string(), row, content: Some((Rect::new(content.x, content.y, content.w, h), text.to_string())) });

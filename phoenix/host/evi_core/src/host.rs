@@ -129,6 +129,17 @@ fn able_has(name: &str) -> bool {
 }
 
 pub fn has(name: &str) -> bool {
+    // With no page of Evi's in Phoenix's window, keys pressed there aren't seen, and marks and commands
+    // are only in what Phoenix draws itself
+    if !crate::sys::IN_WINDOW {
+        match name {
+            "ext.shortcuts" => return false,
+            "ext.decorations" | "mark_slots" => return able_has("native_person_rows"),
+            #[cfg(target_os = "linux")]
+            "ext.commands" => return crate::native_commands::available(),
+            _ => {}
+        }
+    }
     // Evi's own host surfaces (or surfaces registered before post-first-frame scans complete)
     if matches!(
         name,
@@ -200,25 +211,13 @@ unsafe extern "C" fn h_refresh(_: *mut c_void) {
     crate::pages::wake();
 }
 
-fn minutes(t: windows::Win32::Foundation::SYSTEMTIME) -> i32 {
-    t.wHour as i32 * 60 + t.wMinute as i32
-}
 
 unsafe extern "C" fn h_local_minutes(_: *mut c_void) -> i32 {
-    minutes(windows::Win32::System::SystemInformation::GetLocalTime())
+    crate::sys::local_minutes()
 }
 
 unsafe extern "C" fn h_utc_offset(_: *mut c_void) -> i32 {
-    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-    let d = minutes(GetLocalTime()) - minutes(GetSystemTime());
-    // Within a day either way (only clock times are shown, so ±24 h is the same)
-    if d > 14 * 60 {
-        d - 1440
-    } else if d < -14 * 60 {
-        d + 1440
-    } else {
-        d
-    }
+    crate::sys::utc_offset()
 }
 
 /// A timer (timers.rs): `u64::MAX` forgets it
@@ -375,7 +374,7 @@ unsafe extern "C" fn h_file_url(c: *mut c_void, name: Str, sink: *mut c_void, pu
 const MAX_VALUE: usize = 8 << 20;
 const MAX_TOTAL: u64 = 64 << 20;
 
-/// A plugin's storage folder: `%APPDATA%\Evi\phoenix-data\<id>`
+/// A plugin's storage folder: `phoenix-data\<id>` in Evi's data folder
 pub fn data_dir(id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains(['/', '\\', '.', ':']) {
         return None;
@@ -394,7 +393,7 @@ fn key_file(key: &str) -> Option<String> {
 
 pub fn load(id: &str, key: &str) -> Option<String> {
     let path = data_dir(id)?.join(key_file(key)?);
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::data::read_file(&path, MAX_VALUE as u64).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -745,7 +744,7 @@ mod tests {
         let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("evi-host-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        std::env::set_var("APPDATA", &tmp);
+        std::env::set_var(crate::sys::EVI_DIR_VAR, &tmp);
         let id = "evi-host-test";
         let ctx = HostCtx::new(id);
         let _ = ctx.hosts.set(parse_hosts("api.example.com"));

@@ -17,6 +17,8 @@ mod phoenix;
 
 pub(crate) use lists::pin;
 pub(crate) use phoenix::{group, retained_pin};
+#[cfg(not(windows))]
+pub(crate) use phoenix::linux::{arena, arena_child, dm_row, friend_row, kept};
 
 fn pin_color(priority: usize) -> u32 {
     if priority == 0 { 0xffc857 } else { 0x8995ff }
@@ -39,8 +41,19 @@ pub(crate) fn pin_url(priority: usize) -> Option<Arc<str>> {
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn owns(place: Place) -> bool {
-    READY.load(Ordering::Acquire)
-        && matches!(place, Place::ChatHeader | Place::MemberList | Place::DmList | Place::FriendsList)
+    match place {
+        Place::ChatHeader | Place::MemberList => kept_ready(),
+        Place::DmList | Place::FriendsList => READY.load(Ordering::Acquire),
+        _ => false,
+    }
+}
+
+/// Whether marks can go into rows that Phoenix keeps between frames
+fn kept_ready() -> bool {
+    #[cfg(windows)]
+    return READY.load(Ordering::Acquire);
+    #[cfg(not(windows))]
+    kept::READY.load(Ordering::Acquire)
 }
 
 pub(crate) fn finalize() {
@@ -50,7 +63,9 @@ pub(crate) fn finalize() {
         }
     }
     crate::discord::people::history::start();
-    crate::log("native person rows: chat, members, Friends and DMs ready");
+    if [Place::ChatHeader, Place::DmList].into_iter().all(owns) {
+        crate::log("native person rows: chat, members, Friends and DMs ready");
+    }
 }
 
 struct Art {

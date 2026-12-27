@@ -29,7 +29,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// One line per answer: `<build> <query> <values>`, values comma-separated hex (`-`: none)
+#[cfg(not(target_os = "linux"))]
 const SHIPPED: &str = include_str!("../scans.txt");
+/// Its own file: Linux's builds are others, and it's made another way (`tools/linux/probes.sh`)
+#[cfg(target_os = "linux")]
+const SHIPPED: &str = include_str!("../scans-linux.txt");
 /// Whose searches "not there" and "complete" are about
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// An answer longer than this isn't kept (a list of every caller of a common function was
@@ -55,7 +59,7 @@ struct Store {
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
 fn local_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Evi\phoenix\scans"))
+    Some(crate::sys::evi_local()?.join("scans"))
 }
 
 fn file(id: u64) -> Option<PathBuf> {
@@ -304,7 +308,7 @@ fn offer(id: u64) -> bool {
     if !known(id) || std::fs::read_to_string(&sent).is_ok_and(|v| v == VERSION) {
         return true;
     }
-    let Some(install) = crate::tabs::store::install_id() else { return true };
+    let Some(install) = crate::rest::install_id() else { return true };
     // Not there, or not all of them: the build's answers were shipped with this Evi
     let Some(text) = std::fs::read_to_string(path).ok().filter(|t| read(id, t).complete) else { return true };
     let base = std::env::var("EVI_SCANS_API").unwrap_or_else(|_| "https://evi.rest/v1".into());
@@ -384,8 +388,8 @@ mod tests {
     /// A folder of its own as %LOCALAPPDATA%, and where build `id`'s answers go in it
     fn place(name: &str, id: u64) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("evi-{name}-test-{}", std::process::id()));
-        std::env::set_var("LOCALAPPDATA", &root);
-        std::fs::create_dir_all(root.join(r"Evi\phoenix\scans")).unwrap();
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, &root);
+        std::fs::create_dir_all(local_dir().unwrap()).unwrap();
         (root, file(id).unwrap())
     }
 
@@ -399,7 +403,7 @@ mod tests {
             let (id, version) = l.split_once(' ').unwrap();
             assert_eq!(version, VERSION, "scans.txt's answers for {id}");
             let a = read(u64::from_str_radix(id, 16).unwrap(), SHIPPED);
-            assert!(a.complete && a.list.len() > 50 && a.left_out == 0);
+            assert!(a.complete && a.list.len() > if cfg!(windows) { 50 } else { 5 } && a.left_out == 0);
         }
     }
 
@@ -522,13 +526,13 @@ mod tests {
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, BufReader, Read, Write};
         let root = std::env::temp_dir().join(format!("evi-upload-test-{}", std::process::id()));
-        let data = root.join("appdata");
-        std::fs::create_dir_all(data.join("Evi")).unwrap();
+        std::env::set_var(crate::sys::EVI_DIR_VAR, root.join("appdata"));
+        std::fs::create_dir_all(crate::data::dir()).unwrap();
         let install = "0123456789abcdef0123456789abcdef";
-        std::fs::write(data.join(r"Evi\install-id"), install).unwrap();
-        std::env::set_var("APPDATA", &data);
+        std::fs::write(crate::data::dir().join("install-id"), install).unwrap();
         let id = 0x2222_3333_4444_5555u64;
-        let scans = root.join(r"local\Evi\phoenix\scans");
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, root.join("local"));
+        let scans = local_dir().unwrap();
         std::fs::create_dir_all(&scans).unwrap();
         let answers = format!("# by {VERSION}\n{id:016x} rdata:6869 1a2b\n# complete {id:016x} {VERSION}\n");
         std::fs::write(scans.join(format!("{id:016x}.txt")), &answers).unwrap();
@@ -536,7 +540,7 @@ mod tests {
         std::fs::write(scans.join(format!("{id:016x}.sent")), "").unwrap();
         // evi.rest can't be reached at first: that isn't "sent"
         std::env::set_var("EVI_SCANS_API", "http://127.0.0.1:9");
-        std::env::set_var("LOCALAPPDATA", root.join("local"));
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, root.join("local"));
         restart();
         assert!(!offer(id));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -561,7 +565,7 @@ mod tests {
             (head, String::from_utf8(body).unwrap())
         });
         // LOCALAPPDATA is read by local_dir(); the download test sets it too, so set it right before
-        std::env::set_var("LOCALAPPDATA", root.join("local"));
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, root.join("local"));
         assert!(offer(id));
         let (head, body) = got.join().unwrap();
         assert_eq!(head[0], format!("PUT /admin/phoenix-scans/{id:016x} HTTP/1.1"));
@@ -581,7 +585,7 @@ mod tests {
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, BufReader, Write};
         let dir = std::env::temp_dir().join(format!("evi-scans-test-{}", std::process::id()));
-        std::env::set_var("LOCALAPPDATA", &dir);
+        std::env::set_var(crate::sys::EVI_LOCAL_VAR, &dir);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std::env::set_var("EVI_SCANS_BASE", format!("http://{}", listener.local_addr().unwrap()));
         let (id, other) = (0x1234_5678_9abc_def0u64, 0x0fed_cba9_8765_4321u64);
@@ -608,7 +612,7 @@ mod tests {
         assert!(known(id));
         // evi.rest has them: they aren't offered back
         assert!(offer(id));
-        let kept = std::fs::read_to_string(dir.join(format!(r"Evi\phoenix\scans\{id:016x}.txt"))).unwrap();
+        let kept = std::fs::read_to_string(file(id).unwrap()).unwrap();
         assert_eq!(kept.lines().filter(|l| !l.starts_with('#')).count(), 3);
         assert!(!kept.contains(&format!("{other:016x}")));
         assert_eq!(get(id, "calls:10", |_| true, || panic!("scanned a known answer")), vec![5, 6]);

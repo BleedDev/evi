@@ -190,7 +190,7 @@ impl Tree {
                         keys.push(leaf.into());
                     }
                     if keys.is_empty() { continue; }
-                    Entry::group(self.item("Set Windows shortcut", Some("Also works outside Phoenix"), None)?, keys)
+                    Entry::group(self.item("Set global shortcut", Some("Also works outside Phoenix"), None)?, keys)
                 }
                 Row::ImportSound { tag, name } => {
                     if !sounds::supported(name) || !text_ok(&self.plugin) { continue; }
@@ -363,42 +363,18 @@ pub(in crate::plugins) fn clicked(l: &Loaded, blocked: u32, item: &str, line: &s
     true
 }
 
-// Allocate and fill the clipboard buffer before emptying the clipboard, freeing on any error.
 pub(crate) fn write_clipboard(text: &str, require_foreground: bool) -> bool {
-    use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HWND},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
-        },
-        UI::WindowsAndMessaging::GetForegroundWindow,
-    };
     let owner = if require_foreground {
         if cfg!(test) || crate::discord::confirmed().is_none() { return false; }
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() || crate::pages::MAIN.lock().ok().and_then(|w| *w) != Some(hwnd.0 as isize) {
+        let hwnd = crate::sys::foreground();
+        if hwnd == 0 || crate::pages::MAIN.lock().ok().and_then(|w| *w) != Some(hwnd) {
             return false;
         }
         hwnd
     } else {
-        HWND(std::ptr::null_mut())
+        0
     };
-    let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2) else { return false };
-        let p = GlobalLock(h).cast::<u16>();
-        let mut ok = false;
-        if !p.is_null() {
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
-            let _ = GlobalUnlock(h);
-            if OpenClipboard(owner).is_ok() {
-                ok = EmptyClipboard().is_ok() && SetClipboardData(13, HANDLE(h.0)).is_ok();
-                let _ = CloseClipboard();
-            }
-        }
-        if !ok { let _ = GlobalFree(h); }
-        ok
-    }
+    crate::sys::write_clipboard(text, owner)
 }
 
 #[cfg(test)]
@@ -436,6 +412,7 @@ mod tests {
 
     #[test]
     fn jump_rows_populate_native_destination_and_clear_evicts() {
+        let _alone = crate::discord::fixture_alone();
         let dest = Destination { channel: NonZeroU64::new(42).unwrap(), guild: NonZeroU64::new(7), message: NonZeroU64::new(99) };
         let mut tree = Tree::new(String::new(), u32::MAX);
         let entries = tree.render(&[Row::Jump(dest)], 0, true).unwrap();

@@ -1,6 +1,19 @@
 //! chat/context_menu.rs and nav/menus/group_dm.rs: identify action vtables before reading captured IDs.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use iced_x86::{Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+
+#[cfg(windows)]
 use super::*;
-use iced_x86::{FlowControl, Mnemonic, OpKind};
+
+#[cfg(target_os = "linux")]
+#[path = "targets/linux.rs"]
+mod places;
+#[cfg(target_os = "linux")]
+pub(crate) use places::{find, install};
+#[cfg(target_os = "linux")]
+use places::{at, called, code, Seen};
 
 static READY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn available() -> bool {
@@ -11,8 +24,10 @@ pub(crate) fn available() -> bool {
 /// are small functions that look alike, and a neighbour's would give Evi another id. Phoenix goes
 /// from an action's name to its number, to the code that makes its row, to what that row's handler
 /// keeps, to the handler. All of them or none.
+#[cfg(windows)]
 pub(crate) fn settle<'a>(found: &mut crate::places::known::Places, bytes: &dyn Fn(usize, usize) -> Option<&'a [u8]>) {
-    let read = handlers(&Seen { bytes: &|at, n| bytes(at, n), find: &|r| found.get(&r).copied() });
+    let see = Seen { bytes: &|at, n| bytes(at, n), find: &|r| found.get(&r).copied() };
+    let read = starts(&see).and_then(|s| handlers(&see, s));
     for (i, was) in HANDLERS.into_iter().enumerate() {
         match &read {
             Some(now) => found.insert(was as u32, (now[i], true)),
@@ -32,6 +47,12 @@ enum Value {
     At(Box<Value>, i64),
 }
 
+/// Where a call's arguments are: the first ones, by number (on Windows the fifth is on the stack)
+#[cfg(windows)]
+const ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+#[cfg(target_os = "linux")]
+const ARGUMENTS: [Register; 6] = [Register::RDI, Register::RSI, Register::RDX, Register::RCX, Register::R8, Register::R9];
+
 /// What registers and the stack hold on the way through a function
 #[derive(Clone)]
 struct Trace {
@@ -42,17 +63,20 @@ struct Trace {
 impl Trace {
     /// As a function starts
     fn new() -> Self {
-        use Register::*;
-        let registers = [RCX, RDX, R8, R9].into_iter().zip((0..).map(Value::Argument)).chain([(RSP, Value::Stack(0))]).collect();
-        Self { registers, stack: [(0x28, Value::Argument(4))].into() }
+        let registers = ARGUMENTS.into_iter().zip((0..).map(Value::Argument)).chain([(Register::RSP, Value::Stack(0))]).collect();
+        let stack = if cfg!(windows) { [(0x28, Value::Argument(4))].into() } else { HashMap::new() };
+        Self { registers, stack }
     }
 
     fn has(&self, r: Register) -> Option<&Value> {
         self.registers.get(&r)
     }
 
-    /// The fifth argument of a call made here
-    fn fifth(&self) -> Option<&Value> {
+    /// An argument of a call made here (0 is the first), up to the fifth
+    fn argument(&self, n: usize) -> Option<&Value> {
+        if let Some(&r) = ARGUMENTS.get(n) {
+            return self.has(r);
+        }
         let Value::Stack(top) = self.has(Register::RSP)? else { return None };
         self.stack.get(&(top + 0x20))
     }
@@ -92,7 +116,7 @@ impl Trace {
         }
         if i.mnemonic() == Mnemonic::Call {
             // What a function may leave changed, and the return address it takes off again
-            for r in [RAX, RCX, RDX, R8, R9, R10, R11] {
+            for r in [RAX, RCX, RDX, R8, R9, R10, R11].into_iter().chain(ARGUMENTS) {
                 self.registers.remove(&r);
             }
             self.registers.extend(top.map(|t| (RSP, t)));
@@ -117,7 +141,9 @@ impl Trace {
             if let Some(t) = done(self, &i) {
                 return Some(t);
             }
-            if !matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch | FlowControl::Call) || i.is_string_instruction() {
+            // (on Linux Phoenix calls most of its functions through a pointer)
+            let goes_on = matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch | FlowControl::Call) || cfg!(target_os = "linux") && i.flow_control() == FlowControl::IndirectCall;
+            if !goes_on || i.is_string_instruction() {
                 return None;
             }
             self.step(&i, &mut info);
@@ -127,7 +153,8 @@ impl Trace {
     }
 }
 
-fn called(i: &Instruction) -> Option<u32> {
+#[cfg(windows)]
+fn called(_: &Seen, i: &Instruction) -> Option<u32> {
     (i.code() == Code::Call_rel32_64).then(|| code::leads_to(i))?
 }
 
@@ -187,28 +214,32 @@ fn handler(see: &Seen, function: u32, kind: u64, by: i64) -> Option<u32> {
     ((see.bytes)(one as usize + 16, 8)? == 8u64.to_le_bytes()).then_some(one)
 }
 
-/// Reads `HANDLERS`, in their order
-fn handlers(see: &Seen) -> Option<Vec<u32>> {
+/// Where `handlers` starts reading: `EDIT_KEY`, `LEAVE_KEY`, `ROW`, and the function called at `NAME_OF`
+#[cfg(windows)]
+fn starts(see: &Seen) -> Option<[u32; 4]> {
     let place = |was: usize| Some((see.find)(was as u32)?.0);
+    Some([place(EDIT_KEY)?, place(LEAVE_KEY)?, place(ROW)?, called(see, &see.read(place(NAME_OF)?)?)?])
+}
+
+/// Reads `HANDLERS`, in their order
+fn handlers(see: &Seen, [edit, leave, row, name_of]: [u32; 4]) -> Option<Vec<u32>> {
     let mut all = Vec::new();
 
     // The group menu's items: right after an item's key is made of its name, the item is
-    for (key, text) in [(EDIT_KEY, &b"EDIT_GDM"[..]), (LEAVE_KEY, b"LEAVE_GROUP_DM")] {
-        let key = place(key)?;
+    for (key, text) in [(edit, &b"EDIT_GDM"[..]), (leave, b"LEAVE_GROUP_DM")] {
         if (see.bytes)(code::leads_to(&see.read(key)?)? as usize, text.len()) != Some(text) {
             return None;
         }
         let mut calls = 0;
         let make = Trace::new().follow(see, key, |_, i| {
             calls += u32::from(i.mnemonic() == Mnemonic::Call);
-            (calls == 2).then(|| called(i))
+            (calls == 2).then(|| called(see, i))
         })??;
         all.push(handler(see, make, 2, 0x18)?);
     }
 
     // The message menu's: every action has its arm in the function that makes the rows, and another
     // in the one that names them. The tables end where one leads out of its function.
-    let (row, name_of) = (place(ROW)?, called(&see.read(place(NAME_OF)?)?)?);
     let (arms, trace) = switch(see, row, 2)?;
     let (names, _) = switch(see, name_of, 0)?;
     let arm = |table: u32, number: u32, function: u32| {
@@ -227,11 +258,11 @@ fn handlers(see: &Seen) -> Option<Vec<u32>> {
 
     let react = action("add-reaction")?;
     // It's the name of the action whose row is made that NAME_OF asks for
-    trace.clone().follow(see, react, |t, i| (called(i) == Some(name_of)).then(|| t.has(Register::RCX) == Some(&Value::Argument(2)))).filter(|same| *same)?;
+    trace.clone().follow(see, react, |t, i| (called(see, i) == Some(name_of)).then(|| t.argument(0) == Some(&Value::Argument(2)))).filter(|same| *same)?;
     let make = trace.clone().follow(see, react, |t, i| {
-        let Some(&Value::Stack(kept)) = t.has(Register::R9) else { return None };
+        let Some(&Value::Stack(kept)) = t.argument(3) else { return None };
         let ids = [t.stack.get(&(kept + 0x58)), t.stack.get(&(kept + 0x60))];
-        (ids == [Some(&channel), Some(&message)]).then(|| called(i))?
+        (ids == [Some(&channel), Some(&message)]).then(|| called(see, i))?
     })?;
     all.push(handler(see, make, 1, 0x10)?);
 
@@ -239,19 +270,20 @@ fn handlers(see: &Seen) -> Option<Vec<u32>> {
         let both = name == "report";
         // The arm hands the ids to a function that keeps them, 0x40 after the conversation
         let keep = trace.clone().follow(see, action(name)?, |t, i| {
-            let ids = if both { t.has(Register::R9) == Some(&channel) && t.fifth() == Some(&message) } else { t.has(Register::R9) == Some(&message) };
-            ids.then(|| called(i))?
+            let ids = if both { t.argument(3) == Some(&channel) && t.argument(4) == Some(&message) } else { t.argument(3) == Some(&message) };
+            ids.then(|| called(see, i))?
         })?;
         let make = Trace::new().follow(see, keep, |t, i| {
-            let Some(&Value::Stack(kept)) = t.fifth() else { return None };
+            let Some(&Value::Stack(kept)) = t.argument(4) else { return None };
             let ids = t.stack.get(&(kept + 0x40)) == Some(&Value::Argument(3)) && (!both || t.stack.get(&(kept + 0x48)) == Some(&Value::Argument(4)));
-            ids.then(|| called(i))?
+            ids.then(|| called(see, i))?
         })?;
         all.push(handler(see, make, 2, 0x18)?);
     }
     (1..all.len()).all(|i| !all[..i].contains(&all[i])).then_some(all)
 }
 
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     Group {
         name: "native_menu_targets",
@@ -294,6 +326,7 @@ pub(super) fn group() -> Group {
     }
 }
 
+/// Where they are in 2.0.101989 for Windows. On Linux these only say which one is meant (`at`)
 const EDIT: usize = 0x1440_40c0;
 const LEAVE: usize = 0x1440_40f0;
 const REACTIONS: usize = 0x1495_2c00;
@@ -304,10 +337,14 @@ const SINGLE: [usize; 5] = [0x1495_3230, 0x1495_32c0, 0x1495_33e0, 0x1495_3440, 
 const HANDLERS: [usize; 9] = [EDIT, LEAVE, REACTIONS, REPORT, SINGLE[0], SINGLE[1], SINGLE[2], SINGLE[3], SINGLE[4]];
 
 /// In the function that makes the group menu: the names of its two items
+#[cfg(windows)]
 const EDIT_KEY: usize = 0x02b8_d05a;
+#[cfg(windows)]
 const LEAVE_KEY: usize = 0x02b8_d41a;
 /// The function that makes one row of the message menu, and in it, the call that names an action
+#[cfg(windows)]
 const ROW: usize = 0x0624_1d72;
+#[cfg(windows)]
 const NAME_OF: usize = 0x0624_2037;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +385,15 @@ unsafe fn capture(row: *const u8) -> Option<Target> {
     }
 }
 
+/// Whether a menu's items are this large
+fn item(size: usize) -> bool {
+    #[cfg(windows)]
+    return size == super::menu::ITEM;
+    // (menus.rs read it from Phoenix; what's looked at of each is this much)
+    #[cfg(target_os = "linux")]
+    return size >= 32;
+}
+
 fn resolve(rows: impl Iterator<Item = Target>, current: Option<u64>) -> Option<Target> {
     let mut result = None;
     for row in rows {
@@ -372,7 +418,7 @@ fn resolve(rows: impl Iterator<Item = Target>, current: Option<u64>) -> Option<T
 
 pub(crate) unsafe fn identify(items: *const u8, n: usize, size: usize) -> Option<evi_plugin::MenuTarget> {
     use evi_plugin::{MenuKind, MenuTarget};
-    if !available() || size != super::menu::ITEM || items.is_null() || !(1..200).contains(&n) {
+    if !available() || !item(size) || items.is_null() || !(1..200).contains(&n) {
         return None;
     }
     let mut rows = (0..n).filter_map(|i| capture(items.add(i * size))).peekable();
@@ -432,6 +478,11 @@ mod tests {
             assert_eq!(resolve(rows.into_iter(), Some(20)), None);
         }
     }
+}
+
+#[cfg(all(test, windows))]
+mod reading_tests {
+    use super::*;
 
     /// A made-up Phoenix with both menus, its functions and texts wherever the test puts them
     struct Made(Vec<u8>);
@@ -550,7 +601,7 @@ mod tests {
 
     #[test]
     fn handlers_are_read_by_their_actions_names() {
-        let places = super::super::places();
+        let places = crate::native_ui::places();
         for start in [EDIT_KEY, LEAVE_KEY, ROW, NAME_OF] {
             assert!(places.contains(&(start as u32)), "+{start:#x}");
         }
@@ -593,7 +644,8 @@ mod tests {
         let exe = std::path::PathBuf::from(std::env::var_os("EVI_DISCORD").unwrap());
         assert_eq!(crate::places::known::build_of(&exe), Some(BUILD));
         let p = code::Program::open(&exe).unwrap();
-        let read = handlers(&Seen { bytes: &|at, n| p.at(at, n), find: &|r| Some((r, true)) });
+        let see = Seen { bytes: &|at, n| p.at(at, n), find: &|r| Some((r, true)) };
+        let read = handlers(&see, starts(&see).unwrap());
         assert_eq!(read, Some(HANDLERS.map(|h| h as u32).to_vec()));
     }
 }

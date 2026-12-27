@@ -1,0 +1,226 @@
+//! What plugins mark in the chat now: messages to tint, labels after a message's text, notes under it.
+//! Written when plugins say so (plugins.rs), read on Phoenix's UI thread for every message row it builds,
+//! which never waits for it: tint.rs and label.rs (Windows), rows.rs (Linux).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+
+use crate::log;
+
+/// Message ids to tint, sorted
+static TINTED: RwLock<Vec<u64>> = RwLock::new(Vec::new());
+/// Rows Phoenix asked about, and how many were tinted (for the log)
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+
+/// A message's label: its text (None keeps Phoenix's "(edited)") and tooltip, as strings Evi never frees
+pub(crate) type Label = (Option<&'static str>, &'static str);
+static LABELS: RwLock<Vec<(u64, Label)>> = RwLock::new(Vec::new());
+
+/// One line under a message: (text, tooltip, formatted)
+pub(crate) type NoteLine = (&'static str, &'static str, bool);
+/// Message id -> its notes, in order
+static NOTES: RwLock<Vec<(u64, Vec<NoteLine>)>> = RwLock::new(Vec::new());
+
+/// For the log every 5 minutes (cost.rs): rows Phoenix asked about since, and how many were tinted
+pub fn summary() -> Option<String> {
+    let (asked, hits) = (ASKED.swap(0, Ordering::Relaxed), HITS.swap(0, Ordering::Relaxed));
+    (asked > 0).then(|| format!("Phoenix asked about {asked} chat rows, {hits} tinted ({} ids)", TINTED.read().map_or(0, |v| v.len())))
+}
+
+/// The messages plugins want tinted now (ids as text)
+pub fn set_tinted(ids: &[String]) {
+    let mut v: Vec<u64> = ids.iter().filter_map(|s| s.parse().ok()).collect();
+    v.sort_unstable();
+    v.dedup();
+    if let Ok(g) = TINTED.read() {
+        if *g == v {
+            return;
+        }
+    }
+    if let Ok(mut g) = TINTED.write() {
+        *g = v;
+    }
+}
+
+/// Asked once for each message row Phoenix builds (never blocks it)
+pub(crate) fn is_tinted(id: u64) -> bool {
+    ASKED.fetch_add(1, Ordering::Relaxed);
+    let hit = TINTED.try_read().is_ok_and(|g| g.binary_search(&id).is_ok());
+    if hit {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+/// Every label text ever shown, kept for good: Phoenix may hold on to a static str
+pub(crate) fn intern(s: &str) -> &'static str {
+    static SEEN: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(HashSet::new);
+    if let Some(&k) = set.get(s) {
+        return k;
+    }
+    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(k);
+    k
+}
+
+/// The labels plugins want now: (message id, text, tooltip)
+pub fn set_labels(labels: Vec<(u64, String, String)>) {
+    let mut by_id: HashMap<u64, (String, String)> = HashMap::new();
+    for (id, text, tip) in labels {
+        if text.trim().is_empty() && tip.trim().is_empty() {
+            continue;
+        }
+        // A label with text wins over a tooltip-only one for the same message
+        if !by_id.get(&id).is_some_and(|(t, _)| !t.trim().is_empty()) {
+            by_id.insert(id, (text, tip));
+        }
+    }
+    let mut v: Vec<(u64, Label)> = by_id
+        .into_iter()
+        .map(|(id, (t, tip))| {
+            let (t, tip) = (t.trim(), tip.trim_end());
+            (id, ((!t.is_empty()).then(|| intern(t)), intern(if tip.trim().is_empty() { t } else { tip })))
+        })
+        .collect();
+    v.sort_unstable_by_key(|e| e.0);
+    if LABELS.read().is_ok_and(|g| *g == v) {
+        return;
+    }
+    if let Ok(mut g) = LABELS.write() {
+        *g = v;
+    }
+}
+
+/// This message's label (never blocks)
+pub(crate) fn label(id: u64) -> Option<Label> {
+    let g = LABELS.try_read().ok()?;
+    let i = g.binary_search_by_key(&id, |e| e.0).ok()?;
+    Some(g[i].1)
+}
+
+/// The notes plugins want now: (message id, text, tooltip, formatted), each message's in order
+pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
+    let mut v: Vec<(u64, Vec<NoteLine>)> = Vec::new();
+    for (id, text, tip, formatted) in notes {
+        // A note is one line (Phoenix's marker draws its text as it is)
+        let text = text.replace(['\n', '\r', '\t'], " ");
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let tip = tip.trim_end();
+        let entry = (intern(text), intern(if tip.trim().is_empty() { text } else { tip }), formatted);
+        match v.last_mut() {
+            Some((last, lines)) if *last == id => lines.push(entry),
+            _ => v.push((id, vec![entry])),
+        }
+    }
+    v.sort_by_key(|e| e.0);
+    if NOTES.read().is_ok_and(|g| *g == v) {
+        return;
+    }
+    let summary: Vec<String> = v.iter().take(6).map(|(id, l)| format!("{id}: {} lines", l.len())).collect();
+    log(&format!("notes: plugins want lines under {} messages {summary:?}", v.len()));
+    if let Ok(mut g) = NOTES.write() {
+        *g = v;
+    }
+}
+
+/// This message's notes (never blocks)
+pub(crate) fn notes(id: u64) -> Option<Vec<NoteLine>> {
+    let g = NOTES.try_read().ok()?;
+    let i = g.binary_search_by_key(&id, |e| e.0).ok()?;
+    Some(g[i].1.clone())
+}
+
+pub(crate) fn has_notes(id: u64) -> bool {
+    NOTES.try_read().is_ok_and(|g| g.binary_search_by_key(&id, |e| e.0).is_ok())
+}
+
+/// Notes as the lines they're drawn in, (text, tooltip) each: a plain note followed by a formatted one
+/// is that version's time and the text it had until then, on one line; any other note is its own
+pub(crate) fn drawn(lines: &[NoteLine]) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (text, tip, formatted) = lines[i];
+        match lines.get(i + 1) {
+            Some((body, _, true)) if !formatted => {
+                i += 2;
+                out.push((intern(&format!("{text}\u{a0}\u{a0}{body}")), tip));
+            }
+            _ => {
+                i += 1;
+                out.push((text, tip));
+            }
+        }
+    }
+    out
+}
+
+/// Two Rust Strings (cap, ptr, len) as Phoenix reads them in an "(edited)" marker's pair: the tooltip,
+/// then what screen readers say. Phoenix clones them (it only reads their pointer and length), so
+/// nothing Evi owns is ever freed by it.
+pub(crate) fn pair(tip: &str, says: &str) -> [usize; 6] {
+    [tip.len(), tip.as_ptr() as usize, tip.len(), says.len(), says.as_ptr() as usize, says.len()]
+}
+
+/// A SmolStr of `s`: inline (length byte, then the bytes) up to 23 bytes, else static (tag 24)
+pub(crate) fn smol(s: &'static str) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    if s.len() < 24 {
+        out[0] = s.len() as u8;
+        out[1..1 + s.len()].copy_from_slice(s.as_bytes());
+    } else {
+        out[0] = 0x18;
+        out[8..16].copy_from_slice(&(s.as_ptr() as usize).to_le_bytes());
+        out[16..24].copy_from_slice(&s.len().to_le_bytes());
+    }
+    out
+}
+
+/// Tests that set marks hold this
+#[cfg(test)]
+pub(crate) static TESTS: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smol_inline_and_static() {
+        let s = smol("Deleted 6:17 AM");
+        assert_eq!(s[0], 15);
+        assert_eq!(&s[1..16], b"Deleted 6:17 AM");
+        let long: &'static str = "Deleted Saturday, December 13";
+        assert_eq!(smol(long)[0], 0x18);
+    }
+
+    #[test]
+    fn a_version_is_its_time_and_text_on_one_line() {
+        let lines = [("# formatted", "f", true), ("1:05 AM", "Sunday", false), ("first try", "", true), ("alone", "tip", false)];
+        assert_eq!(drawn(&lines), [("# formatted", "f"), ("1:05 AM\u{a0}\u{a0}first try", "Sunday"), ("alone", "tip")]);
+        assert_eq!(drawn(&[("last", "l", false)]), [("last", "l")]);
+        assert!(drawn(&[]).is_empty());
+    }
+
+    #[test]
+    fn marks_are_found_by_message() {
+        let _one = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        set_tinted(&["9".into(), "7".into(), "9".into(), "x".into()]);
+        assert!(is_tinted(7) && is_tinted(9) && !is_tinted(8));
+        set_labels(vec![(9, "".into(), "a tooltip".into()), (9, " Deleted ".into(), "".into()), (3, " ".into(), "".into()), (4, "".into(), "tip".into())]);
+        assert_eq!(label(9), Some((Some("Deleted"), "Deleted")));
+        assert_eq!((label(4), label(3)), (Some((None, "tip")), None));
+        set_notes(vec![(9, "one\ntwo".into(), "".into(), false), (9, "three".into(), "t".into(), true), (5, "  ".into(), "".into(), false)]);
+        assert_eq!(notes(9), Some(vec![("one two", "one two", false), ("three", "t", true)]));
+        assert!(has_notes(9) && !has_notes(5));
+        set_tinted(&[]);
+        set_labels(vec![]);
+        set_notes(vec![]);
+    }
+}

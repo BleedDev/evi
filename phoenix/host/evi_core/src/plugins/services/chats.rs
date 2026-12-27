@@ -173,10 +173,10 @@ mod tests {
     #[test]
     fn chats_need_your_yes() {
         let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::env::var_os("APPDATA");
+        let old = std::env::var_os(crate::sys::EVI_DIR_VAR);
         let root = std::env::temp_dir().join(format!("evi-chat-access-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("Evi")).unwrap();
-        std::env::set_var("APPDATA", &root);
+        std::env::set_var(crate::sys::EVI_DIR_VAR, &root);
+        std::fs::create_dir_all(crate::data::dir()).unwrap();
 
         let one = NonZeroU64::MIN;
         let search = SearchQuery::new(SearchScope::AllLocal, 20);
@@ -188,6 +188,11 @@ mod tests {
         assert!(!reads(&Query::Entity(EntityLookup::new(EntityKind::User, one))));
 
         let ctx = HostCtx::new("chat-access-test");
+        {
+            // As it starts: with the account that's shown, whatever tests before this one showed
+            let mut people = ctx.people.lock().unwrap();
+            (people.revision, people.current_user) = crate::discord::panel_snapshot();
+        }
         assert!(row(&ctx.id).is_none());
         // Unanswered: it's asked, and nothing is read meanwhile
         assert_eq!(check(&ctx), Err(Error::Refused));
@@ -199,7 +204,7 @@ mod tests {
         review::reply(token, true);
         while ASKING.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!(check(&ctx), Ok(()));
-        let saved = std::fs::read_to_string(root.join("Evi").join("chat-access.json")).unwrap();
+        let saved = std::fs::read_to_string(crate::data::dir().join("chat-access.json")).unwrap();
         assert_eq!(serde_json::from_str::<BTreeMap<String, bool>>(&saved).unwrap().get(&ctx.id), Some(&true));
 
         // Turned off in its settings: refused without asking
@@ -211,7 +216,7 @@ mod tests {
         forget(&ctx.id);
         assert_eq!(answer(&ctx.id), None);
 
-        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        match old { Some(v) => std::env::set_var(crate::sys::EVI_DIR_VAR, v), None => std::env::remove_var(crate::sys::EVI_DIR_VAR) }
         let _ = std::fs::remove_dir_all(root);
     }
 }

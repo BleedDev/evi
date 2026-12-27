@@ -16,9 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::Foundation::Numerics::Matrix3x2;
 
-use crate::paint::{Colour, Rect, TextStyle};
+use crate::paint::{self, Colour, Rect, TextStyle};
 use crate::tabs::store::{api_get, api_request, api_request_raw, format_day, local_day, ready, time_ago};
 use crate::ui::{ts, Dialog, Ui};
 
@@ -371,7 +370,7 @@ pub struct State {
     pub(crate) error: Option<String>,
     drawn: HashMap<&'static str, Instant>,
     /// The code view's laid-out text: (for which text and width, the layouts and their heights)
-    code: Option<(String, f32, Vec<(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>)>,
+    code: Option<(String, f32, Vec<(paint::Layout, f32)>)>,
     // Require an update
     req_seeded: bool,
     req_plugins: bool,
@@ -814,12 +813,7 @@ impl Ui {
         if focused && (self.caret_t % 1.06) < 0.53 {
             // At the end of the text
             let (layout, _, _) = self.p.layout(&format!("{value}\u{200b}"), &style, tw, true);
-            let (mut px, mut py) = (0.0f32, 0.0f32);
-            let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            let end = format!("{value}\u{200b}").encode_utf16().count() as u32 - 1;
-            unsafe {
-                let _ = layout.HitTestTextPosition(end, false, &mut px, &mut py, &mut m);
-            }
+            let (px, py, _) = layout.caret(value.encode_utf16().count() as u32, false);
             let cy = fy + 10.0 + (py / 20.0).floor() * 20.0;
             self.p.fill(Rect::new(x + 13.0 + px, cy, 1.0, 20.0), 0.0, self.c.strong);
         }
@@ -944,18 +938,8 @@ impl Ui {
         let y = (window.y + (window.h - h) / 2.0).round();
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 12.0, self.c.popout);
         self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
@@ -996,10 +980,8 @@ impl Ui {
         if scroll < max_scroll - 1.0 {
             self.p.fill(Rect::new(x + 1.0, y + h - 21.0, w - 2.0, 1.0), 0.0, self.c.divider);
         }
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         r
     }
 

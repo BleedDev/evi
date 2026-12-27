@@ -15,6 +15,13 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) || cfg!(test) && crate::host::has("fixture_dm_list")
 }
 
+#[cfg(not(windows))]
+#[path = "linux/sidebar.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub(super) use linux::group;
+
+#[cfg(windows)]
 pub(super) fn group() -> Group {
     let mut sites = vec![Site::new(0x015c_16ef, KEYS, sync_keys as *const ())];
     for site in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
@@ -163,6 +170,7 @@ pub(super) fn ready_ids() {
     IDS_AT.store(at(IDS), Ordering::Release);
 }
 
+#[cfg(windows)]
 #[unsafe(naked)]
 unsafe extern "C" fn visible_ids() {
     std::arch::naked_asm!(
@@ -173,6 +181,25 @@ unsafe extern "C" fn visible_ids() {
         "call {filter}",
         "mov rdx, [rsp + 32]",
         "add rsp, 40",
+        "ret",
+        ids = sym IDS_AT,
+        filter = sym visible,
+    )
+}
+
+/// Phoenix's function gives a slice back in rax and rdx, as this does
+#[cfg(not(windows))]
+#[unsafe(naked)]
+unsafe extern "C" fn visible_ids() {
+    std::arch::naked_asm!(
+        "sub rsp, 24",
+        "call [rip + {ids}]",
+        "mov rdi, rax",
+        "mov rsi, rdx",
+        "lea rdx, [rsp + 8]",
+        "call {filter}",
+        "mov rdx, [rsp + 8]",
+        "add rsp, 24",
         "ret",
         ids = sym IDS_AT,
         filter = sym visible,

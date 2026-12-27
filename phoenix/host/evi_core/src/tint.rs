@@ -37,16 +37,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Memory::{VirtualAlloc, VirtualProtect, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::log;
+pub use crate::marks::{set_tinted as set, summary};
+
 use crate::scan::Image;
+use crate::{log, marks};
 
 /// `lea rcx,[rbp+X]; mov r13b,[rcx+8]; mov rax,[rbp+Y]`: the row's flash state, just loaded by
 /// the chat host. The patch covers the two loads (11 bytes).
@@ -81,9 +83,6 @@ const ALPHA: u8 = 0x14;
 /// status-danger when a row's props have no context (Discord's dark theme), with the tint's alpha
 const DANGER_FALLBACK: u32 = 0xda37_3c00;
 
-/// Message ids to tint, sorted (read on Phoenix's UI thread for every row it renders)
-static TINTED: RwLock<Vec<u64>> = RwLock::new(Vec::new());
-
 /// The flash state a tinted row gets (the byte in the cave), once installed
 static STATE_AT: AtomicUsize = AtomicUsize::new(0);
 /// This row's code colour (u32 RRGGBBAA, 0 = none) and the theme's status-danger as Phoenix last
@@ -96,38 +95,12 @@ pub fn danger() -> u32 {
     let at = DANGER_AT.load(Ordering::Relaxed);
     if at == 0 { 0 } else { unsafe { std::ptr::read_volatile(at as *const u32) } }
 }
-/// Rows Phoenix asked about, and how many were tinted (for the log)
-static ASKED: AtomicU64 = AtomicU64::new(0);
-static HITS: AtomicU64 = AtomicU64::new(0);
-
-/// For the log every 5 minutes (cost.rs): rows Phoenix asked about since, and how many were tinted
-pub fn summary() -> Option<String> {
-    let (asked, hits) = (ASKED.swap(0, Ordering::Relaxed), HITS.swap(0, Ordering::Relaxed));
-    (asked > 0).then(|| format!("Phoenix asked about {asked} chat rows, {hits} tinted ({} ids)", TINTED.read().map_or(0, |v| v.len())))
-}
-
-/// The messages plugins want tinted now (ids as text)
-pub fn set(ids: &[String]) {
-    let mut v: Vec<u64> = ids.iter().filter_map(|s| s.parse().ok()).collect();
-    v.sort_unstable();
-    v.dedup();
-    if let Ok(g) = TINTED.read() {
-        if *g == v {
-            return;
-        }
-    }
-    if let Ok(mut g) = TINTED.write() {
-        *g = v;
-    }
-}
 
 /// Called by the patch for each message row Phoenix renders (never blocks it)
 unsafe extern "C" fn is_tinted(id: u64) -> u8 {
-    ASKED.fetch_add(1, Ordering::Relaxed);
     // Not timed (cost.rs): the patch doesn't save the xmm registers
-    let hit = TINTED.try_read().is_ok_and(|g| g.binary_search(&id).is_ok());
+    let hit = marks::is_tinted(id);
     if hit {
-        HITS.fetch_add(1, Ordering::Relaxed);
         // With drawing in GPUI's frame, the row's tint says which message it is (frame.rs)
         let code = CODE_AT.load(Ordering::Relaxed);
         if code != 0 {

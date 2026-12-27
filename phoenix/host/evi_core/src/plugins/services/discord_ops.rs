@@ -12,7 +12,6 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const CHAT_MAX_OPS_PER_WINDOW: usize = 5;
@@ -137,7 +136,7 @@ fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<Infligh
 
 fn phoenix_foreground_hwnd() -> Result<isize, Error> {
     let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
-    if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
+    if owner == 0 || crate::sys::foreground() != owner {
         return Err(Error::Refused);
     }
     Ok(owner)
@@ -198,7 +197,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     return Err(Error::Refused);
                 }
                 if let Some(hwnd) = owner {
-                    if !cfg!(test) && unsafe { GetForegroundWindow() }.0 as isize != hwnd {
+                    if !cfg!(test) && crate::sys::foreground() != hwnd {
                         return Err(Error::Refused);
                     }
                 }
@@ -366,6 +365,7 @@ mod tests {
 
     #[test]
     fn perform_refuses_unsupported_and_unconfirmed() {
+        let _alone = crate::discord::fixture_alone();
         let nz = |v| NonZeroU64::new(v).unwrap();
         let ctx = HostCtx::new("discord-op-test");
         assert_eq!(perform(&ctx, 1, DiscordOp::ClearCustomStatus), Err(Error::Unsupported));

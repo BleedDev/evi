@@ -8,11 +8,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use windows::Foundation::Numerics::Matrix3x2;
 
 use crate::data::{self, Data};
 use crate::plugins::UiItem;
-use crate::paint::{Colour, Painter, Rect, TextStyle, Tokens};
+use crate::paint::{self, Colour, Painter, Rect, TextStyle, Tokens};
 
 #[derive(Clone, Debug)]
 pub struct Input {
@@ -186,13 +185,13 @@ pub(crate) struct Menu {
 pub struct Ui {
     pub(crate) p: Painter,
     /// The page goes here, its corner in this corner; what's over it (dialogs, pop-ups) stays on the layer
-    pub(crate) canvas: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    pub(crate) canvas: Option<crate::paint::Canvas>,
     pub(crate) c: Dl,
     pub(crate) data: Data,
     pub(crate) tab: HashMap<&'static str, usize>,
     /// ... and what's over the page here, the whole window's size, when `over_apart` says it has a
     /// picture of its own. (One that's only just opened waits a frame for this)
-    pub(crate) over: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    pub(crate) over: Option<crate::paint::Canvas>,
     pub(crate) over_apart: bool,
     /// Evi's files being read again, for a page just opened
     reading: Option<data::Reading>,
@@ -202,6 +201,11 @@ pub struct Ui {
     pub(crate) anim: HashMap<String, f32>,
     pub(crate) animating: bool,
     pub(crate) hand: bool,
+    /// The mouse is over a text field
+    pub(crate) beam: bool,
+    /// Another of Evi's pages to show, and its tab, where they're all in Evi's own window (Phoenix
+    /// switches its settings' pages itself)
+    pub(crate) go: Option<(&'static str, Option<usize>)>,
     pub(crate) focus: Option<String>,
     pub(crate) text: HashMap<String, String>,
     mark_hover: people::Hover,
@@ -267,6 +271,8 @@ impl Ui {
             anim: HashMap::new(),
             animating: false,
             hand: false,
+            beam: false,
+            go: None,
             focus: None,
             text: HashMap::new(),
             mark_hover: None,
@@ -358,6 +364,7 @@ impl Ui {
         self.dt = dt;
         self.animating = false;
         self.hand = false;
+        self.beam = false;
         self.clicked_any = false;
         if self.reading.as_mut().is_some_and(|r| r.done(&mut self.data)) {
             self.reading = None;
@@ -560,12 +567,9 @@ impl Ui {
     }
 
     pub(crate) fn icon_turned(&self, name: &str, x: f32, y: f32, size: f32, c: Colour, turn: f32) {
-        unsafe {
-            let m = Matrix3x2::rotation(turn * 180.0, x + size / 2.0, y + size / 2.0);
-            self.p.set_transform(&m);
-            self.p.icon(name, x, y, size, c);
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.set_transform(&paint::turned(turn * 180.0, x + size / 2.0, y + size / 2.0));
+        self.p.icon(name, x, y, size, c);
+        self.p.set_transform(&paint::IDENTITY);
     }
 
     // ---- controls ---------------------------------------------------------------------------
@@ -676,8 +680,9 @@ impl Ui {
             self.p.fill(Rect::new(cx.min(tx + tw), r.y + 10.0, 1.0, 20.0), 0.0, self.c.strong);
         }
         if resp.hover {
-            // An I-beam would be right here; the hand at least says it's clickable
+            // (in Phoenix's window it's a hand, which at least says it's clickable)
             self.hand = true;
+            self.beam = true;
         }
         if focused && !value.is_empty() {
             // Clear button, like the native search fields
@@ -767,23 +772,13 @@ impl Ui {
     fn menu_layer(&self, r: Rect, t: f32) {
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (r.x + r.w / 2.0, r.y);
-        self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-        unsafe {
-            self.p.ctx.PushLayer(
-                &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: r.x - 8.0, top: r.y - 8.0, right: r.right() + 8.0, bottom: r.bottom() + 16.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(r.x - 8.0, r.y - 8.0, r.w + 16.0, r.h + 24.0), t);
     }
 
     fn menu_layer_end(&self) {
-        unsafe { self.p.ctx.PopLayer() };
-        self.p.set_transform(&Matrix3x2::identity());
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
     }
 
     /// Draws a menu's card and rows; with `live`, returns the row clicked
@@ -856,9 +851,7 @@ impl Ui {
         let tw = self.p.measure(title, &title_s).min(w - 48.0);
         self.p.text(title, cx - tw / 2.0, cy, w - 48.0, &title_s, false);
         cy += 20.0 + 8.0;
-        unsafe {
-            let _ = layout.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
+        layout.centre();
         self.p.draw_layout(&layout, cx - body_w / 2.0, cy, body_s.colour);
         cy += bh + 8.0;
         let mut clicked = false;
@@ -922,8 +915,12 @@ impl Ui {
             self.menu = None;
             crate::render::wake();
         }
-        let top = y + 38.0 + 20.0;
-        match (page, tabs.get(sel).map_or("", |t| t.0)) {
+        let mut top = y + 38.0 + 20.0;
+        let tab = tabs.get(sel).map_or("", |t| t.0);
+        if cfg!(not(windows)) && (page, tab) == ("themes", "wallpaper") {
+            top += self.themes_note(&format!("Wallpapers don\u{2019}t show in Discord on {} yet. What you set here is kept for when they do.", crate::sys::NAME), x, top, w) + 20.0;
+        }
+        match (page, tab) {
             ("plugins", "installed") => self.plugins_installed(x, top, w),
             ("plugins", "store") => self.tab_store(x, top, w, false),
             ("plugins", "inbox") => self.tab_inbox(x, top, w),
@@ -1404,18 +1401,8 @@ impl Ui {
         let y = window.y + (window.h - h) / 2.0;
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 12.0, self.c.popout);
         self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
@@ -1449,10 +1436,8 @@ impl Ui {
                 }
             }
         }
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         // A click on the backdrop closes it
         if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
@@ -1503,18 +1488,8 @@ impl Ui {
         let y = window.y + (window.h - h) / 2.0;
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 12.0, self.c.popout);
         self.p.stroke(r, 12.0, 1.0, self.c.popout_border);
@@ -1606,7 +1581,7 @@ impl Ui {
                                 self.data.set_plugin_setting(id, key, v);
                                 changed = true;
                             }
-                            None => crate::log(&format!("plugins: {id}'s {key} wasn't saved: Windows couldn't protect it")),
+                            None => crate::log(&format!("plugins: {id}'s {key} wasn't saved: this PC couldn't protect it")),
                         }
                     }
                 }
@@ -1651,10 +1626,8 @@ impl Ui {
         if self.button("dialog-done", "Done", None, x + w - 16.0 - cw, fy, true, false) {
             self.close_dialog();
         }
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         if self.released && !self.clicked_any && !r.contains(self.press_at.0, self.press_at.1) && self.mouse.is_some_and(|(mx, my)| !r.contains(mx, my)) {
             self.close_dialog();
         }
@@ -1716,29 +1689,7 @@ pub(crate) enum Dialog {
     Plugin,
 }
 
-/// The clipboard's text (Ctrl+V into a text field)
+/// The clipboard's text (Ctrl+V into a text field), at most 4096 characters of it
 fn clipboard() -> String {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return String::new();
-        }
-        let mut out = String::new();
-        if let Ok(h) = GetClipboardData(13) {
-            let g = HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let mut n = 0;
-                while n < 4096 && *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                let _ = GlobalUnlock(g);
-            }
-        }
-        let _ = CloseClipboard();
-        out
-    }
+    crate::sys::read_clipboard().chars().take(4096).collect()
 }

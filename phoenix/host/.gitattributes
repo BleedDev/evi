@@ -1,0 +1,2 @@
+# Run by Linux, whatever this checkout does with line ends
+*.sh text eol=lf

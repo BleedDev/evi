@@ -73,10 +73,10 @@ impl Review {
         let Kind::Action(action) = &self.kind else { return Err(Error::Unsupported) };
         let ok = match action {
             Action::Choose { .. } => return Ok(json!(index)),
-            Action::Copy(text) => crate::tabs::advanced::set_clipboard(text),
+            Action::Copy(text) => crate::sys::set_clipboard(text),
             _ => return Err(Error::Unsupported),
         };
-        ok.then_some(Value::Null).ok_or_else(|| Error::Failed("Windows declined the request".into()))
+        ok.then_some(Value::Null).ok_or_else(|| Error::Failed("The system declined the request".into()))
     }
 }
 
@@ -189,7 +189,7 @@ pub(super) fn queue(ctx: &HostCtx, tag: u32, action: Action) -> Result<(), Error
 fn spawn_open(ctx: &Arc<HostCtx>, ticket: Ticket, tag: u32, target: PathBuf, err: &str) -> Option<Result<Value, Error>> {
     let worker = ctx.clone();
     std::thread::Builder::new().name("evi open".into()).spawn(move || {
-        let result = if crate::data::try_open(&target) { Ok(Value::Null) } else { Err(Error::Failed("Windows declined the request".into())) };
+        let result = if crate::data::try_open(&target) { Ok(Value::Null) } else { Err(Error::Failed("The system declined the request".into())) };
         complete(&worker, ticket, tag, result);
     }).err().map(|_| Err(Error::Failed(err.into())))
 }
@@ -237,6 +237,7 @@ mod tests {
 
     #[test]
     fn no_side_effects_before_approval() {
+        let _alone = crate::discord::fixture_alone();
         let ctx = HostCtx::new("review");
         ctx.hosts.set(vec!["example.org".into()]).unwrap();
         for url in [
@@ -260,6 +261,7 @@ mod tests {
 
     #[test]
     fn confirm_guard_resolves_and_cleans_up() {
+        let _alone = crate::discord::fixture_alone();
         let ctx = HostCtx::new("confirm-test");
         let guard = confirm(&ctx, "Mute microphone?".into(), "Mute your microphone?".into(), "Mute", false).unwrap();
         let token = ctx.people.lock().unwrap().review.as_ref().unwrap().token;

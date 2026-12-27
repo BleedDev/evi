@@ -300,6 +300,7 @@ mod tests {
 
     #[test]
     fn old_and_new_dm_subtitles() {
+        let _alone = crate::discord::fixture_alone();
         unsafe extern "C" fn old_line(_: *mut c_void, user: Str, sink: *mut c_void, push: evi_plugin::Sink) {
             if user.get() == "42" { push(sink, Str::new("old line")); }
         }
@@ -325,6 +326,7 @@ mod tests {
     /// person, as other tests say things changed meanwhile
     #[test]
     fn a_dm_row_asks_a_plugin_once() {
+        let _alone = crate::discord::fixture_alone();
         use std::sync::atomic::AtomicU32;
         static ASKED: AtomicU32 = AtomicU32::new(0);
         struct Counts;
@@ -366,6 +368,7 @@ mod tests {
 
     #[test]
     fn decorators_can_load_before_a_row_renderer() {
+        let _alone = crate::discord::fixture_alone();
         let mut state = People::default();
         for place in Place::ALL {
             assert!(matches!(state.apply(registration(place, Slot::AfterName)), Answer::Registered(_)));
@@ -375,6 +378,7 @@ mod tests {
 
     #[test]
     fn shared_profile_badge_is_not_overlaid_on_the_popout_name() {
+        let _alone = crate::discord::fixture_alone();
         let mut state = People::default();
         state.apply(registration(Place::ProfilePopout, Slot::ProfileBadges));
         assert_eq!(state.decorators(Place::ProfilePopout, true).len(), 1);
@@ -399,6 +403,7 @@ mod tests {
 
     #[test]
     fn settings_invalidate_in_flight_renders() {
+        let _alone = crate::discord::fixture_alone();
         let mut state = People::default();
         let Answer::Registered(id) = state.apply(registration(Place::Profile, Slot::ProfileBadges)) else { panic!() };
         let Render::Request(job) = state.registry.render(id, 42).unwrap() else { panic!() };

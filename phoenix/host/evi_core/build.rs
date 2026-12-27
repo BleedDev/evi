@@ -24,6 +24,13 @@ fn date(secs: u64) -> String {
 }
 
 fn main() {
+    // Which Phoenix's code is read and changed (image/, hook/, phoenix/): Linux's or the Mac's
+    println!("cargo:rustc-check-cfg=cfg(elf)\ncargo:rustc-check-cfg=cfg(mac)");
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => println!("cargo:rustc-cfg=elf"),
+        Ok("macos") => println!("cargo:rustc-cfg=mac"),
+        _ => {}
+    }
     let commit = git(&["rev-parse", "--short=8", "HEAD"]).filter(|c| !c.is_empty()).map(|c| {
         // Files git doesn't know don't count: notes and captures lie around in a working copy
         let changed = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());

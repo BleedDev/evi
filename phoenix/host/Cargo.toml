@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["loader", "evi_overlay", "launcher", "evi_core", "pages", "dcomp_probe", "evi_chain", "starter"]
+members = ["loader", "evi_overlay", "launcher", "evi_core", "pages", "dcomp_probe", "evi_chain", "evi_linux", "evi_mac", "evi_setup_linux", "starter"]
+# A workspace of its own: it's for trying the Mac's part without a Mac
+exclude = ["evi_mac/check"]
 
 [profile.release]
 opt-level = 2

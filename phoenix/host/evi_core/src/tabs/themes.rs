@@ -13,15 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1;
 
-use windows::core::w;
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE};
 
 use crate::data;
-use crate::paint::{Colour, Rect, TextStyle};
+use crate::paint::{self, Colour, Rect, TextStyle};
 use crate::ui::{ts, Ui};
 
 /// Largest theme Evi downloads (MAX_THEME_BYTES)
@@ -758,15 +753,11 @@ impl Ui {
 
     /// Text in Discord's code font. paint.rs asks DirectWrite for "gg mono", but the face Phoenix
     /// embeds (PostScript ggmono-Normal) calls its family "gg sans mono": the layout is switched to it.
-    pub(crate) fn themes_mono_layout(&self, text: &str, s: &TextStyle, max_w: f32, max_h: f32, wrap: bool) -> (IDWriteTextLayout, f32, f32) {
+    pub(crate) fn themes_mono_layout(&self, text: &str, s: &TextStyle, max_w: f32, max_h: f32, wrap: bool) -> (paint::Layout, f32, f32) {
         let (layout, _, _) = self.p.layout_box(text, s, max_w, max_h, wrap);
-        unsafe {
-            let n = text.encode_utf16().count() as u32;
-            let _ = layout.SetFontFamilyName(w!("gg sans mono"), DWRITE_TEXT_RANGE { startPosition: 0, length: n.max(1) });
-            let mut m = DWRITE_TEXT_METRICS::default();
-            let _ = layout.GetMetrics(&mut m);
-            (layout, m.widthIncludingTrailingWhitespace.min(max_w), m.height.min(max_h))
-        }
+        layout.code_font();
+        let (w, h) = layout.size();
+        (layout, w.min(max_w), h.min(max_h))
     }
 
     /// One line of text in the code font; returns (width, height)
@@ -914,18 +905,8 @@ impl Ui {
         let y = (view.y + (view.h - h) / 2.0).round().max(view.y + 24.0);
         let s = 0.95 + 0.05 * t;
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        unsafe {
-            self.p.ctx.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-            self.p.ctx.PushLayer(
-                &D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F { left: x - 1.0, top: y - 1.0, right: x + w + 1.0, bottom: y + h + 1.0 },
-                    opacity: t,
-                    maskTransform: Matrix3x2::identity(),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
+        self.p.set_transform(&paint::scaled(s, cx, cy));
+        self.p.push_layer(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), t);
         let r = Rect::new(x, y, w, h);
         self.p.fill(r, 16.0, self.c.popout);
         self.p.stroke(r, 16.0, 1.0, self.c.popout_border);
@@ -939,10 +920,8 @@ impl Ui {
     /// Ends the dialog begun with `themes_dialog_begin`; true when it should close (its X, Escape,
     /// or a click on the backdrop)
     pub(crate) fn themes_dialog_end(&mut self, card: Rect) -> bool {
-        unsafe {
-            self.p.ctx.PopLayer();
-            self.p.ctx.SetTransform(&Matrix3x2::identity());
-        }
+        self.p.pop_layer();
+        self.p.set_transform(&paint::IDENTITY);
         let mut close = std::mem::take(&mut self.tabs.themes.dialog_x);
         if self.input.chars.contains(&'\u{1b}') {
             close = true;

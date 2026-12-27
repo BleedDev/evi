@@ -305,6 +305,9 @@ impl Ui {
 
     /// Goes to what a notification is about
     pub(crate) fn inbox_open(&mut self, link: &Link) {
+        if matches!(link, Link::Plugin(_) | Link::Author) {
+            self.go = Some(("plugins", None));
+        }
         match link {
             Link::Plugin(id) => {
                 self.store_show(Kind::Plugin, Some(id));

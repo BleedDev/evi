@@ -1,12 +1,10 @@
 //! Host-owned file save action (`Action::SaveFile`): validates filename, extension, and size,
-//! opens Windows' `IFileSaveDialog` on a bounded worker thread,
-//! writes atomically, and optionally reveals the saved file in Explorer.
+//! opens the system's save dialog on a bounded worker thread,
+//! writes atomically, and optionally reveals the saved file in its folder.
 
 use super::*;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// Maximum UTF-8 payload accepted for `Action::SaveFile` (50 MiB).
 pub(crate) const MAX_SAVE_BYTES: usize = 50 * 1024 * 1024;
@@ -99,76 +97,6 @@ fn validate_chosen_path(path: &Path, ext: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn pick_save_path(owner: isize, plugin_id: &str, suggested: &str, ext: &str) -> Result<PathBuf, Error> {
-    use windows::core::{HSTRING, Interface, PCWSTR};
-    use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{
-        FileSaveDialog, IFileDialog, IFileSaveDialog, IShellItem, SHGetKnownFolderItem,
-        FOLDERID_Documents, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-        KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
-    };
-
-    struct Apartment(bool);
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let _apartment = Apartment(init.is_ok());
-        let dialog: IFileDialog = CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
-            .map_err(|_| Error::Failed("Couldn't open Windows save dialog".into()))?
-            .cast()
-            .map_err(|_| Error::Failed("Couldn't initialize Windows save dialog".into()))?;
-
-        let title = if plugin_id.is_empty() {
-            "Save file".to_string()
-        } else {
-            format!("Save file ({plugin_id})")
-        };
-        let filter_name = HSTRING::from(format!("{} files (*.{ext})", ext.to_ascii_uppercase()));
-        let filter_spec = HSTRING::from(format!("*.{ext}"));
-        let spec = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(filter_name.as_ptr()),
-            pszSpec: PCWSTR(filter_spec.as_ptr()),
-        }];
-
-        let _ = dialog.SetTitle(&HSTRING::from(title));
-        dialog.SetFileTypes(&spec).map_err(|_| Error::Refused)?;
-        let _ = dialog.SetFileTypeIndex(1);
-        dialog.SetDefaultExtension(&HSTRING::from(ext)).map_err(|_| Error::Refused)?;
-        dialog.SetFileName(&HSTRING::from(suggested)).map_err(|_| Error::Refused)?;
-        if let Ok(docs) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, HANDLE::default()) {
-            let _ = dialog.SetFolder(&docs);
-        }
-        let options = dialog.GetOptions().map_err(|_| Error::Refused)?;
-        dialog
-            .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)
-            .map_err(|_| Error::Refused)?;
-
-        if let Err(err) = dialog.Show(HWND(owner as _)) {
-            if err.code() == ERROR_CANCELLED.to_hresult() {
-                return Err(Error::Refused);
-            }
-            return Err(Error::Failed(err.message().to_string()));
-        }
-        let item = dialog.GetResult().map_err(|_| Error::Refused)?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|_| Error::Refused)?;
-        let path = raw.to_string();
-        CoTaskMemFree(Some(raw.0.cast()));
-        path.map(PathBuf::from).map_err(|_| Error::Refused)
-    }
-}
-
 fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
     let parent = path.parent().ok_or(Error::Refused)?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -191,28 +119,6 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn reveal_in_explorer(path: &Path) {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let raw = path.to_string_lossy();
-    if !path.is_absolute() || raw.starts_with("\\\\") || raw.contains('"') || raw.contains('\0') {
-        return;
-    }
-    let arg = format!("/select,\"{raw}\"");
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            &HSTRING::from("open"),
-            &HSTRING::from("explorer.exe"),
-            &HSTRING::from(arg),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
 /// Queues a host-owned `Action::SaveFile` request on a bounded worker thread.
 /// Completes via `services::complete` with `json!({ "path": ... })` or `Error::Refused`.
 pub(crate) fn save(
@@ -225,7 +131,7 @@ pub(crate) fn save(
 ) -> Result<(), Error> {
     let (suggested, ext) = validate_request(&default_name, &extension, &content)?;
     let owner = crate::pages::MAIN.lock().map_err(|_| Error::Refused)?.ok_or(Error::Refused)?;
-    if owner == 0 || unsafe { GetForegroundWindow() }.0 as isize != owner {
+    if owner == 0 || crate::sys::foreground() != owner {
         return Err(Error::Refused);
     }
     let ticket = Ticket::capture(ctx)?;
@@ -240,7 +146,7 @@ pub(crate) fn save(
         .spawn(move || {
             let _permit = permit;
             let result = (|| -> Result<Value, Error> {
-                let path = pick_save_path(owner, &worker_ctx.id, &suggested, &ext)?;
+                let path = crate::sys::pick_save_path(owner, &worker_ctx.id, &suggested, &ext)?;
                 let still_valid = ticket.valid(&worker_ctx)
                     && crate::discord::confirmed() == Some(account)
                     && worker_ctx.alive.read().is_ok_and(|alive| *alive);
@@ -250,7 +156,7 @@ pub(crate) fn save(
                 validate_chosen_path(&path, &ext)?;
                 write_atomic(&path, &content)?;
                 if reveal {
-                    reveal_in_explorer(&path);
+                    crate::sys::reveal(&path);
                 }
                 Ok(json!({ "path": path.to_string_lossy() }))
             })();
@@ -339,11 +245,12 @@ mod tests {
             Err(Error::Invalid("file content exceeds 50 MiB limit".into()))
         );
 
-        assert!(validate_chosen_path(Path::new(r"C:\Users\Test\export.json"), "json").is_ok());
-        assert!(validate_chosen_path(Path::new(r"C:\Users\Test\export.JSON"), "json").is_ok());
+        let home = |name: &str| Path::new(if cfg!(windows) { r"C:\Users\Test" } else { "/home/test" }).join(name);
+        assert!(validate_chosen_path(&home("export.json"), "json").is_ok());
+        assert!(validate_chosen_path(&home("export.JSON"), "json").is_ok());
         assert_eq!(validate_chosen_path(Path::new("relative.json"), "json"), Err(Error::Refused));
         assert_eq!(validate_chosen_path(Path::new(r"\\server\share\export.json"), "json"), Err(Error::Refused));
-        assert_eq!(validate_chosen_path(Path::new(r"C:\Users\Test\export.exe"), "json"), Err(Error::Refused));
+        assert_eq!(validate_chosen_path(&home("export.exe"), "json"), Err(Error::Refused));
     }
 
     #[test]

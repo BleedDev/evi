@@ -18,7 +18,7 @@ fn decode(bytes: &[u8]) -> Option<Pixmap> {
     {
         return None;
     }
-    let (w, h, mut pixels) = crate::tabs::store::wic_decode_bounded(bytes, 16_777_216, 1024)?;
+    let (w, h, mut pixels) = crate::sys::decode_image(bytes, 16_777_216, 1024)?;
     for p in pixels.chunks_exact_mut(4) { p.swap(0, 2); }
     Pixmap::from_vec(pixels, IntSize::from_wh(w, h)?)
 }
@@ -74,12 +74,13 @@ mod tests {
 
     #[test]
     fn local_image_and_stale_close() {
+        let _alone = crate::discord::fixture_alone();
         let mut p = Pixmap::new(40, 20).unwrap();
         p.fill(resvg::tiny_skia::Color::from_rgba8(255, 0, 50, 255));
         let bytes = p.encode_png().unwrap();
         assert!(decode(b"<svg/>").is_none() && decode(&bytes[..12]).is_none());
-        assert!(crate::tabs::store::wic_decode_bounded(&bytes, 799, 1024).is_none());
-        let (w, h, _) = crate::tabs::store::wic_decode_bounded(&bytes, 800, 10).unwrap();
+        assert!(crate::sys::decode_image(&bytes, 799, 1024).is_none());
+        let (w, h, _) = crate::sys::decode_image(&bytes, 800, 10).unwrap();
         assert_eq!((w, h), (10, 5));
         let px = decode(&bytes).unwrap();
         assert_eq!(px.data(), p.data());

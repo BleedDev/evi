@@ -12,14 +12,31 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-
-use windows::Win32::Foundation::{FILETIME, HANDLE, HMODULE};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
-
 use crate::data;
 use crate::paint::{Colour, Rect};
 use crate::ui::{ts, Ui};
+
+#[cfg(target_os = "linux")]
+#[path = "advanced/linux.rs"]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "advanced/macos.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "advanced/windows.rs"]
+mod system;
+
+/// What Phoenix uses: memory in bytes, processor time so far in 100 ns
+#[derive(Default)]
+struct Measured {
+    working: u64,
+    private: u64,
+    peak: u64,
+    phoenix: u64,
+    /// Evi's threads in it, and how many there are
+    evi: u64,
+    evi_threads: usize,
+}
 
 // ---- state --------------------------------------------------------------------------------------
 
@@ -53,12 +70,8 @@ enum Tone {
 /// A tab counts as opened again when it hasn't drawn for this long (frames come with every change)
 const REOPEN: Duration = Duration::from_millis(1500);
 
-fn rgb(c: Colour) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: c.0[0], g: c.0[1], b: c.0[2], a: c.0[3] }
-}
-
 fn log_path() -> PathBuf {
-    std::env::var_os("EVI_PHOENIX_LOG").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("evi_phoenix.log"))
+    std::env::var_os("EVI_PHOENIX_LOG").map(PathBuf::from).unwrap_or_else(|| crate::sys::log_dir().join("evi_phoenix.log"))
 }
 
 /// The end of Evi's log (it only grows): its last `max` bytes, from a line start
@@ -88,17 +101,9 @@ fn log_line(line: &str) -> Option<(u64, &str)> {
 
 /// Unix ms as local "HH:MM:SS.mmm"
 fn local_time(ms: u64) -> String {
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ft = ms * 10_000 + 116_444_736_000_000_000;
-    let ft = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-    unsafe {
-        let mut utc = Default::default();
-        let mut local = Default::default();
-        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            return String::new();
-        }
-        format!("{:02}:{:02}:{:02}.{:03}", local.wHour, local.wMinute, local.wSecond, local.wMilliseconds)
-    }
+    let Some(offset) = crate::sys::offset_at(ms) else { return String::new() };
+    let t = (ms as i64 + offset * 60_000).rem_euclid(86_400_000);
+    format!("{:02}:{:02}:{:02}.{:03}", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
 }
 
 fn group_digits(n: usize) -> String {
@@ -154,29 +159,7 @@ fn fmt_pct(p: f64) -> String {
     }
 }
 
-/// Puts `text` on the clipboard (Copy buttons)
-pub(crate) fn set_clipboard(text: &str) -> bool {
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let mut ok = false;
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
-                let _ = GlobalUnlock(g);
-                ok = SetClipboardData(13, HANDLE(g.0)).is_ok();
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
-}
+pub(crate) use crate::sys::set_clipboard;
 
 // ---- shared widgets -----------------------------------------------------------------------------
 
@@ -196,7 +179,7 @@ impl Ui {
             group_head: Colour([151.0 / 255.0, 151.0 / 255.0, 159.0 / 255.0, 0.08]),
             critical_bg: Colour([209.0 / 255.0, 46.0 / 255.0, 56.0 / 255.0, 0.08]),
         };
-        if let Some(img) = unsafe { discord_image() } {
+        if let Some(img) = system::image() {
             for theme in ["dark", "light", "midnight", "darker"] {
                 let t = crate::paint::tokens(&img, theme);
                 if t.maybe("background-base-low").is_some_and(|c| c.0[..3] == self.c.pane.0[..3]) {
@@ -254,12 +237,7 @@ impl Ui {
         let h = h.max(18.0) + 8.0;
         if draw {
             self.p.fill(Rect::new(x, y, w, h), 6.0, look.code);
-            unsafe {
-                if let Ok(brush) = self.p.ctx.CreateSolidColorBrush(&rgb(self.c.muted), None) {
-                    let n = key.encode_utf16().count() as u32 + 1;
-                    let _ = layout.SetDrawingEffect(&brush, DWRITE_TEXT_RANGE { startPosition: 0, length: n });
-                }
-            }
+            self.p.tint(&layout, self.c.muted, 0, key.encode_utf16().count() as u32 + 1);
             self.p.draw_layout(&layout, x + 8.0, y + 4.0, self.c.default);
         }
         h
@@ -430,50 +408,6 @@ struct Patches {
     session: bool,
 }
 
-/// Phoenix's Discord.exe as mapped in this process (Phoenix itself, or the preview's copy)
-unsafe fn discord_image() -> Option<crate::scan::Image> {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    let h = GetModuleHandleW(windows::core::w!("Discord.exe")).ok()?;
-    crate::scan::Image::at(h.0 as usize).ok()
-}
-
-/// How many of Phoenix's colour values in memory differ from its Discord.exe on disk: what the
-/// launcher's theme changed before Phoenix started.
-fn theme_changes() -> Result<usize, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-    unsafe {
-        let img = discord_image().ok_or("Phoenix's image isn't loaded here")?;
-        let start = img.find_rdata(b"{\n  \"name\": \"Mana\"").ok_or("Phoenix has no colour themes in this build")?;
-        let mem = std::slice::from_raw_parts(start as *const u8, 1 << 20);
-        let end = mem.windows(2).position(|w| w == b"\n}").ok_or("Phoenix's colour themes have no end")? + 2;
-        let mem = &mem[..end];
-        let mut name = [0u16; 1024];
-        let n = GetModuleFileNameW(HMODULE(img.base as _), &mut name) as usize;
-        let path = PathBuf::from(String::from_utf16_lossy(&name[..n]));
-        // Its address in memory, as an offset in the file (the PE section table)
-        let rva = start - img.base;
-        let rd32 = |o: usize| std::ptr::read_unaligned((img.base + o) as *const u32) as usize;
-        let rd16 = |o: usize| std::ptr::read_unaligned((img.base + o) as *const u16) as usize;
-        let pe = rd32(0x3c);
-        let (nsec, opt) = (rd16(pe + 6), rd16(pe + 20));
-        let mut offset = None;
-        for i in 0..nsec {
-            let s = pe + 24 + opt + 40 * i;
-            let (vsize, va, raw) = (rd32(s + 8), rd32(s + 12), rd32(s + 20));
-            if rva >= va && rva < va + vsize {
-                offset = Some(raw + rva - va);
-            }
-        }
-        let offset = offset.ok_or("Phoenix's colour themes aren't in a section")?;
-        let mut f = std::fs::File::open(&path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
-        f.seek(SeekFrom::Start(offset as u64)).map_err(|e| e.to_string())?;
-        let mut disk = vec![0u8; mem.len()];
-        f.read_exact(&mut disk).map_err(|e| e.to_string())?;
-        Ok(mem.split(|&b| b == b'\n').zip(disk.split(|&b| b == b'\n')).filter(|(a, b)| a != b).count())
-    }
-}
-
 impl Ui {
     /// What the launcher applies: the enabled themes, then Quick CSS when it's on (launcher/evitheme.rs)
     fn adv_theme_sources(&self) -> Vec<String> {
@@ -491,132 +425,6 @@ impl Ui {
             out.push("Quick CSS".into());
         }
         out
-    }
-
-    fn adv_read_patches(&mut self, recheck_theme: bool) -> Patches {
-        let text = read_tail(&log_path(), 512 * 1024).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().filter_map(log_line).map(|(_, m)| m).collect();
-        // This run of Phoenix: from Evi's last start
-        let start = lines.iter().rposition(|m| m.starts_with("evi_core ") && m.ends_with(" loaded"));
-        let session: Vec<&str> = start.map_or(Vec::new(), |s| lines[s..].to_vec());
-        let has = |p: &str| session.iter().any(|m| m.starts_with(p));
-        let last = |p: &str| session.iter().rev().find(|m| m.starts_with(p)).map(|m| m[p.len()..].to_string());
-        let any = !session.is_empty();
-        let mut rows = Vec::new();
-        let mut push = |name: &'static str, key: &'static str, what: String, health: Health, hint: Option<String>, detail: Option<String>, error: Option<String>| {
-            rows.push(NativePatch { number: rows.len() + 1, name, key, what, health, hint, detail, error });
-        };
-        let waiting = |hint: &str| (Health::Waiting, Some(hint.to_string()));
-
-        // 1. The settings section (lib.rs install)
-        let section_failed = last("settings section skipped: ");
-        let found = last("found everything in ").map(|s| {
-            let ms = s.split(' ').next().unwrap_or("?").to_string();
-            let pick = |k: &str| s.split(&format!("{k} ")).nth(1).and_then(|r| r.split([',', ' ']).next()).map(|v| format!("{k} {v}"));
-            let parts: Vec<String> = ["label", "visible", "sidebar"].iter().filter_map(|k| pick(k)).collect();
-            format!("{} \u{b7} found in {ms} ms", parts.join(" \u{b7} "))
-        });
-        let (h, hint, err) = if let Some(e) = section_failed.clone() {
-            (Health::Failed, Some("Phoenix changed the code Evi looks for. Its settings work as usual, without Evi's section.".into()), Some(e))
-        } else if has("Evi section added above Billing") || has("settings section ready") {
-            (Health::Applied, None, None)
-        } else {
-            (Health::NotApplied, any.then(|| "Evi hasn't added its section in this run yet.".to_string()), None)
-        };
-        push("Evi settings section", "hooks", "label() \u{b7} is_visible() \u{b7} the sidebar list builder".into(), h, hint, found.filter(|_| h == Health::Applied), err);
-
-        // 2. Row icons
-        let icons = crate::EVI_ICON_NAMES.join(" \u{b7} ");
-        let (h, hint, detail, err) = if let Some(e) = last("row icons skipped: ") {
-            (Health::Failed, Some("Evi's rows show without their icons.".into()), None, Some(e))
-        } else if let Some(s) = last("row icons set in ") {
-            let tables = s.split(' ').next().unwrap_or("?").to_string();
-            let ids = s.split(": ").nth(1).unwrap_or("").trim_matches(['[', ']']).to_string();
-            (Health::Applied, None, Some(format!("Icons {ids} in {tables} tables")), None)
-        } else if section_failed.is_some() {
-            (Health::NotApplied, Some("They come with the settings section.".into()), None, None)
-        } else {
-            (Health::NotApplied, None, None, None)
-        };
-        push("Row icons", "writes", icons, h, hint, detail, err);
-
-        // 3. The composition layer (comp.rs)
-        let comp_err = last("pages: can't draw in Phoenix's windows: ")
-            .or_else(|| last("composition: couldn't add Evi's layer: "))
-            .or_else(|| session.iter().rev().find(|m| m.starts_with("composition: can't hook vtable slot")).map(|m| m.to_string()));
-        let layer = last("composition: Evi's layer is on window ");
-        let (h, hint, detail, err) = if let Some(l) = layer.clone() {
-            let (win, size) = l.split_once(' ').unwrap_or((&l, ""));
-            (Health::Applied, None, Some(format!("Window {win} \u{b7} {}", size.trim_matches(['(', ')']))), None)
-        } else if let Some(e) = comp_err.clone() {
-            (Health::Failed, Some("Evi's pages can't show in Phoenix's window.".into()), None, Some(e))
-        } else if has("composition: watching ") {
-            let (h, hint) = waiting("Evi adds it when Phoenix sets up its window.");
-            (h, hint, None, None)
-        } else {
-            (Health::NotApplied, any.then(|| "Evi loaded after Phoenix set up its window. Start Phoenix with Evi's launcher.".to_string()), None, None)
-        };
-        push("Composition layer for Evi's pages", "hooks", "DCompositionCreateDevice \u{2192} CreateTargetForHwnd \u{2192} SetRoot".into(), h, hint, detail, err);
-
-        // 4. Input over the pages (render.rs)
-        let (h, hint, err) = if let Some(e) = last("pages: render thread stopped: ") {
-            (Health::Failed, Some("Evi's pages stopped drawing.".into()), Some(e))
-        } else if has("pages: listening to the mouse over Evi's pages") {
-            (Health::Applied, None, None)
-        } else {
-            let (h, hint) = waiting("Evi takes the mouse over its page the first time one opens.");
-            (h, hint, None)
-        };
-        push("Input over Evi's pages", "hooks", "Phoenix's window procedure".into(), h, hint, None, err);
-
-        // 5. Page detection (pages.rs): while this tab shows, it works
-        let open = crate::pages::open();
-        let (h, hint, detail, err) = if let Some(e) = last("settings: Phoenix won't say which page it shows: ").or_else(|| last("pages: no drawing in GPUI's frame: ")) {
-            (Health::Failed, Some("Evi can't tell when one of its pages is open.".into()), None, Some(e))
-        } else if let Some(o) = open {
-            (Health::Applied, None, Some(format!("Open now: {}", o.page)), None)
-        } else {
-            let (h, hint) = waiting("Evi reads Phoenix's settings while they're open.");
-            (h, hint, None, None)
-        };
-        push("Page detection", "reads", "Phoenix's settings header and its frames".into(), h, hint, detail, err);
-
-        // 6. Fonts (paint.rs)
-        let fonts = last("pages: ").and(session.iter().rev().find(|m| m.starts_with("pages: ") && m.contains(" of Discord's fonts loaded")).map(|m| m.to_string()));
-        let (h, hint, detail, err) = if let Some(e) = last("pages: fonts: ") {
-            (Health::Failed, Some("Evi's pages use Segoe UI and Consolas instead.".into()), None, Some(e))
-        } else if let Some(f) = fonts {
-            let n: usize = f.trim_start_matches("pages: ").split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            if n > 0 {
-                (Health::Applied, None, Some(format!("{n} fonts")), None)
-            } else {
-                (Health::NotApplied, Some("Phoenix's image had no fonts Evi knows, so its pages use Segoe UI.".into()), None, None)
-            }
-        } else {
-            let (h, hint) = waiting("They load when Evi first draws a page.");
-            (h, hint, None, None)
-        };
-        push("Discord's fonts", "reads", "gg sans \u{b7} gg mono from Phoenix's image".into(), h, hint, detail, err);
-
-        // 7. The theme (the launcher, before Phoenix starts)
-        let sources = self.adv_theme_sources();
-        let (h, hint, detail, err) = if sources.is_empty() {
-            (Health::Off, Some("No theme or Quick CSS is on, so Phoenix keeps its own colours.".into()), None, None)
-        } else {
-            if recheck_theme || self.tabs.advanced.theme.is_none() {
-                self.tabs.advanced.theme = Some(theme_changes());
-            }
-            let from = format!("From {}", sources.join(" + "));
-            match self.tabs.advanced.theme.clone().unwrap() {
-                Ok(n) if n > 0 => (Health::Applied, None, Some(format!("{from} \u{b7} {n} colours changed")), None),
-                Ok(_) => (Health::NotApplied, Some("Phoenix started without Evi's launcher, so it has its own colours.".into()), Some(from), None),
-                Err(e) => (Health::NotApplied, Some(format!("Couldn't compare Phoenix's colours: {e}")), Some(from), None),
-            }
-        };
-        push("Theme", "rewrites", "themes/mana.json in Phoenix's memory, before it starts".into(), h, hint, detail, err);
-
-        rows.sort_by_key(|r| r.health.order());
-        Patches { rows, session: any }
     }
 
     /// Lays the tab out from (x, y) in a column `w` wide; returns the bottom
@@ -726,8 +534,6 @@ struct Perf {
     last: Option<(Instant, u64, u64)>,
     numbers: Option<Numbers>,
     sampled: Option<Instant>,
-    /// Evi's module (base, size), for telling its threads apart
-    module: Option<(usize, usize)>,
     draws: Draws,
     ticker: Option<Arc<Mutex<Instant>>>,
 }
@@ -778,117 +584,34 @@ impl Draws {
     }
 }
 
-fn ft(f: FILETIME) -> u64 {
-    ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
-}
-
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtQueryInformationThread(thread: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
-}
-
-/// Evi's own module in this process: (base, size)
-fn evi_module() -> Option<(usize, usize)> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
-    use windows::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    unsafe {
-        let mut h = HMODULE::default();
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            windows::core::PCWSTR(evi_module as *const () as *const u16),
-            &mut h,
-        )
-        .ok()?;
-        let mut mi = MODULEINFO::default();
-        GetModuleInformation(GetCurrentProcess(), h, &mut mi, std::mem::size_of::<MODULEINFO>() as u32).ok()?;
-        Some((mi.lpBaseOfDll as usize, mi.SizeOfImage as usize))
-    }
-}
-
-/// CPU time of every thread started in Evi's module (its render, pages and network
-/// threads), and how many there are
-fn evi_threads_cpu(module: (usize, usize)) -> (u64, usize) {
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
-    use windows::Win32::System::Threading::{GetCurrentProcessId, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION};
-    let mut total = 0;
-    let mut count = 0;
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return (0, 0) };
-        let pid = GetCurrentProcessId();
-        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut ok = Thread32First(snap, &mut e).is_ok();
-        while ok {
-            if e.th32OwnerProcessID == pid {
-                if let Ok(t) = OpenThread(THREAD_QUERY_INFORMATION, false, e.th32ThreadID) {
-                    let mut start: usize = 0;
-                    let st = NtQueryInformationThread(t, 9, &mut start as *mut usize as *mut _, std::mem::size_of::<usize>() as u32, std::ptr::null_mut());
-                    if st == 0 && start >= module.0 && start < module.0 + module.1 {
-                        let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-                        if GetThreadTimes(t, &mut c, &mut x, &mut k, &mut u).is_ok() {
-                            total += ft(k) + ft(u);
-                            count += 1;
-                        }
-                    }
-                    let _ = windows::Win32::Foundation::CloseHandle(t);
-                }
-            }
-            ok = Thread32Next(snap, &mut e).is_ok();
-        }
-        let _ = windows::Win32::Foundation::CloseHandle(snap);
-    }
-    (total, count)
-}
-
 impl Ui {
     fn adv_sample(&mut self) {
-        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
         let perf = &mut self.tabs.advanced.perf;
         let now = Instant::now();
         if perf.sampled.is_some_and(|t| now - t < Duration::from_millis(950)) {
             return;
         }
         perf.sampled = Some(now);
-        if perf.module.is_none() {
-            perf.module = evi_module();
-        }
         let mut n = Numbers { cores: std::thread::available_parallelism().map_or(1, |c| c.get()), ..Default::default() };
-        unsafe {
-            let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, m.cb).is_ok() {
-                n.working = m.WorkingSetSize as u64;
-                n.private = m.PrivateUsage as u64;
-                n.peak = m.PeakWorkingSetSize as u64;
+        let m = system::measure();
+        (n.working, n.private, n.peak) = (m.working, m.private, m.peak);
+        n.evi_threads = m.evi_threads;
+        n.phoenix_total = m.phoenix as f64 / 1e7;
+        n.evi_total = m.evi as f64 / 1e7;
+        if let Some((t, p0, e0)) = perf.last {
+            let wall = (now - t).as_secs_f64() * 1e7 * n.cores as f64;
+            if wall > 0.0 {
+                n.has_now = true;
+                n.phoenix_now = (m.phoenix.saturating_sub(p0)) as f64 / wall * 100.0;
+                n.evi_now = (m.evi.saturating_sub(e0)) as f64 / wall * 100.0;
             }
-            let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-            let mut phoenix = 0;
-            if GetProcessTimes(GetCurrentProcess(), &mut c, &mut x, &mut k, &mut u).is_ok() {
-                phoenix = ft(k) + ft(u);
-            }
-            let (evi, threads) = perf.module.map_or((0, 0), evi_threads_cpu);
-            n.evi_threads = threads;
-            n.phoenix_total = phoenix as f64 / 1e7;
-            n.evi_total = evi as f64 / 1e7;
-            if let Some((t, p0, e0)) = perf.last {
-                let wall = (now - t).as_secs_f64() * 1e7 * n.cores as f64;
-                if wall > 0.0 {
-                    n.has_now = true;
-                    n.phoenix_now = (phoenix.saturating_sub(p0)) as f64 / wall * 100.0;
-                    n.evi_now = (evi.saturating_sub(e0)) as f64 / wall * 100.0;
-                }
-            }
-            perf.last = Some((now, phoenix, evi));
-            // Evi's threads are part of Phoenix: thread and process times tick separately, so keep
-            // Evi's share from reading higher than the whole
-            n.evi_total = n.evi_total.min(n.phoenix_total);
-            n.evi_now = n.evi_now.min(n.phoenix_now);
         }
-        // Evi's layer is as big as the window it draws in (render.rs resizes it to the client area)
-        n.layer = crate::pages::open().map(|o| {
-            let (w, h) = crate::comp::client_size(o.hwnd);
-            2 * 4 * w as u64 * h as u64
-        });
+        perf.last = Some((now, m.phoenix, m.evi));
+        // Evi's threads are part of Phoenix: thread and process times tick separately, so keep
+        // Evi's share from reading higher than the whole
+        n.evi_total = n.evi_total.min(n.phoenix_total);
+        n.evi_now = n.evi_now.min(n.phoenix_now);
+        n.layer = system::layer();
         perf.numbers = Some(n);
     }
 
@@ -987,10 +710,10 @@ impl Ui {
         y += 24.0;
 
         // Memory
-        y = self.adv_section_head("Memory", "What Phoenix uses right now. Evi's pages draw into a layer of their own, which takes graphics memory while Phoenix is open.", x, y, w, 0.0) + 20.0;
+        y = self.adv_section_head("Memory", system::LAYER.0, x, y, w, 0.0) + 20.0;
         let mut rows = vec![vec!["Phoenix".to_string(), fmt_bytes(n.working)], vec!["Phoenix, private".to_string(), fmt_bytes(n.private)]];
         if let Some(l) = n.layer {
-            rows.push(vec!["Evi's page layer (graphics)".into(), fmt_bytes(l)]);
+            rows.push(vec![system::LAYER.1.into(), fmt_bytes(l)]);
         }
         rows.push(vec!["Phoenix at its most".into(), fmt_bytes(n.peak)]);
         y += self.adv_table(&["Part", "Memory"], &rows, x, y, w, &look);
@@ -1053,7 +776,7 @@ impl Ui {
 
         let b1 = self.button_w("Open log", Some("terminal"));
         let b2 = self.button_w("Open data folder", Some("folder"));
-        let head = self.adv_section_head("Evi\u{2019}s log", "What Evi did in Phoenix, newest first. It\u{2019}s a text file in your temp folder.", x, y, w, b1 + 8.0 + b2);
+        let head = self.adv_section_head("Evi\u{2019}s log", &format!("What Evi did in Phoenix, newest first. It\u{2019}s a text file {}.", system::LOG_AT), x, y, w, b1 + 8.0 + b2);
         if self.button("dt-open-log", "Open log", Some("terminal"), x + w - b2 - 8.0 - b1, head - 34.0, false, false) {
             data::open_path(&log_path());
         }

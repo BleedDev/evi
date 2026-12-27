@@ -810,7 +810,7 @@ pub unsafe fn check_build(img: &Image, exe: &std::path::Path) -> Vec<(&'static s
         ("row tints", "tint", tint::check(img)),
         ("themes (Phoenix's colours)", "", colours::check(img)),
         ("message labels and notes", "labels, notes", label::check(img)),
-        ("drawing all of Phoenix's window again", "", redraw::find(img).map(|f| log(&format!("redraw: everything {:#x}", f - img.base)))),
+        ("drawing all of Phoenix's window again", "", redraw::find(img).map(|(f, _)| log(&format!("redraw: everything {:#x}", f - img.base)))),
         ("wallpaper under Phoenix's frames", "", glass::find(img).map(|f| log(&format!("wallpaper: frames drawn at {:#x}", f - img.base)))),
         ("drawing in GPUI's frame", "", frame::find(img).map(|f| log(&format!("frame: {:x?}", f.iter().map(|a| a - img.base).collect::<Vec<_>>())))),
         ("sending Phoenix events", "dispatch", inject::find(img).map(|f| log(&format!("inject: send {:#x}", f - img.base)))),

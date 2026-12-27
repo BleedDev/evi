@@ -5,19 +5,20 @@
 use super::*;
 use crate::{
     gpui_abi,
-    native_rows::lists::{px, Arena, Div, CORNER_RADII},
+    native_rows::{
+        glyph_url,
+        lists::{px, Arena, Div, CORNER_RADII},
+    },
     plugins::{
-        people::{self, Mark},
+        people,
         services::{self, HeaderIcon},
     },
 };
 use evi_plugin::extensions::{
-    ui::{Glyph, Image as UiImage, Mount},
+    ui::{Glyph, Mount},
     HeaderAnchor, Reply,
 };
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
     ffi::c_void,
     mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -187,24 +188,11 @@ pub(super) unsafe fn attach_mouse_up(div: &mut Div, press: Box<dyn Fn(HeaderAnch
     vec_ptr.add(16).cast::<usize>().write(len + 1);
 }
 
-thread_local! {
-    static ICON_CACHE: RefCell<VecDeque<(String, UiImage, u32, Option<Arc<str>>)>> =
-        const { RefCell::new(VecDeque::new()) };
-}
+/// Logical pixels
+const ICON: f32 = 20.0;
 
 fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
-    ICON_CACHE.with_borrow_mut(|cache| {
-        if let Some((_, _, _, uri)) = cache.iter().find(|(id, img, c, _)| *id == icon.id && *img == icon.image && *c == argb) {
-            return uri.clone();
-        }
-        let glyph = Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None };
-        let uri = Mark::glyph(&glyph, &icon.id).and_then(|m| Mark::png(&m.pixels)).map(Arc::from);
-        if cache.len() >= 32 {
-            cache.pop_front();
-        }
-        cache.push_back((icon.id.clone(), icon.image.clone(), argb, uri.clone()));
-        uri
-    })
+    glyph_url(&Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None }, ICON)
 }
 
 /// GPUI's `flex_none()`: no growing, no shrinking, basis auto
@@ -245,7 +233,7 @@ pub(super) unsafe fn append_icon_buttons(
         let mut btn = arena.cell(32.0, 32.0);
         button_style(arena.style_mut(&mut btn));
 
-        let mut inner = arena.cell(20.0, 20.0);
+        let mut inner = arena.cell(ICON, ICON);
         flex_none(arena.style_mut(&mut inner));
         arena.push_image((&mut inner as *mut Div).cast(), &uri);
         arena.child((&mut btn as *mut Div).cast(), &mut inner);

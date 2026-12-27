@@ -65,7 +65,7 @@ fn colours(style: ButtonStyle, disabled: bool, icon: u32) -> (u32, u32) {
 
 unsafe fn chip(arena: &Arena, button: services::BarButton) -> Option<Div> {
     let (back, ink) = colours(button.style, button.disabled, people::interactive_argb());
-    let icon = button.image.as_ref().and_then(|image| glyph_url(&Glyph { image: image.clone(), argb: Some(ink), fallback: None }));
+    let icon = button.image.as_ref().and_then(|image| glyph_url(&Glyph { image: image.clone(), argb: Some(ink), fallback: None }, 16.0));
     if icon.is_none() && button.label.is_empty() {
         return None;
     }

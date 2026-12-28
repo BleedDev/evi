@@ -51,6 +51,14 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 struct Permit;
 impl Drop for Permit { fn drop(&mut self) { PICKING.store(false, Ordering::Release); } }
 
+/// The sound you chose for a plugin's alerts, until it stops or the account changes
+#[derive(Default)]
+pub(crate) struct SoundState {
+    pub(crate) data: Option<Arc<Vec<u8>>>,
+    /// The file window that's open for it
+    pub(crate) picker: Option<u64>,
+}
+
 /// Canonical RIFF PCM only, mono/stereo, 16 bits, no extra chunks.
 fn pcm(wav: &[u8]) -> bool {
     if !(46..=MAX_BYTES).contains(&wav.len()) || &wav[..4] != b"RIFF" || &wav[8..16] != b"WAVEfmt " || &wav[36..40] != b"data" {
@@ -101,23 +109,24 @@ pub(super) fn import(ctx: &Arc<HostCtx>, tag: u32, token: u64, ticket: Ticket) -
     }
     let (permit, ctx) = (Permit, ctx.clone());
     {
-        let mut state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
         if !state.current() || ticket.0 != state.scope { return Err(Error::Refused); }
-        state.sound_picker = Some(token);
+        crate::lock(&ctx.sound).picker = Some(token);
     }
     let worker_owner = ctx.clone();
     std::thread::Builder::new().name("Evi alert sound".into()).spawn(move || {
         let _permit = permit;
         let result = choose(owner);
         {
-            let Ok(mut state) = ctx.people.lock() else { return };
-            if state.sound_picker != Some(token) || !state.current() || ticket.0 != state.scope { return; }
-            state.sound_picker = None;
-            if let Ok(bytes) = &result { state.sound = Some(Arc::new(bytes.clone())); }
+            let Ok(state) = ctx.people.lock() else { return };
+            let mut sound = crate::lock(&ctx.sound);
+            if sound.picker != Some(token) || !state.current() || ticket.0 != state.scope { return; }
+            sound.picker = None;
+            if let Ok(bytes) = &result { sound.data = Some(Arc::new(bytes.clone())); }
         }
         complete(&ctx, ticket, tag, result.map(|_| Value::Null));
     }).map_err(|_| {
-        if let Ok(mut s) = worker_owner.people.lock() { s.sound_picker.take_if(|id| *id == token); }
+        crate::lock(&worker_owner.sound).picker.take_if(|id| *id == token);
         Error::Refused
     })?;
     Ok(())
@@ -126,8 +135,7 @@ pub(super) fn import(ctx: &Arc<HostCtx>, tag: u32, token: u64, ticket: Ticket) -
 pub(crate) fn play(id: &str) -> bool {
     use windows::{core::{w, PCWSTR}, Win32::Media::Audio::*};
     let samples = {
-        let Ok(plugins) = LOADED.try_read() else { return false };
-        let Some(plugin) = plugins.iter().find(|p| p.id == id) else { return false };
+        let Some(plugin) = try_by_id(id) else { return false };
         let Ok(state) = plugin.ctx.people.try_lock() else { return false };
         if !state.current() { return false; }
         let mut audio = None;
@@ -135,7 +143,7 @@ pub(crate) fn play(id: &str) -> bool {
             if let Resource::Sound { name, mode } = r {
                 if name != ALERT { continue; }
                 if *mode == SoundMode::Mute { return false; }
-                audio = state.sound.clone();
+                audio = crate::lock(&plugin.ctx.sound).data.clone();
             }
         }
         audio

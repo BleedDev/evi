@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::paint::{Colour, Rect};
 use crate::tabs::developer::{get, list, n, reload, s, user_name, Action, Ask, Bit, Confirm, Kind, Tone, ANNOUNCEMENTS, REVIEW_PATHS};
-use crate::tabs::store::time_ago;
 use crate::ui::{ts, Ui};
+use crate::util::time_ago;
 
 /// shared/announcements.ts
 const MAX_TITLE: usize = 120;

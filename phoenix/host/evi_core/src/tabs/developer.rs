@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use windows::Foundation::Numerics::Matrix3x2;
 
+use crate::net::{api_get, api_request, api_request_raw, ready};
 use crate::paint::{Colour, Rect, TextStyle};
-use crate::tabs::store::{api_get, api_request, api_request_raw, format_day, local_day, ready, time_ago};
 use crate::ui::{ts, Dialog, Ui};
+use crate::util::{format_day, local_day, time_ago};
 
 /// Evi for Phoenix's numbers (Overview, the Review tab's pill, installs on Plugins)
 pub(crate) const LIVE: &str = "/admin/live?client=phoenix";
@@ -86,7 +87,7 @@ fn saved(path: &str) -> Option<Result<Value, String>> {
 /// get the answer
 pub(crate) fn get(path: &str, preview: bool) -> Got {
     let start = {
-        let mut g = GETS.lock().unwrap();
+        let mut g = crate::lock(&GETS);
         let s = g.get_or_insert_with(HashMap::new).entry(path.to_string()).or_insert(Slot { value: None, error: None, loading: false, at: None, stale: true });
         let start = s.stale && !s.loading;
         if start {
@@ -99,7 +100,7 @@ pub(crate) fn get(path: &str, preview: bool) -> Got {
         let p = path.to_string();
         let load = move || {
             let r = preview.then(|| saved(&p)).flatten().unwrap_or_else(|| api_request("GET", &p, None));
-            if let Some(s) = GETS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&p)) {
+            if let Some(s) = crate::lock(&GETS).as_mut().and_then(|m| m.get_mut(&p)) {
                 match r {
                     Ok(v) => {
                         s.value = Some(Arc::new(v));
@@ -118,7 +119,7 @@ pub(crate) fn get(path: &str, preview: bool) -> Got {
             std::thread::spawn(load);
         }
     }
-    let g = GETS.lock().unwrap();
+    let g = crate::lock(&GETS);
     let s = &g.as_ref().unwrap()[path];
     Got { value: s.value.clone(), error: s.error.clone(), loading: s.loading, at: s.at }
 }
@@ -135,7 +136,7 @@ fn get_every(path: &str, preview: bool, every: Duration) -> Got {
 
 /// Loads `path` again on its next look (the answer shown meanwhile stays)
 pub(crate) fn reload(path: &str) {
-    if let Some(s) = GETS.lock().unwrap().as_mut().and_then(|m| m.get_mut(path)) {
+    if let Some(s) = crate::lock(&GETS).as_mut().and_then(|m| m.get_mut(path)) {
         s.stale = true;
     }
 }
@@ -155,7 +156,7 @@ static DONE: Mutex<Option<HashMap<u64, Result<Value, String>>>> = Mutex::new(Non
 pub(crate) fn send(reqs: Vec<(&'static str, String, Body)>, preview: bool) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let finish = move |r: Result<Value, String>| {
-        DONE.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, r);
+        crate::lock(&DONE).get_or_insert_with(HashMap::new).insert(id, r);
         crate::render::wake();
     };
     if preview {
@@ -181,7 +182,7 @@ pub(crate) fn send(reqs: Vec<(&'static str, String, Body)>, preview: bool) -> u6
 
 /// The answer to `send`'s request `id`, once
 pub(crate) fn take(id: u64) -> Option<Result<Value, String>> {
-    DONE.lock().unwrap().as_mut()?.remove(&id)
+    crate::lock(&DONE).as_mut()?.remove(&id)
 }
 
 pub(crate) fn json_body(v: Value) -> Body {
@@ -1144,7 +1145,7 @@ impl Ui {
         // The live dot breathes and "updated" counts up, so frames keep coming while this is open
         self.animating = true;
         let at = n(&v, "at");
-        let at = if at > 0.0 { at } else { crate::tabs::store::now_ms() };
+        let at = if at > 0.0 { at } else { crate::util::now_ms() };
         let now = v.get("now").cloned().unwrap_or(Value::Null);
         let today_v = v.get("today").cloned().unwrap_or(Value::Null);
         let people = v.get("people").cloned().unwrap_or(Value::Null);

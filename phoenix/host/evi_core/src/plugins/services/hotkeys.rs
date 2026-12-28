@@ -1,7 +1,7 @@
 //! One explicitly approved Windows hotkey per plugin instance. Windows sends
 //! only that chord. Never install an input hook or run a DLL on the pump.
 use super::*;
-use crate::plugins::people::People;
+use crate::plugins::people::{People, Scope};
 use std::{sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Weak}, time::{Duration, Instant}};
 use windows::Win32::{Foundation::{LPARAM, WPARAM}, System::Threading::GetCurrentThreadId, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
@@ -74,30 +74,63 @@ pub(crate) struct Hotkeys {
 
 impl Hotkeys {
     pub(crate) fn take_release(&mut self, id: NonZeroU64) -> Option<Binding> { self.active.take_if(|b| b.key == id) }
-    pub(crate) fn release(&mut self, id: NonZeroU64) { let _ = self.take_release(id); }
 }
 
-pub(super) fn apply(ctx: &Arc<HostCtx>, state: &mut People, call: Call) -> Answer {
+/// A shortcut you allowed, registered but not asked of Windows yet
+pub(super) struct Approved { key: NonZeroU64, token: u64, vk: u16, scope: Scope }
+
+/// With `people` held, so what takes time is left for `finish`
+pub(super) fn apply(ctx: &HostCtx, state: &mut People, call: Call) -> (Answer, Option<Approved>) {
+    let error = |e| (Answer::Error(e), None);
     let keys = match &call {
         Call::Register { resource: Resource::Shortcut { keys, global: true }, .. } => keys,
-        Call::Update { resource: Resource::Shortcut { global: true, .. }, .. } => return Answer::Error(Error::Unsupported),
-        _ => return state.apply(call),
+        Call::Update { resource: Resource::Shortcut { global: true, .. }, .. } => return error(Error::Unsupported),
+        _ => return (state.apply(call), None),
     };
-    let Some(vk) = code(keys) else { return Answer::Error(Error::Unsupported) };
-    if !state.current() || state.hotkeys.active.is_some() { return Answer::Error(Error::Refused); }
-    let Some((approved, token, at)) = state.hotkeys.approval.take() else { return Answer::Error(Error::Refused) };
-    if approved != *keys || at.elapsed() > Duration::from_secs(5) { return Answer::Error(Error::Refused); }
-    let answer = state.apply(call);
-    if let Answer::Registered(key) = answer {
-        match bind(Arc::downgrade(ctx), key, token, vk) {
-            Ok(binding) => state.hotkeys.active = Some(binding),
-            Err(e) => {
-                state.apply(Call::Release(key));
-                return Answer::Error(e);
-            }
-        }
+    let Some(vk) = code(keys) else { return error(Error::Unsupported) };
+    if !state.current() { return error(Error::Refused); }
+    let approval = {
+        let mut held = crate::lock(&ctx.hotkeys);
+        if held.active.is_some() { return error(Error::Refused); }
+        held.approval.take()
+    };
+    let Some((approved, token, at)) = approval else { return error(Error::Refused) };
+    if approved != *keys || at.elapsed() > Duration::from_secs(5) { return error(Error::Refused); }
+    match state.apply(call) {
+        Answer::Registered(key) => (Answer::Registered(key), Some(Approved { key, token, vk, scope: state.scope })),
+        answer => (answer, None),
     }
-    answer
+}
+
+/// Whether a key Windows gave is still wanted: the plugin runs (`alive`), for the account shown
+/// (`current`) and the one that allowed it (`scope`), still has the shortcut, and got no other meanwhile
+fn wanted(alive: bool, current: bool, state: &People, scope: Scope, key: NonZeroU64, held: &Hotkeys) -> bool {
+    alive && current && state.scope == scope && state.registry.entries().any(|(id, _, _)| id == key) && held.active.is_none()
+}
+
+/// Asks Windows for the key, with nothing locked meanwhile. The account may have changed by then, or
+/// the plugin stopped: it isn't kept.
+pub(super) fn finish(ctx: &Arc<HostCtx>, approved: Approved) -> Answer {
+    let Approved { key, token, vk, scope } = approved;
+    let bound = bind(Arc::downgrade(ctx), key, token, vk);
+    let mut state = crate::lock(&ctx.people);
+    let (error, unused) = match bound {
+        Err(e) => (e, None),
+        Ok(binding) => {
+            // Stopping closes the plugin's calls first, then takes the binding with `people` held
+            let (alive, current) = (ctx.is_alive(), state.current());
+            let mut held = crate::lock(&ctx.hotkeys);
+            if wanted(alive, current, &state, scope, key, &held) {
+                held.active = Some(binding);
+                return Answer::Registered(key);
+            }
+            (Error::Refused, Some(binding))
+        }
+    };
+    state.apply(Call::Release(key));
+    drop(state);
+    drop(unused);
+    Answer::Error(error)
 }
 
 #[test]
@@ -107,8 +140,55 @@ fn requires_fresh_exact_user_consent_without_registering_windows_keys() {
     assert!(chord(VK_F12.0).is_none() && chord(65).is_none());
     let keys = chord(VK_F7.0).unwrap();
     let register = || Call::Register { tag: 1, resource: Resource::Shortcut { global: true, keys: keys.clone() } };
-    assert_eq!(apply(&ctx, &mut state, register()), Answer::Error(Error::Refused));
-    state.hotkeys.approval = Some((chord(VK_F8.0).unwrap(), 1, Instant::now()));
-    assert_eq!(apply(&ctx, &mut state, register()), Answer::Error(Error::Refused));
-    assert!(state.hotkeys.approval.is_none() && state.registry.entries().count() == 0);
+    assert_eq!(apply(&ctx, &mut state, register()).0, Answer::Error(Error::Refused));
+    ctx.hotkeys.lock().unwrap().approval = Some((chord(VK_F8.0).unwrap(), 1, Instant::now()));
+    assert_eq!(apply(&ctx, &mut state, register()).0, Answer::Error(Error::Refused));
+    assert!(ctx.hotkeys.lock().unwrap().approval.is_none() && state.registry.entries().count() == 0);
+}
+
+/// Holds no key of Windows' and has no thread: no thread has the id 0, so its drop reaches nobody
+#[cfg(test)]
+fn unbound(key: NonZeroU64) -> Binding {
+    Binding { thread: 0, key, token: 1, stop: Arc::default(), pump: None }
+}
+
+#[test]
+fn a_key_is_kept_only_while_all_that_allowed_it_holds() {
+    let mut state = People::default();
+    let resource = Resource::Shortcut { global: true, keys: chord(VK_F7.0).unwrap() };
+    let Answer::Registered(key) = state.registry.apply(Call::Register { tag: 1, resource }, |_| true) else { panic!() };
+    let (scope, mut held) = (state.scope, Hotkeys::default());
+    assert!(wanted(true, true, &state, scope, key, &held));
+    assert!(!wanted(false, true, &state, scope, key, &held), "the plugin is stopping");
+    assert!(!wanted(true, false, &state, scope, key, &held), "the account is changing");
+    assert!(!wanted(true, true, &state, Scope::default(), key, &held), "allowed for the account before");
+    held.active = Some(unbound(key));
+    assert!(!wanted(true, true, &state, scope, key, &held), "it has a key already");
+    held.active = None;
+    state.registry.apply(Call::Release(key), |_| true);
+    assert!(!wanted(true, true, &state, scope, key, &held), "released meanwhile");
+}
+
+/// `choices` and `tiles` aren't covered: only their own modules can fill them
+#[test]
+fn clearing_leaves_nothing_of_the_account_before() {
+    let ctx = HostCtx::new("clear-leaves");
+    {
+        let mut state = ctx.people.lock().unwrap();
+        state.current_user = crate::discord::confirmed();
+        state.revision = crate::discord::revision();
+    }
+    let _confirm = review::confirm(&ctx, "Mute?".into(), "Mute your microphone?".into(), "Mute", false).unwrap();
+    *ctx.viewer.lock().unwrap() = Some(viewer::Viewer { token: 1, pixels: None });
+    *ctx.sound.lock().unwrap() = sounds::SoundState { data: Some(Arc::new(vec![1])), picker: Some(1) };
+    *ctx.hotkeys.lock().unwrap() = Hotkeys { approval: Some((chord(VK_F7.0).unwrap(), 1, Instant::now())), active: Some(unbound(NonZeroU64::MIN)) };
+    assert!(ctx.review.lock().unwrap().is_some());
+
+    let released = clear_leaves(&ctx);
+    assert!(released.is_some_and(|b| b.key == NonZeroU64::MIN), "handed back, to be dropped with nothing locked");
+    assert!(ctx.review.lock().unwrap().is_none() && ctx.viewer.lock().unwrap().is_none());
+    let sound = ctx.sound.lock().unwrap();
+    assert!(sound.data.is_none() && sound.picker.is_none());
+    let hotkeys = ctx.hotkeys.lock().unwrap();
+    assert!(hotkeys.approval.is_none() && hotkeys.active.is_none());
 }

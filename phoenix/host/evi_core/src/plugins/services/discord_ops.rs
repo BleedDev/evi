@@ -361,7 +361,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             let result = (|| -> Result<Value, Error> {
                 let still_valid = ticket.valid(&worker_ctx)
                     && crate::discord::confirmed() == Some(account)
-                    && worker_ctx.alive.read().is_ok_and(|alive| *alive);
+                    && worker_ctx.is_alive();
                 if !still_valid {
                     return Err(Error::Refused);
                 }
@@ -464,7 +464,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             emoji_name: status.emoji_name.unwrap_or_default(),
                             expires_at_ms: status.expires_at_ms.unwrap_or(0),
                         },
-                        || crate::discord::confirmed() == Some(account) && worker_ctx.alive.read().is_ok_and(|alive| *alive),
+                        || crate::discord::confirmed() == Some(account) && worker_ctx.is_alive(),
                     )
                     .map_err(Error::Failed),
                     DiscordOp::ClearCustomStatus => custom_status::clear(&worker_ctx.id, account).map_err(Error::Failed),
@@ -562,12 +562,12 @@ mod tests {
         for op in [DiscordOp::SpotifyPlayer, edit(1, 2), delete(1, 2)] {
             assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
         }
-        assert!(ctx.people.lock().unwrap().review.is_none(), "a no isn't asked about again");
+        assert!(ctx.review.lock().unwrap().is_none(), "a no isn't asked about again");
         // Undeclared: nothing to ask you about either
         rest::REQUESTS.set(&ctx, true);
         rest::pressed(&ctx);
         assert_eq!(perform(&ctx, 2, delete(1, 2)), Err(Error::Refused));
-        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(ctx.review.lock().unwrap().is_none());
         assert!(!used(&ctx.id), "a refusal doesn't count against its limits");
         let long = DiscordOp::EditMessage { channel: NonZeroU64::MIN, message: NonZeroU64::MIN, content: " ".into() };
         assert!(matches!(perform(&ctx, 3, long), Err(Error::Invalid(_))));
@@ -582,7 +582,7 @@ mod tests {
             rest::pressed(&ctx);
             assert_eq!(perform(&ctx, 1, op), Ok(()));
             let token = loop {
-                if let Some(r) = &ctx.people.lock().unwrap().review {
+                if let Some(r) = &*ctx.review.lock().unwrap() {
                     assert_eq!(r.title, title);
                     break r.token;
                 }
@@ -707,7 +707,7 @@ mod tests {
         assert!(shows_row(), "you can answer before it asks");
         STATUS.set(&ctx, false);
         assert_eq!(perform(&ctx, 2, idle(None)), Err(Error::Refused));
-        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+        assert!(ctx.review.lock().unwrap().is_none(), "it isn't asked twice");
 
         consent::forget(&ctx.id);
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
@@ -783,7 +783,7 @@ mod tests {
         for op in [set, DiscordOp::ClearCustomStatus] {
             assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
         }
-        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+        assert!(ctx.review.lock().unwrap().is_none(), "it isn't asked twice");
 
         consent::forget(&ctx.id);
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }

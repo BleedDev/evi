@@ -6,6 +6,7 @@
 
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Bumped on each `badges` event (and on each connect, as changes may have been missed)
@@ -40,19 +41,29 @@ fn run() {
     }
 }
 
+/// The stream's own agent: it stays open for hours, so it has no timeout over the whole request.
+/// evi.rest pings every 25 s: a minute and a half with nothing means the line is gone
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(90))
+            // No socket is used twice: on a reused one ureq 2 drops timeout_read until the response's
+            // headers are in, so a dead line would be waited on without the 90 s limit
+            .max_idle_connections(0)
+            .user_agent("Evi-Phoenix")
+            .build()
+    })
+}
+
 fn once() -> Result<(), String> {
-    // evi.rest pings every 25 s: a minute and a half with nothing means the line is gone
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(90))
-        .user_agent("Evi-Phoenix")
-        .build();
-    let mut r = agent
-        .get(&format!("{}/badges/events", crate::tabs::store::api_base()))
+    let mut r = agent()
+        .get(&format!("{}/badges/events", crate::net::api_base()))
         .set("Accept", "text/event-stream")
         .set("X-Evi-Version", env!("CARGO_PKG_VERSION"))
         .set("X-Evi-Client", "phoenix");
-    if let Some(id) = crate::tabs::store::install_id() {
+    if let Some(id) = crate::net::install_id() {
         r = r.set("X-Evi-Install", &id);
     }
     let resp = r.call().map_err(|e| match e {

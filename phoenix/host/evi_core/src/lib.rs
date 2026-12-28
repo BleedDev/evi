@@ -37,6 +37,7 @@ mod messages;
 pub mod places;
 pub mod plugins;
 mod net;
+pub(crate) mod util;
 mod tabs;
 mod icons;
 pub mod paint;

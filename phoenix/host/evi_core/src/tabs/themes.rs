@@ -309,8 +309,7 @@ fn download_theme(url: String) -> Result<(String, String), String> {
     if scheme != "https" {
         return Err("Only https:// links are allowed".into());
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build();
-    let resp = match agent.get(url.trim()).call() {
+    let resp = match crate::net::agent().get(url.trim()).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => return Err(format!("The server answered {}", format!("{code} {}", r.status_text()).trim())),
         Err(ureq::Error::Transport(t)) => {
@@ -536,13 +535,13 @@ impl Ui {
         let url = url.to_string();
         std::thread::spawn(move || {
             let r = download_theme(url);
-            *slot.lock().unwrap() = Some(r);
+            *crate::lock(&slot) = Some(r);
             crate::render::wake();
         });
     }
 
     fn themes_take_add_result(&mut self) {
-        let Some(r) = self.tabs.themes.add_result.lock().unwrap().take() else { return };
+        let Some(r) = crate::lock(&self.tabs.themes.add_result).take() else { return };
         match r {
             Ok((file, name)) => {
                 self.themes_reload_data();

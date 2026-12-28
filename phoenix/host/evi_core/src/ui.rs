@@ -192,14 +192,14 @@ fn settings_room(window: Rect) -> (f32, f32) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Filter {
+pub(crate) enum Filter {
     All,
     Enabled,
     Disabled,
     Settings,
 }
 
-struct Undo {
+pub(crate) struct Undo {
     message: String,
     previous: Vec<(String, Option<bool>)>,
 }
@@ -405,7 +405,7 @@ impl Ui {
         }
         self.data.read_only = true;
         // Its fetches (the tab list asks /link) block once instead of loading in the background
-        crate::tabs::store::set_preview(true);
+        crate::net::set_preview(true);
     }
 
     pub fn painter(&self) -> &Painter {
@@ -660,12 +660,10 @@ impl Ui {
     }
 
     pub(crate) fn icon_turned(&self, name: &str, x: f32, y: f32, size: f32, c: Colour, turn: f32) {
-        unsafe {
-            let m = Matrix3x2::rotation(turn * 180.0, x + size / 2.0, y + size / 2.0);
-            self.p.set_transform(&m);
-            self.p.icon(name, x, y, size, c);
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        let m = Matrix3x2::rotation(turn * 180.0, x + size / 2.0, y + size / 2.0);
+        self.p.set_transform(&m);
+        self.p.icon(name, x, y, size, c);
+        self.p.set_transform(&Matrix3x2::identity());
     }
 
     // ---- controls ---------------------------------------------------------------------------

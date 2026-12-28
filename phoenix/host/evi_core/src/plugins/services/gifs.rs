@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const EXPIRES: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-pub(in crate::plugins) struct Tiles { requested: Option<Instant>, saved: Vec<(Gif, Instant)> }
+pub(crate) struct Tiles { requested: Option<Instant>, saved: Vec<(Gif, Instant)> }
 
 impl Tiles {
     fn update(&mut self, gif: &Gif, favorite: bool, at: Instant) {
@@ -33,21 +33,23 @@ fn listens(r: &Resource) -> bool { matches!(r, Resource::Menu(m) if m.menu == Me
 
 // Never inspect a tile or allocate a URL unless someone can receive it.
 pub(crate) fn observe_with(favorite: bool, mut read: impl FnMut() -> Option<Gif>) {
-    let Ok(loaded) = LOADED.try_read() else { return };
+    let Some(loaded) = try_snapshot() else { return };
     let (mut tile, now) = (None, Instant::now());
-    for l in loaded.iter() {
-        let Ok(mut state) = l.ctx.people.try_lock() else { continue };
-        let wants = state.tiles.requested.is_some_and(|t| t.elapsed() < EXPIRES) || state.registry.entries().any(|(_, _, r)| listens(r));
+    for l in &loaded {
+        let Ok(state) = l.ctx.people.try_lock() else { continue };
+        let Some(mut tiles) = crate::try_lock(&l.ctx.tiles) else { continue };
+        let wants = tiles.requested.is_some_and(|t| t.elapsed() < EXPIRES) || state.registry.entries().any(|(_, _, r)| listens(r));
         if !active(&state) || !wants { continue; }
         let Some(gif) = tile.get_or_insert_with(&mut read) else { return };
-        state.tiles.update(gif, favorite, now);
+        tiles.update(gif, favorite, now);
     }
 }
 
 pub(super) fn favorites(ctx: &HostCtx) -> Result<Vec<Gif>, Error> {
-    let mut s = ctx.people.try_lock().map_err(|_| Error::Refused)?;
+    let s = ctx.people.try_lock().map_err(|_| Error::Refused)?;
     if !active(&s) { return Err(Error::Refused); }
-    Ok(s.tiles.recent(Instant::now()))
+    let recent = crate::lock(&ctx.tiles).recent(Instant::now());
+    Ok(recent)
 }
 
 /// Host-owned. A menu can outlive the DLL, the registration, or the account.
@@ -65,8 +67,7 @@ impl Pick {
     pub(crate) fn label(&self) -> &str { &self.menu.row.label }
 
     pub(crate) fn dispatch(self) {
-        let Ok(loaded) = LOADED.read() else { return };
-        let Some(l) = loaded.iter().find(|l| l.id == self.plugin) else { return };
+        let Some(l) = by_id(&self.plugin) else { return };
         {
             let Ok(s) = l.ctx.people.lock() else { return };
             if s.scope.0 != self.scope || !active(&s)
@@ -75,7 +76,8 @@ impl Pick {
                 return;
             }
         }
-        unsafe { send(l.vt, &Event::Gif { tag: self.tag, gif: self.gif }) };
+        let Some((_call, vt)) = l.enter() else { return };
+        unsafe { send(vt, &Event::Gif { tag: self.tag, gif: self.gif }) };
     }
 }
 
@@ -84,10 +86,11 @@ pub(crate) fn menu(url: &str) -> Vec<Pick> {
     let mut rows = Vec::new();
     let _ = for_current_plugins(|l, s| {
         if s.current_user.is_none() { return; }
+        let tiles = crate::lock(&l.ctx.tiles);
         for (key, tag, r) in s.registry.entries() {
             let Resource::Menu(m) = r else { continue };
             if m.menu != Menu::Gif { continue; }
-            let gif = s.tiles.saved.iter().find(|(g, t)| g.url == url && t.elapsed() < EXPIRES)
+            let gif = tiles.saved.iter().find(|(g, t)| g.url == url && t.elapsed() < EXPIRES)
                 .map_or_else(|| Gif { url: url.into(), src: None, width: 0, height: 0 }, |(g, _)| g.clone());
             rows.push(Pick { plugin: l.id.clone(), scope: s.scope.0, key, tag, menu: m.clone(), gif });
         }

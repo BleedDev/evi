@@ -25,8 +25,7 @@ pub(crate) fn flush(painter: &mut crate::paint::Painter) {
     if !DIRTY.swap(false, Ordering::AcqRel) { return; }
     let (mut sheets, mut families, mut zoom, mut native_fonts) = (Vec::new(), None, None, None);
     {
-        let Ok(loaded) = LOADED.read() else { return };
-        for plugin in loaded.iter() {
+        for plugin in &snapshot() {
             let Ok(state) = plugin.ctx.people.lock() else { continue };
             if !state.current() { continue; }
             for (_, _, r) in state.registry.entries() {

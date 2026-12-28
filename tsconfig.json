@@ -20,5 +20,5 @@
             "@shared/*": ["./src/shared/*"]
         }
     },
-    "include": ["src", "plugins", "userplugins", "scripts", "tests", "server"]
+    "include": ["src", "plugins", "userplugins", "scripts", "tests"]
 }

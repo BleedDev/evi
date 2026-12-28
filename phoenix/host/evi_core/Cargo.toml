@@ -12,9 +12,11 @@ resvg = { version = "0.47", default-features = false }
 ureq = { version = "2", features = ["json"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
+# What the starter and evi_chain have too
+evi_shared = { path = "../evi_shared", features = ["places", "update"] }
 # The plugin API lives with Evi (Delight/phoenix), so evi.rest builds plugins against the same one
 evi_plugin = { path = "../../evi_plugin" }
-# Reading Phoenix's code to find the same places in every build (places/)
+# Reading Phoenix's code: what the hooks check in the running build (native_ui.rs)
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 retour = { version = "0.3", default-features = false }
 # Reading Phoenix's own message cache (messages.rs); bundled, so nothing to install

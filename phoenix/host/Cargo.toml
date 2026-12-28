@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["loader", "evi_overlay", "launcher", "evi_core", "pages", "dcomp_probe", "evi_chain", "starter"]
+members = ["evi_shared", "evi_core", "evi_chain", "starter"]
 
 [profile.release]
 opt-level = 2

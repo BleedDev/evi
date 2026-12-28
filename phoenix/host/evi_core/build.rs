@@ -31,7 +31,7 @@ fn main() {
     });
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     println!("cargo:rustc-env=EVI_BUILD={}built {}", commit.unwrap_or_default(), date(now));
-    for f in ["build.rs", "Cargo.toml", "src", "scans.txt", "atlas.bin", "../Cargo.lock", "../evi_chain/src"] {
+    for f in ["build.rs", "Cargo.toml", "src", "scans.txt", "../Cargo.lock", "../evi_shared/src", "../evi_shared/Cargo.toml"] {
         println!("cargo:rerun-if-changed={f}");
     }
     // A commit changes what this says too

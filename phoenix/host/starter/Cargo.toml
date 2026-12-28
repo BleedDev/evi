@@ -8,33 +8,21 @@ build = "build.rs"
 name = "evi_starter"
 path = "src/main.rs"
 
-# Reading a new Phoenix's code (--places)
-[dependencies.iced-x86]
-version = "1.22"
-default-features = false
-features = ["std", "decoder", "instr_info"]
-
-# Looking for a newer Evi when this one keeps crashing Discord (evi_core's update.rs)
-[dependencies.ureq]
-version = "2"
-features = ["json"]
-
-[dependencies.serde_json]
-version = "1"
+[dependencies]
+# Reading a new Phoenix's code (--places), and looking for a newer Evi when this one keeps crashing Discord
+evi_shared = { path = "../evi_shared", features = ["places", "update"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
 
 [dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Security",
-    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Environment",
     "Win32_System_Com",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

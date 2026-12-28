@@ -8,7 +8,6 @@
 use super::*;
 use crate::{gateway, gpui_abi::PhxString, plugins::services::rest::outgoing};
 use retour::GenericDetour;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// A boxed future: its data and its vtable. Phoenix returns the two in rax and rdx, as Rust does
 /// (`extern "C"` would return them through a pointer the caller doesn't pass).
@@ -131,13 +130,16 @@ pub(super) unsafe fn bytes(v: &[u8]) -> Option<PhxBytes> {
     Some(out)
 }
 
+/// Called as Rust's, so a panic would go on into Phoenix: Evi's own work is guarded, Phoenix's isn't
 unsafe fn dispatch(client: usize, transport: usize, request: *mut Request) -> Pair {
+    // (there since before the hook went in: hook.rs)
     let send = || HOOK.get().unwrap().call(client, transport, request);
     // A plugin's own request isn't news, and its answer is read on the way back
-    if let Some(answers) = rest::polling() {
-        return rest::listen(answers, send());
+    if let Some(answers) = rest::guarded("knowing a plugin's request", rest::polling).flatten() {
+        let sent = send();
+        return rest::guarded("listening to a request", || rest::listen(answers, sent)).unwrap_or(sent);
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| look(client, &mut *request)));
+    rest::guarded("looking at a request", || look(client, &mut *request));
     send()
 }
 

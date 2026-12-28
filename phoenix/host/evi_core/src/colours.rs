@@ -603,14 +603,14 @@ unsafe fn write_file(m: &Mana, colours: &[Vec<u32>]) -> Result<(), String> {
 fn compute(m: &Mana, sheets: &[String], early: bool) -> (Vec<Vec<u32>>, [usize; 4], [usize; 4], usize) {
     let (mut now, set, follow) = apply_css(&m.names, &m.original, sheets);
     // From DllMain Phoenix's frame isn't made yet: it has its alpha, or gets it when a wallpaper is on
-    let clear = (if early { crate::glass::ready() } else { crate::backdrop::under_panels() });
+    let clear = if early { crate::glass::ready() } else { crate::backdrop::under_panels() };
     let solid = now.clone();
     let panels = match crate::backdrop::wall().filter(|_| clear) {
         Some(w) => crate::backdrop::see_through(&m.names, &mut now, &w),
         None => 0,
     };
     crate::glass::colours(&m.names, &now, &solid, panels > 0);
-    *PANELS_SOLID.lock().unwrap() = if panels > 0 { solid } else { Vec::new() };
+    *PANELS_SOLID.lock().unwrap_or_else(|e| e.into_inner()) = if panels > 0 { solid } else { Vec::new() };
     (now, set, follow, panels)
 }
 
@@ -620,7 +620,7 @@ static PANELS_SOLID: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 /// The panels' colours in a theme as they are without a wallpaper: Evi's pages are drawn with those, as
 /// settings around them is solid too. (token, 0xRRGGBBAA)
 pub fn solid(theme: &str) -> Vec<(String, u32)> {
-    let g = PANELS_SOLID.lock().unwrap();
+    let g = PANELS_SOLID.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(m), Some(t)) = (FILE.get(), THEMES.iter().position(|x| *x == theme).and_then(|t| g.get(t))) else { return Vec::new() };
     let names = crate::backdrop::PANELS.iter().flat_map(|p| p.1);
     names.filter_map(|n| Some((n.to_string(), t[m.names.iter().position(|x| x == n)?]))).collect()
@@ -692,7 +692,7 @@ pub unsafe fn early(img: &crate::scan::Image) {
             return;
         }
     }
-    *NOW.lock().unwrap() = Some(now);
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     log(&format!(
         "themes: {} stylesheets on; Phoenix's colours set {:?} (+{:?} that looked the same) for {:?}, {panels} panels see-through for a wallpaper, in {} ms",
         sheets.len(),
@@ -781,9 +781,9 @@ static TABLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Themes or Quick CSS changed: Phoenix's colours follow, now (on a worker thread)
 pub fn refresh() {
     std::thread::spawn(|| {
-        let mut tables = TABLES.lock().unwrap();
+        let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = FILE.get() else { return };
-        let Some(was) = NOW.lock().unwrap().clone() else { return };
+        let Some(was) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
         let t = std::time::Instant::now();
         let sheets = sheets(&crate::data::dir());
         let (now, set, _, panels) = compute(m, &sheets, false);
@@ -806,7 +806,7 @@ pub fn refresh() {
         let mut table = vec![0u32; m.names.len()];
         tables.retain(|&(t, at)| rewrite_table(at, &was[t], &now[t], &mut table));
         let known = tables.len();
-        let old = NOW.lock().unwrap().replace(now.clone());
+        let old = NOW.lock().unwrap_or_else(|e| e.into_inner()).replace(now.clone());
         let show = || {
             crate::paint::recolour();
             crate::render::wake();
@@ -817,7 +817,7 @@ pub fn refresh() {
         }
         let first = t.elapsed().as_millis();
         // (NOW's stay where they are: only this, one at a time, puts others there)
-        let ours: Vec<usize> = [&m.original, &was, &now].into_iter().chain(&old).chain(NOW.lock().unwrap().as_ref()).flatten().map(|t| t.as_ptr() as usize).collect();
+        let ours: Vec<usize> = [&m.original, &was, &now].into_iter().chain(&old).chain(NOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref()).flatten().map(|t| t.as_ptr() as usize).collect();
         let new = rewrite_tables(&was, &now, &ours);
         if known == 0 || !new.is_empty() {
             show();

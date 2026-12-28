@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError};
 
 use serde::Deserialize;
 
@@ -45,6 +45,26 @@ struct State {
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
+
+/// STATE to read, also after a panic under its lock (as `crate::lock`)
+fn state() -> RwLockReadGuard<'static, Option<State>> {
+    STATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The same without waiting: None only while it's being written
+fn try_state() -> Option<RwLockReadGuard<'static, Option<State>>> {
+    try_read(&STATE)
+}
+
+/// Reads a lock without waiting (as `crate::try_lock`)
+fn try_read<T>(l: &RwLock<T>) -> Option<RwLockReadGuard<'_, T>> {
+    match l.try_read() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 // Renderer callbacks must never wait on READY parsing.
 // Updated by the pages worker and the READY worker, never by an inferred `me`.
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -88,7 +108,7 @@ pub static READY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// The number of the READY that last named this account
 pub fn ready_seq_of(user: &str) -> Option<u64> {
-    STATE.read().ok()?.as_ref()?.users.iter().find(|u| u.id == user).map(|u| u.seq)
+    state().as_ref()?.users.iter().find(|u| u.id == user).map(|u| u.seq)
 }
 
 /// Events naming a channel by `id` (with its `guild_id`)
@@ -100,14 +120,14 @@ const IN_CHANNEL: [&str; 6] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELE
 /// name each account in turn: only the panel confirms a switch.
 pub(crate) fn panel_account() -> Option<u64> {
     let shown = crate::pages::account();
-    let g = STATE.read().ok()?;
+    let g = state();
     g.as_ref()?.users.iter().any(|u| id(&u.id) == Some(shown)).then_some(shown)
 }
 
 /// Your user id: the account Phoenix shows, once Discord has said
 pub fn me() -> Option<String> {
     if let Some(id) = confirmed() { return Some(id.to_string()); }
-    let g = STATE.read().ok()?;
+    let g = state();
     let users = &g.as_ref()?.users;
     match users.len() {
         0 => None,
@@ -115,7 +135,7 @@ pub fn me() -> Option<String> {
         _ => {
             let shown = crate::pages::account();
             let found = users.iter().find(|u| id(&u.id) == Some(shown)).map(|u| u.id.clone());
-            let mut last = LAST_ME.lock().unwrap();
+            let mut last = crate::lock(&LAST_ME);
             if let Some(id) = &found {
                 *last = Some(id.clone());
             }
@@ -130,7 +150,7 @@ pub fn me() -> Option<String> {
 
 /// The signed-in account when there's just one (never waits)
 pub(crate) fn only_account() -> Option<u64> {
-    let g = STATE.try_read().ok()?;
+    let g = try_state()?;
     match g.as_ref()?.users.as_slice() {
         [one] => id(&one.id),
         _ => None,
@@ -155,12 +175,12 @@ static LAST_ME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// A channel's server, None for a DM or a channel not heard of
 pub fn is_guild(id: &str) -> bool {
     let Ok(id) = id.parse::<u64>() else { return false };
-    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.servers.contains(&id) || s.guild_of.values().any(|g| *g == id))).unwrap_or(false)
+    state().as_ref().is_some_and(|s| s.servers.contains(&id) || s.guild_of.values().any(|g| *g == id))
 }
 
 /// Every server Evi has heard of, those of your other accounts too
 pub(crate) fn servers() -> Vec<u64> {
-    let Ok(state) = STATE.read() else { return vec![] };
+    let state = state();
     let Some(s) = state.as_ref() else { return vec![] };
     let mut all: Vec<u64> = s.servers.iter().chain(s.guild_of.values()).copied().collect();
     all.sort_unstable();
@@ -170,19 +190,19 @@ pub(crate) fn servers() -> Vec<u64> {
 
 /// Every conversation, with one person or a group
 pub(crate) fn dms() -> Vec<u64> {
-    let Ok(state) = STATE.read() else { return vec![] };
+    let state = state();
     state.as_ref().map(|s| s.dm_user.keys().chain(&s.group_dms).copied().collect()).unwrap_or_default()
 }
 
 /// Who a 1:1 DM is with, by its channel id
 pub fn dm_user(channel: u64) -> Option<u64> {
-    STATE.read().ok()?.as_ref()?.dm_user.get(&channel).copied()
+    state().as_ref()?.dm_user.get(&channel).copied()
 }
 
 /// Only use this fallback on a Phoenix `close-dm` menu. Two accounts can
 /// have a different conversation with the same recipient.
 pub(crate) fn unique_dm(user: u64) -> Option<u64> {
-    let state = STATE.try_read().ok()?;
+    let state = try_state()?;
     let state = state.as_ref()?;
     let mut ids = state.dm_user.iter().filter_map(|(&id, &u)| (u == user && !state.guild_of.contains_key(&id)).then_some(id));
     let id = ids.next()?;
@@ -190,7 +210,7 @@ pub(crate) fn unique_dm(user: u64) -> Option<u64> {
 }
 
 pub(crate) fn private_channel(channel: u64, user: Option<u64>) -> bool {
-    STATE.try_read().is_ok_and(|state| state.as_ref().is_some_and(|s| {
+    try_state().is_some_and(|state| state.as_ref().is_some_and(|s| {
         channel != 0 && !s.guild_of.contains_key(&channel) && match user {
             Some(id) => s.dm_user.get(&channel) == Some(&id),
             None => s.group_dms.contains(&channel) || s.dm_user.contains_key(&channel),
@@ -200,12 +220,12 @@ pub(crate) fn private_channel(channel: u64, user: Option<u64>) -> bool {
 
 /// Whether `user` is someone you have a 1:1 DM with
 pub fn is_dm_user(user: u64) -> bool {
-    STATE.read().ok().and_then(|g| g.as_ref().map(|s| s.dm_user.values().any(|u| *u == user))).unwrap_or(false)
+    state().as_ref().is_some_and(|s| s.dm_user.values().any(|u| *u == user))
 }
 
 pub fn guild_of(channel: &str) -> Option<String> {
     let id: u64 = channel.parse().ok()?;
-    STATE.read().ok()?.as_ref()?.guild_of.get(&id).map(|g| g.to_string())
+    state().as_ref()?.guild_of.get(&id).map(|g| g.to_string())
 }
 
 /// A gateway message on its way to Phoenix (gateway.rs), with its event name
@@ -229,7 +249,7 @@ pub fn seen(event: &str, buf: &[u8]) {
             .expect("thread");
         Mutex::new(tx)
     });
-    let _ = q.lock().unwrap().send((event.to_string(), buf.to_vec(), seq));
+    let _ = crate::lock(q).send((event.to_string(), buf.to_vec(), seq));
 }
 
 #[derive(Deserialize)]
@@ -333,7 +353,7 @@ pub(crate) fn id(s: &str) -> Option<u64> {
 /// Optional corroboration for an already rendered channel. Never wait for a
 /// READY parse on the UI thread or expose an unobserved channel this way.
 pub(crate) fn known_guild(channel: u64) -> Option<u64> {
-    STATE.try_read().ok()?.as_ref()?.guild_of.get(&channel).copied()
+    try_state()?.as_ref()?.guild_of.get(&channel).copied()
 }
 
 fn add_guild(map: &mut HashMap<u64, u64>, g: &Guild) -> usize {
@@ -349,7 +369,7 @@ fn add_guild(map: &mut HashMap<u64, u64>, g: &Guild) -> usize {
 }
 
 fn with(f: impl FnOnce(&mut State)) {
-    let mut g = STATE.write().unwrap();
+    let mut g = STATE.write().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(State::default))
 }
 
@@ -382,7 +402,8 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                     s.servers.clear();
                 }
             });
-            if let Ok(mut last) = LAST_ME.lock() {
+            {
+                let mut last = crate::lock(&LAST_ME);
                 if uid.is_none() || *last == uid {
                     *last = None;
                 }
@@ -465,7 +486,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
 }
 
 pub(crate) fn fixture_id(name: &str) -> Option<u64> {
-    let g = STATE.read().unwrap();
+    let g = state();
     id(&g.as_ref()?.users.iter().find(|u| u.names.iter().any(|n| n == name))?.id)
 }
 

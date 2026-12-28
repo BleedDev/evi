@@ -164,6 +164,21 @@ type PollInto = unsafe fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 /// 0 once it's done
 type PollTask = unsafe fn(*mut u8, *mut u8) -> u8;
 
+/// Evi's own work in a function Phoenix calls as Rust's, which nothing else keeps a panic in. Never
+/// around Phoenix's futures: a panic of Phoenix's is another runtime's, and catching one aborts
+pub(super) fn guarded<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(done) => Some(done),
+        Err(why) => {
+            // (dropping what it panicked with could panic again)
+            std::mem::forget(why);
+            crate::log(&format!("rest: {what} panicked"));
+            None
+        }
+    }
+}
+
+/// `T`'s own `drop` keeps Evi's panics in, and lets go of Phoenix's futures outside of that
 unsafe fn drop_box<T>(it: *mut u8) {
     drop(Box::from_raw(it.cast::<T>()));
 }
@@ -221,10 +236,10 @@ unsafe fn poll_listener(out: *mut u8, me: *mut u8, context: *mut u8) -> *mut u8 
     let me = &*me.cast::<Listener>();
     ((*(me.inner.1 as *const Vtable<PollInto>)).poll)(out, me.inner.0 as *mut u8, context);
     if !matches!(out.cast::<isize>().read(), PENDING | FAILED) {
-        let answer = read(out, out.add(0x78).cast::<u16>().read(), out.add(0x68).cast::<*const u8>().read(), out.add(0x70).cast::<usize>().read());
-        if let Ok(mut answers) = me.answers.lock() {
-            *answers = Some(answer);
-        }
+        guarded("hearing an answer", || {
+            let answer = read(out, out.add(0x78).cast::<u16>().read(), out.add(0x68).cast::<*const u8>().read(), out.add(0x70).cast::<usize>().read());
+            *crate::lock(&me.answers) = Some(answer);
+        });
     }
     out
 }
@@ -233,7 +248,7 @@ unsafe fn read(headers: *const u8, status: u16, body: *const u8, len: usize) -> 
     if len > LONGEST_ANSWER {
         return Err("the answer is over 16 MB".into());
     }
-    let read = AssertUnwindSafe(|| {
+    let read = || {
         let get: unsafe fn(*const u8, *const u8, usize) -> *const u8 = transmute(at(HEADER_GET_FN));
         let text: unsafe fn(*const u8) -> Pair = transmute(at(HEADER_TEXT_FN));
         let known = HEADERS.iter().filter_map(|name| {
@@ -243,8 +258,8 @@ unsafe fn read(headers: *const u8, status: u16, body: *const u8, len: usize) -> 
             Some((name.to_string(), std::str::from_utf8(value).ok()?.to_owned()))
         });
         Answer { status, headers: known.collect(), body: if len == 0 { Vec::new() } else { std::slice::from_raw_parts(body, len).to_vec() } }
-    });
-    catch_unwind(read).map_err(|_| "the answer couldn't be read".into())
+    };
+    guarded("reading an answer", read).ok_or_else(|| "the answer couldn't be read".into())
 }
 
 struct Job {
@@ -315,10 +330,12 @@ impl Job {
         if let Some(execute) = self.execute.take() {
             unsafe { drop_future(execute) };
         }
-        let answer = self.answers.lock().ok().and_then(|mut a| a.take());
-        if let Some(done) = self.done.take() {
-            done(answer.unwrap_or_else(|| Err(otherwise.into())));
-        }
+        guarded("what hears an answer", || {
+            let answer = crate::lock(&self.answers).take();
+            if let Some(done) = self.done.take() {
+                done(answer.unwrap_or_else(|| Err(otherwise.into())));
+            }
+        });
     }
 }
 
@@ -350,9 +367,9 @@ unsafe fn poll_job(me: *mut u8, context: *mut u8) -> u8 {
         }
         _ => {
             // From Phoenix's HTTP cache, the network wasn't asked
-            if let Ok(mut answers) = job.answers.lock() {
-                answers.get_or_insert_with(|| read(out, out.add(0x60).cast::<u16>().read(), out.add(0x70).cast::<*const u8>().read(), out.add(0x78).cast::<usize>().read()));
-            }
+            guarded("keeping an answer", || {
+                crate::lock(&job.answers).get_or_insert_with(|| read(out, out.add(0x60).cast::<u16>().read(), out.add(0x70).cast::<*const u8>().read(), out.add(0x78).cast::<usize>().read()));
+            });
             let drop: unsafe fn(*mut u8) = transmute(at(DROP_RESPONSE_FN));
             drop(out);
         }
@@ -602,6 +619,38 @@ mod tests {
         assert!(polling().is_none());
         assert!(!available());
         assert_eq!((LISTENER.size, JOB.size), (0, 0), "Phoenix would free Evi's memory");
+    }
+
+    #[test]
+    fn a_panic_of_evis_doesnt_reach_phoenix() {
+        let strong = std::sync::atomic::AtomicUsize::new(1);
+        let answers = Answers::default();
+        assert!(guarded::<()>("a test", || panic!("on purpose")).is_none());
+        guarded::<()>("a test", || {
+            let _held = crate::lock(&answers);
+            panic!("on purpose, holding the answer");
+        });
+        assert!(answers.is_poisoned());
+        *crate::lock(&answers) = Some(Ok(answer(204, &[], "")));
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let job = |done: Done| {
+            let request = Request { method: "GET", path: "/users/@me".into(), query: Vec::new(), body: None, reason: None };
+            let options = options(&request, &[], None);
+            let _client = unsafe { KeptClient::new(&strong as *const _ as usize) };
+            Box::new(Job { execute: None, _client, options, _pairs: Vec::new(), _request: request, has_body: false, answers: answers.clone(), done: Some(done) })
+        };
+        // The answer that's there, then none
+        for _ in 0..2 {
+            let heard = heard.clone();
+            let dropped = job(Box::new(move |answer: Result<Answer, String>| {
+                crate::lock(&heard).push(answer.map(|a| a.status));
+                panic!("on purpose, hearing the answer");
+            }));
+            unsafe { drop_box::<Job>(Box::into_raw(dropped).cast()) };
+        }
+        assert_eq!(*crate::lock(&heard), [Ok(204), Err("Phoenix dropped the request".to_string())]);
+        assert_eq!(strong.load(Ordering::Relaxed), 1, "what the request kept is let go all the same");
     }
 
     fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Answer {

@@ -235,15 +235,15 @@ fn quickcss_path() -> std::path::PathBuf {
 
 fn quickcss_save_later(css: String) {
     let gen = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    *SAVE_PENDING.lock().unwrap() = Some(css);
+    *crate::lock(&SAVE_PENDING) = Some(css);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         if SAVE_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
-        if let Some(css) = SAVE_PENDING.lock().unwrap().take() {
+        if let Some(css) = crate::lock(&SAVE_PENDING).take() {
             let r = std::fs::write(quickcss_path(), css);
-            *SAVE_ERROR.lock().unwrap() = r.err().map(|e| format!("Couldn't save Quick CSS: {e}"));
+            *crate::lock(&SAVE_ERROR) = r.err().map(|e| format!("Couldn't save Quick CSS: {e}"));
             crate::colours::refresh();
             crate::render::wake();
         }
@@ -318,7 +318,7 @@ impl Ui {
         self.tabs.quickcss.last_frame = Some(now);
         // Opened again: quick.css as it is now (Evi on Discord, or another editor, may have changed it)
         let focused = self.focus.as_deref() == Some("code:quickcss");
-        if (stale || !self.tabs.quickcss.editors.contains_key("quickcss")) && !focused && SAVE_PENDING.lock().unwrap().is_none() {
+        if (stale || !self.tabs.quickcss.editors.contains_key("quickcss")) && !focused && crate::lock(&SAVE_PENDING).is_none() {
             let css = std::fs::read_to_string(quickcss_path()).unwrap_or_default();
             match self.tabs.quickcss.editors.get(&"quickcss".to_string()) {
                 Some(e) if e.text == css => {}
@@ -328,7 +328,7 @@ impl Ui {
                 }
             }
         }
-        if let Some(e) = SAVE_ERROR.lock().unwrap().clone() {
+        if let Some(e) = crate::lock(&SAVE_ERROR).clone() {
             self.tabs.quickcss.error = Some(e);
         }
 

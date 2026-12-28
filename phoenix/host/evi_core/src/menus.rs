@@ -704,7 +704,7 @@ unsafe extern "C" fn clicked(data: *const usize, _: usize, _: usize, _: usize) {
 static VT: OnceLock<DynVt> = OnceLock::new();
 
 fn vt() -> usize {
-    let v = VT.get_or_init(|| DynVt([drop_noop as usize, 8, 8, clicked as usize, clicked as usize, clicked as usize]));
+    let v = VT.get_or_init(|| DynVt([drop_noop as *const () as usize, 8, 8, clicked as *const () as usize, clicked as *const () as usize, clicked as *const () as usize]));
     v as *const DynVt as usize
 }
 
@@ -876,7 +876,7 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
             })
             .collect();
     }
-    let mut g = ENTRIES.lock().unwrap();
+    let mut g = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for (plugin, item) in wanted {
         if !item.children.is_empty(){continue;}

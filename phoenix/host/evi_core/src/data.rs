@@ -9,6 +9,47 @@ use serde_json::{json, Value};
 #[cfg(test)]
 pub static TEST_APPDATA: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Environment variables changed for one test: it holds `TEST_APPDATA`, and puts back what they were
+/// when it's dropped, also when the test fails. One per test (a second would wait for the first)
+#[cfg(test)]
+pub(crate) struct EnvGuard {
+    /// What each was before its first change
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    /// (let go after `drop` has put them back)
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(vars: &[(&'static str, &Path)]) -> Self {
+        let mut guard = Self { saved: Vec::new(), _lock: TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner()) };
+        for &(key, value) in vars {
+            guard.put(key, value);
+        }
+        guard
+    }
+
+    /// Changes one more, or one of them again
+    pub(crate) fn put(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        if !self.saved.iter().any(|(k, _)| *k == key) {
+            self.saved.push((key, std::env::var_os(key)));
+        }
+        std::env::set_var(key, value);
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, before) in self.saved.drain(..) {
+            match before {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Evi")
 }
@@ -407,11 +448,9 @@ mod tests {
 
     #[test]
     fn a_page_gets_whats_on_disk_and_keeps_what_was_switched_meanwhile() {
-        let _env = TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
-        let before = std::env::var_os("APPDATA");
         let root = std::env::temp_dir().join(format!("evi-reading-{}", std::process::id()));
+        let _env = EnvGuard::set(&[("APPDATA", root.as_path())]);
         std::fs::create_dir_all(root.join("Evi")).unwrap();
-        std::env::set_var("APPDATA", &root);
         let file = dir().join("settings.json");
         let mut data = Data { settings: json!({ "a": 1 }), plugins: vec![], themes: vec![], error: None, read_only: true };
         // Another Evi wrote it: it's here a moment later
@@ -427,10 +466,21 @@ mod tests {
         write_atomic(&file, &data.settings.to_string()).unwrap();
         all(r, &mut data);
         assert_eq!(data.settings, json!({ "a": 4 }));
-        match before {
-            Some(v) => std::env::set_var("APPDATA", v),
-            None => std::env::remove_var("APPDATA"),
-        }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_test_leaves_the_environment_as_it_was() {
+        const KEY: &str = "EVI_ENV_GUARD_TEST";
+        let failed = std::panic::catch_unwind(|| {
+            let mut env = EnvGuard::set(&[(KEY, Path::new("one"))]);
+            env.put(KEY, "two");
+            assert_eq!(std::env::var(KEY).as_deref(), Ok("two"));
+            panic!("as a failing test does");
+        });
+        // (the panic was meant: the lock is fine for the tests after this one)
+        TEST_APPDATA.clear_poison();
+        assert!(failed.is_err());
+        assert_eq!(std::env::var_os(KEY), None);
     }
 }

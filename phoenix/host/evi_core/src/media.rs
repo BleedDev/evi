@@ -251,9 +251,8 @@ mod tests {
     /// A kept file is served whole and in ranges; others aren't
     #[test]
     fn serves_kept_files() {
-        let _g = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("evi-media-test-{}", std::process::id()));
-        std::env::set_var("APPDATA", &dir);
+        let _env = crate::data::EnvGuard::set(&[("APPDATA", dir.as_path())]);
         keep("media-test", "a.png", Some(b"0123456789")).unwrap();
         let url = url("media-test", "a.png").unwrap();
         let addr = url.trim_start_matches("http://").split('/').next().unwrap().to_string();

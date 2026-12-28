@@ -318,7 +318,7 @@ impl Canvas {
         }
         self.ready.drawn += 1;
         self.ready.page = page;
-        *READY[self.which as usize].lock().unwrap() = Some(self.ready);
+        *crate::lock(&READY[self.which as usize]) = Some(self.ready);
         READY_CV.notify_all();
         ask();
         self.ready.drawn
@@ -337,13 +337,13 @@ static COPIED_CV: Condvar = Condvar::new();
 /// Until GPUI has taken page `drawn` (or `most` has passed): Evi draws no more pages than are shown.
 /// Not once another page is open: the frame showing that one is waiting for it
 pub fn wait_shown(drawn: u64, page: &'static str, most: Duration) {
-    let g = COPIED.lock().unwrap();
-    let _ = COPIED_CV.wait_timeout_while(g, most, |c| c.0 != drawn && c.1 == page && on()).unwrap();
+    let g = crate::lock(&COPIED);
+    let _ = COPIED_CV.wait_timeout_while(g, most, |c| c.0 != drawn && c.1 == page && on()).unwrap_or_else(|e| e.into_inner());
 }
 
 /// Phoenix opens this page ("" for one of its own), on its UI thread, before it builds the frame
 pub fn opens(page: &'static str) {
-    if std::mem::replace(&mut COPIED.lock().unwrap().1, page) != page {
+    if std::mem::replace(&mut crate::lock(&COPIED).1, page) != page {
         COPIED_CV.notify_all();
     }
 }
@@ -392,6 +392,15 @@ pub fn let_go(which: Which) {
     send();
 }
 
+/// Evi's thread draws no more, for good: neither of its pictures stays in Phoenix's frames
+pub(crate) fn stop(why: &str) {
+    over_off(why);
+    off(why);
+    let_go(Which::Over);
+    let_go(Which::Page);
+    ask();
+}
+
 // ---- What's over the page --------------------------------------------------------------------------------
 
 /// Dialogs went back to Evi's own layer, for good
@@ -418,7 +427,7 @@ pub fn over_paints() -> usize {
 
 /// No dialog is open: gone with the next frame
 pub fn over_gone() {
-    if READY[Which::Over as usize].lock().unwrap().take().is_some() {
+    if crate::lock(&READY[Which::Over as usize]).take().is_some() {
         ask();
     }
 }
@@ -427,7 +436,7 @@ pub fn over_gone() {
 /// goes over all of it, when this is the window its page is in
 pub unsafe fn paint_over(scene: *mut u8, scale: f32) {
     let Some(a) = ADDRS.get().filter(|_| over_on()) else { return };
-    let Some(ready) = READY[Which::Over as usize].try_lock().ok().and_then(|r| *r) else { return };
+    let Some(ready) = crate::try_lock(&READY[Which::Over as usize]).and_then(|r| *r) else { return };
     let window = (scene as usize).wrapping_sub(a.scene);
     if window != crate::page_element::window() || !(0.25..=8.0).contains(&scale) {
         return;
@@ -472,7 +481,7 @@ unsafe extern "system" fn later(hwnd: HWND, _: u32, id: usize, _: u32) {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        let mut r = READY[self.which as usize].lock().unwrap();
+        let mut r = crate::lock(&READY[self.which as usize]);
         if r.is_some_and(|r| r.made == self.ready.made) {
             *r = None;
         }
@@ -595,7 +604,7 @@ pub unsafe fn paint(window: *mut u8, corner: [f32; 2], size: (u32, u32), scale: 
 
 unsafe fn put(a: &Addrs, which: Which, window: *mut u8, corner: [f32; 2], size: (u32, u32), scale: f32, page: &str) -> bool {
     // (Evi's thread only holds it to put a few numbers in)
-    let ready = READY[which as usize].try_lock().ok().and_then(|r| *r);
+    let ready = crate::try_lock(&READY[which as usize]).and_then(|r| *r);
     KEPT.with(|k| {
         let Ok(mut k) = k[which as usize].try_borrow_mut() else { return false };
         let mut newer = ready.is_some_and(|r| k.as_ref().is_none_or(|k| (k.made, k.drawn) != (r.made, r.drawn)));
@@ -625,7 +634,7 @@ const OPENS_WITHIN: Duration = Duration::from_millis(16);
 
 /// The page as last drawn, once it's `page`: waited for when that's on its way
 fn once_drawn(ready: &Mutex<Option<Ready>>, cv: &Condvar, page: &str, most: Duration) -> Option<Ready> {
-    let g = cv.wait_timeout_while(ready.lock().unwrap(), most, |r| r.is_none_or(|r| r.page != page)).unwrap().0;
+    let g = cv.wait_timeout_while(crate::lock(ready), most, |r| r.is_none_or(|r| r.page != page)).unwrap_or_else(|e| e.into_inner()).0;
     g.filter(|r| r.page == page)
 }
 
@@ -686,7 +695,7 @@ unsafe fn copy_newest(cx: *const c_void, which: Which) {
         k.as_ref().map_or(0, |k| k.drawn)
     });
     if of_page {
-        COPIED.lock().unwrap().0 = shown;
+        crate::lock(&COPIED).0 = shown;
         COPIED_CV.notify_all();
     }
 }
@@ -779,6 +788,30 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(10));
         // There already: no wait
         assert!(once_drawn(&R, &CV, "themes", Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn nothing_stays_in_the_frame_once_evis_thread_stops() {
+        /// As it was for the other tests, however this one ends
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                for flag in [&OFF, &OVER_OFF, &REDRAW, &ASKED, &LET_GO[0], &LET_GO[1]] {
+                    flag.store(false, Ordering::Release);
+                }
+                *crate::lock(&READY[Which::Over as usize]) = None;
+            }
+        }
+        drop(Reset);
+        let _reset = Reset;
+        *crate::lock(&READY[Which::Over as usize]) = Some(Ready { page: DIALOG, drawn: 1, ..Default::default() });
+        stop("a test");
+        assert!(OFF.load(Ordering::Acquire) && OVER_OFF.load(Ordering::Acquire));
+        for which in [Which::Page, Which::Over] {
+            assert!(LET_GO[which as usize].load(Ordering::Acquire), "{which:?}'s texture is let go of");
+        }
+        assert!(REDRAW.load(Ordering::Acquire), "Phoenix draws a frame without it");
+        assert!(crate::lock(&READY[Which::Over as usize]).is_none());
     }
 
     unsafe fn first_pixel(dev: &ID3D11Device, t: &ID3D11Texture2D) -> [u8; 4] {

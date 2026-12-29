@@ -39,6 +39,7 @@ pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
 pub(crate) mod messages;
+pub(crate) mod motion;
 pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;

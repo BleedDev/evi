@@ -52,6 +52,12 @@ const TINT_A: u8 = 0x14;
 const KEPT_MAGIC: u32 = 0xa5;
 const CODES: usize = 1 << 18;
 
+// GPUI's PolychromeSprite: a picture
+const SPRITE: usize = 0x60;
+const SPRITE_BOUNDS: usize = 0x30;
+const SPRITE_MASK: usize = 0x40;
+/// From the scene's quads to its pictures (Vec)
+const SPRITES_AFTER_QUADS: usize = 0x78;
 /// From the scene's quads to the scenes inside it (Vec). What fades out at an edge, like a name too long for
 /// its row, is one of its own
 const INNER_AFTER_QUADS: usize = 0x208;
@@ -352,7 +358,7 @@ unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize) -
     }
     if len > cap || cap > most || ptr % 4 != 0 || !readable(ptr, len * size) {
         if !ODD_SCENE.swap(true, Ordering::Relaxed) {
-            log("frame: this Phoenix keeps its scenes elsewhere; plugins' icons in rows that fade out can't be pointed at");
+            log("frame: this Phoenix keeps its pictures elsewhere; plugins' icons stand still, and those in rows that fade out can't be pointed at");
         }
         return None;
     }
@@ -369,6 +375,12 @@ unsafe fn inner_quads(scene: *const u8, depth: u8, out: &mut Vec<*mut u8>) {
             inner_quads(inner, depth - 1, out);
         }
     }
+}
+
+/// Bounds and masks
+unsafe fn sprites<'a>(scene: *const u8) -> Vec<(&'a mut [f32; 4], [f32; 4])> {
+    let Some((ptr, len)) = list(scene, SPRITES_AFTER_QUADS, SPRITE, 1 << 20) else { return vec![] };
+    (0..len).map(|i| (ptr + i * SPRITE) as *mut u8).map(|s| (&mut *s.add(SPRITE_BOUNDS).cast(), rd(s, SPRITE_MASK))).collect()
 }
 
 /// Where the scene keeps its quads: the Vec whose first quads include the window's background
@@ -774,6 +786,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         let bar = (2.0 * scale).round().max(1.0);
         let mut markers: Vec<Marker> = Vec::new();
         let mut icons: Vec<(u32, [f32; 4], [f32; 4], u32)> = Vec::new();
+        let mut strips: Vec<(u32, [f32; 4])> = Vec::new();
         let (mut fresh, mut near) = (0u64, 0u64);
         let moves = moves(scene);
         // Where the boxes are is only worked out while a plugin wants it
@@ -805,6 +818,10 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 wr(q, SOLID + 12, c[3].min(crate::native_rows::tips::UNSEEN));
                 let (bounds, mask) = placed_or_painted(q, moves);
                 icons.push((tag, bounds, mask, rd(q, ORDER)));
+                let shows = bounds[0].max(mask[0]) < (bounds[0] + bounds[2]).min(mask[0] + mask[2]) && bounds[1].max(mask[1]) < (bounds[1] + bounds[3]).min(mask[1] + mask[3]);
+                if shows {
+                    strips.push((tag, rd(q, BOUNDS)));
+                }
                 continue;
             }
             let code = match kept_code(c) {
@@ -840,6 +857,9 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 let (bounds, mask) = placed_or_painted(q, moves);
                 icons.push((tag, bounds, mask, rd(q, ORDER)));
             }
+        }
+        if crate::native_ui::motion::any(&mut strips) {
+            crate::native_ui::motion::play(&strips, &mut sprites(scene));
         }
         // Only the main window has a DM list or a server bar; popped-out chats have headers too
         if listing {

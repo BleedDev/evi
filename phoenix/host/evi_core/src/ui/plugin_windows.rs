@@ -111,6 +111,12 @@ pub(crate) fn pressed_icon(plugin: &str, at: [f32; 4]) {
     note_press(plugin, Anchor::Icon(at));
 }
 
+/// With those about to open, so a plugin that swaps one window for another counts all along
+pub(crate) fn plugins_with_windows() -> Vec<String> {
+    let dialog = dialogs::shown_by();
+    open().windows.iter().map(|w| w.plugin.clone()).chain(dialog).collect()
+}
+
 /// A question of Evi's about this plugin goes over the windows that are open
 pub(crate) fn ask_over(plugin: &str) -> bool {
     let mut open = open();

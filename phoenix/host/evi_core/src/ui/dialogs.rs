@@ -218,6 +218,11 @@ fn show_card(plugin: &str, id: &str) -> bool {
     true
 }
 
+/// The plugin whose dialog is open or about to be
+pub(super) fn shown_by() -> Option<String> {
+    ACTIVE.lock().ok()?.as_ref().map(|d| d.plugin_id.clone())
+}
+
 /// Monotonic generation counter bumped whenever the active plugin dialog changes.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)

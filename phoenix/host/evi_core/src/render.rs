@@ -249,6 +249,10 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
         } else if msg == WM_MOUSEMOVE {
             crate::native_rows::tips::mouse(None);
         }
+        if matches!(msg, WM_MOUSEMOVE | MOUSE_LEFT) {
+            let over_phoenix = msg == WM_MOUSEMOVE && pane.is_none() && !MODAL.load(Ordering::Relaxed);
+            crate::native_ui::motion::mouse(over_phoenix.then(|| lparam_point(lp)));
+        }
     }
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
@@ -523,6 +527,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if let Some(main) = *pages::MAIN.lock().unwrap() {
             subclass(main);
         }
+        crate::native_ui::motion::windows(crate::ui::plugin_windows::plugins_with_windows());
         let mut open = pages::open();
         // Phoenix's own frames say where its settings are (frame.rs): followed exactly. Gone from the
         // frame is closed; scaling and fading, the page does the same in the same frame.
@@ -592,7 +597,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             crate::native_rows::tips::mouse(None);
             None
         };
-        row_tip = tip.and_then(|spot| match crate::native_rows::tips::icon(spot.tag).and_then(crate::native_rows::popup) {
+        row_tip = tip.and_then(|spot| match crate::native_rows::popup(spot.tag) {
             Some(popup) => Some((spot, popup)),
             // The plugin was busy for a moment: what it said last stays
             None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),

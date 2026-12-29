@@ -104,6 +104,10 @@ impl Mark {
                 Some(Self { themed: Some(svg.as_str().into()), ..Self::in_colour(svg, "interactive-text-default", tip)? })
             }
             Image::Svg(svg) => Self::svg(&in_theme(svg), glyph.argb, tip),
+            // Only `native_ui::motion` can move them
+            Image::Frames { svgs, .. } | Image::Cued { svgs, .. } => {
+                Self::glyph(&Glyph { image: Image::Svg(svgs.first()?.clone()), ..glyph.clone() }, text)
+            }
             _ => None,
         }
     }

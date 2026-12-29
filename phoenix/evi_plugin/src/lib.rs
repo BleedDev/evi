@@ -74,6 +74,8 @@
 //! built with a newer `evi_plugin` runs on an older Evi (what that Evi lacks answers "no"), and an
 //! older plugin runs on a newer Evi.
 //!
+//! `docs/phoenix-plugins.md` lists what there is by what you want to do, with an example for most of it.
+//!
 //! Every call is caught: a plugin that panics is logged and stops being called, and Phoenix keeps
 //! running. Build plugins with `panic = "unwind"` (the default) for that to work.
 //!

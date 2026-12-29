@@ -28,7 +28,7 @@ bun run new-plugin my-plugin       # a working plugin to start from
 bun run dev                        # rebuilds as you save, and Discord reloads it
 ```
 
-See [Writing plugins](docs/plugins.md) and [Developing Evi](docs/development.md).
+See [Writing plugins](docs/plugins.md), [Writing plugins for Phoenix](docs/phoenix-plugins.md) (Discord's native client) and [Developing Evi](docs/development.md).
 
 ## Help
 

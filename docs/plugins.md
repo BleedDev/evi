@@ -1,6 +1,6 @@
 # Writing Evi plugins
 
-A complete guide to building an Evi plugin, from an empty folder to a store release. It's written so a person or an AI assistant can follow it start to finish. [Developing Evi](development.md)'s [Writing a plugin](development.md#writing-a-plugin) section is the short version.
+A complete guide to building an Evi plugin, from an empty folder to a store release. It's written so a person or an AI assistant can follow it start to finish. [Developing Evi](development.md)'s [Writing a plugin](development.md#writing-a-plugin) section is the short version. A plugin's part for Phoenix, Discord's native client, is in [its own guide](phoenix-plugins.md).
 
 - [0. Start in a minute](#0-start-in-a-minute)
 - [1. Anatomy](#1-anatomy)

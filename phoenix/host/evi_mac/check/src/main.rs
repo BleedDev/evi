@@ -88,7 +88,7 @@ mod plugins {
         format!("{message} and more than there's room for: {}", "y".repeat(message.len()))
     }
 
-    pub fn gateway(message: &mut [u8]) -> Option<Vec<u8>> {
+    pub fn gateway_on(_connection: usize, message: &mut [u8]) -> Option<Vec<u8>> {
         SEEN.fetch_add(1, Ordering::Relaxed);
         let message = std::str::from_utf8(message).unwrap();
         message.contains("CHANGE").then(|| changed(message).into_bytes())

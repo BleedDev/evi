@@ -346,8 +346,13 @@ unsafe fn quads(scene: *const u8) -> Option<(*mut u8, usize)> {
 /// The lists weren't where they're known to be, so they aren't read any more
 static ODD_SCENE: AtomicBool = AtomicBool::new(false);
 
-/// One of the scene's lists. Its place was only seen in some builds, so its memory is checked first
-unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize) -> Option<(usize, usize)> {
+/// Something past the first in such a list was what only that list has, so its place and its items' size are
+/// right. Until then its memory is checked before it's read: checking all of it for good made Discord lag once
+static INNER_FOUND: AtomicBool = AtomicBool::new(false);
+static SPRITES_FOUND: AtomicBool = AtomicBool::new(false);
+
+/// One of the scene's lists. Its place was only seen in some builds, so its memory is checked until it's `found`
+unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize, found: bool) -> Option<(usize, usize)> {
     if ODD_SCENE.load(Ordering::Relaxed) {
         return None;
     }
@@ -356,7 +361,7 @@ unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize) -
     if len == 0 && cap <= most {
         return None;
     }
-    if len > cap || cap > most || ptr % 4 != 0 || !readable(ptr, len * size) {
+    if len > cap || cap > most || ptr < 0x10000 || ptr % 4 != 0 || !found && !readable(ptr, len * size) {
         if !ODD_SCENE.swap(true, Ordering::Relaxed) {
             log("frame: this Phoenix keeps its pictures elsewhere; plugins' icons stand still, and those in rows that fade out can't be pointed at");
         }
@@ -366,21 +371,35 @@ unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize) -
 }
 
 unsafe fn inner_quads(scene: *const u8, depth: u8, out: &mut Vec<*mut u8>) {
-    let Some((ptr, len)) = list(scene, INNER_AFTER_QUADS, SCENE, 1 << 12) else { return };
-    for inner in (0..len).map(|i| (ptr + i * SCENE) as *const u8) {
-        if let Some((quads, n)) = quads(inner).filter(|&(quads, n)| n > 0 && readable(quads as usize, n * QUAD)) {
+    let found = INNER_FOUND.load(Ordering::Relaxed);
+    let Some((ptr, len)) = list(scene, INNER_AFTER_QUADS, SCENE, 1 << 12, found) else { return };
+    let (mut all, mut past_first) = (true, false);
+    for (i, inner) in (0..len).map(|i| (i, (ptr + i * SCENE) as *const u8)) {
+        if let Some((quads, n)) = quads(inner).filter(|&(quads, n)| n > 0 && (found || readable(quads as usize, n * QUAD))) {
+            if !found {
+                all &= (0..n.min(32)).all(|i| is_quad(quads.add(i * QUAD)));
+                past_first |= i > 0;
+            }
             out.extend((0..n).map(|i| quads.add(i * QUAD)));
         }
         if depth > 0 {
             inner_quads(inner, depth - 1, out);
         }
     }
+    if all && past_first {
+        INNER_FOUND.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Bounds and masks
 unsafe fn sprites<'a>(scene: *const u8) -> Vec<(&'a mut [f32; 4], [f32; 4])> {
-    let Some((ptr, len)) = list(scene, SPRITES_AFTER_QUADS, SPRITE, 1 << 20) else { return vec![] };
+    let Some((ptr, len)) = list(scene, SPRITES_AFTER_QUADS, SPRITE, 1 << 20, SPRITES_FOUND.load(Ordering::Relaxed)) else { return vec![] };
     (0..len).map(|i| (ptr + i * SPRITE) as *mut u8).map(|s| (&mut *s.add(SPRITE_BOUNDS).cast(), rd(s, SPRITE_MASK))).collect()
+}
+
+/// Whether it can be a quad: a known kind of background, and a colour
+unsafe fn is_quad(q: *const u8) -> bool {
+    rd::<u32>(q, BG_TAG) <= 2 && (0..4).all(|k| (0.0..=1.0).contains(&rd::<f32>(q, SOLID + 4 * k)))
 }
 
 /// Where the scene keeps its quads: the Vec whose first quads include the window's background
@@ -419,10 +438,7 @@ unsafe fn learn(scene: *const u8, w: f32, h: f32) -> Option<usize> {
             continue;
         }
         let q = |i: usize| (ptr + i * QUAD) as *const u8;
-        let plausible = (0..len.min(32)).all(|i| {
-            let tag: u32 = rd(q(i), BG_TAG);
-            tag <= 2 && (0..4).all(|k| (0.0..=1.0).contains(&rd::<f32>(q(i), SOLID + 4 * k)))
-        });
+        let plausible = (0..len.min(32)).all(|i| is_quad(q(i)));
         let background = (0..len.min(4)).any(|i| {
             let b: [f32; 4] = rd(q(i), BOUNDS);
             b[0].abs() < 0.5 && b[1].abs() < 0.5 && (b[2] - w).abs() < 1.5 && (b[3] - h).abs() < 1.5
@@ -748,6 +764,9 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
     }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     SCALE.store(scale.to_bits(), Ordering::Relaxed);
+    if let Some(window) = crate::in_frame::window_of(scene as usize) {
+        crate::native_ui::compose::framed(window);
+    }
     let (dw, dh) = (w * scale, h * scale);
     unsafe {
         if QUADS_AT.load(Ordering::Relaxed) == 0 {
@@ -849,7 +868,10 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             markers.push(Marker { id: id_of(code), bounds: rd(q, BOUNDS), mask: rd(q, MASK), order: rd(q, ORDER) });
         }
         let mut inner = Vec::new();
-        inner_quads(scene, 2, &mut inner);
+        // Most have no plugin with anything to find in those
+        if crate::native_rows::tips::any() {
+            inner_quads(scene, 2, &mut inner);
+        }
         for q in inner.into_iter().filter(|&q| rd::<u32>(q, BG_TAG) == 0) {
             let c: [f32; 4] = rd(q, SOLID);
             if let Some(tag) = crate::native_rows::tips::tag_of(c) {
@@ -858,8 +880,8 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 icons.push((tag, bounds, mask, rd(q, ORDER)));
             }
         }
-        if crate::native_ui::motion::any(&mut strips) {
-            crate::native_ui::motion::play(&strips, &mut sprites(scene));
+        if crate::native_ui::motion::any(&mut strips) && crate::native_ui::motion::play(&strips, &mut sprites(scene)) {
+            SPRITES_FOUND.store(true, Ordering::Relaxed);
         }
         // Only the main window has a DM list or a server bar; popped-out chats have headers too
         if listing {
@@ -1343,9 +1365,43 @@ mod tests {
         time("covered");
     }
 
+    /// For the tests that say where the quads are
+    static PLACES: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn scenes_inside_are_known_by_the_quads_past_the_first() {
+        let _alone = lock(&PLACES);
+        QUADS_AT.store(0x6a8 + 1, Ordering::Relaxed);
+        let window = [0.0, 0.0, 800.0, 600.0];
+        // As the quads of a list are
+        #[repr(align(8))]
+        struct Aligned([u8; QUAD]);
+        let good = Aligned(quad(window, window, [0.1, 0.2, 0.3, 1.0], 0.0));
+        let odd = Aligned(quad(window, window, [f32::NAN, 7.0, 0.3, 1.0], 0.0));
+        let mut inner = vec![0usize; 2 * SCENE / 8];
+        let mut scene = [0usize; 0x200];
+        let mut find = |quads: &[&Aligned]| {
+            for (i, q) in quads.iter().enumerate() {
+                let at = (i * SCENE + 0x6a8) / 8;
+                (inner[at], inner[at + 1], inner[at + 2]) = (1, q.0.as_ptr() as usize, 1);
+            }
+            let at = (0x6a8 + INNER_AFTER_QUADS) / 8;
+            (scene[at], scene[at + 1], scene[at + 2]) = (2, inner.as_ptr() as usize, quads.len());
+            let mut out = Vec::new();
+            unsafe { inner_quads(scene.as_ptr().cast(), 2, &mut out) };
+            (out.len(), INNER_FOUND.load(Ordering::Relaxed))
+        };
+        assert_eq!(find(&[&good]), (1, false), "the first says nothing about how big each is");
+        assert_eq!(find(&[&good, &odd]), (2, false), "that's no quad");
+        assert_eq!(find(&[&good, &good]), (2, true));
+        INNER_FOUND.store(false, Ordering::Relaxed);
+        QUADS_AT.store(0, Ordering::Relaxed);
+    }
+
     /// The table in a window where nothing has been scrolled yet is empty, not unreadable
     #[test]
     fn rows_are_where_they_were_painted_until_something_is_scrolled() {
+        let _alone = lock(&PLACES);
         let mut scene = [0usize; 0x200];
         QUADS_AT.store(0x6a8 + 1, Ordering::Relaxed);
         let table = [STILL, [1.0, 0.0, 0.0, 220.0]];

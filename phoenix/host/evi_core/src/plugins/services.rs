@@ -103,10 +103,20 @@ pub(super) fn supported(resource: &Resource) -> bool {
 /// Visit every loaded plugin whose state is unlocked and matches the active account.
 pub(super) fn for_current_plugins(mut visit: impl FnMut(&Loaded, &super::people::People)) -> Option<()> {
     for plugin in &try_snapshot()? {
-        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        let Some(state) = crate::try_lock(&plugin.ctx.people) else { continue };
         if state.current() { visit(plugin, &state); }
     }
     Some(())
+}
+
+/// Everything plugins have registered, by its scope and key. None while one is busy
+pub(crate) fn registered() -> Option<std::collections::HashSet<(u64, NonZeroU64)>> {
+    let mut all = std::collections::HashSet::new();
+    for plugin in &try_snapshot()? {
+        let state = crate::try_lock(&plugin.ctx.people)?;
+        all.extend(state.registry.entries().map(|(key, ..)| (state.scope.0, key)));
+    }
+    Some(all)
 }
 
 /// Phoenix's own views can't load a picture from elsewhere
@@ -351,7 +361,7 @@ impl LocalCommand {
 
 pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, NonZeroU64, Node)> {
     let l = try_by_id(plugin_id)?;
-    let s = l.ctx.people.try_lock().ok()?;
+    let s = crate::try_lock(&l.ctx.people)?;
     if !s.current() {
         return None;
     }
@@ -367,7 +377,7 @@ pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, Non
 pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(Mount, u64, NonZeroU64, Node)>> {
     let g = try_snapshot()?;
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
-    let state = l.ctx.people.try_lock().ok()?;
+    let state = crate::try_lock(&l.ctx.people)?;
     let found = state.registry.entries().find_map(|(key, _, r)| match r {
         Resource::View { at: at @ (Mount::Dialog { id: own } | Mount::Popout { id: own } | Mount::Card { id: own, .. }), root } if own == id && root.widget.style().is_some() => {
             Some((at.clone(), state.scope.0, key, root.clone()))
@@ -577,11 +587,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             Ok(()) => {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
-                let (mut redraws, mut dms) = (false, false);
-                let mut rows = false;
-                let (mut covers, mut follows) = (false, false);
-                let mut shortcut = None;
-                let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
+                let (redraws, dms, rows, covers, follows, shortcut);
+                let ans = {
+                    let mut state = crate::lock(&ctx.people);
                     redraws = redraws_phoenix(&state.registry, &call);
                     dms = changes_dms(&state.registry, &call);
                     (covers, follows) = match &call {
@@ -610,7 +618,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     let (answer, approved) = hotkeys::apply(ctx, &mut state, call);
                     shortcut = approved;
                     answer
-                });
+                };
                 // Windows is asked for its key with nothing locked
                 let ans = match shortcut {
                     Some(approved) => hotkeys::finish(ctx, approved),
@@ -669,7 +677,7 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
         Query::StorageKeys => json!(files(&crate::host::data_dir(&ctx.id).ok_or(Error::Refused)?, key)?),
         Query::Fonts => json!(appearance::fonts()?),
         Query::Themes => json!(files(&crate::data::dir().join("themes"), |f| f.ends_with(".css").then(|| f.to_owned()))?),
-        Query::Setting(key) => ctx.people.lock().map_err(|_| Error::Refused)?.settings.get(&key).cloned().unwrap_or(Value::Null),
+        Query::Setting(key) => crate::lock(&ctx.people).settings.get(&key).cloned().unwrap_or(Value::Null),
         Query::InlineMarks { user, place } => json!(super::people::icons(ctx, user, place)?),
         Query::Entity(lookup) => crate::stores::entity(&lookup)?,
         Query::Entities(batch) => crate::stores::entities(&batch)?,
@@ -732,11 +740,12 @@ fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
 pub(crate) struct Ticket(super::people::Scope);
 impl Ticket {
     pub(crate) fn capture(ctx: &HostCtx) -> Result<Self, Error> {
-        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        let state = crate::lock(&ctx.people);
         state.current().then_some(Self(state.scope)).ok_or(Error::Refused)
     }
     pub(crate) fn valid(self, ctx: &HostCtx) -> bool {
-        ctx.people.lock().is_ok_and(|s| s.current() && self.0 == s.scope)
+        let s = crate::lock(&ctx.people);
+        s.current() && self.0 == s.scope
     }
 }
 
@@ -788,7 +797,7 @@ fn offset(ms: u64) -> Option<i64> {
 pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
     let settings = serde_json::from_str::<Value>(json).unwrap_or(Value::Null);
     let previous = {
-        let Ok(mut state) = ctx.people.lock() else { return };
+        let mut state = crate::lock(&ctx.people);
         state.clear_cache();
         state.menu_rev = state.menu_rev.wrapping_add(1);
         std::mem::replace(&mut state.settings, settings.clone())
@@ -838,7 +847,7 @@ pub(crate) fn panel_changed() {
 fn notify_store_reset(loaded: &[Arc<Loaded>]) {
     for l in loaded {
         let subs: Vec<(u32, evi_plugin::extensions::stores::StoreDomain)> = {
-            let Ok(s) = l.ctx.people.lock() else { continue };
+            let s = crate::lock(&l.ctx.people);
             s.registry
                 .entries()
                 .filter_map(|(_, tag, r)| match r {
@@ -877,7 +886,7 @@ pub(super) fn notify_stores(
     };
     for l in loaded {
         let subs: Vec<(u32, StoreDomain, StoreFilter)> = {
-            let Ok(s) = l.ctx.people.lock() else { continue };
+            let s = crate::lock(&l.ctx.people);
             if !s.current() {
                 continue;
             }
@@ -954,11 +963,7 @@ pub(crate) fn sidebar() -> Option<Option<(dms::Owner, DmList)>> {
     let mut providers = try_snapshot()?;
     providers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     for plugin in &providers {
-        let state = match plugin.ctx.people.try_lock() {
-            Ok(state) => state,
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-            Err(_) => continue,
-        };
+        let state = crate::try_lock(&plugin.ctx.people)?;
         if !state.current() || state.current_user != Some(account) { continue; }
         let candidate = state.registry.entries().filter_map(|(k, _, r)| match r {
             Resource::DmList(list) if !list.sections.is_empty() => Some((k, list)),
@@ -992,7 +997,7 @@ fn reads(r: &Resource) -> (bool, bool) {
 
 /// The same for all a plugin has. Others start and stop without anyone being asked again
 pub(super) fn reads_frames(ctx: &HostCtx) -> (bool, bool) {
-    let Ok(s) = ctx.people.lock() else { return (true, true) };
+    let s = crate::lock(&ctx.people);
     s.registry.entries().map(|e| reads(e.2)).fold((false, false), |all, r| (all.0 || r.0, all.1 || r.1))
 }
 
@@ -1024,9 +1029,7 @@ pub(crate) fn cover_areas_of(id: &str) -> crate::cover::Asked {
 
 pub(crate) fn cover_changed(state: evi_plugin::extensions::cover::CoverState) {
     for l in &snapshot() {
-        let tags: Vec<u32> = l.ctx.people.lock().map_or(Vec::new(), |s| {
-            s.registry.entries().filter_map(|(_, tag, r)| is_cover(r).then_some(tag)).collect()
-        });
+        let tags: Vec<u32> = crate::lock(&l.ctx.people).registry.entries().filter_map(|(_, tag, r)| is_cover(r).then_some(tag)).collect();
         let Some((_call, vt)) = l.enter() else { continue };
         for tag in tags { unsafe { send(vt, &Event::StreamCover { tag, state }) }; }
     }
@@ -1041,7 +1044,7 @@ pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> boo
     let mut all = true;
     let mut still = std::collections::HashSet::new();
     for l in &snapshot() {
-        let Ok(state) = l.ctx.people.try_lock() else {
+        let Some(state) = crate::try_lock(&l.ctx.people) else {
             still.extend(told.keys().filter(|k| k.0 == l.id).cloned());
             all = false;
             continue;
@@ -1079,7 +1082,7 @@ pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, O
     let mut providers = try_snapshot()?;
     providers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     for plugin in &providers {
-        let Ok(state) = plugin.ctx.people.try_lock() else { continue };
+        let Some(state) = crate::try_lock(&plugin.ctx.people) else { continue };
         if let Some(account) = confirmed {
             if !state.current() || state.current_user != Some(account) {
                 continue;
@@ -1111,9 +1114,9 @@ pub(crate) fn hides_typing() -> bool {
     let Some(loaded) = try_snapshot() else { return LAST.load(Ordering::Relaxed) };
     let (mut hides, mut unsure) = (false, false);
     for plugin in &loaded {
-        match plugin.ctx.people.try_lock() {
-            Ok(state) => hides |= state.registry.entries().any(|(_, _, r)| matches!(r, Resource::HideTyping)),
-            Err(_) => unsure = true,
+        match crate::try_lock(&plugin.ctx.people) {
+            Some(state) => hides |= state.registry.entries().any(|(_, _, r)| matches!(r, Resource::HideTyping)),
+            None => unsure = true,
         }
     }
     if !hides && unsure {
@@ -1180,7 +1183,7 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
 }
 
 pub(super) fn listens(ctx: &HostCtx, name: &str) -> bool {
-    ctx.people.lock().is_ok_and(|s| listening(&s, name))
+    listening(&crate::lock(&ctx.people), name)
 }
 
 pub(super) fn listening(s: &super::people::People, name: &str) -> bool {
@@ -1211,7 +1214,7 @@ pub(super) fn deliver(ctx: &HostCtx, vt: *const Vtable, name: &str, bytes: &[u8]
     if !listens(ctx, name) { return; }
     let Some(payload) = Payload::parse(bytes).filter(|p| p.event == name) else { return };
     let (tags, join) = {
-        let Ok(mut s) = ctx.people.lock() else { return };
+        let mut s = crate::lock(&ctx.people);
         if !s.current() { return; }
         let join = voice_join(&mut s, &payload);
         (s.registry.subscriptions(&payload).collect::<Vec<_>>(), join)

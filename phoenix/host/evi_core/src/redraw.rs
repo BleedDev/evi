@@ -70,6 +70,11 @@ pub fn seen(scene: *const u8, size: [f32; 2]) {
     }
 }
 
+/// The main window's `Window`, once a frame of it was seen
+pub fn main_window() -> Option<usize> {
+    Some(WINDOW.load(Ordering::Relaxed)).filter(|w| *w != 0)
+}
+
 /// Whether `everything` does something in this Phoenix
 pub fn ready() -> bool {
     CALL.load(Ordering::Acquire) != 0

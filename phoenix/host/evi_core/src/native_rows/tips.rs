@@ -2,6 +2,7 @@
 //! a background naming it. frame.rs finds those in every finished frame and makes them invisible.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,6 +33,24 @@ pub(crate) struct Icon {
     pub click: Option<Click>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tagged {
+    Icon(Icon),
+    /// Has a tooltip (`services::lines`)
+    Piece(Piece),
+    /// The area to point at for an icon that moves, whose pictures are `Strip` (`native_ui::motion`)
+    Moving(Piece),
+    Strip(Piece),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Piece {
+    pub scope: u64,
+    pub key: NonZeroU64,
+    /// Its position in the row: a plugin's own tags may repeat
+    pub nth: u32,
+}
+
 /// Client pixels: left, top, right, bottom
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spot {
@@ -42,7 +61,19 @@ pub(crate) struct Spot {
 #[derive(Default)]
 struct Tags {
     by_icon: HashMap<(u64, &'static str, usize, Option<Click>), u32>,
-    icons: Vec<Icon>,
+    by_piece: HashMap<Piece, u32>,
+    by_moving: HashMap<Piece, [u32; 2]>,
+    all: Vec<Tagged>,
+}
+
+impl Tags {
+    fn add(&mut self, tagged: Tagged) -> u32 {
+        if self.all.len() + 1 >= TAGS {
+            return 0;
+        }
+        self.all.push(tagged);
+        self.all.len() as u32
+    }
 }
 
 #[derive(Default)]
@@ -92,20 +123,50 @@ pub(super) fn tag(icon: Icon) -> u32 {
     if let Some(&tag) = tags.by_icon.get(&key) {
         return tag;
     }
-    if tags.icons.len() + 1 >= TAGS {
-        return 0;
+    let tag = tags.add(Tagged::Icon(icon));
+    if tag != 0 {
+        tags.by_icon.insert(key, tag);
     }
-    tags.icons.push(icon);
-    let tag = tags.icons.len() as u32;
-    tags.by_icon.insert(key, tag);
     tag
 }
 
-pub(crate) fn icon(tag: u32) -> Option<Icon> {
-    locked(&ICONS).icons.get(tag.checked_sub(1)? as usize).copied()
+pub(crate) fn piece_tag(piece: Piece) -> u32 {
+    let mut tags = locked(&ICONS);
+    if let Some(&tag) = tags.by_piece.get(&piece) {
+        return tag;
+    }
+    let tag = tags.add(Tagged::Piece(piece));
+    if tag != 0 {
+        tags.by_piece.insert(piece, tag);
+    }
+    tag
 }
 
-pub(super) fn background(tag: u32) -> [f32; 4] {
+/// `Tagged::Moving` and `Tagged::Strip`
+pub(crate) fn moving_tags(piece: Piece) -> [u32; 2] {
+    let mut tags = locked(&ICONS);
+    if let Some(&both) = tags.by_moving.get(&piece) {
+        return both;
+    }
+    let both = [Tagged::Moving(piece), Tagged::Strip(piece)].map(|tagged| tags.add(tagged));
+    if !both.contains(&0) {
+        tags.by_moving.insert(piece, both);
+    }
+    both
+}
+
+pub(crate) fn tagged(tag: u32) -> Option<Tagged> {
+    locked(&ICONS).all.get(tag.checked_sub(1)? as usize).copied()
+}
+
+pub(crate) fn icon(tag: u32) -> Option<Icon> {
+    match tagged(tag)? {
+        Tagged::Icon(icon) => Some(icon),
+        Tagged::Piece(_) | Tagged::Moving(_) | Tagged::Strip(_) => None,
+    }
+}
+
+pub(crate) fn background(tag: u32) -> [f32; 4] {
     [HUE, tag as f32 / TAGS as f32, LIGHTNESS, ALPHA]
 }
 
@@ -114,7 +175,7 @@ pub(crate) fn tag_of([h, s, l, a]: [f32; 4]) -> Option<u32> {
     (h.to_bits() == HUE.to_bits() && l.to_bits() == LIGHTNESS.to_bits() && a > 0.0 && a <= ALPHA).then_some((s * TAGS as f32) as u32)
 }
 
-pub(super) fn within([left, top, right, bottom]: [f32; 4], (x, y): (i32, i32)) -> bool {
+pub(crate) fn within([left, top, right, bottom]: [f32; 4], (x, y): (i32, i32)) -> bool {
     let (x, y) = (x as f32, y as f32);
     x >= left && y >= top && x < right && y < bottom
 }
@@ -221,6 +282,16 @@ impl Hover {
 }
 
 pub(crate) fn drawn(spots: Vec<Spot>) {
+    let (mut moving, mut rest) = (vec![], vec![]);
+    for spot in spots {
+        match tagged(spot.tag) {
+            Some(Tagged::Moving(_)) => moving.push(spot),
+            Some(Tagged::Strip(_)) => {}
+            _ => rest.push(spot),
+        }
+    }
+    crate::native_ui::motion::drawn(moving);
+    let spots = rest;
     static SAID: AtomicBool = AtomicBool::new(false);
     if !spots.is_empty() && !SAID.swap(true, Ordering::Relaxed) {
         crate::log("row icons: plugins' icons in Phoenix's rows can be pointed at");

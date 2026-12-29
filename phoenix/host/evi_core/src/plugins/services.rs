@@ -9,10 +9,13 @@ use evi_plugin::{
 use serde_json::{json, Value};
 use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicBool, AtomicU64, Ordering}, sync::Arc};
 
+use crate::{native_rows::tips::Piece, native_ui::motion};
+
 pub(crate) mod appearance;
 pub(crate) mod chats;
 pub(crate) mod choices;
 pub(crate) use choices::alerts_on;
+pub(crate) mod compose;
 pub(crate) mod consent;
 pub(crate) mod discord_ops;
 pub(crate) mod dms;
@@ -58,13 +61,11 @@ pub(super) fn supported(resource: &Resource) -> bool {
         }
         Resource::View { at: Mount::HeaderActions, root } => {
             (crate::native_ui::header::available() || crate::preview::window::on() || cfg!(test))
-                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
-                && panel::supported(root)
+                && lone_icon(root).is_some()
         }
         Resource::View { at: Mount::ComposerActions, root } => {
             (crate::native_ui::composer_actions::available() || cfg!(test))
-                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
-                && panel::supported(root)
+                && lone_icon(root).is_some()
         }
         Resource::View { at: Mount::AboveComposer, root } => {
             (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
@@ -108,6 +109,17 @@ pub(super) fn for_current_plugins(mut visit: impl FnMut(&Loaded, &super::people:
     Some(())
 }
 
+/// Phoenix's own views can't load a picture from elsewhere
+pub(super) fn local(image: &Image) -> bool {
+    let fits = |svg: &String| svg.len() <= 8192;
+    image.valid() && match image {
+        Image::Named(_) => true,
+        Image::Svg(svg) => fits(svg),
+        Image::Frames { svgs, .. } | Image::Cued { svgs, .. } => svgs.iter().all(fits),
+        _ => false,
+    }
+}
+
 /// One launcher per plugin, even if it registers more than one view.
 #[derive(Clone, PartialEq)]
 pub(crate) struct HeaderIcon {
@@ -117,15 +129,32 @@ pub(crate) struct HeaderIcon {
     key: NonZeroU64,
 }
 
+/// `Node::icon` and `Node::row` start with an empty style, which is none either
+fn unstyled(node: &Node) -> Option<&Widget> {
+    node.widget.style().is_none_or(|s| *s == Style::default()).then(|| node.widget.plain())
+}
+
+fn lone_icon(root: &Node) -> Option<&Image> {
+    match unstyled(root)? {
+        Widget::Icon(image) if local(image) => Some(image),
+        _ => None,
+    }
+}
+
+impl HeaderIcon {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.id, piece: Piece { scope: self.scope.0, key: self.key, nth: 0 } }
+    }
+}
+
 fn mount_icons(target: Mount) -> Option<Vec<HeaderIcon>> {
     let mut icons = Vec::new();
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
-            if let Resource::View { at, root: Node { widget: Widget::Icon(image), .. } } = resource {
-                if *at == target {
-                    icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
-                    break;
-                }
+            let Resource::View { at, root } = resource else { continue };
+            if let Some(image) = lone_icon(root).filter(|_| *at == target) {
+                icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
+                break;
             }
         }
     })?;
@@ -147,13 +176,18 @@ pub(crate) struct BarButton {
     pub label: String,
     pub image: Option<Image>,
     pub style: ButtonStyle,
+    pub active: bool,
     pub disabled: bool,
     scope: super::people::Scope,
     key: NonZeroU64,
     node: u32,
+    nth: u32,
 }
 
 impl BarButton {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.plugin, piece: Piece { scope: self.scope.0, key: self.key, nth: self.nth } }
+    }
     pub(crate) fn press(&self) {
         press(self.plugin.clone(), self.scope.0, self.key, self.node);
     }
@@ -164,32 +198,65 @@ pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
     let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || window_input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press, true));
 }
 
-/// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
-fn bar(root: &Node) -> Option<Vec<(u32, &str, Option<&Image>, ButtonStyle, bool)>> {
-    let nodes = match &root.widget {
-        Widget::Stack { horizontal: true, .. } if root.children.len() <= 4 => root.children.as_slice(),
-        Widget::Stack { .. } => return None,
-        _ => std::slice::from_ref(root),
-    };
-    nodes.iter().map(|n| {
-        let (label, image, style, disabled) = match &n.widget {
-            Widget::Button { label, icon, style, active, disabled, .. } => (label.as_str(), icon.as_ref(), if *active { ButtonStyle::Primary } else { *style }, *disabled),
-            Widget::Icon(image) => ("", Some(image), ButtonStyle::Secondary, false),
-            _ => return None,
-        };
-        let drawn = image.is_none_or(|i| matches!(i, Image::Named(_) | Image::Svg(_))) && !(label.trim().is_empty() && image.is_none());
-        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some((n.tag, label, image, style, disabled))
-    }).collect()
+pub(crate) struct Bar {
+    /// One bar with lines between the buttons
+    pub joined: bool,
+    pub buttons: Vec<BarButton>,
 }
 
-pub(crate) fn above_composer() -> Option<Vec<BarButton>> {
+struct Written<'a> {
+    node: u32,
+    label: &'a str,
+    image: Option<&'a Image>,
+    style: ButtonStyle,
+    active: bool,
+    disabled: bool,
+}
+
+/// Whether they're joined, and the buttons. None for what Evi doesn't draw there
+fn bar(root: &Node) -> Option<(bool, Vec<Written<'_>>)> {
+    let mut style = root.widget.style().cloned().unwrap_or_default();
+    let (nodes, gap) = match root.widget.plain() {
+        Widget::Stack { horizontal: true, gap, .. } if root.children.len() <= 4 => (root.children.as_slice(), Some(style.gap.take().unwrap_or(f32::from(*gap)))),
+        Widget::Stack { .. } => return None,
+        _ => (std::slice::from_ref(root), None),
+    };
+    if style != Style::default() {
+        return None;
+    }
+    let buttons = nodes.iter().map(|n| {
+        let written = match unstyled(n)? {
+            Widget::Button { label, icon, style, active, disabled, .. } => Written { node: n.tag, label, image: icon.as_ref(), style: *style, active: *active, disabled: *disabled },
+            Widget::Icon(image) => Written { node: n.tag, label: "", image: Some(image), style: ButtonStyle::Secondary, active: false, disabled: false },
+            _ => return None,
+        };
+        let Written { label, image, .. } = written;
+        let drawn = image.is_none_or(local) && !(label.trim().is_empty() && image.is_none());
+        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some(written)
+    });
+    let buttons = buttons.collect::<Option<Vec<_>>>()?;
+    Some((gap == Some(0.0) && buttons.iter().all(|b| b.style == ButtonStyle::Secondary), buttons))
+}
+
+pub(crate) fn above_composer() -> Option<Vec<Bar>> {
     let mut out = Vec::new();
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
             let Resource::View { at: Mount::AboveComposer, root } = resource else { continue };
-            for (node, label, image, style, disabled) in bar(root).unwrap_or_default() {
-                out.push(BarButton { plugin: plugin.id.clone(), label: label.into(), image: image.cloned(), style, disabled, scope: state.scope, key, node });
-            }
+            let Some((joined, written)) = bar(root).filter(|(_, b)| !b.is_empty()) else { continue };
+            let button = |(nth, w): (u32, Written)| BarButton {
+                plugin: plugin.id.clone(),
+                label: w.label.into(),
+                image: w.image.cloned(),
+                style: w.style,
+                active: w.active,
+                disabled: w.disabled,
+                scope: state.scope,
+                key,
+                node: w.node,
+                nth,
+            };
+            out.push(Bar { joined, buttons: (0..).zip(written).map(button).collect() });
         }
     })?;
     Some(out)
@@ -208,6 +275,9 @@ pub(crate) struct ListButton {
 }
 
 impl ListButton {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.plugin, piece: Piece { scope: self.scope.0, key: self.key, nth: 0 } }
+    }
     pub(crate) fn press(&self) {
         press(self.plugin.clone(), self.scope.0, self.key, self.node);
     }
@@ -225,7 +295,10 @@ fn empty(root: &Node) -> bool {
 /// The icon, tooltip and colours of a button in the server list. Anything else a node can say is refused,
 /// as Evi wouldn't draw it.
 fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
-    let (Widget::Icon(image @ (Image::Named(_) | Image::Svg(_))), Some(style)) = (root.widget.plain(), root.widget.style()) else { return None };
+    let (Widget::Icon(image), Some(style)) = (root.widget.plain(), root.widget.style()) else { return None };
+    if !local(image) {
+        return None;
+    }
     let mut rest = style.clone();
     let mut hover = rest.hover.take().unwrap_or_default();
     let back = rest.background.take().unwrap_or_else(|| Paint::token("background-surface-high", 0xff24_2429));
@@ -371,6 +444,7 @@ fn supports_action(action: &Action) -> bool {
         Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
         Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } | Action::Navigate(_) | Action::OpenProfile(_) => true,
         Action::DiscordOp(op) => discord_ops::supports(op),
+        Action::InsertComposer(_) | Action::ReplaceComposer(_) => crate::native_ui::compose::available(),
         Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
         _ => false,
@@ -469,8 +543,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
             } else {
-                if let Action::DiscordOp(op) = &action {
-                    discord_ops::probed(ctx, op);
+                match &action {
+                    Action::DiscordOp(op) => discord_ops::probed(ctx, op),
+                    Action::InsertComposer(_) | Action::ReplaceComposer(_) => compose::WRITING.may_ask(ctx),
+                    _ => {}
                 }
                 Answer::Ok
             }
@@ -502,6 +578,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let (mut redraws, mut dms) = (false, false);
+                let mut rows = false;
                 let (mut covers, mut follows) = (false, false);
                 let mut shortcut = None;
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
@@ -515,6 +592,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
+                    rows = state.registry.outdates_a_row(&call);
                     match &call {
                         Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id } | Mount::Card { id: dialog_id, .. }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
@@ -550,6 +628,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     }
                     if let Some(key) = dialog_release {
                         crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                    // Not at once: plugins hear of an event before Phoenix does, and these may come by the dozen
+                    if rows {
+                        crate::redraw::soon();
                     }
                     refresh_frames((covers, follows));
                 }
@@ -618,8 +700,10 @@ fn region() -> Option<String> {
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
+        Action::InsertComposer(text) => compose::request(ctx, Some(tag), &text, false),
+        Action::ReplaceComposer(text) => compose::request(ctx, Some(tag), &text, true),
         // Needed Phoenix's accessibility tree (pages.rs)
-        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
+        Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
         Action::Notify { title, body, sticky } => {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }

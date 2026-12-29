@@ -60,7 +60,7 @@ fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
     assert!(accepts(button(1, "17:30, short")) && accepts(row(true, vec![])));
     assert!(accepts(Node::new(1, Widget::Icon(Image::Named("Clock".into())))));
     let four = row(true, (2..6).map(|t| button(t, "x")).collect());
-    assert_eq!(bar(&four).unwrap().iter().map(|b| b.0).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    assert_eq!(bar(&four).unwrap().1.iter().map(|b| b.node).collect::<Vec<_>>(), [2, 3, 4, 5]);
     assert!(accepts(four));
     assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
     assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
@@ -640,7 +640,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
             reply_to: None,
             mention_replied_user: None,
         }))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
 }
 

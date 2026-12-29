@@ -4,12 +4,12 @@ use super::*;
 use crate::{
     gpui_abi::rgb_to_hsla,
     native_rows::{
-        glyph_url,
-        lists::{px, Arena, Div, SHARED_STR_NEW},
+        lists::{fill, px, Arena, Div, SHARED_STR_NEW},
+        tips,
     },
-    plugins::{people::token_argb, services::{self, lines::Line}},
+    plugins::{people::{paint_argb, token_argb}, services::{self, lines::Line}},
 };
-use evi_plugin::extensions::ui::{Glyph, Image, Mount, TextStyle, Widget};
+use evi_plugin::extensions::ui::{Mount, TextStyle, Widget};
 use std::{
     ffi::c_void,
     mem::{transmute, MaybeUninit},
@@ -42,6 +42,17 @@ pub(super) const BODY_XS_MEDIUM: u16 = 13;
 const BODY_XS_SEMIBOLD: u16 = 14;
 pub(super) const BODY_SM_MEDIUM: u16 = 16;
 const BODY_SM_SEMIBOLD: u16 = 17;
+const BODY_MD_SEMIBOLD: u16 = 20;
+/// Its size, line height and weight in the table
+const BODY_MD_SEMIBOLD_ROW: usize = 0x330;
+
+/// 16px. Where Phoenix has something else there, the smaller one
+fn title() -> u16 {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const WANTED: [u32; 4] = [0x4180_0000, 0x41a0_0000, 0, 0x258];
+    let found = FOUND.get_or_init(|| unsafe { ((at(TEXT_STYLES) + BODY_MD_SEMIBOLD_ROW) as *const [u32; 4]).read_unaligned() } == WANTED);
+    if *found { BODY_MD_SEMIBOLD } else { BODY_SM_SEMIBOLD }
+}
 
 pub(super) fn text_group() -> Group {
     Group {
@@ -90,6 +101,14 @@ pub(super) fn hsla(argb: u32) -> [f32; 4] {
     rgb_to_hsla([r, g, b, a])
 }
 
+/// Clips what's in it, and keeps text in one line
+pub(super) unsafe fn cut_off(mut div: Div) -> Div {
+    let truncate: unsafe extern "C" fn(*mut Div, *mut Div) -> *mut Div = transmute(at(TRUNCATE));
+    let mut cut = MaybeUninit::<Div>::uninit();
+    truncate(cut.as_mut_ptr(), &mut div);
+    cut.assume_init()
+}
+
 /// A line of text that ends in dots where there's no room
 pub(super) unsafe fn text(arena: &Arena, value: &str, variant: u16, argb: u32) -> Div {
     let text_variant: unsafe extern "C" fn(*mut Div, *mut Div, u16) -> *mut Div = transmute(at(TEXT_VARIANT));
@@ -131,29 +150,46 @@ fn opaque(rgb: u32) -> u32 {
     0xff00_0000 | rgb
 }
 
-fn picture(image: &Image, argb: u32) -> Option<std::sync::Arc<str>> {
-    glyph_url(&Glyph { image: image.clone(), argb: Some(argb), fallback: None }, 16.0)
-}
-
-unsafe fn line(arena: &Arena, Line { plugin, scope, key, pieces }: Line, padding: [f32; 4]) -> Div {
-    let mut row = flex(arena, 6.0, padding);
-    whole_width(arena.style_mut(&mut row));
+unsafe fn line(arena: &Arena, Line { plugin, scope, key, gap, centred, pieces }: Line, padding: [f32; 4]) -> Div {
+    let mut row = flex(arena, gap, padding);
+    let s = arena.style_mut(&mut row);
+    whole_width(s);
+    if centred {
+        *s.add(0x27c) = 4; // JustifyContent::Center
+    }
     let parent = (&mut row as *mut Div).cast();
-    for piece in pieces {
-        match piece.widget {
+    for (nth, piece) in (0..).zip(pieces) {
+        let tip = services::lines::tip_of(&piece).is_some() && crate::frame::on();
+        let tag = if tip { tips::piece_tag(tips::Piece { scope, key, nth }) } else { 0 };
+        let owner = motion::Owner { plugin: &plugin, piece: tips::Piece { scope, key, nth } };
+        let (side, colour) = (services::lines::icon_size(&piece), services::lines::colour_of(&piece).map(paint_argb));
+        match piece.widget.plain().clone() {
             Widget::Text { value, style, rgb } => {
                 let (variant, token) = match style {
+                    TextStyle::Title => (title(), "text-strong"),
                     TextStyle::Heading => (BODY_SM_SEMIBOLD, "text-strong"),
                     TextStyle::Label => (BODY_XS_SEMIBOLD, "text-default"),
                     TextStyle::Muted => (BODY_XS_MEDIUM, "text-muted"),
                     _ => (BODY_XS_MEDIUM, "text-default"),
                 };
-                let argb = rgb.map_or_else(|| token_argb(&[token, "text-muted"]), opaque);
-                arena.child(parent, &mut text(arena, &value, variant, argb));
+                let argb = colour.or(rgb.map(opaque)).unwrap_or_else(|| token_argb(&[token, "text-muted"]));
+                let mut text = text(arena, &value, variant, argb);
+                if tag != 0 {
+                    fill(arena.style_mut(&mut text), tips::background(tag));
+                }
+                arena.child(parent, &mut text);
             }
             Widget::Icon(image) => {
-                if let Some(url) = picture(&image, token_argb(&["icon-muted"])) {
-                    arena.image_box(parent, &url, 16.0, 0.0);
+                if let Some(art) = motion::art(&image, owner, colour.unwrap_or_else(|| token_argb(&["icon-muted"])), side) {
+                    let mut cell = arena.cell(side, side);
+                    let s = arena.style_mut(&mut cell);
+                    header::flex_none(s);
+                    if tag != 0 {
+                        fill(s, tips::background(tag));
+                    }
+                    arena.child((&mut cell as *mut Div).cast(), &mut art.icon(arena));
+                    art.follow(arena, &mut cell);
+                    arena.child(parent, &mut cell);
                 }
             }
             Widget::Button { label, icon, active, disabled, active_rgb, .. } => {
@@ -163,17 +199,23 @@ unsafe fn line(arena: &Arena, Line { plugin, scope, key, pieces }: Line, padding
                     _ if disabled => token_argb(&["icon-muted"]),
                     _ => token_argb(&["interactive-icon-default", "icon-muted"]),
                 };
-                let url = icon.and_then(|image| picture(&image, argb));
-                if url.is_none() && label.trim().is_empty() {
+                let art = icon.and_then(|image| motion::art(&image, owner, argb, side));
+                if art.is_none() && label.trim().is_empty() {
                     continue;
                 }
                 let mut button = flex(arena, 4.0, [4.0; 4]);
+                if tag != 0 {
+                    fill(arena.style_mut(&mut button), tips::background(tag));
+                }
                 let inside = (&mut button as *mut Div).cast();
-                if let Some(url) = url {
-                    arena.image_box(inside, &url, 16.0, 0.0);
+                if let Some(art) = &art {
+                    arena.child(inside, &mut art.icon(arena));
                 }
                 if !label.is_empty() {
                     arena.child(inside, &mut text(arena, &label, BODY_XS_SEMIBOLD, argb));
+                }
+                if let Some(art) = art {
+                    art.follow(arena, &mut button);
                 }
                 if !disabled {
                     *arena.style_mut(&mut button).add(0x27d) = 5; // CursorStyle::PointingHand

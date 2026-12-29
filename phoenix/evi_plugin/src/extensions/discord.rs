@@ -62,6 +62,9 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DiscordOp {
+    /// Sends a message as the person, under the rules of [`crate::Evi::discord`]: [`crate::Plugin::API`] must list
+    /// `POST /channels/*/messages`, and the person must have said yes to that list (Evi asks once).
+    /// The outcome has the new message's id as `message` and Discord's JSON of it as `body`.
     SendMessage {
         channel: NonZeroU64,
         content: String,
@@ -242,7 +245,8 @@ impl DiscordOp {
         Ok(())
     }
 
-    /// Whether the host typically requires explicit user confirmation before executing this operation.
+    /// Whether the person has to have agreed to this kind of operation. For messages that's one yes to
+    /// `Plugin::API`, not a question for each.
     pub const fn requires_confirmation(&self) -> bool {
         matches!(
             self,

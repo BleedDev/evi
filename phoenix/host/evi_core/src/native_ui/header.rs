@@ -5,24 +5,21 @@
 use super::*;
 use crate::{
     gpui_abi,
-    native_rows::{
-        glyph_url,
-        lists::{px, Arena, Div, CORNER_RADII},
-    },
+    native_rows::lists::{px, Arena, Div, CORNER_RADII},
     plugins::{
         people,
         services::{self, HeaderIcon},
     },
 };
 use evi_plugin::extensions::{
-    ui::{Glyph, Mount},
+    ui::Mount,
     HeaderAnchor, Reply,
 };
 use std::{
     ffi::c_void,
     mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -196,10 +193,6 @@ pub(super) unsafe fn attach_mouse_up(div: &mut Div, press: Box<dyn Fn(HeaderAnch
 /// Logical pixels
 const ICON: f32 = 20.0;
 
-fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
-    glyph_url(&Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None }, ICON)
-}
-
 /// GPUI's `flex_none()`: no growing, no shrinking, basis auto
 pub(super) unsafe fn flex_none(style: *mut u8) {
     style.add(0xf0).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
@@ -234,14 +227,12 @@ pub(super) unsafe fn append_icon_buttons(
     let argb = people::interactive_argb();
     let arena = Arena::get();
     for icon in icons.into_iter().take(8) {
-        let Some(uri) = icon_uri(&icon, argb) else { continue };
+        let Some(art) = motion::art(&icon.image, icon.owner(), argb, ICON) else { continue };
         let mut btn = arena.cell(32.0, 32.0);
         button_style(arena.style_mut(&mut btn));
 
-        let mut inner = arena.cell(ICON, ICON);
-        flex_none(arena.style_mut(&mut inner));
-        arena.push_image((&mut inner as *mut Div).cast(), &uri);
-        arena.child((&mut btn as *mut Div).cast(), &mut inner);
+        arena.child((&mut btn as *mut Div).cast(), &mut art.icon(&arena));
+        art.follow(&arena, &mut btn);
 
         attach_mouse_up(&mut btn, Box::new(move |anchor| {
             if matches!(services::mount_icon_pressed(mount.as_mount(), &icon, anchor), Some(Reply::Pass)) {

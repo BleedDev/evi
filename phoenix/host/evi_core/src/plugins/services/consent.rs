@@ -1,6 +1,6 @@
 //! What a plugin may do once you've said yes. Evi asks one time, keeps the answer for the account
 //! shown, and the plugin's settings have a row to change it.
-use super::{chats, discord_ops, history, rest, review, voice, Ticket};
+use super::{chats, compose, discord_ops, history, rest, review, voice, Ticket};
 use crate::{host::HostCtx, plugins::UiItem};
 use evi_plugin::extensions::Error;
 use std::{
@@ -37,7 +37,7 @@ pub(crate) struct Consent {
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
 }
 
-static ALL: [&Consent; 7] = [&chats::SAVED, &chats::TYPING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS, &discord_ops::SPOTIFY];
+static ALL: [&Consent; 8] = [&chats::SAVED, &chats::TYPING, &compose::WRITING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS, &discord_ops::SPOTIFY];
 
 /// The settings rows of what a plugin was answered on, or may ask
 pub(super) fn rows(ctx: &HostCtx) -> impl Iterator<Item = UiItem> + '_ {
@@ -174,14 +174,14 @@ mod tests {
 
     #[test]
     fn each_question_is_its_own() {
-        assert_eq!(ALL.len(), 7);
+        assert_eq!(ALL.len(), 8);
         assert!(ALL.iter().any(|c| std::ptr::eq(*c, &discord_ops::SPOTIFY)));
         assert_eq!(ALL.iter().fold(0u8, |bits, c| {
             assert!(c.bit.is_power_of_two() && bits & c.bit == 0, "{} shares its bit", c.row);
             bits | c.bit
-        }), 0x7f);
+        }), 0xff);
         for of in [|c: &Consent| c.file, |c: &Consent| c.row, |c: &Consent| c.title] {
-            assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), 7);
+            assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), 8);
         }
         assert!(ALL.iter().all(|c| c.row.starts_with("evi.")));
     }

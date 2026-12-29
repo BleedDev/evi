@@ -247,6 +247,10 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
         } else if msg == WM_MOUSEMOVE {
             crate::native_rows::tips::mouse(None);
         }
+        if matches!(msg, WM_MOUSEMOVE | MOUSE_LEFT) {
+            let over_phoenix = msg == WM_MOUSEMOVE && pane.is_none() && !MODAL.load(Ordering::Relaxed);
+            crate::native_ui::motion::mouse(over_phoenix.then(|| lparam_point(lp)));
+        }
     }
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
         crate::plugins::services::gestures::observe(hwnd, msg, wp.0, lp.0);
@@ -500,6 +504,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut over_unseen: Option<Instant> = None;
     // What's open over a plugin's icon in one of Phoenix's rows
     let mut row_tip: Option<(crate::native_rows::tips::Spot, crate::plugins::people::Popup)> = None;
+    let mut tip_missing = false;
     loop {
         followed = false;
         {
@@ -524,6 +529,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             for t in [over_idle.map(|t| t + KEEP_CANVAS), over_unseen.map(|t| t + OVER_WITHIN)].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             }
+            // The plugin was busy when the mouse came, and nothing else asks it again
+            if tip_missing {
+                wait = wait.min(Duration::from_millis(100));
+            }
             // A pop-up's clock running out (notices.rs)
             for d in [ui.notices_wait(), ui.cards_wait()].into_iter().flatten() {
                 wait = wait.min(d);
@@ -547,6 +556,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         if let Some(main) = *lock(&pages::MAIN) {
             subclass(main);
         }
+        crate::native_ui::motion::windows(crate::ui::plugin_windows::plugins_with_windows());
         let mut open = pages::open();
         // Phoenix's own frames say where its settings are (frame.rs): followed exactly. Gone from the
         // frame is closed; scaling and fading, the page does the same in the same frame.
@@ -616,11 +626,12 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             crate::native_rows::tips::mouse(None);
             None
         };
-        row_tip = tip.and_then(|spot| match crate::native_rows::tips::icon(spot.tag).and_then(crate::native_rows::popup) {
+        row_tip = tip.and_then(|spot| match crate::native_rows::popup(spot.tag) {
             Some(popup) => Some((spot, popup)),
             // The plugin was busy for a moment: what it said last stays
             None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
         });
+        tip_missing = tip.is_some() && row_tip.is_none();
         if open.is_some() || closing.is_some() || chat_dialog && !crate::ui::plugin_windows::any() {
             crate::native_rows::person_menu::close();
         }
@@ -671,6 +682,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
+            ui.rest();
             crate::cover::drawing(crate::cover::Drawn::Nothing);
             *lock(&PANE) = None;
             continue;

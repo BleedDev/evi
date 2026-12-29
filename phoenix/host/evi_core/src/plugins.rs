@@ -25,6 +25,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub(crate) mod people;
 pub(crate) mod registry;
+mod reload;
 pub(crate) mod services;
 
 use crate::host::HostCtx;
@@ -185,6 +186,7 @@ pub(crate) fn watch() {
         std::thread::sleep(Duration::from_secs(1));
         say_stuck();
     });
+    reload::start();
 }
 
 /// A call into a plugin has been running a while. It may hold the plugin's own lock, which reading
@@ -582,12 +584,17 @@ fn sync_locked(settings: &Value) {
         }
         held.retain(|id| installed.iter().any(|p| &p.id == id && pulled(p)));
     }
+    let mut swapped: HashMap<String, PathBuf> = HashMap::new();
     let enabled = |p: &Installed| switched_on(p) && !pulled(p);
     let running: Vec<(String, PathBuf)> = snapshot().iter().map(|l| (l.id.clone(), l.dll.clone())).collect();
     for (id, dll) in &running {
-        if !installed.iter().any(|p| &p.id == id && enabled(p) && &p.dll == dll) {
-            unload_locked(id, installed.iter().any(|p| &p.id == id && !switched_on(p)));
+        if let Some(p) = installed.iter().find(|p| &p.id == id && enabled(p)) {
+            if &p.dll == dll || !reload::accepts(p) {
+                continue;
+            }
+            swapped.insert(id.clone(), dll.clone());
         }
+        unload_locked(id, installed.iter().any(|p| &p.id == id && !switched_on(p)));
     }
     for p in installed.iter().filter(|p| !switched_on(p)) {
         crate::cover::let_go(&p.id);
@@ -596,6 +603,13 @@ fn sync_locked(settings: &Value) {
         if let Err(e) = load_locked(&p.id, &p.dll, HostCtx::new(&p.id)) {
             log(&format!("plugins: {} didn't start: {e}", p.id));
             crate::pulls::report(&p.id, &p.version, "load", &e);
+            if let Some(last) = swapped.get(&p.id) {
+                reload::refuse(p);
+                match load_locked(&p.id, last, HostCtx::new(&p.id)) {
+                    Ok(()) => log(&format!("plugins: {} runs its last build again", p.id)),
+                    Err(e) => log(&format!("plugins: {}'s last build didn't start either: {e}", p.id)),
+                }
+            }
         }
     }
     let mut pending = Vec::new();

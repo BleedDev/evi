@@ -1,0 +1,10 @@
+[package]
+name = "evi_dev"
+version = "0.1.0"
+edition = "2021"
+description = "Builds an Evi for Phoenix plugin as you save, and has the running Phoenix swap it in"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[workspace]

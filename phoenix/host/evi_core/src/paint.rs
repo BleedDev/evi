@@ -13,16 +13,11 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
-#[path = "../../pages/src/fonts.rs"]
-#[allow(dead_code)]
-mod fonts;
-#[path = "../../launcher/src/mana.rs"]
-#[allow(dead_code)]
-mod mana;
-
 use crate::scan::Image;
 
+mod fonts;
 mod glyphs;
+mod mana;
 pub mod rich;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -154,7 +149,7 @@ pub fn tokens(img: &Image, theme: &str) -> Tokens {
     if let Some(start) = img.find_rdata(b"{\n  \"name\": \"Mana\"") {
         let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, 1 << 20) };
         let end = bytes.windows(2).position(|w| w == b"\n}").map_or(bytes.len(), |e| e + 2);
-        let json = mana::ManaJson { file_offset: 0, bytes: bytes[..end].to_vec() };
+        let json = mana::ManaJson { bytes: bytes[..end].to_vec() };
         if let Some(m) = json.colours().get(theme) {
             for (k, v) in m {
                 out.insert(k.clone(), Colour::hex(v));

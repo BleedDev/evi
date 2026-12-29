@@ -37,8 +37,11 @@ const NOTIFY_CALL: usize = 0x0797_28f1;
 const SEND_CALL: usize = 0x0797_2913;
 const DROP_CALL: usize = 0x0797_2924;
 const MARK_LIST_CALL: usize = 0x1206_5c0f;
+#[cfg(test)]
 const LIST_NOTIFY_CALL: usize = 0x1206_5c43;
+#[cfg(test)]
 const LIST_SEND_CALL: usize = 0x1206_5c91;
+#[cfg(test)]
 const LIST_DROP_CALL: usize = 0x1206_5c9f;
 
 /// A Rust `Vec` as Phoenix lays it out (the evidence shows it for both lists)

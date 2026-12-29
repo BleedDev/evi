@@ -122,7 +122,7 @@ mod tests {
         // Unanswered: it's asked, and nothing is read meanwhile
         assert_eq!(check(&ctx), Err(Error::Refused));
         let token = loop {
-            if let Some(r) = &ctx.people.lock().unwrap().review { break r.token; }
+            if let Some(r) = &*ctx.review.lock().unwrap() { break r.token; }
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(start(&ctx, 1, Action::HistorySearch(search.clone())), Err(Error::Refused), "one question at a time");
@@ -136,7 +136,7 @@ mod tests {
         SAVED.set(&ctx, false);
         assert_eq!(check(&ctx), Err(Error::Refused));
         assert_eq!(start(&ctx, 2, Action::HistorySearch(search)), Err(Error::Refused));
-        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(ctx.review.lock().unwrap().is_none());
         assert!(matches!(row(), Some(UiItem::Row { button: Some(b), .. }) if b == "Allow"));
         consent::forget(&ctx.id);
         assert_eq!(SAVED.answer(&ctx), None);

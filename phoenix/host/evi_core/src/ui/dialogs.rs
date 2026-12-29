@@ -232,8 +232,7 @@ pub(crate) fn active() -> Option<DialogState> {
 /// Host backing for `Evi::show(id)` (`open = true`) and `Evi::hide(id)` (`open = false`).
 ///
 /// Opening queues `DialogKind::Pending` and wakes the renderer rather than calling back into
-/// `Vtable::dialog` synchronously, avoiding deadlocks if the plugin holds its own mutex or if
-/// `LOADED` is read-locked on the caller thread.
+/// `Vtable::dialog` synchronously, avoiding a deadlock if the plugin holds its own mutex.
 pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     if plugin_id.is_empty() || !valid_dialog_id(dialog_id) {
         return false;

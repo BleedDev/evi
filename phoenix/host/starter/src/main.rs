@@ -15,70 +15,28 @@
 //!   updates; Evi runs this each time Phoenix starts with it).
 //! - `--heal --watch <pid> <evi> <phoenix>`: waits for the first minute of a Phoenix that starts with
 //!   Evi and notes it when that crashes; after two in a row Evi is left out, and this looks for a
-//!   newer Evi (evi_chain's guard.rs). `--without` instead of `--watch`: Evi was left out. Both do
+//!   newer Evi (evi_shared's guard.rs). `--without` instead of `--watch`: Evi was left out. Both do
 //!   what `--heal` does too, as the Evi that would ask for it crashed or isn't there.
 //! - `--places <Discord.exe> <file> <key>`: finds what Evi's hooks need in that Phoenix build and
-//!   writes where it is to <file> (evi_core/src/places). Evi runs this once per Phoenix build.
+//!   writes where it is to <file> (evi_shared/src/places). Evi runs this once per Phoenix build.
 //! - `--uninstall`: puts every entry back as Discord had it and removes Evi for Phoenix.
 
 #![windows_subsystem = "windows"]
 
 use std::path::{Path, PathBuf};
 
+use evi_shared::{guard, inject, places, update};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::Threading::{CreateProcessW, GetStartupInfoW, ResumeThread, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
 
-#[path = "../../evi_chain/src/inject.rs"]
-#[allow(dead_code)]
-mod inject;
-#[path = "../../evi_chain/src/guard.rs"]
-#[allow(dead_code)]
-mod guard;
 mod entries;
-/// evi_core's own updater, for when Evi crashes Discord before it gets to that
-#[path = "../../evi_core/src/update.rs"]
-#[allow(dead_code)]
-mod update;
-/// What update.rs has from evi_core
-mod data {
-    /// Where Evi's settings are
-    pub fn dir() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Evi")
-    }
-}
-mod tabs {
-    pub mod store {
-        pub fn sha256(bytes: &[u8]) -> String {
-            use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-            let mut out = [0u8; 32];
-            // Not hashed: no release's sha256 is this
-            if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }.is_err() {
-                return "?".repeat(64);
-            }
-            out.iter().map(|b| format!("{b:02x}")).collect()
-        }
-    }
-}
-/// evi_core's own finder: this program has it, as Evi can't start threads where it needs the answers
-#[allow(dead_code)]
-mod places {
-    #[path = "../../../evi_core/src/places/answers.rs"]
-    pub mod answers;
-    #[path = "../../../evi_core/src/places/atlas.rs"]
-    pub mod atlas;
-    #[path = "../../../evi_core/src/places/code.rs"]
-    pub mod code;
-    #[path = "../../../evi_core/src/places/find.rs"]
-    pub mod find;
 
-    /// Below nothing: Phoenix may be waiting for this
-    pub(crate) fn quiet() {}
+pub fn log(line: &str) {
+    inject::log_to(if cfg!(test) { inject::TESTS_LOG } else { inject::LOG }, line);
 }
-
-pub use inject::log;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CORE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evi_core.dll"));
@@ -444,16 +402,20 @@ fn keep_turned_off(data: &Path, answer: &serde_json::Value) -> Result<bool, Stri
     Ok(hooks.iter().any(|h| !had.is_some_and(|b| b.contains(h))))
 }
 
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(20)).user_agent("Evi-Phoenix").build())
+}
+
 /// Asks evi.rest which of Evi's hooks are off. When that's news, the crashes before it don't count any
 /// more: Evi is back at Discord's next start, without the hook.
 fn look_for_turned_off(dir: &Path) -> Result<String, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(20)).user_agent("Evi-Phoenix").build();
-    let r = agent.get("https://evi.rest/v1/phoenix/health").set("Accept", "application/json").call().map_err(|e| format!("couldn't ask what's turned off: {e}"))?;
+    let r = agent().get("https://evi.rest/v1/phoenix/health").set("Accept", "application/json").call().map_err(|e| format!("couldn't ask what's turned off: {e}"))?;
     let mut body = Vec::new();
     r.into_reader().take(8 << 20).read_to_end(&mut body).map_err(|e| e.to_string())?;
     let answer = serde_json::from_slice(&body).map_err(|_| "evi.rest answered without JSON".to_string())?;
-    if !keep_turned_off(&data::dir(), &answer)? {
+    if !keep_turned_off(&update::data_dir(), &answer)? {
         return Ok("nothing new is turned off".into());
     }
     guard::healthy(dir);
@@ -565,7 +527,8 @@ fn find_places(exe: &Path, out: &Path, key: &str) -> Result<(), String> {
     if u64::from_str_radix(key, 16) != Ok(answers::key(atlas.places.iter().copied())) {
         return Err("this starter is for another version of Evi".into());
     }
-    let found = find::find(&atlas, &Program::open(exe)?);
+    // At the usual priority: Phoenix may be waiting for this
+    let found = find::find(&atlas, &Program::open(exe)?, || {});
     let found = found.places.iter().map(|(&was, f)| (was, (f.at, f.sure()))).collect();
     // Whole or not at all: Evi may look while this writes
     let tmp = out.with_extension(format!("{}", std::process::id()));
@@ -880,10 +843,5 @@ mod tests {
         }
         assert!(places::answers::parse(&std::fs::read_to_string(&out).unwrap()).unwrap().len() > 1000);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sha256_is_sha256() {
-        assert_eq!(tabs::store::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

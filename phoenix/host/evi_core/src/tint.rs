@@ -559,7 +559,7 @@ unsafe fn find_row(img: &Image) -> Result<Option<Row>, String> {
 unsafe fn install_row(img: &Image, r: &Row) -> Result<(), String> {
     let cave = alloc_near(img.base).ok_or("no memory near Phoenix's code")? as usize;
     let s = Slots { fn_slot: cave + 0xf00, flag: cave + 0xf08, state: cave + 0xf10, code: cave + 0xf18, danger: cave + 0xf1c, colour: cave + 0xf20, mark: cave + 0xf24, tint: cave + 0xf28 };
-    *(s.fn_slot as *mut usize) = is_tinted as usize;
+    *(s.fn_slot as *mut usize) = is_tinted as *const () as usize;
     *(s.flag as *mut u8) = 0;
     *(s.state as *mut u8) = 1;
     *(s.code as *mut u32) = 0;
@@ -792,7 +792,7 @@ unsafe fn install_old(img: &Image, sites: Sites) -> Result<(), String> {
     let fn_slot = cave + 0xf00;
     let flag = cave + 0xf08;
     let state = cave + 0xf10;
-    *(fn_slot as *mut usize) = is_tinted as usize;
+    *(fn_slot as *mut usize) = is_tinted as *const () as usize;
     *(flag as *mut u8) = 0;
     *(state as *mut u8) = 1;
     STATE_AT.store(state, Ordering::Relaxed);

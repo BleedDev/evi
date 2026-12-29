@@ -10,6 +10,9 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+// Not `evi_core.dll` where it just crashed twice in a row
+use evi_shared::guard;
+pub(crate) use evi_shared::inject;
 use retour::GenericDetour;
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE};
@@ -17,14 +20,6 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     ResumeThread, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
-
-#[path = "../../evi_chain/src/inject.rs"]
-#[allow(dead_code)]
-pub(crate) mod inject;
-/// Not `evi_core.dll` where it just crashed twice in a row
-#[path = "../../evi_chain/src/guard.rs"]
-#[allow(dead_code)]
-mod guard;
 
 type CreateFn = unsafe extern "system" fn(
     HANDLE,

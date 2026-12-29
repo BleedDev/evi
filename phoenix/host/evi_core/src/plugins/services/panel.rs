@@ -48,8 +48,8 @@ pub(in crate::plugins) fn items(ctx: &HostCtx) -> Vec<UiItem> {
     let mut items = Vec::new();
     let Ok(s) = ctx.people.lock() else { return items };
     if !s.current() { return items; }
-    if let Some(v) = &s.viewer { items.push(UiItem::Viewer(v.clone())); }
-    if let Some(review) = &s.review { items.push(UiItem::Review(Box::new(review.clone()))); }
+    items.extend(crate::lock(&ctx.viewer).clone().map(UiItem::Viewer));
+    items.extend(crate::lock(&ctx.review).clone().map(|review| UiItem::Review(Box::new(review))));
     for (key, _, r) in s.registry.entries() {
         match r {
             Resource::View { at: Mount::SettingsPage, root } if root.widget.style().is_some() => {
@@ -77,8 +77,7 @@ pub(crate) fn mount_icon_pressed(
     icon: &HeaderIcon,
     anchor: evi_plugin::extensions::HeaderAnchor,
 ) -> Option<Reply> {
-    let loaded = LOADED.try_read().ok()?;
-    let plugin = loaded.iter().find(|p| p.id == icon.id)?;
+    let plugin = try_by_id(&icon.id)?;
     let (tag, node) = {
         let state = plugin.ctx.people.try_lock().ok()?;
         if state.scope != icon.scope || !state.current() { return None; }
@@ -89,11 +88,12 @@ pub(crate) fn mount_icon_pressed(
         })?;
         found
     };
+    let (_call, vt) = plugin.enter()?;
     if plugin.ctx.steady() {
         plugin.ctx.pressed();
     }
     crate::ui::plugin_windows::pressed(&icon.id, [anchor.left, anchor.top, anchor.right, anchor.bottom]);
-    Some(unsafe { send(plugin.vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
+    Some(unsafe { send(vt, &Event::Input { tag, node, input: Input::Header(anchor), here: here() }) })
 }
 
 #[cfg(test)]
@@ -103,8 +103,7 @@ pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::
 
 /// `meant`: a click on what had been there long enough, or Enter on what Tab had got to that long before
 pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input, meant: bool) {
-    let Ok(g) = LOADED.try_read() else { return };
-    let Some(l) = g.iter().find(|l| l.id == id) else { return };
+    let Some(l) = try_by_id(id) else { return };
     let tag = {
         let Ok(s) = l.ctx.people.lock() else { return };
         if !s.current() || s.scope.0 != scope { return; }
@@ -117,10 +116,11 @@ pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, inp
         found
     };
     if let Some((tag, native)) = tag {
+        let Some((_call, vt)) = l.enter() else { return };
         if meant && input == Input::Press && (!native || l.ctx.steady()) {
             l.ctx.pressed();
         }
-        unsafe { send(l.vt, &Event::Input { tag, node, input, here: here() }) };
+        unsafe { send(vt, &Event::Input { tag, node, input, here: here() }) };
     }
 }
 
@@ -196,8 +196,7 @@ pub(crate) fn run(id: &str, cmd: &Command, text: &str) -> Result<Outcome, String
 
 pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, selected: Option<&LocalCommand>) -> Result<Outcome, String> {
     let call = parse(cmd, text)?;
-    let g = LOADED.try_read().map_err(|_| "Plugin is busy")?;
-    let l = g.iter().find(|l| l.id == id).ok_or("Plugin stopped")?;
+    let l = try_snapshot().ok_or("Plugin is busy")?.into_iter().find(|l| l.id == id).ok_or("Plugin stopped")?;
     let state = l.ctx.people.lock().map_err(|_| "Plugin stopped")?;
     if !state.current() { return Err("Account changed. Try again.".into()); }
     if let Some(selected) = selected {
@@ -209,8 +208,9 @@ pub(super) fn invoke(id: &str, cmd: &Command, text: &str, here: Option<Here>, se
     }
     let event = state.registry.invoke(&cmd.name, call, here).map_err(|_| "Command changed. Try again.")?;
     drop(state);
+    let (_call, vt) = l.enter().ok_or("Plugin stopped")?;
     l.ctx.ran_command();
-    match unsafe { send(l.vt, &event) } {
+    match unsafe { send(vt, &event) } {
         Reply::Command(outcome) => Ok(outcome),
         _ => Err("No reply".into()),
     }
@@ -261,7 +261,7 @@ pub(crate) fn flush(data: &mut crate::data::Data) {
         let Some(ctx) = ctx.upgrade() else { continue };
         if !ticket.valid(&ctx) { continue; }
         let items = crate::plugins::declared(&ctx.id);
-        let Ok(g) = LOADED.try_read() else {
+        let Some(g) = try_snapshot() else {
             complete(&ctx, ticket, tag, Err(Error::Refused));
             continue;
         };

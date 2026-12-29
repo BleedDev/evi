@@ -144,7 +144,7 @@ impl Consent {
         std::thread::Builder::new()
             .name("evi consent".into())
             .spawn(move || {
-                let valid = || ticket.valid(&ctx) && account() == Some(asked_on) && ctx.alive.read().is_ok_and(|alive| *alive);
+                let valid = || ticket.valid(&ctx) && account() == Some(asked_on) && ctx.is_alive();
                 let title = format!("Let {} {}", name(&ctx.id), self.asks);
                 let body = format!("{} This is for the account you're using now. You can change it in its settings.", (self.allowed)(&ctx));
                 let said = review::confirm(&ctx, title, body, "Allow", false).ok().and_then(|q| q.answer(ASK_FOR, valid)).filter(|_| valid());

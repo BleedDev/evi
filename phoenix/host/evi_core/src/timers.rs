@@ -22,7 +22,7 @@ static WAKE: Condvar = Condvar::new();
 /// Sets (or moves) a plugin's timer; `u64::MAX` forgets it. False when it has too many.
 pub fn set(plugin: &str, id: &str, after_ms: u64) -> bool {
     start();
-    let mut g = TIMERS.lock().unwrap();
+    let mut g = crate::lock(&TIMERS);
     g.retain(|t| !(t.plugin == plugin && t.id == id));
     if after_ms == u64::MAX {
         return true;
@@ -42,7 +42,7 @@ pub fn set(plugin: &str, id: &str, after_ms: u64) -> bool {
 
 /// A plugin stopped: its timers go
 pub fn forget(plugin: &str) {
-    TIMERS.lock().unwrap().retain(|t| t.plugin != plugin);
+    crate::lock(&TIMERS).retain(|t| t.plugin != plugin);
 }
 
 fn start() {
@@ -50,14 +50,14 @@ fn start() {
     STARTED.call_once(|| {
         std::thread::spawn(|| loop {
             let due = {
-                let mut g = TIMERS.lock().unwrap();
+                let mut g = crate::lock(&TIMERS);
                 loop {
                     let now = Instant::now();
                     if let Some(i) = g.iter().enumerate().filter(|(_, t)| t.due <= now).min_by_key(|(_, t)| t.due).map(|(i, _)| i) {
                         break g.swap_remove(i);
                     }
                     let wait = g.iter().map(|t| t.due - now).min().unwrap_or(Duration::from_secs(3600));
-                    g = WAKE.wait_timeout(g, wait).unwrap().0;
+                    g = WAKE.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner()).0;
                 }
             };
             // Without the lock: the plugin may set timers while it handles this one

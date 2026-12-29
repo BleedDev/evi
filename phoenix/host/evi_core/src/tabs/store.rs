@@ -6,13 +6,10 @@
 //! does (every file checked against the registry's sha256, the `.evi-store.json` marker, the removed
 //! plugins list, `store-themes.json`, and the settings entries the page sets).
 //!
-//! Everything from evi.rest goes through `api_get`/`fetch_json`, which send this install's id like
-//! Evi's main process (the account link is keyed by it). In previews they block once instead of
-//! running in the background, so every state can be looked at.
+//! Everything from evi.rest goes through net.rs, which caches it and sends this install's id.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -22,18 +19,17 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::data::{self, Data};
-use crate::net::Fetch;
+use crate::net::{api_forget, api_get, api_send, get_bytes, is_unlinked, is_version, ready, set_preview, store_config, Fetch, Kind, LINK_NOTE};
 use crate::paint::{Colour, Rect};
 use crate::ui::{ts, Ui, SWITCH_W};
+use crate::util::{format_ymd, now_ms, time_ago, wic_decode};
 
 // ---- constants --------------------------------------------------------------------------------
 
 const DEFAULT_REGISTRY: &str = "https://evi.rest/registry.json";
-const DEFAULT_API: &str = "https://evi.rest/v1";
 /// The Evi that runs what this installs (Evi on Discord's desktop app), for minEviVersion
 const EVI_VERSION: &str = "3.4.0";
 const STORE_MARKER: &str = ".evi-store.json";
-const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// A Phoenix plugin's DLL, as evi.rest caps it
 const MAX_DLL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REGISTRY_BYTES: u64 = 8 * 1024 * 1024;
@@ -43,33 +39,12 @@ const MAX_IMAGES: usize = 24;
 /// Cards per page: four rows of three, or six of two
 const PAGE_SIZE: usize = 12;
 const NOTES_SHOWN: usize = 3;
-const FRESH: Duration = Duration::from_secs(5 * 60);
 const GOLD: &str = "#f0b232";
 const PINK: &str = "#f23f78";
 const LINK: &str = "#00a8fc";
 const BRAND_TEXT: &str = "#949cf7";
-/// Where linking is: Phoenix can't switch its own pages, so a link button opens the tab and says so
-pub(crate) const LINK_NOTE: &str = "Linking is on Evi’s General page, under Account.";
-
-/// Set while drawing a preview: fetches block once instead of running in the background
-static PREVIEW: AtomicBool = AtomicBool::new(false);
 
 // ---- small shared types -----------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Kind {
-    Plugin,
-    Theme,
-}
-
-impl Kind {
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Kind::Plugin => "plugin",
-            Kind::Theme => "theme",
-        }
-    }
-}
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Perms {
@@ -234,12 +209,12 @@ fn op_key(kind: Kind, id: &str) -> String {
 }
 
 fn set_op(key: &str, op: Op, after: After) {
-    OPS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), (op, after));
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.to_string(), (op, after));
     crate::render::wake();
 }
 
 fn get_op(key: &str) -> Option<Op> {
-    OPS.lock().unwrap().as_ref().and_then(|m| m.get(key)).map(|o| o.0.clone())
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key)).map(|o| o.0.clone())
 }
 
 /// What an install, update or removal is waiting to be told: a confirmation Evi asks for itself
@@ -354,10 +329,6 @@ struct Author {
 
 // ---- evi.rest -----------------------------------------------------------------------------------
 
-fn store_config() -> Value {
-    std::fs::read_to_string(data::dir().join("store.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
-}
-
 /// `registryUrl` in store.json, like Evi's main process, else evi.rest's
 fn registry_url() -> String {
     if std::env::var_os("EVI_STORE_PREVIEW_FAIL").is_some() {
@@ -366,149 +337,9 @@ fn registry_url() -> String {
     store_config().get("registryUrl").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| s.starts_with("https://")).unwrap_or_else(|| DEFAULT_REGISTRY.into())
 }
 
-pub(crate) fn api_base() -> &'static str {
-    static BASE: OnceLock<String> = OnceLock::new();
-    BASE.get_or_init(|| {
-        store_config()
-            .get("apiUrl")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("https://"))
-            .unwrap_or_else(|| DEFAULT_API.into())
-    })
-}
-
-/// This install's id (%APPDATA%\Evi\install-id): what evi.rest links to an account
-pub(crate) fn install_id() -> Option<String> {
-    let s = std::fs::read_to_string(data::dir().join("install-id")).ok()?;
-    let s = s.trim().to_string();
-    (s.len() >= 32 && s.len() <= 40 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(s)
-}
-
-/// evi.rest's refusal for an Evi that isn't linked starts like this
-pub(crate) fn is_unlinked(error: &str) -> bool {
-    error.starts_with("Link this Evi to your Discord account")
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build()
-}
-
-fn describe(e: ureq::Error) -> String {
-    match e {
-        ureq::Error::Status(code, r) => {
-            let text = r.into_string().unwrap_or_default();
-            serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.chars().take(200).collect()))
-                .unwrap_or_else(|| format!("The server answered {code}"))
-        }
-        ureq::Error::Transport(t) => t.to_string(),
-    }
-}
-
-fn read_capped(r: ureq::Response, max: u64) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), max + 1), &mut out).map_err(|e| e.to_string())?;
-    if out.len() as u64 > max {
-        return Err(format!("It's larger than {} MB", max / 1024 / 1024));
-    }
-    Ok(out)
-}
-
-/// A request to evi.rest's API (`path` starts with /), sent as this install like Evi's main process
-pub(crate) fn api_request(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-    let mut r = agent().request(method, &format!("{}{path}", api_base())).set("Accept", "application/json");
-    if let Some(id) = install_id() {
-        r = r.set("X-Evi-Install", &id);
-    }
-    let resp = match body {
-        Some(b) => r.send_json(b),
-        None => r.call(),
-    }
-    .map_err(describe)?;
-    let bytes = read_capped(resp, 8 * 1024 * 1024)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The API answered without JSON".to_string())
-}
-
-/// A request to evi.rest's API with raw bytes as its body (a badge's icon), as this install
-pub(crate) fn api_request_raw(method: &str, path: &str, body: &[u8], content_type: &str) -> Result<Value, String> {
-    let mut r = agent().request(method, &format!("{}{path}", api_base())).set("Accept", "application/json").set("Content-Type", content_type);
-    if let Some(id) = install_id() {
-        r = r.set("X-Evi-Install", &id);
-    }
-    let resp = r.send_bytes(body).map_err(describe)?;
-    let bytes = read_capped(resp, 8 * 1024 * 1024)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The API answered without JSON".to_string())
-}
-
-fn get_bytes(url: &str, max: u64) -> Result<Vec<u8>, String> {
-    let resp = agent().get(url).call().map_err(describe)?;
-    read_capped(resp, max)
-}
-
-struct Cached {
-    at: Instant,
-    json: Option<Fetch<Value>>,
-    bytes: Option<Fetch<Vec<u8>>>,
-}
-
-static CACHE: Mutex<Option<HashMap<String, Cached>>> = Mutex::new(None);
-
-/// A cached GET: the first ask starts it (in a preview, runs it right away), later asks get the
-/// answer; an old answer is shown while a fresh one loads
-fn cached<T: Send + Sync + 'static>(key: &str, pick: fn(&mut Cached) -> &mut Option<Fetch<T>>, load: impl FnOnce() -> Result<T, String> + Send + 'static) -> Fetch<T> {
-    let preview = PREVIEW.load(Ordering::Relaxed);
-    {
-        let mut g = CACHE.lock().unwrap();
-        let map = g.get_or_insert_with(HashMap::new);
-        let e = map.entry(key.to_string()).or_insert_with(|| Cached { at: Instant::now(), json: None, bytes: None });
-        let stale = e.at.elapsed() > FRESH && !matches!(pick(e), Some(Fetch::Loading));
-        if let (Some(f), false) = (pick(e).clone(), stale) {
-            return f;
-        }
-        let shown = pick(e).clone().filter(|f| matches!(f, Fetch::Ready(_))).unwrap_or(Fetch::Loading);
-        *pick(e) = Some(Fetch::Loading);
-        e.at = Instant::now();
-        if !preview {
-            let key = key.to_string();
-            std::thread::spawn(move || {
-                let result = match load() {
-                    Ok(v) => Fetch::Ready(Arc::new(v)),
-                    Err(e) => Fetch::Failed(e),
-                };
-                if let Some(e) = CACHE.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
-                    *pick(e) = Some(result);
-                    e.at = Instant::now();
-                }
-                crate::render::wake();
-            });
-            return shown;
-        }
-    }
-    // A preview has no background: ask now (EVI_STORE_PREVIEW_LOADING shows the loading state instead)
-    if std::env::var_os("EVI_STORE_PREVIEW_LOADING").is_some() {
-        return Fetch::Loading;
-    }
-    let result = match load() {
-        Ok(v) => Fetch::Ready(Arc::new(v)),
-        Err(e) => Fetch::Failed(e),
-    };
-    if let Some(e) = CACHE.lock().unwrap().as_mut().and_then(|m| m.get_mut(key)) {
-        *pick(e) = Some(result.clone());
-    }
-    result
-}
-
-/// GET `path` on evi.rest's API, as this install
-pub(crate) fn api_get(path: &str) -> Fetch<Value> {
-    let p = path.to_string();
-    cached(&format!("api:{path}"), |e| &mut e.json, move || api_request("GET", &p, None))
-}
-
 fn fetch_registry(url: &str) -> Fetch<Value> {
     let u = url.to_string();
-    cached(&format!("registry:{url}"), |e| &mut e.json, move || {
+    crate::net::cached_json(&format!("registry:{url}"), move || {
         // Previews can read a registry from disk, to look at entries evi.rest doesn't have yet
         let bytes = match std::env::var_os("EVI_STORE_PREVIEW_REGISTRY") {
             Some(p) => std::fs::read(p).map_err(|e| e.to_string())?,
@@ -521,7 +352,7 @@ fn fetch_registry(url: &str) -> Fetch<Value> {
 /// An image from `url`, decoded by WIC off the frame: [width LE u32, height LE u32, premultiplied BGRA]
 fn fetch_pixels(url: &str) -> Fetch<Vec<u8>> {
     let u = url.to_string();
-    cached(&format!("pix:{url}"), |e| &mut e.bytes, move || {
+    crate::net::cached_bytes(&format!("pix:{url}"), move || {
         let bytes = get_bytes(&u, MAX_IMAGE_BYTES)?;
         let (w, h, px) = wic_decode(&bytes).ok_or_else(|| "Couldn't read the image".to_string())?;
         let mut out = Vec::with_capacity(8 + px.len());
@@ -533,35 +364,11 @@ fn fetch_pixels(url: &str) -> Fetch<Vec<u8>> {
 }
 
 fn forget_pixels(url: &str) {
-    if let Some(m) = CACHE.lock().unwrap().as_mut() {
-        m.remove(&format!("pix:{url}"));
-    }
-}
-
-/// Forgets a cached answer, so the next ask fetches it again
-pub(crate) fn api_forget(path: &str) {
-    if let Some(m) = CACHE.lock().unwrap().as_mut() {
-        m.remove(&format!("api:{path}"));
-    }
+    crate::net::forget(&format!("pix:{url}"));
 }
 
 fn forget_registry() {
-    if let Some(m) = CACHE.lock().unwrap().as_mut() {
-        m.retain(|k, _| !k.starts_with("registry:"));
-    }
-}
-
-/// A write to evi.rest (stars, follows, the inbox), on its own thread; `done` runs with the answer
-pub(crate) fn api_send(method: &'static str, path: &str, body: Option<Value>, done: impl FnOnce(Result<Value, String>) + Send + 'static) {
-    if PREVIEW.load(Ordering::Relaxed) {
-        // Previews never write to evi.rest
-        return;
-    }
-    let path = path.to_string();
-    std::thread::spawn(move || {
-        done(api_request(method, &path, body));
-        crate::render::wake();
-    });
+    crate::net::forget_where(|k| k.starts_with("registry:"));
 }
 
 // ---- registry -------------------------------------------------------------------------------------
@@ -573,15 +380,6 @@ fn is_id(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
         && b[0] != b'-'
         && b[b.len() - 1] != b'-'
-}
-
-pub(crate) fn is_version(s: &str) -> bool {
-    let (core, pre) = s.split_once('-').map_or((s, None), |(a, b)| (a, Some(b)));
-    let parts: Vec<&str> = core.split('.').collect();
-    !parts.is_empty()
-        && parts.len() <= 4
-        && parts.iter().all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|c| c.is_ascii_digit()))
-        && pre.map_or(true, |p| !p.is_empty() && p.len() <= 32 && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
 }
 
 /// Dotted versions: 1.2 == 1.2.0 < 1.10.0, a prerelease before its release
@@ -957,53 +755,7 @@ fn store_action(rel: &Release, installed: Option<&Installed>) -> Action {
 // ---- installing (main/store.ts install, uninstall, installTheme, uninstallTheme) ---------------------
 
 pub(crate) fn sha256(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    evi_shared::sha256(data)
 }
 
 /// JSON as Evi's main process writes its own files: four spaces
@@ -1024,11 +776,6 @@ fn write_atomic(p: &std::path::Path, text: &[u8]) -> Result<(), String> {
     let tmp = p.with_extension(format!("{}tmp", p.extension().map_or(String::new(), |e| format!("{}.", e.to_string_lossy()))));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, p).map_err(|e| e.to_string())
-}
-
-fn temp_name(id: &str, what: &str) -> std::path::PathBuf {
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    data::dir().join("store-staging").join(format!("{id}-{what}-{n:x}"))
 }
 
 /// The removed plugins list: Evi's updates don't put back a plugin the user removed
@@ -1057,39 +804,6 @@ fn download_verified(name: &str, url: &str, sha: &str, max: u64) -> Result<Vec<u
         ));
     }
     Ok(body)
-}
-
-/// Checks a downloaded manifest against its registry entry (shared/store.ts whyNotManifest)
-fn why_not_manifest(m: &Value, id: &str, rel: &Release) -> Option<String> {
-    let m = m.as_object()?;
-    if m.get("id").and_then(|v| v.as_str()) != Some(id) {
-        return Some(format!("manifest.json is for \"{}\", not \"{id}\"", m.get("id").map_or("".into(), |v| v.to_string())));
-    }
-    if m.get("name").and_then(|v| v.as_str()).map_or(true, |n| n.trim().is_empty()) {
-        return Some("manifest.json has no name".into());
-    }
-    if m.get("main").is_some_and(|v| v.as_str() != Some("index.js")) {
-        return Some("manifest.json must use index.js as its main file".into());
-    }
-    let wants_native = m.get("native").is_some_and(|v| !v.is_null() && v != &json!(false));
-    if wants_native && m.get("native").and_then(|v| v.as_str()) != Some("native.js") {
-        return Some("manifest.json must use native.js as its native file".into());
-    }
-    let lists_native = rel.files.iter().any(|f| f.0 == "native.js");
-    if wants_native && !lists_native {
-        return Some("manifest.json wants native.js but the registry doesn't list it".into());
-    }
-    if !wants_native && lists_native {
-        return Some("the registry lists native.js but manifest.json doesn't use it".into());
-    }
-    let switches = m.get("chromiumSwitches").and_then(|v| v.as_object()).is_some_and(|o| !o.is_empty());
-    if (wants_native || switches) && !rel.native {
-        return Some("the plugin runs outside Discord's page but the registry doesn't mark it native".into());
-    }
-    if perms_of(m.get("permissions")) != rel.perms {
-        return Some("manifest.json's permissions don't match the registry's".into());
-    }
-    None
 }
 
 fn install_plugin(id: String, rel: Release, registry_url: String) -> Result<(String, bool), String> {
@@ -1200,120 +914,7 @@ fn uninstall_theme(id: String) -> Result<String, String> {
     Ok(file)
 }
 
-// ---- images (WIC) ------------------------------------------------------------------------------------
-
-/// PNG, JPEG, GIF (first frame) or WebP to premultiplied BGRA, at most 1600 px on either side
-fn wic_decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    wic_decode_bounded(bytes, 64 * 1024 * 1024, 1600)
-}
-
-pub(crate) fn wic_decode_bounded(bytes: &[u8], max_pixels: u64, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    unsafe {
-        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = f.CreateStream().ok()?;
-        stream.InitializeFromMemory(bytes).ok()?;
-        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
-            return None;
-        }
-        let source: IWICBitmapSource = if w.max(h) > edge {
-            let scaler = f.CreateBitmapScaler().ok()?;
-            let scale = edge as f64 / w.max(h) as f64;
-            w = (w as f64 * scale).round().max(1.) as u32;
-            h = (h as f64 * scale).round().max(1.) as u32;
-            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant).ok()?;
-            windows::core::Interface::cast(&scaler).ok()?
-        } else {
-            windows::core::Interface::cast(&frame).ok()?
-        };
-        let conv = f.CreateFormatConverter().ok()?;
-        conv.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut buf).ok()?;
-        Some((w, h, buf))
-    }
-}
-
-// ---- time and numbers ----------------------------------------------------------------------------------
-
-pub(crate) fn now_ms() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
-}
-
-/// "3 hours ago", "yesterday", "just now" (Intl.RelativeTimeFormat, numeric: auto)
-pub(crate) fn time_ago(at: f64) -> String {
-    let seconds = ((at - now_ms()) / 1000.0).round();
-    for (unit, size) in [("day", 86400.0), ("hour", 3600.0), ("minute", 60.0)] {
-        if seconds.abs() >= size {
-            let n = (seconds / size).round() as i64;
-            if unit == "day" && n == -1 {
-                return "yesterday".into();
-            }
-            if unit == "day" && n == 1 {
-                return "tomorrow".into();
-            }
-            let k = n.unsigned_abs();
-            let u = if k == 1 { unit.to_string() } else { format!("{unit}s") };
-            return if n < 0 { format!("{k} {u} ago") } else { format!("in {k} {u}") };
-        }
-    }
-    "just now".into()
-}
-
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/// 2026-11-14 as "Nov 14, 2026" (dateStyle: medium)
-fn format_ymd(date: &str) -> String {
-    let p: Vec<u32> = date.split('-').filter_map(|x| x.parse().ok()).collect();
-    match p.as_slice() {
-        [y, m, d] if (1..=12).contains(m) => format!("{} {d}, {y}", MONTHS[*m as usize - 1]),
-        _ => date.to_string(),
-    }
-}
-
-/// The local calendar day of an epoch time: (year, month, day)
-pub(crate) fn local_day(ms: f64) -> (i32, u32, u32) {
-    use windows::Win32::Foundation::SYSTEMTIME;
-    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
-    let days = (ms / 86_400_000.0).floor() as i64;
-    let secs = (ms / 1000.0).floor() as i64 - days * 86400;
-    // civil from days (Howard Hinnant)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
-    let y = (yoe + era * 400 + (m <= 2) as i64) as u16;
-    let utc = SYSTEMTIME { wYear: y, wMonth: m, wDayOfWeek: 0, wDay: d, wHour: (secs / 3600) as u16, wMinute: ((secs % 3600) / 60) as u16, wSecond: (secs % 60) as u16, wMilliseconds: 0 };
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() {
-            return (local.wYear as i32, local.wMonth as u32, local.wDay as u32);
-        }
-    }
-    (y as i32, m as u32, d as u32)
-}
-
-pub(crate) fn format_day(day: (i32, u32, u32)) -> String {
-    format!("{} {}, {}", MONTHS[(day.1.clamp(1, 12) - 1) as usize], day.2, day.0)
-}
+// ---- numbers ----------------------------------------------------------------------------------
 
 fn thousands(n: u64) -> String {
     let s = n.to_string();
@@ -1341,11 +942,6 @@ fn write_clipboard(text: &str) {
 }
 
 // ---- the page ---------------------------------------------------------------------------------------
-
-/// Previews have no background thread: fetches block once instead (see `cached`)
-pub(crate) fn set_preview(on: bool) {
-    PREVIEW.store(on, Ordering::Relaxed);
-}
 
 fn d2c(c: Colour) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c.0[0], g: c.0[1], b: c.0[2], a: c.0[3] }
@@ -1420,13 +1016,6 @@ struct Ctx {
     following: Option<Arc<Value>>,
     linked: Option<bool>,
     me: Option<String>,
-}
-
-pub(crate) fn ready(f: Fetch<Value>) -> Option<Arc<Value>> {
-    match f {
-        Fetch::Ready(v) => Some(v),
-        _ => None,
-    }
 }
 
 fn star_key(kind: Kind, id: &str) -> String {
@@ -1587,7 +1176,7 @@ impl Ui {
         let now = Instant::now();
         let reopened = self.tabs.store.last_draw.map_or(true, |t| now.duration_since(t) > Duration::from_secs(2));
         self.tabs.store.last_draw = Some(now);
-        for (key, v) in std::mem::take(&mut *ANSWERS.lock().unwrap()) {
+        for (key, v) in std::mem::take(&mut *ANSWERS.lock().unwrap_or_else(|e| e.into_inner())) {
             if let Some(k) = key.strip_prefix("star:") {
                 self.tabs.store.star_override.insert(k.to_string(), v);
             } else if let Some(slug) = key.strip_prefix("follow:") {
@@ -1595,7 +1184,7 @@ impl Ui {
             }
         }
         let mut afters = Vec::new();
-        if let Some(m) = OPS.lock().unwrap().as_mut() {
+        if let Some(m) = OPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             for (_, after) in m.values_mut() {
                 if *after != After::Nothing {
                     afters.push(std::mem::replace(after, After::Nothing));
@@ -2036,9 +1625,7 @@ impl Ui {
         for p in ["/phoenix/health", "/stars", "/ratings", "/store/home", "/authors", "/me/following", "/link", "/badges"] {
             api_forget(p);
         }
-        if let Some(m) = CACHE.lock().unwrap().as_mut() {
-            m.retain(|k, _| !k.starts_with("api:/plugins/"));
-        }
+        crate::net::forget_where(|k| k.starts_with("api:/plugins/"));
         self.tabs.store.star_override.clear();
         self.tabs.store.following_override.clear();
         self.tabs.store.scanned = None;
@@ -2911,7 +2498,7 @@ impl Ui {
 
     /// Evi's UpdateAll: what has an update, what changed in each, and one question for the ones that need one
     fn store_update_all(&mut self, ctx: &Ctx, kind: Kind, items: &[Item], x: f32, y: f32, w: f32) -> f32 {
-        let (running, result) = UPDATE_ALL.lock().unwrap()[kind_index(kind)].clone();
+        let (running, result) = UPDATE_ALL.lock().unwrap_or_else(|e| e.into_inner())[kind_index(kind)].clone();
         let list = ctx.reg.list(kind);
         let updates: Vec<&Item> = items.iter().filter(|i| i.action == Action::Update).collect();
         let mut cy = y;
@@ -3143,7 +2730,7 @@ impl Ui {
         }
         let ki = kind_index(kind);
         {
-            let mut g = UPDATE_ALL.lock().unwrap();
+            let mut g = UPDATE_ALL.lock().unwrap_or_else(|e| e.into_inner());
             if g[ki].0 {
                 return;
             }
@@ -3179,7 +2766,7 @@ impl Ui {
             } else {
                 format!("Updated {updated}, {} failed: {}", failed.len(), failed.join(", "))
             };
-            UPDATE_ALL.lock().unwrap()[kind_index(kind)] = (false, Some((msg, !failed.is_empty())));
+            UPDATE_ALL.lock().unwrap_or_else(|e| e.into_inner())[kind_index(kind)] = (false, Some((msg, !failed.is_empty())));
             crate::render::wake();
         });
     }
@@ -4281,7 +3868,7 @@ impl Ui {
                     (mine, count)
                 }
             };
-            ANSWERS.lock().unwrap().push((format!("star:{key}"), v));
+            ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push((format!("star:{key}"), v));
         });
     }
 
@@ -4302,7 +3889,7 @@ impl Ui {
                     (following, followers)
                 }
             };
-            ANSWERS.lock().unwrap().push((format!("follow:{s}"), v));
+            ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push((format!("follow:{s}"), v));
             api_forget("/authors");
         });
     }
@@ -4335,9 +3922,7 @@ impl Ui {
         let s = 0.95 + 0.05 * t;
         let r = Rect::new(pane.x + (pane.w - w) / 2.0, pane.y + (pane.h - h) / 2.0, w, h);
         let (cx, cy) = (r.x + w / 2.0, r.y + h / 2.0);
-        unsafe {
-            self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
-        }
+        self.p.set_transform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy });
         for i in 0..6 {
             let f = i as f32;
             self.p.fill(Rect::new(r.x - f, r.y - f + 8.0, r.w + 2.0 * f, r.h + 2.0 * f), 12.0 + f, Colour([0.0, 0.0, 0.0, 0.05 * t]));
@@ -4373,9 +3958,7 @@ impl Ui {
                 self.clicked_any |= self.released;
             }
         }
-        unsafe {
-            self.p.set_transform(&Matrix3x2::identity());
-        }
+        self.p.set_transform(&Matrix3x2::identity());
         if let Some(yes) = choice {
             self.tabs.store.confirm_open = false;
             if yes {
@@ -4392,15 +3975,22 @@ impl Ui {
 mod phoenix_store_tests {
     use super::*;
 
+    /// When this fails: the release changed package.json's version, and `EVI_VERSION` is to follow
+    #[test]
+    fn evi_version_is_package_jsons() {
+        let package: Value = serde_json::from_str(include_str!("../../../../../package.json")).unwrap();
+        assert_eq!(package["version"], EVI_VERSION);
+    }
+
     /// Lists only Phoenix builds, then installs, updates (a live swap) and removes one
     #[test]
+    #[ignore = "needs EVI_PLUGIN pointing at a built plugin DLL"]
     fn installs_updates_and_removes() {
-        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("evi-store-test-{}", std::process::id()));
+        let _env = crate::data::EnvGuard::set(&[("APPDATA", tmp.as_path())]);
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("APPDATA", &tmp);
-        let dll = std::fs::read(std::env::var("EVI_PLUGIN").unwrap_or(r"C:\Users\Public\evi-phoenix\plugins\tgt\release\message_logger.dll".into())).unwrap();
+        let dll = std::fs::read(std::env::var_os("EVI_PLUGIN").unwrap()).unwrap();
         let sha = sha256(&dll);
         let files = json!({
             "manifest.json": { "url": "https://evi.rest/store/plugins/x/manifest.json", "sha256": "a".repeat(64) },

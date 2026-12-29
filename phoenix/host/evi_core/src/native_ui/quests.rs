@@ -180,6 +180,45 @@ impl AdDecisionData {
     }
 }
 
+/// What a route is given by address. It's on the heap and goes with the request's future: that can
+/// still read it after whoever asked has stopped waiting (HTTP_TIMEOUT).
+enum OwnedRouteArgs {
+    Ad(Box<AdDecisionData>),
+    /// The body, and the texts it points into
+    Heartbeat { body: Box<HeartbeatBody>, _texts: [Option<Box<str>>; 2] },
+}
+// SAFETY: the body's pointers are only to `_texts`, which move with it and are never written to
+unsafe impl Send for OwnedRouteArgs {}
+
+impl OwnedRouteArgs {
+    fn empty_ad() -> Self {
+        Self::Ad(Box::new(AdDecisionData::empty()))
+    }
+
+    fn heartbeat(application_id: Option<u64>, stream_key: Option<&str>, terminal: bool, executable_path: Option<&str>) -> Self {
+        let stream_key: Option<Box<str>> = stream_key.map(Box::from);
+        let executable_path: Option<Box<str>> = executable_path.map(Box::from);
+        let body = Box::new(HeartbeatBody {
+            application_id_tag: u64::from(application_id.is_some()),
+            application_id: application_id.unwrap_or(0),
+            stream_key: PhxOptString::from_opt(stream_key.as_deref()),
+            executable_path: PhxOptString::from_opt(executable_path.as_deref()),
+            executable_fingerprint: PhxOptString::none(),
+            terminal: u8::from(terminal),
+            _pad: [0; 7],
+        });
+        Self::Heartbeat { body, _texts: [stream_key, executable_path] }
+    }
+
+    /// Where the route finds it: the same for as long as this lives, wherever this is moved
+    fn address(&self) -> u64 {
+        match self {
+            Self::Ad(ad) => &raw const **ad as u64,
+            Self::Heartbeat { body, .. } => &raw const **body as u64,
+        }
+    }
+}
+
 // Verified `core::panic::Location` layout passed as `arg6` to `Client::spawn` (`0x0c29_25e0`).
 #[repr(C)]
 pub(super) struct PhxLocation {
@@ -325,6 +364,8 @@ impl Drop for KeptClient {
 
 struct QuestOpFuture {
     inner: Option<PhxBoxFuture>,
+    /// What `inner` may still read: `drop` below lets go of `inner` before any field goes
+    _args: Option<OwnedRouteArgs>,
     _client: KeptClient,
     layout: RoutePollLayout,
     tx: Option<SyncSender<Result<(), QuestOpError>>>,
@@ -450,9 +491,12 @@ type ClientSpawnFn = unsafe extern "C" fn(
     *const PhxLocation,
 ) -> *mut u8;
 
+/// Runs the route `build` calls, given the `HttpClient` and the address of `args` (0 without any),
+/// which are kept until Phoenix is done with the future
 fn spawn_route(
     layout: RoutePollLayout,
-    build: impl FnOnce(*const u8) -> PhxBoxFuture,
+    args: Option<OwnedRouteArgs>,
+    build: impl FnOnce(*const u8, u64) -> PhxBoxFuture,
 ) -> Result<(), QuestOpError> {
     let http_off = match FIELDS.get() {
         Some(&(_, http)) if !cfg!(test) && available() => http,
@@ -465,12 +509,13 @@ fn spawn_route(
             return false;
         }
         let http = (arc_inner + http_off) as *const u8;
-        let inner = build(http);
+        let inner = build(http, args.as_ref().map_or(0, OwnedRouteArgs::address));
         if inner.ptr.is_null() || inner.vtable.is_null() {
             return false;
         }
         let wrapper = Box::new(QuestOpFuture {
             inner: Some(inner),
+            _args: args,
             _client: KeptClient::new(arc_inner),
             layout,
             tx: Some(tx),
@@ -663,10 +708,9 @@ pub(crate) fn enroll_quest(quest_id: u64, location: Option<u16>) -> Result<(), Q
         return Err(QuestOpError::unavailable("invalid quest id"));
     }
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
-    let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
+    let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, Some(OwnedRouteArgs::empty_ad()), |http, ad| unsafe {
         // (http, quest id, location twice, ad, two texts that aren't there)
-        call_route(at(ENROLL_ROUTE_FN), [http as u64, quest_id, loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
+        call_route(at(ENROLL_ROUTE_FN), [http as u64, quest_id, loc.into(), loc.into(), ad, 0, 0, 0, 0])
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -685,10 +729,9 @@ pub(crate) fn claim_quest_reward(
     }
     let plat = platform.unwrap_or(DEFAULT_CLAIM_PLATFORM);
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
-    let ad = AdDecisionData::empty();
-    let res = spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
+    let res = spawn_route(RoutePollLayout::ClaimOrVideo, Some(OwnedRouteArgs::empty_ad()), |http, ad| unsafe {
         // (http, quest id, platform twice, location twice, ad, two texts that aren't there)
-        call_route(at(CLAIM_REWARD_ROUTE_FN), [http as u64, quest_id, plat.into(), plat.into(), loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
+        call_route(at(CLAIM_REWARD_ROUTE_FN), [http as u64, quest_id, plat.into(), plat.into(), loc.into(), loc.into(), ad, 0, 0, 0, 0])
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -701,7 +744,7 @@ pub(crate) fn video_progress_quest(quest_id: u64, timestamp_secs: f64) -> Result
     if quest_id == 0 || !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(&timestamp_secs) {
         return Err(QuestOpError::unavailable("invalid quest video progress arguments"));
     }
-    spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
+    spawn_route(RoutePollLayout::ClaimOrVideo, None, |http, _| unsafe {
         call_route(at(VIDEO_PROGRESS_ROUTE_FN), [http as u64, quest_id, timestamp_secs.to_bits()])
     })
 }
@@ -717,17 +760,9 @@ pub(crate) fn heartbeat_quest(
     if quest_id == 0 {
         return Err(QuestOpError::unavailable("invalid quest id"));
     }
-    let body = HeartbeatBody {
-        application_id_tag: u64::from(application_id.is_some()),
-        application_id: application_id.unwrap_or(0),
-        stream_key: PhxOptString::from_opt(stream_key),
-        executable_path: PhxOptString::from_opt(executable_path),
-        executable_fingerprint: PhxOptString::none(),
-        terminal: u8::from(terminal),
-        _pad: [0; 7],
-    };
-    spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
-        call_route(at(HEARTBEAT_ROUTE_FN), [http as u64, quest_id, &raw const body as u64])
+    let args = OwnedRouteArgs::heartbeat(application_id, stream_key, terminal, executable_path);
+    spawn_route(RoutePollLayout::EnrollOrHeartbeat, Some(args), |http, body| unsafe {
+        call_route(at(HEARTBEAT_ROUTE_FN), [http as u64, quest_id, body])
     })
 }
 
@@ -1104,6 +1139,55 @@ mod tests {
         assert_eq!(strong.load(Ordering::Relaxed), 3);
         drop(kept);
         assert_eq!(strong.load(Ordering::Relaxed), 2);
+    }
+
+    /// A request whose caller stopped waiting: what its route was given stays where it was, whole,
+    /// until Phoenix drops the future
+    #[test]
+    fn a_request_keeps_what_its_route_reads() {
+        let strong = AtomicUsize::new(1);
+        // As spawn_route does it: the address is taken first, then the arguments go into the future
+        let start = |args: OwnedRouteArgs| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let address = args.address();
+            let raw = Box::into_raw(Box::new(QuestOpFuture {
+                inner: None,
+                _args: Some(args),
+                _client: unsafe { KeptClient::new(&strong as *const AtomicUsize as usize) },
+                layout: RoutePollLayout::EnrollOrHeartbeat,
+                tx: Some(tx),
+            }));
+            let future = unsafe { &*raw };
+            assert_eq!(future._args.as_ref().map(OwnedRouteArgs::address), Some(address));
+            (raw, address, rx)
+        };
+        let text = |s: &PhxOptString| unsafe { std::str::from_utf8(std::slice::from_raw_parts(s.ptr, s.len)).unwrap().to_owned() };
+
+        let (heartbeat, body, body_rx) = {
+            // The caller's own texts are gone after this
+            let (key, path) = (String::from("call:1:2"), String::from("C:/Games/game.exe"));
+            start(OwnedRouteArgs::heartbeat(Some(456), Some(&key), true, Some(&path)))
+        };
+        let (enroll, ad, ad_rx) = start(OwnedRouteArgs::empty_ad());
+        assert!(matches!(body_rx.recv_timeout(Duration::ZERO), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(strong.load(Ordering::Relaxed), 3);
+
+        unsafe {
+            let body = &*(body as *const HeartbeatBody);
+            assert_eq!((body.application_id_tag, body.application_id, body.terminal), (1, 456, 1));
+            assert_eq!((text(&body.stream_key), text(&body.executable_path)), ("call:1:2".to_owned(), "C:/Games/game.exe".to_owned()));
+            assert_eq!(body.executable_fingerprint.cap, usize::MAX);
+            assert_eq!((*(ad as *const AdDecisionData)).0, AdDecisionData::empty().0);
+
+            // Phoenix is done with them: everything goes, once
+            let done = QUEST_OP_VTABLE.drop_in_place.unwrap();
+            done(heartbeat.cast());
+            done(enroll.cast());
+        }
+        assert_eq!(strong.load(Ordering::Relaxed), 1);
+        for rx in [body_rx, ad_rx] {
+            assert_eq!(rx.try_recv().unwrap().unwrap_err().message, "native quest request cancelled");
+        }
     }
 
     #[test]

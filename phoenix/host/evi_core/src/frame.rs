@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 use retour::GenericDetour;
 
 use crate::cover::Kind;
-use crate::log;
+use crate::{lock, log, try_lock};
 use crate::scan::Image;
 
 // GPUI's Quad (repr(C), 0xa0 bytes), as the overlay builds it
@@ -505,7 +505,7 @@ static LAST_SCENE: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
     let last = LAST_SCENE.swap(0, Ordering::Relaxed);
     if last != 0 {
-        if let Ok(mut s) = STATS.try_lock() {
+        if let Some(mut s) = try_lock(&STATS) {
             if last == scene as usize {
                 s.finish_same += 1;
             } else {
@@ -869,7 +869,7 @@ unsafe fn probe_draw(scene: *mut u8, n: u64, dw: f32, dh: f32, scale: f32, marke
             dots += 1;
         }
     }
-    let Ok(mut st) = STATS.lock() else { return };
+    let mut st = lock(&STATS);
     st.frames += 1;
     st.markers += markers.len() as u64;
     st.fresh += fresh;
@@ -951,7 +951,7 @@ static SETTINGS_LOGS: AtomicU64 = AtomicU64::new(0);
 /// Phoenix builds settings' header: its window is in the frames from here on (Phoenix's UI thread)
 pub fn settings_opening() {
     if !LOOKING.swap(true, Ordering::AcqRel) {
-        if let Ok(mut a) = ASKED.try_lock() {
+        if let Some(mut a) = try_lock(&ASKED) {
             *a = Some((std::time::Instant::now(), 0));
         }
     }
@@ -964,16 +964,16 @@ pub fn settings_closed() {
 
 /// How long settings has been gone from Phoenix's frames, if it is
 pub fn settings_gone_for() -> Option<std::time::Duration> {
-    SETTINGS.lock().unwrap().2.map(|t| t.elapsed())
+    lock(&SETTINGS).2.map(|t| t.elapsed())
 }
 
 pub fn settings_drawn() -> bool {
-    matches!(SETTINGS.lock().unwrap().1, Settings::Drawn { .. })
+    matches!(lock(&SETTINGS).1, Settings::Drawn { .. })
 }
 
 /// Phoenix's settings in its latest frame for a window of `viewport` (device px)
 pub fn settings(viewport: (u32, u32)) -> Settings {
-    let g = SETTINGS.lock().unwrap();
+    let g = lock(&SETTINGS);
     if (g.0[0] - viewport.0 as f32).abs() > 1.0 || (g.0[1] - viewport.1 as f32).abs() > 1.0 {
         return Settings::Unknown;
     }
@@ -1063,7 +1063,7 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, scale: f
     if (size.0 as f32 - dw).abs() > 1.0 || (size.1 as f32 - dh).abs() > 1.0 {
         return;
     }
-    let (Ok(mut g), Ok(mut asked)) = (REST.try_lock(), ASKED.try_lock()) else { return };
+    let (Some(mut g), Some(mut asked)) = (try_lock(&REST), try_lock(&ASKED)) else { return };
     let now = std::time::Instant::now();
     let viewport = [dw, dh];
     if g.as_ref().is_some_and(|r| (r.viewport[0] - dw).abs() > 1.0 || (r.viewport[1] - dh).abs() > 1.0) {
@@ -1101,7 +1101,7 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, scale: f
         crate::pages::settings_at(hwnd, rect, scale);
     }
     let before = {
-        let Ok(mut s) = SETTINGS.try_lock() else { return };
+        let Some(mut s) = try_lock(&SETTINGS) else { return };
         let before = s.1;
         let gone = if state == Settings::Gone { s.2.or(Some(now)) } else { None };
         *s = (viewport, state, gone);

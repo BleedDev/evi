@@ -37,6 +37,7 @@ mod messages;
 pub mod places;
 pub mod plugins;
 mod net;
+pub(crate) mod util;
 mod tabs;
 mod icons;
 pub mod paint;
@@ -73,7 +74,7 @@ mod in_frame;
 pub mod update;
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 use retour::GenericDetour;
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -116,7 +117,25 @@ fn open_log(path: &std::path::Path, most: u64) -> std::io::Result<std::fs::File>
     std::fs::OpenOptions::new().create(true).append(true).share_mode(3).open(path)
 }
 
-/// Says in the log what went wrong and where before a panic takes Phoenix down (release builds abort)
+/// Holds a lock, also one a panic was caught under (`catch_unwind`): that panic cost one call, and
+/// mustn't cost every call after it
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The same without waiting: None only while someone else holds it
+pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Says in the log what went wrong and where, for every panic. One under a `catch_unwind` ends there
+/// and what it guards goes off or is skipped; one that gets as far as an `extern "C"`/`"system"` hook
+/// aborts, as nothing may unwind into Phoenix. Functions Phoenix calls as Rust's would let it through:
+/// those (native_ui/rest.rs, native_ui/requests.rs) do all of Evi's own work under a `catch_unwind`
 fn log_panics() {
     std::panic::set_hook(Box::new(|p| {
         let thread = std::thread::current();
@@ -164,6 +183,21 @@ mod log_tests {
         assert!(text.contains("evi_core: panic on thread") && text.contains("lib.rs:") && text.trim_end().ends_with("on purpose"), "{text}");
         let _ = std::fs::remove_file(&file);
     }
+
+    #[test]
+    fn a_caught_panic_doesnt_cost_the_lock() {
+        let m = Mutex::new(1);
+        let caught = std::panic::catch_unwind(|| {
+            let mut g = lock(&m);
+            *g = 2;
+            panic!("on purpose, holding the lock");
+        });
+        assert!(caught.is_err() && m.is_poisoned());
+        assert_eq!(*lock(&m), 2);
+        assert_eq!(try_lock(&m).map(|g| *g), Some(2));
+        let _held = lock(&m);
+        assert!(try_lock(&m).is_none(), "someone holds it");
+    }
 }
 
 // Phoenix's internal functions use the platform calling convention for these
@@ -198,7 +232,8 @@ fn evi_row(page: u8) -> Option<&'static str> {
 
 /// Who asks for which page's name (trace, 2026-12-17): to find where Phoenix's settings names the
 /// page it's showing, so Evi hears of a page switch from Phoenix itself. Per caller (return
-/// address, RVA): the pages it asked for, and the last one
+/// address, RVA): the pages it asked for, and the last one. Only in probe mode (`frame::probe`: a
+/// file named `probe` beside the DLL), for finding that place again in a new Phoenix build
 static LABEL_CALLERS: Mutex<Vec<(usize, Vec<u8>, u8)>> = Mutex::new(Vec::new());
 static LABEL_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -218,7 +253,7 @@ fn stack_rvas(base: usize) -> String {
 fn label_trace(page: u8, ret: usize) {
     let base = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.map_or(0, |h| h.0 as usize);
     let rva = ret.wrapping_sub(base);
-    let Ok(mut g) = LABEL_CALLERS.try_lock() else { return };
+    let Some(mut g) = try_lock(&LABEL_CALLERS) else { return };
     let say = |m: String| {
         if LABEL_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
             log(&m);
@@ -389,7 +424,7 @@ extern "system" fn sidebar_hook(
     if !path.is_null() && len < 4096 {
         let s = unsafe { std::slice::from_raw_parts(path, len) };
         let s = String::from_utf8_lossy(s).into_owned();
-        let mut r = ROUTE.lock().unwrap();
+        let mut r = lock(&ROUTE);
         if *r != s {
             log(&format!("settings route: {s}"));
             *r = s;

@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::data;
-use crate::net::Fetch;
+use crate::net::{api_forget, api_get, api_send, is_unlinked, set_preview, Fetch, Kind, LINK_NOTE};
 use crate::paint::{Colour, Rect};
-use crate::tabs::store::{api_forget, api_get, api_send, format_day, is_unlinked, local_day, now_ms, set_preview, time_ago, Kind, LINK_NOTE};
 use crate::ui::{ts, Ui};
+use crate::util::{format_day, local_day, now_ms, time_ago};
 
 /// shared/notifications.ts MAX_NOTIFICATIONS
 const MAX: usize = 100;
@@ -224,7 +224,7 @@ impl Ui {
 
     /// Takes evi.rest's answers in; returns whether one is still on its way
     fn inbox_fetch(&mut self, preview: Option<&str>) -> bool {
-        if let Some(v) = self.tabs.inbox.answer.lock().unwrap().take() {
+        if let Some(v) = crate::lock(&self.tabs.inbox.answer).take() {
             self.tabs.inbox.server = parse_notes(v.get("notifications"));
         }
         let answer = match preview {
@@ -285,7 +285,7 @@ impl Ui {
             let answer = self.tabs.inbox.answer.clone();
             api_send("POST", "/me/notifications/read", Some(json!({})), move |result| {
                 if let Ok(v) = result {
-                    *answer.lock().unwrap() = Some(v);
+                    *crate::lock(&answer) = Some(v);
                     api_forget(PATH);
                 }
             });

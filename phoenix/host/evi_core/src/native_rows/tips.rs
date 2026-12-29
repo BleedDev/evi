@@ -47,6 +47,8 @@ struct Tags {
 
 #[derive(Default)]
 struct Hover {
+    /// Nothing draws popups or tells plugins of clicks any more: no icon is one to point at
+    stopped: bool,
     /// Since when each is where it is
     spots: Vec<(Spot, Instant)>,
     mouse: Option<(i32, i32)>,
@@ -118,7 +120,15 @@ pub(super) fn within([left, top, right, bottom]: [f32; 4], (x, y): (i32, i32)) -
 }
 
 impl Hover {
+    /// A press that was taken is still taken to its end: Phoenix never heard it begin
+    fn stop(&mut self) {
+        *self = Hover { stopped: true, down: self.down, popup_held: self.popup_held, ..Hover::default() };
+    }
+
     fn drawn(&mut self, spots: Vec<Spot>, now: Instant) {
+        if self.stopped {
+            return;
+        }
         let since = |s: &Spot| self.spots.iter().find(|(old, _)| old == s).map_or(now, |(_, t)| *t);
         self.spots = spots.into_iter().map(|s| (s, since(&s))).collect();
     }
@@ -222,6 +232,11 @@ pub(crate) fn drawn(spots: Vec<Spot>) {
         drop(hover);
         crate::render::wake();
     }
+}
+
+/// Evi's render thread is gone for good: the mouse over the rows is Phoenix's
+pub(crate) fn stop() {
+    locked(&HOVER).stop();
 }
 
 /// A drag that began elsewhere stays Phoenix's
@@ -468,5 +483,24 @@ mod tests {
         assert_eq!(h.release(2, first, at(2000), within), None, "let go elsewhere");
         h.drawn(vec![spot(1, 10.0), spot(2, 50.0)], at(2000));
         assert!(!h.press(first, at(2100), clickable), "the list moved");
+    }
+
+    #[test]
+    fn no_icon_takes_the_mouse_once_nothing_draws() {
+        let spot = Spot { tag: 1, bounds: [100.0, 50.0, 116.0, 66.0] };
+        let start = Instant::now();
+        let later = start + STEADY;
+        let mut h = Hover { mouse: Some((108, 55)), ..Hover::default() };
+        h.drawn(vec![spot], start);
+        h.update(start);
+        h.popup_is(1, vec![[100.0, 50.0, 200.0, 90.0]], true, start);
+        assert!(h.press((108, 55), later, |_| true) && h.on_popup());
+        h.stop();
+        assert!(h.down == Some(1) && h.over.is_none() && !h.on_popup() && !h.hand, "only the press at hand is still Evi's");
+        // Phoenix's frames go on
+        h.drawn(vec![spot], start);
+        assert!(!h.press((108, 55), later, |_| true) && h.down.is_none());
+        h.mouse = Some((108, 55));
+        assert!(!h.update(later) && h.over.is_none());
     }
 }

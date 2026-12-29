@@ -236,7 +236,7 @@ fn download(id: u64) -> bool {
     if fresh() {
         return false;
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).user_agent("Evi-Phoenix").build();
+    let agent = crate::net::agent_fast();
     let text = match agent.get(&url(id)).call() {
         Ok(r) => {
             let mut s = String::new();
@@ -304,11 +304,11 @@ fn offer(id: u64) -> bool {
     if !known(id) || std::fs::read_to_string(&sent).is_ok_and(|v| v == VERSION) {
         return true;
     }
-    let Some(install) = crate::tabs::store::install_id() else { return true };
+    let Some(install) = crate::net::install_id() else { return true };
     // Not there, or not all of them: the build's answers were shipped with this Evi
     let Some(text) = std::fs::read_to_string(path).ok().filter(|t| read(id, t).complete) else { return true };
     let base = std::env::var("EVI_SCANS_API").unwrap_or_else(|_| "https://evi.rest/v1".into());
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build();
+    let agent = crate::net::agent();
     let r = agent.put(&format!("{base}/admin/phoenix-scans/{id:016x}")).set("X-Evi-Install", &install).set("Content-Type", "text/plain; charset=utf-8").send_string(&text);
     match r {
         Ok(_) => crate::log(&format!("scans: published {} answers for Phoenix build {id:016x} on evi.rest", text.lines().filter(|l| !l.starts_with('#')).count())),
@@ -363,9 +363,8 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// The tests below set LOCALAPPDATA and the URLs for the whole process: one at a time
-    use crate::data::TEST_APPDATA as ENV;
+    use crate::data::EnvGuard;
 
     #[test]
     fn lines_round_trip() {
@@ -378,15 +377,16 @@ mod tests {
 
     /// What the next start of Evi would have: nothing read yet
     fn restart() {
-        *STORE.lock().unwrap() = None;
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// A folder of its own as %LOCALAPPDATA%, and where build `id`'s answers go in it
-    fn place(name: &str, id: u64) -> (PathBuf, PathBuf) {
+    /// A folder of its own as %LOCALAPPDATA% (while the guard is kept), and where build `id`'s
+    /// answers go in it
+    fn place(name: &str, id: u64) -> (EnvGuard, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("evi-{name}-test-{}", std::process::id()));
-        std::env::set_var("LOCALAPPDATA", &root);
+        let env = EnvGuard::set(&[("LOCALAPPDATA", root.as_path())]);
         std::fs::create_dir_all(root.join(r"Evi\phoenix\scans")).unwrap();
-        (root, file(id).unwrap())
+        (env, root, file(id).unwrap())
     }
 
     /// The builds shipped as known are so for this Evi version. When this fails: run `probe` on them
@@ -406,9 +406,8 @@ mod tests {
     /// "Not there" counts from this version only, and lists too long to keep aren't read (nor stay)
     #[test]
     fn old_nothings_and_long_lists_are_left_out() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let id = 0x3333_0000_0000_0001u64;
-        let (root, path) = place("scans-old", id);
+        let (_env, root, path) = place("scans-old", id);
         let long = line(id, "calls:1", &vec![0x7ec9a6a; MOST + 1]);
         std::fs::write(&path, format!("{id:016x} rdata:01 -\n{id:016x} rdata:02 5\n{long}\n# by 0.0.1\n{id:016x} rdata:03 -\n# by {VERSION}\n{id:016x} rdata:04 -\n{id:016x} rdata:05 1,2")).unwrap();
         restart();
@@ -432,9 +431,8 @@ mod tests {
     /// A build is known once a whole start looked for everything, not after its first answer
     #[test]
     fn known_after_a_whole_start() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let id = 0x3333_0000_0000_0002u64;
-        let (root, path) = place("scans-known", id);
+        let (_env, root, path) = place("scans-known", id);
         restart();
         assert!(!known(id));
         assert!(get(id, "rdata:01", |_| true, Vec::new).is_empty());
@@ -462,10 +460,9 @@ mod tests {
     /// once it's on again its places still are, and only then are the answers whole
     #[test]
     fn known_with_a_hook_turned_off() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let img = unsafe { crate::scan::Image::current() }.unwrap();
         let id = img.id;
-        let (root, path) = place("scans-off", id);
+        let (_env, root, path) = place("scans-off", id);
         crate::pulls::turn_off("tint", id);
         for start in 1..=2 {
             restart();
@@ -498,9 +495,8 @@ mod tests {
     /// An answer kept that doesn't fit Phoenix's bytes is searched for again, and the new one kept
     #[test]
     fn wrong_answers_are_replaced() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let id = 0x3333_0000_0000_0003u64;
-        let (root, path) = place("scans-wrong", id);
+        let (_env, root, path) = place("scans-wrong", id);
         std::fs::write(&path, format!("# by {VERSION}\n{id:016x} rdata:01 5\n# complete {id:016x} {VERSION}\n")).unwrap();
         restart();
         // (only asked whether it's kept, nothing is searched for)
@@ -519,28 +515,27 @@ mod tests {
     /// After a scan, the answers go to evi.rest's admin route with this install's id, once per build
     #[test]
     fn answers_offered_once() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, BufReader, Read, Write};
         let root = std::env::temp_dir().join(format!("evi-upload-test-{}", std::process::id()));
         let data = root.join("appdata");
+        let local = root.join("local");
+        let mut env = EnvGuard::set(&[("APPDATA", data.as_path()), ("LOCALAPPDATA", local.as_path())]);
         std::fs::create_dir_all(data.join("Evi")).unwrap();
         let install = "0123456789abcdef0123456789abcdef";
         std::fs::write(data.join(r"Evi\install-id"), install).unwrap();
-        std::env::set_var("APPDATA", &data);
         let id = 0x2222_3333_4444_5555u64;
-        let scans = root.join(r"local\Evi\phoenix\scans");
+        let scans = local.join(r"Evi\phoenix\scans");
         std::fs::create_dir_all(&scans).unwrap();
         let answers = format!("# by {VERSION}\n{id:016x} rdata:6869 1a2b\n# complete {id:016x} {VERSION}\n");
         std::fs::write(scans.join(format!("{id:016x}.txt")), &answers).unwrap();
         // (what an older Evi left after offering its own answers)
         std::fs::write(scans.join(format!("{id:016x}.sent")), "").unwrap();
         // evi.rest can't be reached at first: that isn't "sent"
-        std::env::set_var("EVI_SCANS_API", "http://127.0.0.1:9");
-        std::env::set_var("LOCALAPPDATA", root.join("local"));
+        env.put("EVI_SCANS_API", "http://127.0.0.1:9");
         restart();
         assert!(!offer(id));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::env::set_var("EVI_SCANS_API", format!("http://{}", listener.local_addr().unwrap()));
+        env.put("EVI_SCANS_API", format!("http://{}", listener.local_addr().unwrap()));
         let got = std::thread::spawn(move || {
             let (c, _) = listener.accept().unwrap();
             let mut r = BufReader::new(c.try_clone().unwrap());
@@ -560,8 +555,6 @@ mod tests {
             write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             (head, String::from_utf8(body).unwrap())
         });
-        // LOCALAPPDATA is read by local_dir(); the download test sets it too, so set it right before
-        std::env::set_var("LOCALAPPDATA", root.join("local"));
         assert!(offer(id));
         let (head, body) = got.join().unwrap();
         assert_eq!(head[0], format!("PUT /admin/phoenix-scans/{id:016x} HTTP/1.1"));
@@ -578,12 +571,11 @@ mod tests {
     /// and a build it has nothing for stays unknown
     #[test]
     fn answers_from_evi_rest() {
-        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, BufReader, Write};
         let dir = std::env::temp_dir().join(format!("evi-scans-test-{}", std::process::id()));
-        std::env::set_var("LOCALAPPDATA", &dir);
+        let mut env = EnvGuard::set(&[("LOCALAPPDATA", dir.as_path())]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::env::set_var("EVI_SCANS_BASE", format!("http://{}", listener.local_addr().unwrap()));
+        env.put("EVI_SCANS_BASE", format!("http://{}", listener.local_addr().unwrap()));
         let (id, other) = (0x1234_5678_9abc_def0u64, 0x0fed_cba9_8765_4321u64);
         let (older, cut) = (0x1234_5678_9abc_def1u64, 0x1234_5678_9abc_def2u64);
         restart();

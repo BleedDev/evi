@@ -10,23 +10,91 @@ use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use evi_plugin::{Bytes, FetchDone, Host, RawRequest, RawResponse, Sink, Str, ABI};
 
 use crate::log;
 
-/// A running plugin, as its host functions see it (their `ctx`)
+struct GateState {
+    alive: bool,
+    active: usize,
+}
+
+/// Counts the calls running in a plugin, so its DLL goes only once they've all returned. Nothing is
+/// locked while a call runs, and nobody waits to get in: a call made from inside another one can't
+/// hang when the plugin is stopped meanwhile.
+pub struct CallGate {
+    state: Mutex<GateState>,
+    idle: Condvar,
+}
+
+/// A call into a plugin under way: its DLL stays until this is dropped
+#[must_use]
+pub struct CallGuard<'a>(&'a CallGate);
+
+impl CallGate {
+    fn new() -> Self {
+        Self { state: Mutex::new(GateState { alive: true, active: 0 }), idle: Condvar::new() }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        crate::lock(&self.state).alive
+    }
+
+    /// None once the plugin is stopping, at once
+    pub fn enter(&self) -> Option<CallGuard<'_>> {
+        let mut s = crate::lock(&self.state);
+        if !s.alive {
+            return None;
+        }
+        s.active += 1;
+        Some(CallGuard(self))
+    }
+
+    /// Lets no more calls in, and waits for the ones running. Never from inside one of them
+    pub fn close_and_wait(&self) {
+        let mut s = crate::lock(&self.state);
+        s.alive = false;
+        while s.active > 0 {
+            s = self.idle.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = crate::lock(&self.0.state);
+        s.active -= 1;
+        if s.active == 0 && !s.alive {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// A running plugin, as its host functions see it (their `ctx`).
+///
+/// Its locks: `people` comes first, then at most one of the leaves (`hotkeys`, `viewer`, `review`,
+/// `tiles`, `choices`, `sound`), and never `people` with a leaf held. Both are held together only
+/// where a leaf's change has to be for the account `people` says is shown. None of them is held over
+/// a call into the plugin, waiting for a thread or a file, or the drop of a hotkey's `Binding`.
 pub struct HostCtx {
     pub id: String,
-    /// False once the plugin is stopping: late web answers aren't passed on. A callback in progress
-    /// holds it read, so stopping waits for that callback to return.
-    pub alive: RwLock<bool>,
+    /// Closed once the plugin is stopping: late web answers aren't passed on, and stopping waits for
+    /// the calls that run
+    gate: CallGate,
     /// Sites its web requests may reach (from its table, once it's loaded)
     pub hosts: OnceLock<Vec<String>>,
     pub(crate) preview_rows: bool,
     pub(crate) people: Mutex<crate::plugins::people::People>,
+    pub(crate) hotkeys: Mutex<crate::plugins::services::hotkeys::Hotkeys>,
+    pub(crate) viewer: Mutex<Option<crate::plugins::services::viewer::Viewer>>,
+    pub(crate) review: Mutex<Option<crate::plugins::services::review::Review>>,
+    pub(crate) tiles: Mutex<crate::plugins::services::gifs::Tiles>,
+    /// What it asked you to pick in a menu
+    pub(crate) choices: Mutex<Option<crate::plugins::services::choices::Pending>>,
+    pub(crate) sound: Mutex<crate::plugins::services::sounds::SoundState>,
     pub(crate) uses: Uses,
     /// When you last pressed one of its own buttons or menu items, until it's used up
     press: Mutex<Option<Press>>,
@@ -68,19 +136,25 @@ impl Uses {
             crate::native_ui::unread::start_use();
         }
     }
+
+    /// Ends each use once, however often it's called. As a plugin stops, so that it's done on that
+    /// thread and not on the one that drops the last `Arc` of it, which may be Phoenix's UI thread.
+    pub(crate) fn end(&self) {
+        if self.stores.swap(false, Ordering::SeqCst) {
+            crate::stores::end_use();
+        }
+        if self.friends.swap(false, Ordering::SeqCst) {
+            crate::discord::friends::end_use();
+        }
+        if self.unread.swap(false, Ordering::SeqCst) {
+            crate::native_ui::unread::end_use();
+        }
+    }
 }
 
 impl Drop for Uses {
     fn drop(&mut self) {
-        if *self.stores.get_mut() {
-            crate::stores::end_use();
-        }
-        if *self.friends.get_mut() {
-            crate::discord::friends::end_use();
-        }
-        if *self.unread.get_mut() {
-            crate::native_ui::unread::end_use();
-        }
+        self.end();
     }
 }
 
@@ -90,7 +164,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), alive: RwLock::new(true), hosts: OnceLock::new(), people: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -113,6 +187,21 @@ struct Press {
 const PRESS_FOR: Duration = Duration::from_secs(1);
 
 impl HostCtx {
+    /// Whether the plugin runs: not once it's stopping
+    pub fn is_alive(&self) -> bool {
+        self.gate.is_alive()
+    }
+
+    /// For the time of one call into the plugin. None once it's stopping
+    pub fn enter_call(&self) -> Option<CallGuard<'_>> {
+        self.gate.enter()
+    }
+
+    /// No calls into the plugin from here on, and none running any more: its DLL can go
+    pub fn stop_calls(&self) {
+        self.gate.close_and_wait();
+    }
+
     /// You pressed one of the plugin's own controls. Only Evi's input handling says so: nothing a
     /// plugin can call leads here.
     pub(crate) fn pressed(&self) {
@@ -161,12 +250,12 @@ impl HostCtx {
 
     #[cfg(test)]
     pub(crate) fn settle_for_tests(&self) {
-        *self.moved.lock().unwrap() = None;
+        *crate::lock(&self.moved) = None;
     }
 
     #[cfg(test)]
     pub(crate) fn age_press(&self, by: Duration) {
-        let mut press = self.press.lock().unwrap();
+        let mut press = crate::lock(&self.press);
         *press = press.take().and_then(|p| Some(Press { at: p.at.checked_sub(by)?, ..p }));
     }
 }
@@ -659,7 +748,7 @@ pub(crate) fn agent() -> &'static ureq::Agent {
 
 pub(crate) fn image_bytes(ctx: &HostCtx, url: &str) -> Option<Vec<u8>> {
     let request = Owned { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
-    if refuse(ctx, &request).is_some() || !*ctx.alive.read().ok()? { return None; }
+    if refuse(ctx, &request).is_some() || !ctx.is_alive() { return None; }
     let response = run(&request).ok()?;
     (response.status == 200).then_some(response.body)
 }
@@ -848,11 +937,9 @@ unsafe extern "C" fn h_fetch(c: *mut c_void, req: *const RawRequest, user: *mut 
                 Ok(a) => RawResponse { status: a.status, error: Str::new(""), headers: Str::new(&a.headers), body: Bytes::new(&a.body) },
                 Err(_) => RawResponse { status: 0, error: Str::new(&error), headers: Str::new(""), body: Bytes::new(&[]) },
             };
-            let alive = hc.alive.read().unwrap_or_else(|e| e.into_inner());
-            if *alive {
+            if let Some(_call) = hc.enter_call() {
                 crate::plugins::answered(&hc.id, || done(user as *mut c_void, &raw));
             }
-            drop(alive);
             hc.inflight.fetch_sub(1, Ordering::SeqCst);
         }
     });
@@ -894,10 +981,9 @@ mod tests {
     #[test]
     fn through_the_table() {
         // A scratch APPDATA (the store test moves it too, so they take turns)
-        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("evi-host-test-{}", std::process::id()));
+        let _env = crate::data::EnvGuard::set(&[("APPDATA", tmp.as_path())]);
         let _ = std::fs::remove_dir_all(&tmp);
-        std::env::set_var("APPDATA", &tmp);
         let id = "evi-host-test";
         let ctx = HostCtx::new(id);
         let _ = ctx.hosts.set(parse_hosts("api.example.com"));
@@ -934,6 +1020,34 @@ mod tests {
             assert!(!(t.has)(t.ctx, Str::new("teleport")));
         }
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn stopping_waits_for_calls_and_lets_none_in() {
+        let gate = CallGate::new();
+        let call = gate.enter().expect("it runs");
+        drop(gate.enter().expect("a call inside another"));
+        std::thread::scope(|s| {
+            let stopping = s.spawn(|| gate.close_and_wait());
+            while gate.is_alive() {
+                std::thread::yield_now();
+            }
+            // The call that's running makes another one: turned away, not left waiting for itself
+            assert!(gate.enter().is_none());
+            assert!(!stopping.is_finished(), "a call still runs");
+            drop(call);
+            stopping.join().unwrap();
+        });
+        assert!(gate.enter().is_none() && !gate.is_alive());
+    }
+
+    #[test]
+    fn an_image_being_worked_on_holds_up_nothing_else() {
+        let ctx = HostCtx::new("leaf-locks");
+        let _viewer = ctx.viewer.lock().unwrap();
+        assert!(ctx.people.try_lock().is_ok());
+        assert!(ctx.review.try_lock().is_ok() && ctx.hotkeys.try_lock().is_ok());
+        assert!(ctx.tiles.try_lock().is_ok() && ctx.choices.try_lock().is_ok() && ctx.sound.try_lock().is_ok());
     }
 
     #[test]

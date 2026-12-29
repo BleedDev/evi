@@ -14,7 +14,7 @@ use crate::{
     host::{self, HostCtx},
     log,
     native_ui::rest::{self, accepted, HttpError},
-    plugins::{called, Loaded, LOADED},
+    plugins::{called, snapshot, Loaded},
 };
 use evi_plugin::{extensions::Error, Bytes, FetchDone, RawRequest, RawResponse, Str};
 use serde::Deserialize;
@@ -319,8 +319,7 @@ fn api_path(url: &str) -> Option<&str> {
 }
 
 fn each(event: &str, mut f: impl FnMut(&Loaded, bool)) {
-    let Ok(g) = LOADED.read() else { return };
-    for l in g.iter() {
+    for l in &snapshot() {
         let legacy = l.events.iter().any(|e| e == event);
         if legacy || listens(&l.ctx, event) {
             f(l, legacy);
@@ -329,9 +328,10 @@ fn each(event: &str, mut f: impl FnMut(&Loaded, bool)) {
 }
 
 fn tell(l: &Loaded, legacy: bool, event: &str, buf: &mut [u8]) {
-    deliver(&l.ctx, l.vt, event, buf);
+    let Some((_call, vt)) = l.enter() else { return };
+    deliver(&l.ctx, vt, event, buf);
     if legacy {
-        called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
+        called(vt, "gateway", || unsafe { ((*vt).gateway)((*vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
     }
 }
 
@@ -700,7 +700,7 @@ impl Permit {
         let ctx = &self.busy.0;
         let here = || if self.ticket.valid(ctx) { Ok(()) } else { Err(HttpError::new("you switched accounts")) };
         here()?;
-        if !ctx.alive.read().is_ok_and(|alive| *alive) {
+        if !ctx.is_alive() {
             return Err(HttpError::new("the plugin stopped"));
         }
         if !may_make(ctx, &request).map_err(HttpError::new)? {
@@ -760,10 +760,8 @@ impl Reply {
         }
         // Before the answer: plugins make their next request from it
         drop(busy);
-        let alive = ctx.alive.read().unwrap_or_else(|e| e.into_inner());
-        if *alive {
-            crate::plugins::answered(&ctx.id, || unsafe { done(user as *mut c_void, &raw) });
-        }
+        let Some(_call) = ctx.enter_call() else { return };
+        crate::plugins::answered(&ctx.id, || unsafe { done(user as *mut c_void, &raw) });
     }
 }
 
@@ -1064,7 +1062,7 @@ mod tests {
         let table = host::table(&ctx);
         let vt = unsafe { evi_plugin::__export::<Shouts>(&*table) };
         let events = vec![SEND.to_string(), REQUEST.to_string()];
-        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx: ctx.clone() });
+        crate::plugins::LOADED.write().unwrap().push(Arc::new(Loaded { id: id.into(), dll: Default::default(), module: Default::default(), vt, events, settings: Mutex::default(), _host: table, ctx: ctx.clone() }));
         // Requests are told on a thread of their own
         let heard = |n: usize| {
             let since = Instant::now();
@@ -1097,7 +1095,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(heard(0).is_empty(), "refused routes stay unsaid");
 
-        LOADED.write().unwrap().retain(|l| l.id != id);
+        crate::plugins::LOADED.write().unwrap().retain(|l| l.id != id);
+        ctx.stop_calls();
         unsafe { ((*vt).stop)((*vt).state) };
         host::able("rewrite", false);
         consent::forget(id);
@@ -1153,7 +1152,7 @@ mod tests {
         assert_eq!(ask(), Ok(()));
         assert!(ask().is_err(), "one at a time");
         let question = loop {
-            if let Some(r) = &ctx.people.lock().unwrap().review {
+            if let Some(r) = &*ctx.review.lock().unwrap() {
                 break (r.token, r.title.clone(), r.body.clone());
             }
             std::thread::sleep(Duration::from_millis(5));

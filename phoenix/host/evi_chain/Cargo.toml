@@ -7,15 +7,15 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Without its features: this DLL goes into Discord's launcher and stays small
+# Build the shipped evi_chain.dll with `-p evi_chain`: a whole-workspace build turns on evi_shared's `places` and `update` here too
+evi_shared = { path = "../evi_shared" }
 retour = { version = "0.3", default-features = false }
 
 [dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
     "Win32_System_Threading",
 ]

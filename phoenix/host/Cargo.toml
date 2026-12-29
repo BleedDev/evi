@@ -1,8 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["loader", "evi_overlay", "launcher", "evi_core", "pages", "dcomp_probe", "evi_chain", "starter"]
+members = ["evi_shared", "evi_core", "evi_chain", "starter"]
 
 [profile.release]
 opt-level = 2
-panic = "abort"
+# evi_core's catch_unwind guards need unwinding: with "abort" any panic of Evi's takes Discord down.
+# A panic that gets as far as an extern "C"/"system" hook still aborts. The few functions Phoenix calls
+# as Rust's (native_ui/rest.rs, native_ui/requests.rs) have no such stop: they catch Evi's panics themselves
+panic = "unwind"
 

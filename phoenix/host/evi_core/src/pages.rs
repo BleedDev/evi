@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GW_OWNER,
 };
 
+use crate::{lock, try_lock};
+
 /// Evi's rows, as Phoenix titles their pages, and Evi's page ids.
 pub const PAGES: [(&str, &str); 5] =
     [("Plugins", "plugins"), ("Themes", "themes"), ("General", "general"), ("Advanced", "advanced"), ("Developers", "developers")];
@@ -36,11 +38,11 @@ pub static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 pub static MAIN: Mutex<Option<isize>> = Mutex::new(None);
 
 pub fn open() -> Option<Open> {
-    *OPEN.lock().unwrap()
+    *lock(&OPEN)
 }
 
 pub fn main_hwnd() -> Option<isize> {
-    MAIN.try_lock().ok().and_then(|g| *g)
+    try_lock(&MAIN).and_then(|g| *g)
 }
 
 // ---- The worker thread -----------------------------------------------------------------------------
@@ -101,7 +103,7 @@ fn client_size(hwnd: isize) -> (i32, i32) {
 
 /// An Evi page where settings was last seen at this window size
 fn open_page(hwnd: isize, page: &'static str) -> Option<Open> {
-    let p = (*PLACE.lock().unwrap())?;
+    let p = (*lock(&PLACE))?;
     (p.hwnd == hwnd && p.size == client_size(hwnd)).then_some(Open { hwnd, page, pane: p.pane, frame: p.frame })
 }
 
@@ -119,14 +121,14 @@ static ELEMENT: Mutex<Option<((i32, i32), RECT)>> = Mutex::new(None);
 pub fn element_at(pane: RECT) {
     let Some(h) = main_hwnd() else { return };
     let now = (client_size(h), pane);
-    if std::mem::replace(&mut *ELEMENT.lock().unwrap(), Some(now)) == Some(now) {
+    if std::mem::replace(&mut *lock(&ELEMENT), Some(now)) == Some(now) {
         return;
     }
     let mut moved = false;
-    if let Some(p) = PLACE.lock().unwrap().as_mut().filter(|p| p.size == now.0) {
+    if let Some(p) = lock(&PLACE).as_mut().filter(|p| p.size == now.0) {
         p.pane = pane;
     }
-    if let Some(o) = OPEN.lock().unwrap().as_mut() {
+    if let Some(o) = lock(&OPEN).as_mut() {
         moved = o.pane != pane;
         o.pane = pane;
     }
@@ -142,8 +144,8 @@ pub fn element_at(pane: RECT) {
 pub fn phoenix_shows(row: Option<&'static str>) {
     let page = of_row(row);
     crate::in_frame::opens(page.unwrap_or(""));
-    *SETTINGS_SAID.lock().unwrap() = Some(Instant::now());
-    *PHOENIX_PAGE.lock().unwrap() = Some(page);
+    *lock(&SETTINGS_SAID) = Some(Instant::now());
+    *lock(&PHOENIX_PAGE) = Some(page);
     crate::frame::settings_opening();
     wake();
     let Some(h) = main_hwnd() else { return };
@@ -152,7 +154,7 @@ pub fn phoenix_shows(row: Option<&'static str>) {
     if page.is_some() && now.is_none() {
         return;
     }
-    let before = std::mem::replace(&mut *OPEN.lock().unwrap(), now);
+    let before = std::mem::replace(&mut *lock(&OPEN), now);
     if before.map(|o| o.page) != page {
         if page.is_none() {
             crate::comp::off_with_phoenix(h);
@@ -166,7 +168,7 @@ pub fn phoenix_shows(row: Option<&'static str>) {
 /// quad in client px, at this display scale
 pub fn settings_at(hwnd: isize, quad: [f32; 4], scale: f32) {
     let (frame, mut pane) = place(quad, scale * crate::paint::appearance().1);
-    if let Some((size, exact)) = *ELEMENT.lock().unwrap() {
+    if let Some((size, exact)) = *lock(&ELEMENT) {
         // (the settings window can be of another size in the same window: then it's about to be said)
         let near = |a: i32, b: i32| (a - b).abs() <= 3;
         if size == client_size(hwnd) && near(exact.left, pane.left) && near(exact.top, pane.top) && near(exact.right, pane.right) && near(exact.bottom, pane.bottom) {
@@ -177,9 +179,9 @@ pub fn settings_at(hwnd: isize, quad: [f32; 4], scale: f32) {
         return;
     }
     let p = Place { hwnd, size: client_size(hwnd), pane, frame };
-    *PLACE.lock().unwrap() = Some(p);
-    if let Some(Some(page)) = *PHOENIX_PAGE.lock().unwrap() {
-        *OPEN.lock().unwrap() = Some(Open { hwnd, page, pane, frame });
+    *lock(&PLACE) = Some(p);
+    if let Some(Some(page)) = *lock(&PHOENIX_PAGE) {
+        *lock(&OPEN) = Some(Open { hwnd, page, pane, frame });
     }
     crate::log(&format!("pages: settings at {:?}, pane {:?}", (frame.left, frame.top, frame.right, frame.bottom), (pane.left, pane.top, pane.right, pane.bottom)));
     crate::render::wake();
@@ -192,7 +194,7 @@ const APPEARS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Is settings open? Forgets the page once it's closed
 fn settings_open() -> bool {
-    let mut said = SETTINGS_SAID.lock().unwrap();
+    let mut said = lock(&SETTINGS_SAID);
     let Some(t) = *said else { return false };
     let gone = crate::frame::settings_gone_for();
     let over = match gone {
@@ -201,8 +203,8 @@ fn settings_open() -> bool {
     };
     if over {
         *said = None;
-        *PHOENIX_PAGE.lock().unwrap() = None;
-        *OPEN.lock().unwrap() = None;
+        *lock(&PHOENIX_PAGE) = None;
+        *lock(&OPEN) = None;
         crate::frame::settings_closed();
         drop(said);
         crate::log("pages: settings closed");
@@ -250,7 +252,7 @@ impl Chats {
 
 /// Phoenix lays out a chat (its UI thread: never waits)
 pub(crate) fn chat_laid_out(channel: u64) {
-    if let Ok(mut c) = CHATS.try_lock() {
+    if let Some(mut c) = try_lock(&CHATS) {
         c.laid_out(channel, crate::frame::current(), Instant::now());
     }
 }
@@ -258,7 +260,7 @@ pub(crate) fn chat_laid_out(channel: u64) {
 /// The channel open in Phoenix's main window (on Friends and the like: the last one), and whether
 /// it's a DM, once Discord has said. None before a chat was open for the account shown.
 pub fn here() -> Option<(String, Option<bool>)> {
-    let channel = CHATS.lock().unwrap_or_else(|e| e.into_inner()).open;
+    let channel = lock(&CHATS).open;
     if channel == 0 {
         return None;
     }
@@ -284,7 +286,7 @@ pub(crate) fn account() -> u64 {
 pub(crate) fn account_shows(user: u64) {
     if user != 0 && ACCOUNT.swap(user, Ordering::AcqRel) != user {
         // The other account's chat isn't open for this one (one laid out in this very frame is)
-        if let Ok(mut c) = CHATS.try_lock() {
+        if let Some(mut c) = try_lock(&CHATS) {
             let frame = crate::frame::current();
             if frame == 0 || c.frame != frame {
                 *c = Chats { open: 0, frame: 0, at: None, beside: 0 };
@@ -298,7 +300,7 @@ pub(crate) fn account_shows(user: u64) {
 /// For tests and previews: the account and the chat that Phoenix would show
 pub(crate) fn fixture_panel(name: Option<&str>, channel: Option<(&str, bool)>) {
     ACCOUNT.store(name.and_then(crate::discord::fixture_id).unwrap_or(0), Ordering::Release);
-    CHATS.lock().unwrap_or_else(|e| e.into_inner()).open = channel.map_or(0, |(id, _)| id.parse().unwrap());
+    lock(&CHATS).open = channel.map_or(0, |(id, _)| id.parse().unwrap());
     crate::discord::refresh_panel();
 }
 
@@ -339,7 +341,7 @@ pub fn start() {
                     crate::frame::new_window();
                     crate::log(&format!("pages: Phoenix's window is {w:#x}"));
                 }
-                *MAIN.lock().unwrap() = window;
+                *lock(&MAIN) = window;
             }
             if ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
                 crate::discord::refresh_panel();

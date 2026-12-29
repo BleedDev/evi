@@ -29,32 +29,51 @@ const MESSAGE_BOX_SITE: usize = 0x0618_b362;
 const AREA_CHILD_FN: usize = 0x0b7e_b190;
 
 pub(crate) fn available() -> bool {
-    READY.load(Ordering::Acquire) && mounts::can_draw() && header::available()
+    composer_ready() && mounts::can_draw() && header::available()
+}
+
+const USES: &[usize] = &[ZOOM, THREAD_F32, rail::SET_GROUP_FN, GROUP_HOVER, DIV_INTERACTIVITY];
+const EVIDENCE: &[Check] = &[
+    // `lea rcx, "composer-shaker"; mov edx, 15`: the message box's shake, before the call
+    (0x0618_b2d9, &[0x48, 0x8d, 0xd, 0x98, 0x87, 0x7a, 0xe, 0xba, 0xf, 0, 0, 0]),
+    // out, parent (composer-area) and child (the message box) of the call
+    (0x0618_b34d, &[0x48, 0x8d, 0x8d, 0x40, 0x1f, 0, 0, 0x48, 0x8d, 0x95, 0xd0, 0x17, 0, 0, 0x4c, 0x8d, 0x85, 0, 7, 0, 0]),
+    // `child(out, parent, child)`: the child's element pushed on the parent itself, which is
+    // then moved to `out` (0x88 bytes)
+    (AREA_CHILD_FN, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78, 0x48, 0x8d, 0x6c, 0x24, 0x70]),
+    (0x0b7e_b1c7, &[0x48, 0x8d, 0x55, 0xd0, 0x48, 0x8b, 0x4d, 0xf8, 0xe8, 0x3c, 0xa9, 0x74, 1, 0x90, 0x41, 0xb8, 0x88, 0, 0, 0]),
+    // Style: display flex, items centred, padding left and right
+    (0x0cff_d74f, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
+    (0x0b52_4a83, &[0xc6, 0x80, 0x79, 2, 0, 0, 4]),
+    (0x0b1e_3ee3, &[0x48, 0x89, 0x88, 0xb0, 1, 0, 0, 0x48, 0x89, 0x88, 0xa0, 1, 0, 0]),
+];
+static ALL_USES: [usize; USES.len() + compose::USES.len()] = both(USES, compose::USES, 0);
+static ALL_EVIDENCE: [Check; EVIDENCE.len() + compose::EVIDENCE.len()] = both(EVIDENCE, compose::EVIDENCE, (0, &[]));
+
+const fn both<T: Copy, const N: usize>(a: &[T], b: &[T], blank: T) -> [T; N] {
+    let (mut all, mut i) = ([blank; N], 0);
+    while i < N {
+        all[i] = if i < a.len() { a[i] } else { b[i - a.len()] };
+        i += 1;
+    }
+    all
+}
+
+/// This group's hooks serve both the row above the message box and the box itself (`compose`)
+pub(super) fn composer_ready() -> bool {
+    READY.load(Ordering::Acquire)
 }
 
 pub(super) fn group() -> Group {
     Group {
         name: "native_above_composer",
         active: &READY,
-        layout: Default::default(),
-        uses: &[ZOOM, THREAD_F32, rail::SET_GROUP_FN, GROUP_HOVER, DIV_INTERACTIVITY],
-        sites: vec![Site::new(MESSAGE_BOX_SITE, AREA_CHILD_FN, detour as *const ())],
+        layout: Layout { moves: compose::MOVES, ..Default::default() },
+        uses: &ALL_USES,
+        sites: vec![Site::new(MESSAGE_BOX_SITE, AREA_CHILD_FN, detour as *const ()), compose::site()],
         hook: None,
         data: &[(0x1493_3a78, b"composer-shaker")],
-        evidence: &[
-            // `lea rcx, "composer-shaker"; mov edx, 15`: the message box's shake, before the call
-            (0x0618_b2d9, &[0x48, 0x8d, 0xd, 0x98, 0x87, 0x7a, 0xe, 0xba, 0xf, 0, 0, 0]),
-            // out, parent (composer-area) and child (the message box) of the call
-            (0x0618_b34d, &[0x48, 0x8d, 0x8d, 0x40, 0x1f, 0, 0, 0x48, 0x8d, 0x95, 0xd0, 0x17, 0, 0, 0x4c, 0x8d, 0x85, 0, 7, 0, 0]),
-            // `child(out, parent, child)`: the child's element pushed on the parent itself, which is
-            // then moved to `out` (0x88 bytes)
-            (AREA_CHILD_FN, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78, 0x48, 0x8d, 0x6c, 0x24, 0x70]),
-            (0x0b7e_b1c7, &[0x48, 0x8d, 0x55, 0xd0, 0x48, 0x8b, 0x4d, 0xf8, 0xe8, 0x3c, 0xa9, 0x74, 1, 0x90, 0x41, 0xb8, 0x88, 0, 0, 0]),
-            // Style: display flex, items centred, padding left and right
-            (0x0cff_d74f, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
-            (0x0b52_4a83, &[0xc6, 0x80, 0x79, 2, 0, 0, 4]),
-            (0x0b1e_3ee3, &[0x48, 0x89, 0x88, 0xb0, 1, 0, 0, 0x48, 0x89, 0x88, 0xa0, 1, 0, 0]),
-        ],
+        evidence: &ALL_EVIDENCE,
     }
 }
 

@@ -640,7 +640,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
             reply_to: None,
             mention_replied_user: None,
         }))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
 }
 

@@ -25,6 +25,7 @@ pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod client_ops;
+pub(crate) mod compose;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
@@ -744,7 +745,7 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
         return match op {
             DiscordOp::SetStatus { .. } => Some("native_status_ops"),
             DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus
-            | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
+            | DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
             _ => None,
         };
     }

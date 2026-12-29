@@ -41,3 +41,8 @@ crate-type = ["cdylib"]
 name = "icons"
 path = "examples/icons.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "messages"
+path = "examples/messages.rs"
+crate-type = ["cdylib"]

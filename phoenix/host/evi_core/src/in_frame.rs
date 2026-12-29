@@ -461,6 +461,7 @@ pub unsafe fn answer(hwnd: HWND, msg: u32) -> bool {
         SetTimer(hwnd, TIMER, 15, Some(later));
     }
     crate::redraw::answer(hwnd);
+    crate::native_ui::compose::answer(hwnd);
     true
 }
 const TIMER: usize = 0x4576_6950;

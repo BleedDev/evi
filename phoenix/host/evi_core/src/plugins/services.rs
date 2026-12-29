@@ -15,6 +15,7 @@ pub(crate) mod appearance;
 pub(crate) mod chats;
 pub(super) mod choices;
 pub(crate) use choices::alerts_on;
+pub(crate) mod compose;
 pub(crate) mod consent;
 pub(crate) mod discord_ops;
 pub(crate) mod dms;
@@ -446,6 +447,7 @@ fn supports_action(action: &Action) -> bool {
         Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
         Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } | Action::Navigate(_) | Action::OpenProfile(_) => true,
         Action::DiscordOp(op) => discord_ops::supports(op),
+        Action::InsertComposer(_) | Action::ReplaceComposer(_) => crate::native_ui::compose::available(),
         Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
         _ => false,
@@ -544,8 +546,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
             } else {
-                if let Action::DiscordOp(op) = &action {
-                    discord_ops::probed(ctx, op);
+                match &action {
+                    Action::DiscordOp(op) => discord_ops::probed(ctx, op),
+                    Action::InsertComposer(_) | Action::ReplaceComposer(_) => compose::WRITING.may_ask(ctx),
+                    _ => {}
                 }
                 Answer::Ok
             }
@@ -691,8 +695,10 @@ fn region() -> Option<String> {
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
+        Action::InsertComposer(text) => compose::request(ctx, Some(tag), &text, false),
+        Action::ReplaceComposer(text) => compose::request(ctx, Some(tag), &text, true),
         // Needed Phoenix's accessibility tree (pages.rs)
-        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
+        Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
         Action::Notify { title, body, sticky } => {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }

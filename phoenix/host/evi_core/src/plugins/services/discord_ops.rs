@@ -10,7 +10,7 @@
 //! background too, one at a time each: a schedule may set yours while you're away. They need your yes,
 //! once for each plugin; `RestoreCustomStatus` only gives back what was yours.
 //!
-//! `EditMessage` and `DeleteMessage` (`native_ui::messages`) are requests a plugin could make with
+//! `SendMessage`, `EditMessage` and `DeleteMessage` (`native_ui::messages`) are requests a plugin could make with
 //! `Evi::discord` too, and are held to the same: its `API` list, your yes to that, your press for what
 //! lasts, one at a time, and none after Discord wants you (`rest::Permit`). `SpotifyPlayer`
 //! (`native_ui::spotify`) needs a yes of its own.
@@ -76,7 +76,7 @@ enum Bucket {
 impl Bucket {
     fn for_op(op: &DiscordOp) -> Self {
         match op {
-            DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Self::MessageMutate,
+            DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Self::MessageMutate,
             DiscordOp::SpotifyPlayer => Self::Lookup,
             DiscordOp::RefreshQuests
             | DiscordOp::QuestVideoProgress { .. }
@@ -156,7 +156,7 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
     match op {
         DiscordOp::MarkRead { .. } => crate::native_ui::discord_ops::available() || cfg!(test),
         DiscordOp::MarkAllRead { .. } => crate::native_ui::read_all::available() || cfg!(test),
-        DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => messages::available() || cfg!(test),
+        DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => messages::available() || cfg!(test),
         DiscordOp::SpotifyPlayer => spotify::available() || cfg!(test),
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
@@ -185,6 +185,7 @@ fn question(op: &DiscordOp) -> Option<&'static Consent> {
 /// The request an operation on a message comes to
 fn message_request(op: &DiscordOp) -> Option<Result<rest::Request, HttpError>> {
     match op {
+        DiscordOp::SendMessage { channel, content, reply_to, mention_replied_user } => Some(messages::send_request(channel.get(), content, reply_to.map(|m| m.get()), *mention_replied_user)),
         DiscordOp::EditMessage { channel, message, content } => Some(messages::edit_request(channel.get(), message.get(), content)),
         DiscordOp::DeleteMessage { channel, message } => Some(messages::delete_request(channel.get(), message.get())),
         _ => None,
@@ -211,10 +212,14 @@ fn once_answered(tag: u32, op: DiscordOp) -> impl FnOnce(&Arc<HostCtx>, Ticket, 
     }
 }
 
-/// Edits or deletes a message; `ask` is its permit's
+/// `ask` is its permit's
 fn change_message(op: DiscordOp, ask: impl FnOnce(rest::Request) -> Result<rest::Answer, HttpError>) -> Result<Value, Error> {
     let failed = |e: HttpError| Error::Failed(e.to_string());
     match op {
+        DiscordOp::SendMessage { channel, content, reply_to, mention_replied_user } => {
+            let sent = messages::post(channel.get(), &content, reply_to.map(|m| m.get()), mention_replied_user, ask).map_err(failed)?;
+            Ok(json!({ "channel": channel.to_string(), "message": sent["id"], "sent": true, "body": sent }))
+        }
         DiscordOp::EditMessage { channel, message, content } => {
             let edited = messages::edit(channel.get(), message.get(), &content, ask).map_err(failed)?;
             Ok(json!({ "channel": channel.to_string(), "message": message.to_string(), "edited": true, "body": edited }))
@@ -307,6 +312,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
         op,
         DiscordOp::MarkRead { .. }
             | DiscordOp::MarkAllRead { .. }
+            | DiscordOp::SendMessage { .. }
             | DiscordOp::EditMessage { .. }
             | DiscordOp::DeleteMessage { .. }
             | DiscordOp::SpotifyPlayer
@@ -371,7 +377,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     }
                 }
                 match op {
-                    op @ (DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. }) => {
+                    op @ (DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. }) => {
                         let permit = permit.as_ref().ok_or(Error::Refused)?;
                         change_message(op, |request| permit.ask(request, |r| messages::send(account, r)))
                     }
@@ -629,7 +635,7 @@ mod tests {
             text: Some("hi".into()),
             ..Default::default()
         })));
-        assert!(!supports(&DiscordOp::SendMessage {
+        assert!(supports(&DiscordOp::SendMessage {
             channel: nz(10),
             content: "hi".into(),
             reply_to: None,

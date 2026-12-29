@@ -6,7 +6,7 @@
 use super::rest::{self, HttpError};
 use crate::plugins::services::rest::{Answer, Request};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{sync::atomic::{AtomicU64, Ordering}, time::Duration};
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
 /// As many as Discord gives at once
@@ -54,6 +54,11 @@ pub(crate) fn delete(channel: u64, message: u64, ask: impl FnOnce(Request) -> Re
     gone(ask(delete_request(channel, message)?))
 }
 
+/// The message as Discord has it
+pub(crate) fn post(channel: u64, content: &str, reply_to: Option<u64>, mention: Option<bool>, ask: impl FnOnce(Request) -> Result<Answer, HttpError>) -> Result<Value, HttpError> {
+    rest::json(&ask(send_request(channel, content, reply_to, mention)?)?)
+}
+
 /// Changes a message's text: the message as it is now
 pub(crate) fn edit(channel: u64, message: u64, content: &str, ask: impl FnOnce(Request) -> Result<Answer, HttpError>) -> Result<Value, HttpError> {
     rest::json(&ask(edit_request(channel, message, content)?)?)
@@ -94,12 +99,36 @@ pub(crate) fn delete_request(channel: u64, message: u64) -> Result<Request, Http
     Ok(Request { method: "DELETE", ..get(message_path(channel, message)?) })
 }
 
-pub(crate) fn edit_request(channel: u64, message: u64, content: &str) -> Result<Request, HttpError> {
-    let path = message_path(channel, message)?;
+/// Discord takes a nonce once, so a message sent again after a lost connection isn't there twice
+fn nonce() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) << 22;
+    let next = |last: u64| now.max(last + 1);
+    LAST.fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| Some(next(last))).map_or(now, next)
+}
+
+pub(crate) fn send_request(channel: u64, content: &str, reply_to: Option<u64>, mention: Option<bool>) -> Result<Request, HttpError> {
+    let path = format!("/channels/{}/messages", id(channel, "channel")?);
+    let mut body = json!({ "content": text(content)?, "nonce": nonce().to_string(), "enforce_nonce": true });
+    if let Some(to) = reply_to {
+        body["message_reference"] = json!({ "channel_id": channel.to_string(), "message_id": id(to, "message")?.to_string() });
+        if let Some(mention) = mention {
+            body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": mention });
+        }
+    }
+    Ok(Request { method: "POST", body: Some(body.to_string().into_bytes()), ..get(path) })
+}
+
+fn text(content: &str) -> Result<&str, HttpError> {
     if content.trim().is_empty() || content.contains('\0') || content.chars().count() > LONGEST_MESSAGE {
         return Err(HttpError::new("invalid message content"));
     }
-    Ok(Request { method: "PATCH", body: Some(json!({ "content": content }).to_string().into_bytes()), ..get(path) })
+    Ok(content)
+}
+
+pub(crate) fn edit_request(channel: u64, message: u64, content: &str) -> Result<Request, HttpError> {
+    let path = message_path(channel, message)?;
+    Ok(Request { method: "PATCH", body: Some(json!({ "content": text(content)? }).to_string().into_bytes()), ..get(path) })
 }
 
 pub(crate) fn page_request(channel: u64, page: Page, limit: u16) -> Result<Request, HttpError> {

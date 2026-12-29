@@ -157,6 +157,7 @@ impl People {
         let repaint = layout || touches(&|r| matches!(r, Resource::View { .. }), true);
         let mutates = matches!(call, Call::Register { .. } | Call::Update { .. } | Call::Release(_));
         let answer = self.registry.apply(call, |cap| match cap {
+            Capability::Composer => crate::native_ui::compose::available(),
             Capability::DiscordOps => crate::native_ui::discord_ops::available() || cfg!(test),
             Capability::Decorations | Capability::Menus | Capability::Gateway | Capability::Commands
             | Capability::Messages | Capability::Shortcuts | Capability::GlobalShortcuts | Capability::Sounds

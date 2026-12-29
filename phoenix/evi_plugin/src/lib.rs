@@ -64,7 +64,8 @@
 //! later (`timer`), what Phoenix knows of servers, channels and people (`lookup`), toasts,
 //! notifications and sounds (`notice`), requests to Discord as you (`discord`, to the routes in
 //! `API`), joining, leaving and muting in voice (`voice`), text into the message box
-//! (`insert_text`, `set_draft`), dialogs of its own (`show`, `hide`), and which of these work on
+//! (`insert_text`, `set_draft`, or an `extensions::Action` to hear how it went), dialogs of its own (`show`,
+//! `hide`), and which of these work on
 //! the Phoenix build running (`has`). Store builds can't touch files, the network or threads themselves: these
 //! are how they do.
 //!
@@ -945,13 +946,15 @@ impl Evi {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
     }
     /// Puts text into the open chat's message box at the caret, in place of what's selected, as
-    /// typing it would. Nothing is sent. On hosts that ask first, true means queued for approval.
+    /// typing it would, up to 4,000 characters of plain text. Nothing is sent. Right after a press on
+    /// something of the plugin's own it goes in at once, one for each press. Any other time Evi asks the
+    /// person first, once for the plugin. True means it's on its way or asked about.
     /// Use `extensions::Action::InsertComposer` for a completion event (`Feature::Compose`).
     pub fn insert_text(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), false) }
     }
     /// Puts `text` in place of everything in the open chat's message box ("" empties it).
-    /// Nothing is sent. False as for `insert_text`.
+    /// Nothing is sent. Also after a press it needs the person's yes, as it takes away what they typed.
     pub fn set_draft(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), true) }
     }

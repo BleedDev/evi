@@ -267,6 +267,7 @@ pub fn has(name: &str) -> bool {
     }
     match name {
         "ext.dms" => crate::native_ui::sidebar::available() || crate::native_ui::channels::available() || able_has(name),
+        "compose" | "ext.composer" => crate::native_ui::compose::available(),
         "ext.on_screen" => crate::native_ui::entries::able() || able_has(name),
         "discord_ops" | "ext.discord_ops" => {
             crate::native_ui::discord_ops::available()
@@ -400,8 +401,11 @@ unsafe extern "C" fn h_voice(c: *mut c_void, line: Str) -> bool {
     Arc::increment_strong_count(ptr);
     voice::request(&Arc::from_raw(ptr), change)
 }
-unsafe extern "C" fn h_compose(_: *mut c_void, _text: Str, _all: bool) -> bool {
-    false
+unsafe extern "C" fn h_compose(c: *mut c_void, text: Str, all: bool) -> bool {
+    let ptr = c.cast::<HostCtx>();
+    Arc::increment_strong_count(ptr);
+    let ctx = Arc::from_raw(ptr);
+    crate::plugins::services::compose::request(&ctx, None, text.get(), all).is_ok()
 }
 unsafe extern "C" fn h_show(c: *mut c_void, id: Str, open: bool) -> bool {
     crate::ui::dialogs::show(&ctx(c).id, id.get(), open)

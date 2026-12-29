@@ -4,7 +4,7 @@
 use evi_plugin::extensions::Call;
 
 mod absent;
-pub(crate) use absent::{above_composer, client_ops, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
+pub(crate) use absent::{above_composer, client_ops, compose, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
 pub(crate) mod custom_status;
 pub(crate) mod messages;
 pub(crate) mod spotify;
@@ -14,6 +14,19 @@ pub(crate) fn asked(_plugin: &str, _integration: &'static str) {}
 
 pub(crate) fn needed_by(_call: &Call) -> Option<&'static str> {
     None
+}
+
+/// Plugins' icons that move
+pub(crate) mod motion {
+    use crate::native_rows::tips::{Piece, Spot};
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Owner<'a> {
+        pub plugin: &'a str,
+        pub piece: Piece,
+    }
+
+    pub(crate) fn drawn(_spots: Vec<Spot>) {}
 }
 
 macro_rules! off {

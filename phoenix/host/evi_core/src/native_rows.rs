@@ -154,6 +154,25 @@ pub(crate) fn glyph_url(glyph: &evi_plugin::extensions::ui::Glyph, size: f32) ->
     artwork(&Mark::glyph(glyph, "")?, size).url()
 }
 
+/// The pictures side by side in one
+pub(crate) fn strip_url(svgs: &[String], argb: u32, size: f32) -> Option<Arc<str>> {
+    let side = (size * crate::frame::scale()).round().max(1.0) as u32;
+    let mut strip = Pixmap::new(side * svgs.len() as u32, side)?;
+    let row = strip.width() as usize * 4;
+    for (i, svg) in svgs.iter().enumerate() {
+        let glyph = evi_plugin::extensions::ui::Glyph::svg(svg.as_str(), Some(argb));
+        let picture = shrink(&Mark::glyph(&glyph, "")?.pixels, side)?;
+        if (picture.width(), picture.height()) != (side, side) {
+            return None;
+        }
+        let one = side as usize * 4;
+        for (to, from) in strip.data_mut().chunks_exact_mut(row).zip(picture.data().chunks_exact(one)) {
+            to[i * one..][..one].copy_from_slice(from);
+        }
+    }
+    Mark::png(&strip).map(Arc::from)
+}
+
 struct RowIcon {
     slot: Slot,
     what: What,
@@ -221,7 +240,12 @@ pub(crate) fn name_tag(header: u64) -> Option<[f32; 4]> {
 }
 
 /// What opens over a hovered icon
-pub(crate) fn popup(icon: tips::Icon) -> Option<people::Popup> {
+pub(crate) fn popup(tag: u32) -> Option<people::Popup> {
+    let icon = match tips::tagged(tag)? {
+        tips::Tagged::Icon(icon) => icon,
+        tips::Tagged::Moving(_) | tips::Tagged::Strip(_) => return None,
+        tips::Tagged::Piece(piece) => return Some(people::Popup { tip: crate::plugins::services::lines::tip(piece)?, tree: None, lit: None }),
+    };
     if let Some(name) = crate::native_ui::dm_headers::long_name(icon.user) {
         return Some(people::Popup { tip: name.to_string(), tree: None, lit: None });
     }

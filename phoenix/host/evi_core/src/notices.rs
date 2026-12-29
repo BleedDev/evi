@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::log;
+use crate::{lock, log};
 use crate::paint::{self, Colour, Rect};
 use crate::tabs::inbox::{kind_icon, parse_notes, Link, Note};
 use crate::ui::{ts, Input, Ui};
@@ -99,9 +99,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed { announcements: None, notes: None })
 static FEED_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn fetch_announcements() {
-    match crate::rest::api_request("GET", "/announcements", None) {
+    match crate::net::api_request("GET", "/announcements", None) {
         Ok(v) => {
-            FEED.lock().unwrap().announcements = Some(parse_announcements(&v));
+            lock(&FEED).announcements = Some(parse_announcements(&v));
             FEED_GEN.fetch_add(1, Ordering::SeqCst);
             crate::render::wake();
         }
@@ -110,16 +110,16 @@ fn fetch_announcements() {
 }
 
 fn fetch_inbox() {
-    let notes = match crate::rest::api_request("GET", "/me/notifications", None) {
+    let notes = match crate::net::api_request("GET", "/me/notifications", None) {
         Ok(v) => parse_notes(v.get("notifications")),
         // Not linked to an account, or offline: what it had stays, and a first answer counts as
         // nothing new (everything after it is)
-        Err(_) => match FEED.lock().unwrap().notes.clone() {
+        Err(_) => match lock(&FEED).notes.clone() {
             Some(n) => n,
             None => Vec::new(),
         },
     };
-    FEED.lock().unwrap().notes = Some(notes);
+    lock(&FEED).notes = Some(notes);
     FEED_GEN.fetch_add(1, Ordering::SeqCst);
     crate::render::wake();
 }
@@ -194,11 +194,10 @@ static PLUGIN_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
 static PLUGIN_CLEARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub(crate) fn clear_plugin(id: &str) {
-    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
-        queue.retain(|t| t.from != id);
-    }
+    lock(&PLUGIN_TOASTS).retain(|t| t.from != id);
     pills::clear(Some(id));
-    if let Ok(mut cleared) = PLUGIN_CLEARED.lock() {
+    {
+        let mut cleared = lock(&PLUGIN_CLEARED);
         if cleared.len() < 64 && !cleared.iter().any(|p| p == id) {
             cleared.push(id.to_owned());
         }
@@ -207,9 +206,7 @@ pub(crate) fn clear_plugin(id: &str) {
 }
 
 pub(crate) fn clear_plugin_toasts() {
-    if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
-        queue.clear();
-    }
+    lock(&PLUGIN_TOASTS).clear();
     pills::clear(None);
     PLUGIN_CLEAR_GEN.fetch_add(1, Ordering::Release);
     crate::render::wake();
@@ -218,7 +215,7 @@ pub(crate) fn clear_plugin_toasts() {
 pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if title.trim().is_empty() || title.len() > 512 || body.len() > 2048 { return false; }
-    let Ok(mut queue) = PLUGIN_TOASTS.lock() else { return false };
+    let mut queue = lock(&PLUGIN_TOASTS);
     if queue.len() >= 16 || queue.iter().any(|t| t.from == id) { return false; }
     let key = format!("plugin:{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let kind = match tone { "success" => "fixed", "danger" | "error" | "failure" => "broken", _ => "update" };
@@ -320,10 +317,7 @@ impl Ui {
                 keep
             });
         }
-        let cleared = PLUGIN_CLEARED
-            .lock()
-            .map(|mut list| std::mem::take(&mut *list))
-            .unwrap_or_default();
+        let cleared = std::mem::take(&mut *lock(&PLUGIN_CLEARED));
         if !cleared.is_empty() {
             self.notices
                 .waiting
@@ -337,7 +331,8 @@ impl Ui {
                 keep
             });
         }
-        if let Ok(mut queue) = PLUGIN_TOASTS.lock() {
+        {
+            let mut queue = lock(&PLUGIN_TOASTS);
             let alerts = self.data.flag("liveToasts", true) && self.data.flag("phoenixPluginAlerts",true);
             let sticky = self.data.flag("phoenixPluginSticky",true);
             if !alerts {
@@ -364,7 +359,7 @@ impl Ui {
         if gen != self.notices.feed_gen {
             self.notices.feed_gen = gen;
             let (list, notes) = {
-                let f = FEED.lock().unwrap();
+                let f = lock(&FEED);
                 (f.announcements.clone(), f.notes.clone())
             };
             if let Some(list) = list {
@@ -454,7 +449,7 @@ impl Ui {
         } else {
             // Oldest first
             for x in fresh.into_iter().rev() {
-                let from = format!("Evi \u{b7} {}", crate::rest::time_ago(x.at));
+                let from = format!("Evi \u{b7} {}", crate::util::time_ago(x.at));
                 let open = x.link.clone().map_or(Open::Inbox, Open::Note);
                 n.waiting.push_back(Toast::new(x.id.clone(), x.kind, from, x.title.clone(), x.body.clone(), open));
             }
@@ -475,7 +470,7 @@ impl Ui {
             }
             let on = self.data.settings.pointer(&format!("/plugins/{}/enabled", p.id)).and_then(Value::as_bool).unwrap_or(p.enabled_by_default);
             // Remembered even when it was off: turning it on later isn't news of a pull
-            kept.insert(key.clone(), json!(crate::rest::now_ms()));
+            kept.insert(key.clone(), json!(crate::util::now_ms()));
             if on {
                 let name = if p.name.is_empty() { p.id.clone() } else { p.name.clone() };
                 due.push(Toast::new(format!("pull:{key}"), "broken", "Evi".into(), format!("{name} was turned off by Evi"), pull.reason.clone(), Open::Plugins));

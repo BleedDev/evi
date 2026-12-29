@@ -34,7 +34,7 @@ use std::sync::{Mutex, OnceLock};
 use retour::GenericDetour;
 
 use crate::cover::Kind;
-use crate::log;
+use crate::{lock, log, try_lock};
 use crate::scan::Image;
 
 // GPUI's Quad (repr(C), 0xa0 bytes), as the overlay builds it
@@ -58,6 +58,16 @@ const TINT_A: u8 = 0x14;
 const KEPT_MAGIC: u32 = 0xa5;
 const CODES: usize = 1 << 18;
 
+// GPUI's PolychromeSprite: a picture
+const SPRITE: usize = 0x60;
+const SPRITE_BOUNDS: usize = 0x30;
+const SPRITE_MASK: usize = 0x40;
+/// From the scene's quads to its pictures (Vec)
+const SPRITES_AFTER_QUADS: usize = 0x78;
+/// From the scene's quads to the scenes inside it (Vec). What fades out at an edge, like a name too long for
+/// its row, is one of its own
+const INNER_AFTER_QUADS: usize = 0x208;
+const SCENE: usize = 0xa10;
 /// The scene's moves (Vec) are this far after its quads
 const MOVES_AFTER_QUADS: usize = 0x138;
 /// Scale, 0, x, y: rows Phoenix scrolls without painting them again keep where they were painted,
@@ -490,6 +500,46 @@ unsafe fn quads(scene: *const u8) -> Option<(*mut u8, usize)> {
     (ptr >= 0x10000 && ptr % 8 == 0 && len <= cap && cap <= 1 << 22).then_some((ptr as *mut u8, len))
 }
 
+/// The lists weren't where they're known to be, so they aren't read any more
+static ODD_SCENE: AtomicBool = AtomicBool::new(false);
+
+/// One of the scene's lists. Its place was only seen in some builds, so its memory is checked first
+unsafe fn list(scene: *const u8, after_quads: usize, size: usize, most: usize) -> Option<(usize, usize)> {
+    if ODD_SCENE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let at = QUADS_AT.load(Ordering::Relaxed) - 1 + after_quads;
+    let (cap, ptr, len): (usize, usize, usize) = (rd(scene, at), rd(scene, at + 8), rd(scene, at + 16));
+    if len == 0 && cap <= most {
+        return None;
+    }
+    if len > cap || cap > most || ptr % 4 != 0 || !readable(ptr, len * size) {
+        if !ODD_SCENE.swap(true, Ordering::Relaxed) {
+            log("frame: this Phoenix keeps its pictures elsewhere; plugins' icons stand still, and those in rows that fade out can't be pointed at");
+        }
+        return None;
+    }
+    Some((ptr, len))
+}
+
+unsafe fn inner_quads(scene: *const u8, depth: u8, out: &mut Vec<*mut u8>) {
+    let Some((ptr, len)) = list(scene, INNER_AFTER_QUADS, SCENE, 1 << 12) else { return };
+    for inner in (0..len).map(|i| (ptr + i * SCENE) as *const u8) {
+        if let Some((quads, n)) = quads(inner).filter(|&(quads, n)| n > 0 && readable(quads as usize, n * QUAD)) {
+            out.extend((0..n).map(|i| quads.add(i * QUAD)));
+        }
+        if depth > 0 {
+            inner_quads(inner, depth - 1, out);
+        }
+    }
+}
+
+/// Bounds and masks
+unsafe fn sprites<'a>(scene: *const u8) -> Vec<(&'a mut [f32; 4], [f32; 4])> {
+    let Some((ptr, len)) = list(scene, SPRITES_AFTER_QUADS, SPRITE, 1 << 20) else { return vec![] };
+    (0..len).map(|i| (ptr + i * SPRITE) as *mut u8).map(|s| (&mut *s.add(SPRITE_BOUNDS).cast(), rd(s, SPRITE_MASK))).collect()
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use crate::sys::readable;
 
@@ -746,7 +796,7 @@ unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
 unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
     let last = LAST_SCENE.swap(0, Ordering::Relaxed);
     if last != 0 {
-        if let Ok(mut s) = STATS.try_lock() {
+        if let Some(mut s) = try_lock(&STATS) {
             if last == scene as usize {
                 s.finish_same += 1;
             } else {
@@ -847,15 +897,18 @@ unsafe fn placed_or_painted(q: *const u8, moves: Option<&[Move]>) -> ([f32; 4], 
     placed(q, moves).unwrap_or_else(|| (rd(q, BOUNDS), rd(q, MASK)))
 }
 
+fn unclipped([x, y, mw, mh]: [f32; 4], w: f32, h: f32) -> bool {
+    x <= 1.0 && y <= 1.0 && x + mw >= w - 2.0 && y + mh >= h - 2.0
+}
+
 /// The small panels nothing clips, in a window of `w` by `h`: a tooltip is one
 unsafe fn floats(quads: *const u8, len: usize, moves: Option<&[Move]>, w: f32, h: f32, scale: f32) -> Vec<crate::cover::Rect> {
     let mut out = Vec::new();
     for i in 0..len {
         let q = quads.add(i * QUAD);
-        let Some(([x, y, bw, bh], [mx, my, mw, mh])) = placed(q, moves) else { continue };
-        let unclipped = mx <= 1.0 && my <= 1.0 && mx + mw >= w - 2.0 && my + mh >= h - 2.0;
+        let Some(([x, y, bw, bh], mask)) = placed(q, moves) else { continue };
         let small = (24.0 * scale..=480.0 * scale).contains(&bw) && (16.0 * scale..=240.0 * scale).contains(&bh);
-        if unclipped && small && out.len() < 64 && (rd::<u32>(q, BG_TAG) != 0 || rd::<f32>(q, SOLID + 12) > 0.1) {
+        if unclipped(mask, w, h) && small && out.len() < 64 && (rd::<u32>(q, BG_TAG) != 0 || rd::<f32>(q, SOLID + 12) > 0.1) {
             out.push([x, y, x + bw, y + bh].map(|v| v.round() as i32));
         }
     }
@@ -907,22 +960,25 @@ struct Over {
     order: u32,
     bounds: [f32; 4],
     mask: [f32; 4],
+    /// Nothing clips it: a menu, a profile, a dialog
+    floats: bool,
 }
 
 /// The quads that can lie over a row icon: found once a frame, not for each icon
-unsafe fn may_cover(quads: *const u8, len: usize, moves: Option<&[Move]>, icons: &[(u32, [f32; 4], [f32; 4], u32)]) -> Vec<Over> {
+unsafe fn may_cover(quads: *const u8, len: usize, moves: Option<&[Move]>, (dw, dh): (f32, f32), icons: &[(u32, [f32; 4], [f32; 4], u32)]) -> Vec<Over> {
     let Some(lowest) = icons.iter().map(|i| i.3).min() else { return vec![] };
     (0..len)
         .map(|i| quads.add(i * QUAD))
         .filter(|&q| rd::<u32>(q, ORDER) > lowest && rd::<f32>(q, SOLID + 12) > 0.3)
         .map(|q| {
             let (bounds, mask) = placed_or_painted(q, moves);
-            Over { order: rd(q, ORDER), bounds, mask }
+            Over { order: rd(q, ORDER), bounds, mask, floats: unclipped(mask, dw, dh) }
         })
         .collect()
 }
 
-/// Where a row icon can be pointed at: the part its list shows, unless a menu, profile or dialog is over it
+/// Where a row icon can be pointed at: the part its list shows, unless a menu, profile or dialog is over it.
+/// Those aren't clipped by the list. What is, like a nameplate, is the row's own and may be drawn after the icon.
 fn uncovered(over: &[Over], (tag, [x, y, w, h], [mx, my, mw, mh], order): (u32, [f32; 4], [f32; 4], u32)) -> Option<crate::native_rows::tips::Spot> {
     let bounds = [x.max(mx), y.max(my), (x + w).min(mx + mw), (y + h).min(my + mh)];
     if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
@@ -930,7 +986,7 @@ fn uncovered(over: &[Over], (tag, [x, y, w, h], [mx, my, mw, mh], order): (u32, 
     }
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     let on = |[x, y, w, h]: [f32; 4]| cx >= x && cy >= y && cx < x + w && cy < y + h;
-    let covered = over.iter().any(|o| o.order > order && on(o.bounds) && on(o.mask));
+    let covered = over.iter().any(|o| o.floats && o.order > order && on(o.bounds) && on(o.mask));
     (!covered).then_some(crate::native_rows::tips::Spot { tag, bounds })
 }
 
@@ -982,6 +1038,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         let bar = (2.0 * scale).round().max(1.0);
         let mut markers: Vec<Marker> = Vec::new();
         let mut icons: Vec<(u32, [f32; 4], [f32; 4], u32)> = Vec::new();
+        let mut strips: Vec<(u32, [f32; 4])> = Vec::new();
         let (mut fresh, mut near) = (0u64, 0u64);
         let moves = moves(scene);
         // Where the boxes are is only worked out while a plugin wants it
@@ -1013,6 +1070,10 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 wr(q, SOLID + 12, c[3].min(crate::native_rows::tips::UNSEEN));
                 let (bounds, mask) = placed_or_painted(q, moves);
                 icons.push((tag, bounds, mask, rd(q, ORDER)));
+                let shows = bounds[0].max(mask[0]) < (bounds[0] + bounds[2]).min(mask[0] + mask[2]) && bounds[1].max(mask[1]) < (bounds[1] + bounds[3]).min(mask[1] + mask[3]);
+                if shows {
+                    strips.push((tag, rd(q, BOUNDS)));
+                }
                 continue;
             }
             let code = match kept_code(c) {
@@ -1039,6 +1100,19 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             };
             markers.push(Marker { id: id_of(code), bounds: rd(q, BOUNDS), mask: rd(q, MASK), order: rd(q, ORDER) });
         }
+        let mut inner = Vec::new();
+        inner_quads(scene, 2, &mut inner);
+        for q in inner.into_iter().filter(|&q| rd::<u32>(q, BG_TAG) == 0) {
+            let c: [f32; 4] = rd(q, SOLID);
+            if let Some(tag) = crate::native_rows::tips::tag_of(c) {
+                wr(q, SOLID + 12, c[3].min(crate::native_rows::tips::UNSEEN));
+                let (bounds, mask) = placed_or_painted(q, moves);
+                icons.push((tag, bounds, mask, rd(q, ORDER)));
+            }
+        }
+        if crate::native_ui::motion::any(&mut strips) {
+            crate::native_ui::motion::play(&strips, &mut sprites(scene));
+        }
         // Only the main window has a DM list or a server bar; popped-out chats have headers too
         if listing {
             MAIN_SCENE.store(scene as usize, Ordering::Relaxed);
@@ -1062,7 +1136,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
             crate::native_ui::entries::fail("rows were boxed, but no box was in any frame");
         }
         if is_main_window(dw, dh) {
-            let over = may_cover(ptr, len, moves, &icons);
+            let over = may_cover(ptr, len, moves, (dw, dh), &icons);
             crate::native_rows::tips::drawn(icons.into_iter().filter_map(|i| uncovered(&over, i)).collect());
         }
         if probe() {
@@ -1121,7 +1195,7 @@ unsafe fn probe_draw(scene: *mut u8, n: u64, dw: f32, dh: f32, scale: f32, marke
             dots += 1;
         }
     }
-    let Ok(mut st) = STATS.lock() else { return };
+    let mut st = lock(&STATS);
     st.frames += 1;
     st.markers += markers.len() as u64;
     st.fresh += fresh;
@@ -1228,7 +1302,7 @@ pub fn settings_opening() {
     #[cfg(target_os = "linux")]
     SETTINGS_IN.store(window(), Ordering::Relaxed);
     if !LOOKING.swap(true, Ordering::AcqRel) {
-        if let Ok(mut a) = ASKED.try_lock() {
+        if let Some(mut a) = try_lock(&ASKED) {
             *a = Some((std::time::Instant::now(), 0));
         }
     }
@@ -1241,16 +1315,16 @@ pub fn settings_closed() {
 
 /// How long settings has been gone from Phoenix's frames, if it is
 pub fn settings_gone_for() -> Option<std::time::Duration> {
-    SETTINGS.lock().unwrap().2.map(|t| t.elapsed())
+    lock(&SETTINGS).2.map(|t| t.elapsed())
 }
 
 pub fn settings_drawn() -> bool {
-    matches!(SETTINGS.lock().unwrap().1, Settings::Drawn { .. })
+    matches!(lock(&SETTINGS).1, Settings::Drawn { .. })
 }
 
 /// Phoenix's settings in its latest frame for a window of `viewport` (device px)
 pub fn settings(viewport: (u32, u32)) -> Settings {
-    let g = SETTINGS.lock().unwrap();
+    let g = lock(&SETTINGS);
     if (g.0[0] - viewport.0 as f32).abs() > 1.0 || (g.0[1] - viewport.1 as f32).abs() > 1.0 {
         return Settings::Unknown;
     }
@@ -1335,7 +1409,7 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, scale: f
         return;
     }
     let Some(hwnd) = settings_window(dw, dh) else { return };
-    let (Ok(mut g), Ok(mut asked)) = (REST.try_lock(), ASKED.try_lock()) else { return };
+    let (Some(mut g), Some(mut asked)) = (try_lock(&REST), try_lock(&ASKED)) else { return };
     let now = std::time::Instant::now();
     let viewport = [dw, dh];
     if g.as_ref().is_some_and(|r| (r.viewport[0] - dw).abs() > 1.0 || (r.viewport[1] - dh).abs() > 1.0) {
@@ -1373,7 +1447,7 @@ unsafe fn look_for_settings(ptr: *mut u8, len: usize, dw: f32, dh: f32, scale: f
         crate::pages::settings_at(hwnd, rect, scale);
     }
     let before = {
-        let Ok(mut s) = SETTINGS.try_lock() else { return };
+        let Some(mut s) = try_lock(&SETTINGS) else { return };
         let before = s.1;
         let gone = if state == Settings::Gone { s.2.or(Some(now)) } else { None };
         *s = (viewport, state, gone);
@@ -1608,7 +1682,7 @@ mod tests {
         };
         let window = [0.0, 0.0, 800.0, 600.0];
         let icon = (7, [100.0, 100.0, 16.0, 16.0], window, 5);
-        let check = |quads: &[[u8; QUAD]], icon| unsafe { uncovered(&may_cover(quads.as_ptr().cast(), quads.len(), Some(&[STILL]), &[icon]), icon).map(|s| s.bounds) };
+        let check = |quads: &[[u8; QUAD]], icon| unsafe { uncovered(&may_cover(quads.as_ptr().cast(), quads.len(), Some(&[STILL]), (800.0, 600.0), &[icon]), icon).map(|s| s.bounds) };
         let shown = Some([100.0, 100.0, 116.0, 116.0]);
         assert_eq!(check(&[make(1, window, window, 1.0)], icon), shown, "its row's background is under it");
         assert_eq!(check(&[make(9, [90.0, 90.0, 200.0, 200.0], window, 1.0)], icon), None, "a menu is over it");

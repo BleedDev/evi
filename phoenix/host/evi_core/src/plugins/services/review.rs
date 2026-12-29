@@ -118,11 +118,7 @@ impl Drop for ConfirmGuard {
             map.remove(&self.token);
         }
         if let Some(ctx) = self.ctx.upgrade() {
-            if let Ok(mut state) = ctx.people.lock() {
-                if state.review.as_ref().is_some_and(|r| r.token == self.token) {
-                    state.review = None;
-                }
-            }
+            crate::lock(&ctx.review).take_if(|r| r.token == self.token);
         }
         crate::render::close_chat_dialog();
     }
@@ -144,12 +140,13 @@ pub(crate) fn confirm(ctx: &Arc<HostCtx>, title: String, body: String, label: &s
     };
     let (tx, rx) = mpsc::sync_channel(1);
     {
-        let mut state = ctx.people.lock().map_err(|_| Error::Refused)?;
-        if !state.current() || state.review.is_some() {
+        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        let mut shown = crate::lock(&ctx.review);
+        if !state.current() || shown.is_some() {
             return Err(Error::Refused);
         }
         CONFIRMS.lock().map_err(|_| Error::Refused)?.insert(token, tx);
-        state.review = Some(review);
+        *shown = Some(review);
     }
     if let Ok(mut cache) = crate::plugins::HAS_UI.lock() {
         cache.get_or_insert_with(Default::default).insert(ctx.id.clone(), true);
@@ -160,10 +157,12 @@ pub(crate) fn confirm(ctx: &Arc<HostCtx>, title: String, body: String, label: &s
 
 /// The question Evi has about a plugin now, None while that can't be told
 pub(crate) fn pending(plugin: &str) -> Option<Option<u64>> {
-    let loaded = LOADED.try_read().ok()?;
+    let loaded = try_snapshot()?;
     let Some(l) = loaded.iter().find(|l| l.id == plugin) else { return Some(None) };
     let state = l.ctx.people.try_lock().ok()?;
-    Some(state.review.as_ref().filter(|_| state.current()).map(|r| r.token))
+    let review = crate::try_lock(&l.ctx.review)?;
+    let token = review.as_ref().filter(|_| state.current()).map(|r| r.token);
+    Some(token)
 }
 
 #[cfg(test)]
@@ -181,12 +180,15 @@ pub(crate) fn cancel_confirms() {
 
 pub(super) fn queue(ctx: &HostCtx, tag: u32, action: Action) -> Result<(), Error> {
     let review = Review::new(ctx, tag, action)?;
-    let mut state = ctx.people.lock().map_err(|_| Error::Refused)?;
-    if !state.current() || state.review.is_some() || (state.viewer.is_some() && matches!(review.kind, Kind::Action(Action::OpenImage(_)))) {
-        return Err(Error::Refused);
+    {
+        let state = ctx.people.lock().map_err(|_| Error::Refused)?;
+        let viewing = matches!(review.kind, Kind::Action(Action::OpenImage(_))) && crate::lock(&ctx.viewer).is_some();
+        let mut shown = crate::lock(&ctx.review);
+        if !state.current() || shown.is_some() || viewing {
+            return Err(Error::Refused);
+        }
+        *shown = Some(review);
     }
-    state.review = Some(review);
-    drop(state);
     if let Ok(mut cache) = crate::plugins::HAS_UI.lock() {
         cache.get_or_insert_with(Default::default).insert(ctx.id.clone(), true);
     }
@@ -216,12 +218,11 @@ fn spawn_open(ctx: &Arc<HostCtx>, ticket: Ticket, tag: u32, target: PathBuf, err
 
 pub(crate) fn answer(id: &str, token: u64, choice: Option<usize>) {
     let (ctx, ticket, request) = {
-        let Ok(g) = LOADED.try_read() else { return };
-        let Some(l) = g.iter().find(|l| l.id == id) else { return };
-        let Ok(mut s) = l.ctx.people.lock() else { return };
+        let Some(l) = try_by_id(id) else { return };
+        let Ok(s) = l.ctx.people.lock() else { return };
         if !s.current() { return; }
         let ticket = Ticket(s.scope);
-        let Some(request) = s.review.take_if(|r| r.token == token) else { return };
+        let Some(request) = crate::lock(&l.ctx.review).take_if(|r| r.token == token) else { return };
         (l.ctx.clone(), ticket, request)
     };
     if matches!(request.kind, Kind::Confirm) {
@@ -271,7 +272,7 @@ mod tests {
         assert_eq!(image.answer(None), Err(Error::Refused));
         queue(&ctx, 2, Action::OpenUrl("https://example.org/test".into())).unwrap();
         assert_eq!(queue(&ctx, 3, Action::Copy("no".into())), Err(Error::Refused));
-        let r = ctx.people.lock().unwrap().review.take().unwrap();
+        let r = ctx.review.lock().unwrap().take().unwrap();
         assert_eq!(r.answer(None), Err(Error::Refused));
         assert_eq!(r.answer(Some(1)), Err(Error::Refused));
         assert!(Review::new(&ctx, 4, Action::Copy("a\0b".into())).is_err());
@@ -282,7 +283,7 @@ mod tests {
     #[test]
     fn a_copy_button_copies_once_without_a_question() {
         let ctx = HostCtx::new("copy-test");
-        let asks = |text: &str| (copy(&ctx, 1, Action::Copy(text.into())), ctx.people.lock().unwrap().review.take().is_some());
+        let asks = |text: &str| (copy(&ctx, 1, Action::Copy(text.into())), ctx.review.lock().unwrap().take().is_some());
         ctx.pressed();
         assert_eq!(asks(" "), (Err(Error::Unsupported), false));
         assert_eq!(asks("123"), (Ok(()), false));
@@ -294,20 +295,20 @@ mod tests {
         let _alone = crate::discord::fixture_alone();
         let ctx = HostCtx::new("confirm-test");
         let guard = confirm(&ctx, "Mute microphone?".into(), "Mute your microphone?".into(), "Mute", false).unwrap();
-        let token = ctx.people.lock().unwrap().review.as_ref().unwrap().token;
+        let token = ctx.review.lock().unwrap().as_ref().unwrap().token;
         // Second concurrent confirm is refused while one is pending.
         assert!(confirm(&ctx, "Again?".into(), "Body".into(), "Ok", false).is_err());
-        // Simulating invalidation cancels wait immediately and Drop clears state.review + CONFIRMS.
+        // Simulating invalidation cancels wait immediately and Drop clears ctx.review + CONFIRMS.
         assert!(!guard.wait(Duration::from_secs(5), || false));
         drop(guard);
-        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(ctx.review.lock().unwrap().is_none());
         assert!(!CONFIRMS.lock().unwrap().contains_key(&token));
         // Simulating approval through CONFIRMS resolves to true.
         let guard = confirm(&ctx, "Disconnect?".into(), "Leave voice?".into(), "Disconnect", true).unwrap();
-        let token = ctx.people.lock().unwrap().review.as_ref().unwrap().token;
+        let token = ctx.review.lock().unwrap().as_ref().unwrap().token;
         CONFIRMS.lock().unwrap().remove(&token).unwrap().try_send(true).unwrap();
         assert!(guard.wait(Duration::from_secs(5), || true));
         drop(guard);
-        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(ctx.review.lock().unwrap().is_none());
     }
 }

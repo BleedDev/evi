@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -27,7 +27,6 @@ use crate::ui::{ts, Ui, SWITCH_W};
 /// An answer from a worker thread: None until it arrives
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
-const RELEASE_REPO: &str = "BleedDev/evi";
 const DEFAULT_API: &str = "https://evi.rest/v1";
 const CREDITS_URL: &str = "https://evi.rest/credits";
 /// Evi's links (var(--text-link, #00a8fc)) and the credits' heart
@@ -254,13 +253,13 @@ pub struct State {
 fn general_run<T: Send + 'static>(blocking: bool, work: impl FnOnce() -> T + Send + 'static) -> Slot<T> {
     let slot = Arc::new(Mutex::new(None));
     if blocking {
-        *slot.lock().unwrap() = Some(work());
+        *crate::lock(&slot) = Some(work());
         return slot;
     }
     let out = slot.clone();
     std::thread::spawn(move || {
         let v = work();
-        *out.lock().unwrap() = Some(v);
+        *crate::lock(&out) = Some(v);
         crate::render::wake();
     });
     slot
@@ -268,15 +267,16 @@ fn general_run<T: Send + 'static>(blocking: bool, work: impl FnOnce() -> T + Sen
 
 /// The answer in `slot`, if it came; the slot is emptied when it did
 fn general_take<T>(slot: &mut Option<Slot<T>>) -> Option<T> {
-    let v = slot.as_ref().and_then(|s| s.lock().unwrap().take());
+    let v = slot.as_ref().and_then(|s| crate::lock(s).take());
     if v.is_some() {
         *slot = None;
     }
     v
 }
 
-fn general_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("evi-app").build()
+fn general_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("evi-app").build())
 }
 
 fn general_transport(t: &ureq::Transport) -> String {
@@ -436,7 +436,7 @@ fn general_release(json: &Value) -> Option<Release> {
         .get("html_url")
         .and_then(|v| v.as_str())
         .filter(|u| u.starts_with("https://github.com/"))
-        .map_or(format!("https://github.com/{RELEASE_REPO}/releases"), String::from);
+        .map_or(format!("https://github.com/{}/releases", crate::update::REPO), String::from);
     let body: String = json.get("body").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(4000).collect();
     let prerelease = json.get("prerelease").and_then(|v| v.as_bool()) == Some(true) || version.contains('-');
     Some(Release { version, url, prerelease, notes: general_notes(&body) })
@@ -605,7 +605,7 @@ fn general_fetch_image(url: &str) -> Result<(u32, u32, Vec<u8>), String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         return general_decode(&bytes);
     }
-    let resp = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build().get(url).call().map_err(|e| e.to_string())?;
+    let resp = crate::net::agent().get(url).call().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     resp.into_reader().take(4 * 1024 * 1024).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     general_decode(&bytes)
@@ -1164,7 +1164,7 @@ fn general_pick(save: bool, name: &str) -> Result<Option<PathBuf>, String> {
     if let Some(p) = std::env::var_os("EVI_TEST_BACKUP_PATH") {
         return Ok(Some(PathBuf::from(p)));
     }
-    let owner = (*crate::pages::MAIN.lock().unwrap()).unwrap_or(0);
+    let owner = (*crate::lock(&crate::pages::MAIN)).unwrap_or(0);
     crate::sys::pick_backup(save, name, owner)
 }
 
@@ -1312,7 +1312,7 @@ impl Ui {
             Img::Loading(general_run(blocking, move || general_fetch_image(&u)))
         });
         if let Img::Loading(slot) = entry {
-            let answer = slot.lock().unwrap().take();
+            let answer = crate::lock(slot).take();
             match answer {
                 Some(Ok((w, h, px))) => *entry = self.p.bitmap(w, h, &px).map_or(Img::Failed, Img::Ready),
                 Some(Err(_)) => *entry = Img::Failed,
@@ -1714,13 +1714,13 @@ impl Ui {
                     return;
                 }
                 if start.elapsed() > CODE_TTL {
-                    *out.lock().unwrap() = Some(PollEnd::Expired);
+                    *crate::lock(&out) = Some(PollEnd::Expired);
                     crate::render::wake();
                     return;
                 }
                 if let Ok(Some(user)) = general_request("GET", &format!("{api}/link"), &id, None).map(|j| general_user(&j)) {
                     if counter.load(Ordering::SeqCst) == gen {
-                        *out.lock().unwrap() = Some(PollEnd::Linked(user));
+                        *crate::lock(&out) = Some(PollEnd::Linked(user));
                         crate::render::wake();
                     }
                     return;

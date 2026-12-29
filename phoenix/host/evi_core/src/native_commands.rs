@@ -726,7 +726,7 @@ unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, curso
 /// it as an event and draws it itself. Gone once the channel is loaded again.
 pub(crate) fn only_you(channel: u64, text: &str) -> Result<(), String> {
     let me = crate::discord::me().ok_or("no account yet")?;
-    let message = answer(channel, crate::discord::guild_of(&channel.to_string()).as_deref(), text, crate::tabs::store::now_ms() as u64).ok_or("nothing to say")?;
+    let message = answer(channel, crate::discord::guild_of(&channel.to_string()).as_deref(), text, crate::util::now_ms() as u64).ok_or("nothing to say")?;
     crate::inject::dispatch_to(&me, "MESSAGE_CREATE", &message.to_string())
 }
 

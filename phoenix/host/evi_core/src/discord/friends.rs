@@ -53,7 +53,7 @@ fn apply(online: &mut HashSet<u64>, p: Presence) {
 struct Relationship { id: String, #[serde(rename = "type")] kind: Option<u8> }
 
 pub(super) fn read(event: &str, buf: &[u8]) -> Result<(), String> {
-    let mut state = STATE.write().map_err(|_| "account unavailable")?;
+    let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut() { update(s, event, buf).map_err(|e| e.to_string())?; }
     Ok(())
 }
@@ -80,7 +80,7 @@ fn update(state: &mut State, event: &str, buf: &[u8]) -> serde_json::Result<()> 
 }
 
 pub fn online() -> Option<usize> {
-    let state = STATE.read().ok()?;
+    let state = super::state();
     let s = state.as_ref()?;
     let [user] = s.users.as_slice() else { return None };
     (user.seq == super::READY_SEQ.load(std::sync::atomic::Ordering::SeqCst)).then_some(s.online.as_ref()?.len())

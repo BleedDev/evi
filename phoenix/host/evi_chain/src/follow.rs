@@ -4,14 +4,13 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use evi_shared::guard;
+use evi_shared::inject::{self, log};
 use retour::GenericDetour;
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{ResumeThread, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
-
-use crate::guard;
-use crate::inject::{self, log};
 
 type CreateFn = unsafe extern "system" fn(
     HANDLE,
@@ -28,7 +27,8 @@ type CreateFn = unsafe extern "system" fn(
     *mut HANDLE,
 ) -> BOOL;
 
-static mut HOOK: Option<GenericDetour<CreateFn>> = None;
+/// Filled before the hook goes on: another of the launcher's threads can start a process right then
+static HOOK: OnceLock<GenericDetour<CreateFn>> = OnceLock::new();
 /// (this DLL, evi_core.dll next to it, Discord's folder: this launcher's own)
 static PATHS: OnceLock<(PathBuf, PathBuf, PathBuf)> = OnceLock::new();
 
@@ -46,7 +46,8 @@ unsafe extern "system" fn create(
     pi: *mut PROCESS_INFORMATION,
     new_token: *mut HANDLE,
 ) -> BOOL {
-    let hook = (*std::ptr::addr_of!(HOOK)).as_ref().unwrap();
+    // Always there: install fills it before the hook goes on
+    let Some(hook) = HOOK.get() else { return BOOL(0) };
     let wanted_suspended = flags.contains(CREATE_SUSPENDED);
     let ok = hook.call(token, app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, cwd, si, pi, new_token);
     if !ok.as_bool() || pi.is_null() {
@@ -89,9 +90,8 @@ unsafe fn install(module: HMODULE) -> Result<(), String> {
     let kb = GetModuleHandleW(w!("kernelbase.dll")).map_err(|e| e.to_string())?;
     let f = GetProcAddress(kb, s!("CreateProcessInternalW")).ok_or("KernelBase has no CreateProcessInternalW")?;
     let d = GenericDetour::<CreateFn>::new(std::mem::transmute::<_, CreateFn>(f), create).map_err(|e| e.to_string())?;
-    d.enable().map_err(|e| e.to_string())?;
-    HOOK = Some(d);
-    Ok(())
+    HOOK.set(d).map_err(|_| "the hook is already in")?;
+    HOOK.get().ok_or("the hook wasn't kept")?.enable().map_err(|e| e.to_string())
 }
 
 #[no_mangle]

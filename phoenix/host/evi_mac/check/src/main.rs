@@ -23,7 +23,7 @@ mod phoenix;
 
 /// Discord's fonts in its program, as Evi's pages look for them (paint/theme.rs)
 #[cfg(unix)]
-#[path = "../../../pages/src/fonts.rs"]
+#[path = "../../../evi_core/src/paint/fonts.rs"]
 mod fonts;
 
 /// What Evi's pages and themes take from Phoenix's program: its colours and fonts

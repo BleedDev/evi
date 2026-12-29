@@ -10,7 +10,7 @@
 //! background too, one at a time each: a schedule may set yours while you're away. They need your yes,
 //! once for each plugin; `RestoreCustomStatus` only gives back what was yours.
 //!
-//! `EditMessage` and `DeleteMessage` (`native_ui::messages`) are requests a plugin could make with
+//! `SendMessage`, `EditMessage` and `DeleteMessage` (`native_ui::messages`) are requests a plugin could make with
 //! `Evi::discord` too, and are held to the same: its `API` list, your yes to that, your press for what
 //! lasts, one at a time, and none after Discord wants you (`rest::Permit`). `SpotifyPlayer`
 //! (`native_ui::spotify`) needs a yes of its own.
@@ -75,7 +75,7 @@ enum Bucket {
 impl Bucket {
     fn for_op(op: &DiscordOp) -> Self {
         match op {
-            DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Self::MessageMutate,
+            DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Self::MessageMutate,
             DiscordOp::SpotifyPlayer => Self::Lookup,
             DiscordOp::RefreshQuests
             | DiscordOp::QuestVideoProgress { .. }
@@ -155,7 +155,7 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
     match op {
         DiscordOp::MarkRead { .. } => crate::native_ui::discord_ops::available() || cfg!(test),
         DiscordOp::MarkAllRead { .. } => crate::native_ui::read_all::available() || cfg!(test),
-        DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => messages::available() || cfg!(test),
+        DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => messages::available() || cfg!(test),
         DiscordOp::SpotifyPlayer => spotify::available() || cfg!(test),
         DiscordOp::RefreshQuests
         | DiscordOp::EnrollQuest { .. }
@@ -184,6 +184,7 @@ fn question(op: &DiscordOp) -> Option<&'static Consent> {
 /// The request an operation on a message comes to
 fn message_request(op: &DiscordOp) -> Option<Result<rest::Request, HttpError>> {
     match op {
+        DiscordOp::SendMessage { channel, content, reply_to, mention_replied_user } => Some(messages::send_request(channel.get(), content, reply_to.map(|m| m.get()), *mention_replied_user)),
         DiscordOp::EditMessage { channel, message, content } => Some(messages::edit_request(channel.get(), message.get(), content)),
         DiscordOp::DeleteMessage { channel, message } => Some(messages::delete_request(channel.get(), message.get())),
         _ => None,
@@ -210,10 +211,14 @@ fn once_answered(tag: u32, op: DiscordOp) -> impl FnOnce(&Arc<HostCtx>, Ticket, 
     }
 }
 
-/// Edits or deletes a message; `ask` is its permit's
+/// `ask` is its permit's
 fn change_message(op: DiscordOp, ask: impl FnOnce(rest::Request) -> Result<rest::Answer, HttpError>) -> Result<Value, Error> {
     let failed = |e: HttpError| Error::Failed(e.to_string());
     match op {
+        DiscordOp::SendMessage { channel, content, reply_to, mention_replied_user } => {
+            let sent = messages::post(channel.get(), &content, reply_to.map(|m| m.get()), mention_replied_user, ask).map_err(failed)?;
+            Ok(json!({ "channel": channel.to_string(), "message": sent["id"], "sent": true, "body": sent }))
+        }
         DiscordOp::EditMessage { channel, message, content } => {
             let edited = messages::edit(channel.get(), message.get(), &content, ask).map_err(failed)?;
             Ok(json!({ "channel": channel.to_string(), "message": message.to_string(), "edited": true, "body": edited }))
@@ -306,6 +311,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
         op,
         DiscordOp::MarkRead { .. }
             | DiscordOp::MarkAllRead { .. }
+            | DiscordOp::SendMessage { .. }
             | DiscordOp::EditMessage { .. }
             | DiscordOp::DeleteMessage { .. }
             | DiscordOp::SpotifyPlayer
@@ -360,7 +366,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             let result = (|| -> Result<Value, Error> {
                 let still_valid = ticket.valid(&worker_ctx)
                     && crate::discord::confirmed() == Some(account)
-                    && worker_ctx.alive.read().is_ok_and(|alive| *alive);
+                    && worker_ctx.is_alive();
                 if !still_valid {
                     return Err(Error::Refused);
                 }
@@ -370,7 +376,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                     }
                 }
                 match op {
-                    op @ (DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. }) => {
+                    op @ (DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. }) => {
                         let permit = permit.as_ref().ok_or(Error::Refused)?;
                         change_message(op, |request| permit.ask(request, |r| messages::send(account, r)))
                     }
@@ -463,7 +469,7 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             emoji_name: status.emoji_name.unwrap_or_default(),
                             expires_at_ms: status.expires_at_ms.unwrap_or(0),
                         },
-                        || crate::discord::confirmed() == Some(account) && worker_ctx.alive.read().is_ok_and(|alive| *alive),
+                        || crate::discord::confirmed() == Some(account) && worker_ctx.is_alive(),
                     )
                     .map_err(Error::Failed),
                     DiscordOp::ClearCustomStatus => custom_status::clear(&worker_ctx.id, account).map_err(Error::Failed),
@@ -561,12 +567,12 @@ mod tests {
         for op in [DiscordOp::SpotifyPlayer, edit(1, 2), delete(1, 2)] {
             assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
         }
-        assert!(ctx.people.lock().unwrap().review.is_none(), "a no isn't asked about again");
+        assert!(ctx.review.lock().unwrap().is_none(), "a no isn't asked about again");
         // Undeclared: nothing to ask you about either
         rest::REQUESTS.set(&ctx, true);
         rest::pressed(&ctx);
         assert_eq!(perform(&ctx, 2, delete(1, 2)), Err(Error::Refused));
-        assert!(ctx.people.lock().unwrap().review.is_none());
+        assert!(ctx.review.lock().unwrap().is_none());
         assert!(!used(&ctx.id), "a refusal doesn't count against its limits");
         let long = DiscordOp::EditMessage { channel: NonZeroU64::MIN, message: NonZeroU64::MIN, content: " ".into() };
         assert!(matches!(perform(&ctx, 3, long), Err(Error::Invalid(_))));
@@ -581,7 +587,7 @@ mod tests {
             rest::pressed(&ctx);
             assert_eq!(perform(&ctx, 1, op), Ok(()));
             let token = loop {
-                if let Some(r) = &ctx.people.lock().unwrap().review {
+                if let Some(r) = &*ctx.review.lock().unwrap() {
                     assert_eq!(r.title, title);
                     break r.token;
                 }
@@ -628,7 +634,7 @@ mod tests {
             text: Some("hi".into()),
             ..Default::default()
         })));
-        assert!(!supports(&DiscordOp::SendMessage {
+        assert!(supports(&DiscordOp::SendMessage {
             channel: nz(10),
             content: "hi".into(),
             reply_to: None,
@@ -706,7 +712,7 @@ mod tests {
         assert!(shows_row(), "you can answer before it asks");
         STATUS.set(&ctx, false);
         assert_eq!(perform(&ctx, 2, idle(None)), Err(Error::Refused));
-        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+        assert!(ctx.review.lock().unwrap().is_none(), "it isn't asked twice");
 
         consent::forget(&ctx.id);
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
@@ -783,7 +789,7 @@ mod tests {
         for op in [set, DiscordOp::ClearCustomStatus] {
             assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
         }
-        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+        assert!(ctx.review.lock().unwrap().is_none(), "it isn't asked twice");
 
         consent::forget(&ctx.id);
         match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }

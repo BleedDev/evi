@@ -160,12 +160,12 @@ impl Painter {
             if t.tabular {
                 let figures = self.dwrite.CreateTypography()?;
                 // Setting one feature drops those that are on by themselves
-                for nameTag in [
+                for name_tag in [
                     DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_FEATURE_TAG_KERNING, DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, DWRITE_FONT_FEATURE_TAG_REQUIRED_LIGATURES,
                     DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, DWRITE_FONT_FEATURE_TAG_GLYPH_COMPOSITION_DECOMPOSITION,
                     DWRITE_FONT_FEATURE_TAG_LOCALIZED_FORMS, DWRITE_FONT_FEATURE_TAG_MARK_POSITIONING, DWRITE_FONT_FEATURE_TAG_MARK_TO_MARK_POSITIONING,
                 ] {
-                    figures.AddFontFeature(DWRITE_FONT_FEATURE { nameTag, parameter: 1 })?;
+                    figures.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: name_tag, parameter: 1 })?;
                 }
                 layout.SetTypography(&figures, whole)?;
             }

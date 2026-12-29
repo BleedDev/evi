@@ -59,7 +59,7 @@ use retour::GenericDetour;
 
 pub use crate::marks::{set_labels as set, set_notes};
 
-use crate::marks::{as_marker, intern, shown, smol, Shown};
+use crate::marks::{as_marker, intern, shown, smol, NO_ROOM, Shown};
 #[cfg(test)]
 use crate::marks::{note_text, MOST_LINES};
 use crate::scan::Image;
@@ -209,7 +209,7 @@ unsafe fn add_notes(parent: usize, id: u64, ctx: usize) -> usize {
             let mut list = (c.column)((c.flex)((c.div)()));
             for (n, &line) in lines.iter().enumerate() {
                 let (text, tip) = as_marker(line);
-                if let Some(m) = marker(c, intern(&text), tip, ctx, id, n) {
+                if let Some(m) = marker(c, intern(&text).unwrap_or(NO_ROOM), tip, ctx, id, n) {
                     list = (c.child)(list, m);
                 }
             }

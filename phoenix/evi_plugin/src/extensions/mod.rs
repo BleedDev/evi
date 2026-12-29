@@ -286,6 +286,7 @@ pub enum Voice { ToggleMute, ToggleDeafen, Leave }
 #[non_exhaustive]
 pub enum Action {
     Choose { title: String, message: String, choices: Vec<Choice> },
+    /// `Evi::insert_text`, with `Event::Completed` once the text is in the box or why it isn't.
     InsertComposer(String),
     /// Right after the user's click on something of the plugin's own it copies at once. Any other
     /// time Evi asks first.
@@ -318,13 +319,15 @@ pub enum Action {
     HistorySearch(history::SearchQuery),
     /// Cancel an in-flight history or search job previously started with `tag`.
     HistoryCancel { tag: u32 },
+    /// `Evi::set_draft`, with `Event::Completed` once the box has it or why it doesn't.
+    ReplaceComposer(String),
 }
 
 impl Action {
     pub fn capability(&self) -> Capability {
         match self {
             Self::Choose { .. } => Capability::Views,
-            Self::InsertComposer(_) => Capability::Composer,
+            Self::InsertComposer(_) | Self::ReplaceComposer(_) => Capability::Composer,
             Self::Copy(_) | Self::Notify { .. } | Self::Navigate(_) | Self::OpenProfile(_)
             | Self::SaveFile { .. } => Capability::System,
             Self::OpenImage(_) => Capability::Media,

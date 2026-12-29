@@ -7,7 +7,7 @@
 //! (colours.rs); a preview here shows the colours before that.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -1059,8 +1059,9 @@ fn api_error(e: ureq::Error) -> String {
     }
 }
 
-fn api_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("Evi-Phoenix").build()
+fn api_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("Evi-Phoenix").build())
 }
 
 /// GET /link: whether this install is linked to an account
@@ -1354,7 +1355,7 @@ impl Ui {
 
     /// Answers from background work (account check, sending, the image dialog)
     fn editor_poll(&mut self) {
-        let msgs: Vec<Msg> = std::mem::take(&mut *self.tabs.editor.inbox.lock().unwrap());
+        let msgs: Vec<Msg> = std::mem::take(&mut *crate::lock(&self.tabs.editor.inbox));
         let st = &mut self.tabs.editor;
         for m in msgs {
             match m {
@@ -1405,7 +1406,7 @@ impl Ui {
                         Some(id) => account_linked(&id),
                         None => Ok(false),
                     };
-                    inbox.lock().unwrap().push(Msg::Account(r));
+                    crate::lock(&inbox).push(Msg::Account(r));
                     crate::render::wake();
                 });
             }
@@ -2744,7 +2745,7 @@ impl Ui {
                 let inbox = self.tabs.editor.inbox.clone();
                 std::thread::spawn(move || {
                     let r = choose_image();
-                    inbox.lock().unwrap().push(Msg::Shot(r));
+                    crate::lock(&inbox).push(Msg::Shot(r));
                     crate::render::wake();
                 });
             }
@@ -2858,7 +2859,7 @@ impl Ui {
                         _ => Err("The server sent something unexpected".into()),
                     }
                 });
-            inbox.lock().unwrap().push(Msg::Sent(r));
+            crate::lock(&inbox).push(Msg::Sent(r));
             crate::render::wake();
         });
     }

@@ -623,14 +623,14 @@ impl Ui {
         }
         let perf = &mut self.tabs.advanced.perf;
         if let Some(seen) = &perf.ticker {
-            *seen.lock().unwrap() = Instant::now();
+            *crate::lock(seen) = Instant::now();
             return;
         }
         let seen = Arc::new(Mutex::new(Instant::now()));
         perf.ticker = Some(seen.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
-            if seen.lock().unwrap().elapsed() > Duration::from_millis(2500) {
+            if crate::lock(&seen).elapsed() > Duration::from_millis(2500) {
                 break;
             }
             crate::render::wake();
@@ -642,7 +642,7 @@ impl Ui {
     fn adv_ticker_alive(&mut self) {
         // A ticker whose tab hasn't drawn for a while has stopped: forget it so a new one starts
         if let Some(seen) = &self.tabs.advanced.perf.ticker {
-            if seen.lock().unwrap().elapsed() > Duration::from_millis(2500) {
+            if crate::lock(seen).elapsed() > Duration::from_millis(2500) {
                 self.tabs.advanced.perf.ticker = None;
             }
         }

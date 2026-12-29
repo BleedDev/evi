@@ -17,38 +17,42 @@ use crate::scan::Image;
 
 /// All of `Window::refresh(window)`: nothing while the window is being drawn (its invalidator's phase),
 /// else `window.refreshing = true` and the invalidator made dirty. As compiled so far (the second since
-/// 2.0.102203), each with where the invalidator's place in the window is written
-const REFRESH: [(&str, usize); 2] = [
-    ("48 83 ec 28 48 89 c8 48 8b 89 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 51 10 73 ?? 0f b6 51 70 80 c2 fd 80 fa fd 77 ?? c6 80 ?? ?? 00 00 01 b2 01 48 83 c4 28 e9", 10),
-    ("48 83 ec 28 48 8b 81 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 50 10 73 ?? 0f b6 40 70 04 fd 3c fd 77 ?? c6 81 ?? ?? 00 00 01 48 81 c1 ?? ?? 00 00 b2 01 48 83 c4 28 e9", 7),
+/// 2.0.102203), each with where the window's places of the invalidator and `refreshing` are written
+const REFRESH: [(&str, usize, usize); 2] = [
+    ("48 83 ec 28 48 89 c8 48 8b 89 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 51 10 73 ?? 0f b6 51 70 80 c2 fd 80 fa fd 77 ?? c6 80 ?? ?? 00 00 01 b2 01 48 83 c4 28 e9", 10, 44),
+    ("48 83 ec 28 48 8b 81 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 50 10 73 ?? 0f b6 40 70 04 fd 3c fd 77 ?? c6 81 ?? ?? 00 00 01 48 81 c1 ?? ?? 00 00 b2 01 48 83 c4 28 e9", 7, 39),
 ];
 
 static CALL: AtomicUsize = AtomicUsize::new(0);
 /// `window.invalidator`'s place in the window
 static INVALIDATOR: AtomicUsize = AtomicUsize::new(0);
+static REFRESHING: AtomicUsize = AtomicUsize::new(0);
 /// The main window's `Window`, and the HWND it was seen for
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static HWND_OF: AtomicUsize = AtomicUsize::new(0);
 static WANTED: AtomicBool = AtomicBool::new(false);
 /// As `WANTED`, for what may wait its turn
 static WANTED_SOON: AtomicBool = AtomicBool::new(false);
+/// As `WANTED`, for `replay`
+static WANTED_REPLAY: AtomicBool = AtomicBool::new(false);
 /// When a frame was last made for that
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 const APART: Duration = Duration::from_millis(500);
 const TIMER: usize = 0x4576_6951;
 
-/// The function, and the invalidator's place in the window
-pub fn find(img: &Image) -> Result<(usize, usize), String> {
-    let found: Vec<(usize, usize)> = REFRESH.iter().flat_map(|&(pat, at)| img.find_text_hex(pat).into_iter().map(move |f| (f, at))).collect();
+/// The function, and the window's places of the invalidator and `refreshing`
+pub fn find(img: &Image) -> Result<(usize, [usize; 2]), String> {
+    let found: Vec<(usize, [usize; 2])> = REFRESH.iter().flat_map(|&(pat, a, b)| img.find_text_hex(pat).into_iter().map(move |f| (f, [a, b]))).collect();
     match found[..] {
-        [(f, at)] if img.function_start(f) == Some(f) => Ok((f, unsafe { std::ptr::read_unaligned((f + at) as *const u32) } as usize)),
+        [(f, at)] if img.function_start(f) == Some(f) => Ok((f, at.map(|at| unsafe { std::ptr::read_unaligned((f + at) as *const u32) } as usize))),
         ref v => Err(format!("GPUI's Window::refresh: {} places", v.len())),
     }
 }
 
 pub fn install(img: &Image) -> Result<(), String> {
-    let (call, invalidator) = find(img)?;
+    let (call, [invalidator, refreshing]) = find(img)?;
     INVALIDATOR.store(invalidator, Ordering::Relaxed);
+    REFRESHING.store(refreshing, Ordering::Relaxed);
     CALL.store(call, Ordering::Release);
     Ok(())
 }
@@ -88,6 +92,15 @@ pub fn soon() {
     }
 }
 
+/// A frame with nothing laid out or painted again, for what Evi changes in a finished one (`native_ui::motion`):
+/// a tenth of the work of `everything`
+pub fn replay() {
+    if CALL.load(Ordering::Acquire) != 0 {
+        WANTED_REPLAY.store(true, Ordering::Release);
+        crate::in_frame::send();
+    }
+}
+
 fn wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
     last.and_then(|t| APART.checked_sub(now.duration_since(t))).filter(|d| !d.is_zero())
 }
@@ -98,28 +111,38 @@ pub unsafe fn answer(hwnd: HWND) {
     if call == 0 || window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize {
         return;
     }
-    if !WANTED.load(Ordering::Acquire) {
-        if !WANTED_SOON.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(left) = wait(*LAST.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()) {
-            SetTimer(hwnd, TIMER, left.as_millis() as u32 + 1, Some(later));
-            return;
+    let mut whole = WANTED.load(Ordering::Acquire);
+    if !whole && WANTED_SOON.load(Ordering::Acquire) {
+        match wait(*LAST.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()) {
+            Some(left) => _ = SetTimer(hwnd, TIMER, left.as_millis() as u32 + 1, Some(later)),
+            None => whole = true,
         }
     }
-    WANTED.store(false, Ordering::Release);
+    if !whole && !WANTED_REPLAY.load(Ordering::Acquire) {
+        return;
+    }
     // As the function itself does: `window.invalidator` (an Rc<RefCell>), whether it's free and the phase
     let invalidator = *((window + INVALIDATOR.load(Ordering::Relaxed)) as *const usize);
     let free = *((invalidator + 0x10) as *const usize) < 0x7fff_ffff_ffff_ffff;
     if !free || drawing(*((invalidator + 0x70) as *const u8)) {
-        WANTED.store(true, Ordering::Release);
         SetTimer(hwnd, TIMER, 15, Some(later));
         return;
     }
+    let refresh = std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call);
+    WANTED_REPLAY.store(false, Ordering::Release);
+    if !whole {
+        let refreshing = (window + REFRESHING.load(Ordering::Relaxed)) as *mut u8;
+        let before = *refreshing;
+        refresh(window);
+        *refreshing = before;
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    WANTED.store(false, Ordering::Release);
     if WANTED_SOON.swap(false, Ordering::AcqRel) {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
-    std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call)(window);
+    refresh(window);
     crate::native_ui::entries::made_again();
     let _ = InvalidateRect(hwnd, None, false);
 }

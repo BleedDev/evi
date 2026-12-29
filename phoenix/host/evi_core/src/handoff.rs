@@ -31,14 +31,53 @@ impl Place {
     }
 }
 
+/// On a thread of its own, as it sets up COM there: parts of the shell need it
+#[cfg(windows)]
+fn open(place: Place) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("not from a test".into());
+    }
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    let link = place.link();
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if crate::data::try_open(Path::new(&link)) {
+        return Ok(());
+    }
+    start_launcher(&link).map_err(|e| format!("Windows didn't take the link, and Discord's launcher didn't either: {e}"))?;
+    crate::log("Windows didn't take a link to what you clicked; Discord's launcher did");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open(place: Place) -> Result<(), String> {
+    if !cfg!(test) && crate::data::try_open(Path::new(&place.link())) {
+        return Ok(());
+    }
+    Err("the system didn't take the link to what you clicked".into())
+}
+
+/// The command the starter registers for such links
+#[cfg(windows)]
+fn start_launcher(link: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let phoenix = std::env::current_exe().map_err(|e| e.to_string())?;
+    let launcher = phoenix.parent().and_then(|p| p.parent()).ok_or("no folder")?.join("Discord.exe");
+    let starter = crate::own_dir().ok_or("no folder")?.join("evi_starter.exe");
+    if !launcher.is_file() || !starter.is_file() {
+        return Err("it isn't there".into());
+    }
+    let args = format!(r#"--run "{}" --url -- "{link}""#, launcher.display());
+    std::process::Command::new(starter).raw_arg(args).spawn().map(drop).map_err(|e| e.to_string())
+}
+
 /// For your click on something Evi drew: no plugin gets a press out of it
 pub(crate) fn open_yourself(to: Place) {
     if crate::discord::confirmed().is_none() || cfg!(test) {
         return;
     }
     let _ = std::thread::Builder::new().name("evi open".into()).spawn(move || {
-        if !crate::data::try_open(Path::new(&to.link())) {
-            crate::log("Windows didn't take the link to what you clicked");
+        if let Err(e) = open(to) {
+            crate::log(&e);
         }
     });
 }
@@ -51,13 +90,16 @@ pub(crate) fn go(ctx: &Arc<HostCtx>, tag: u32, to: Place) -> Result<(), Error> {
     let ticket = Ticket::capture(ctx)?;
     let ctx = ctx.clone();
     let opens = std::thread::Builder::new().name("evi open".into()).spawn(move || {
-        let done = if !cfg!(test) && crate::data::try_open(Path::new(&to.link())) {
-            // It would cover what was just opened
-            crate::ui::dialogs::clear_plugin(&ctx.id);
-            Ok(Value::Null)
-        } else {
-            crate::log(&format!("{}: Windows didn't take the link to what you clicked", ctx.id));
-            Err(Error::Failed("Windows declined the request".into()))
+        let done = match open(to) {
+            Ok(()) => {
+                // It would cover what was just opened
+                crate::ui::dialogs::clear_plugin(&ctx.id);
+                Ok(Value::Null)
+            }
+            Err(e) => {
+                crate::log(&format!("{}: {e}", ctx.id));
+                Err(Error::Failed("Windows declined the request".into()))
+            }
         };
         complete(&ctx, ticket, tag, done);
     });

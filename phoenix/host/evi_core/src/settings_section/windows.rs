@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::{evi_row, evi_sections, icon_ids, table_copies, Section, EVI_ROWS, ROWS};
 use crate::scan::Image;
-use crate::{frame, hook, log};
+use crate::{frame, hook, lock, log, try_lock};
 
 // Phoenix's internal functions use the platform calling convention for these
 // scalar/pointer signatures (args in rcx, rdx, r8, r9; return in rax).
@@ -30,7 +30,8 @@ pub static ROUTE: Mutex<String> = Mutex::new(String::new());
 
 /// Who asks for which page's name (trace, 2026-12-17): to find where Phoenix's settings names the
 /// page it's showing, so Evi hears of a page switch from Phoenix itself. Per caller (return
-/// address, RVA): the pages it asked for, and the last one
+/// address, RVA): the pages it asked for, and the last one. Only in probe mode (`frame::probe`: a
+/// file named `probe` beside the DLL), for finding that place again in a new Phoenix build
 static LABEL_CALLERS: Mutex<Vec<(usize, Vec<u8>, u8)>> = Mutex::new(Vec::new());
 static LABEL_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -50,7 +51,7 @@ fn stack_rvas(base: usize) -> String {
 fn label_trace(page: u8, ret: usize) {
     let base = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.map_or(0, |h| h.0 as usize);
     let rva = ret.wrapping_sub(base);
-    let Ok(mut g) = LABEL_CALLERS.try_lock() else { return };
+    let Some(mut g) = try_lock(&LABEL_CALLERS) else { return };
     let say = |m: String| {
         if LABEL_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
             log(&m);
@@ -221,7 +222,7 @@ extern "system" fn sidebar_hook(
     if !path.is_null() && len < 4096 {
         let s = unsafe { std::slice::from_raw_parts(path, len) };
         let s = String::from_utf8_lossy(s).into_owned();
-        let mut r = ROUTE.lock().unwrap();
+        let mut r = lock(&ROUTE);
         if *r != s {
             log(&format!("settings route: {s}"));
             *r = s;

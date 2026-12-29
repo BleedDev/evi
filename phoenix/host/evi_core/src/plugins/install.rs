@@ -15,7 +15,8 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::data;
-use crate::rest::{agent, describe, is_version, read_capped, sha256};
+use crate::net::{agent, describe, is_version, read_capped};
+use evi_shared::sha256;
 use crate::sys::{STORE_FILE, STORE_TARGET};
 
 pub(crate) const STORE_MARKER: &str = ".evi-store.json";

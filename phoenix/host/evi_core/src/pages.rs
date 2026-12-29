@@ -22,6 +22,8 @@ pub use settings::{element_at, of_row, open, phoenix_shows, settings_at, start, 
 #[cfg(not(windows))]
 pub(crate) use crate::absent::settings_at;
 
+use crate::{lock, try_lock};
+
 /// Evi's rows, as Phoenix titles their pages, and Evi's page ids.
 pub const PAGES: [(&str, &str); 5] =
     [("Plugins", "plugins"), ("Themes", "themes"), ("General", "general"), ("Advanced", "advanced"), ("Developers", "developers")];
@@ -30,7 +32,7 @@ pub const PAGES: [(&str, &str); 5] =
 pub static MAIN: Mutex<Option<isize>> = Mutex::new(None);
 
 pub fn main_hwnd() -> Option<isize> {
-    MAIN.try_lock().ok().and_then(|g| *g)
+    try_lock(&MAIN).and_then(|g| *g)
 }
 
 // ---- The worker thread -----------------------------------------------------------------------------
@@ -82,7 +84,7 @@ impl Chats {
 
 /// Phoenix lays out a chat (its UI thread: never waits)
 pub(crate) fn chat_laid_out(channel: u64) {
-    if let Ok(mut c) = CHATS.try_lock() {
+    if let Some(mut c) = try_lock(&CHATS) {
         c.laid_out(channel, crate::frame::current(), Instant::now());
     }
 }
@@ -90,7 +92,7 @@ pub(crate) fn chat_laid_out(channel: u64) {
 /// The channel open in Phoenix's main window (on Friends and the like: the last one), and whether
 /// it's a DM, once Discord has said. None before a chat was open for the account shown.
 pub fn here() -> Option<(String, Option<bool>)> {
-    let channel = CHATS.lock().unwrap_or_else(|e| e.into_inner()).open;
+    let channel = lock(&CHATS).open;
     if channel == 0 {
         return None;
     }
@@ -116,7 +118,7 @@ pub(crate) fn account() -> u64 {
 pub(crate) fn account_shows(user: u64) {
     if user != 0 && ACCOUNT.swap(user, Ordering::AcqRel) != user {
         // The other account's chat isn't open for this one (one laid out in this very frame is)
-        if let Ok(mut c) = CHATS.try_lock() {
+        if let Some(mut c) = try_lock(&CHATS) {
             let frame = crate::frame::current();
             if frame == 0 || c.frame != frame {
                 *c = Chats { open: 0, frame: 0, at: None, beside: 0 };
@@ -130,7 +132,7 @@ pub(crate) fn account_shows(user: u64) {
 /// For tests and previews: the account and the chat that Phoenix would show
 pub(crate) fn fixture_panel(name: Option<&str>, channel: Option<(&str, bool)>) {
     ACCOUNT.store(name.and_then(crate::discord::fixture_id).unwrap_or(0), Ordering::Release);
-    CHATS.lock().unwrap_or_else(|e| e.into_inner()).open = channel.map_or(0, |(id, _)| id.parse().unwrap());
+    lock(&CHATS).open = channel.map_or(0, |(id, _)| id.parse().unwrap());
     crate::discord::refresh_panel();
 }
 

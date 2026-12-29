@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[path = "../../../pages/src/fonts.rs"]
+#[path = "fonts.rs"]
 #[allow(dead_code)]
 mod embedded;
-#[path = "../../../launcher/src/mana.rs"]
+#[path = "mana.rs"]
 #[allow(dead_code)]
 mod mana;
 
@@ -70,7 +70,7 @@ pub fn tokens(img: &Image, theme: &str) -> Tokens {
     if let Some(start) = img.find_rdata(b"{\n  \"name\": \"Mana\"") {
         let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, img.rdata_left(start).min(1 << 20)) };
         let end = bytes.windows(2).position(|w| w == b"\n}").map_or(bytes.len(), |e| e + 2);
-        let json = mana::ManaJson { file_offset: 0, bytes: bytes[..end].to_vec() };
+        let json = mana::ManaJson { bytes: bytes[..end].to_vec() };
         if let Some(m) = json.colours().get(theme) {
             for (k, v) in m {
                 out.insert(k.clone(), Colour::hex(v));

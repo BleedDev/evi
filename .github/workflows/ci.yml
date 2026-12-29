@@ -74,3 +74,38 @@ jobs:
             test-results/
             !test-results/electron/fake-discord/
           if-no-files-found: ignore
+
+  phoenix:
+    # Evi for Phoenix only builds for Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            phoenix/evi_plugin
+            phoenix/host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Plugin SDK
+        run: cargo test --locked --manifest-path phoenix/evi_plugin/Cargo.toml
+
+      - name: Plugin SDK docs
+        run: cargo doc --no-deps --locked --manifest-path phoenix/evi_plugin/Cargo.toml
+
+      - name: Host
+        run: cargo test --release --locked --manifest-path phoenix/host/Cargo.toml -- --test-threads=4
+
+      # Their Cargo.lock isn't in the repo, so no --locked. One target folder: they share their dependencies
+      - name: Official plugins
+        shell: bash
+        run: |
+          for manifest in plugins/*/phoenix/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo check --target-dir phoenix/evi_plugin/target --manifest-path "$manifest"
+            echo "::endgroup::"
+          done

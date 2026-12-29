@@ -424,13 +424,13 @@ impl Ui {
                 },
                 Err(e) => Picked::Failed(format!("Couldn't copy that file: {e}")),
             };
-            *slot.lock().unwrap() = Some(r);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             crate::render::wake();
         });
     }
 
     fn wallpaper_take_results(&mut self) {
-        let picked = self.tabs.wallpaper.picked.lock().unwrap().take();
+        let picked = self.tabs.wallpaper.picked.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = picked {
             self.tabs.wallpaper.busy = false;
             match p {
@@ -443,7 +443,7 @@ impl Ui {
                 }),
             }
         }
-        let decoded = self.tabs.wallpaper.decoded.lock().unwrap().take();
+        let decoded = self.tabs.wallpaper.decoded.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(d) = decoded {
             self.wallpaper_store_picture(d);
         }
@@ -474,7 +474,7 @@ impl Ui {
         let slot = self.tabs.wallpaper.decoded.clone();
         std::thread::spawn(move || {
             let result = wallpaper_decode(&path);
-            *slot.lock().unwrap() = Some(Decoded { file, result });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Decoded { file, result });
             crate::render::wake();
         });
     }

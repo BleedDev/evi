@@ -115,7 +115,8 @@ pub(crate) fn fail(why: &str) {
     }
 }
 
-/// Release builds abort on a panic, so nothing on this way may
+/// Nothing on this way may panic: its callers are `extern "C"` stand-ins for Phoenix's own calls, with
+/// no `catch_unwind` around them, so a panic is logged (lib.rs's log_panics) and then aborts there
 unsafe fn plant(div: *mut u8, channel: u64, kind: Kind) {
     if !READY.load(Ordering::Acquire) || !native_rows::owns(evi_plugin::Place::DmList) {
         return;

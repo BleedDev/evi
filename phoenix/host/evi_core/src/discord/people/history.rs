@@ -1,4 +1,5 @@
 //! Visible headers only. The plugin gets a user ID, never a message or a cache handle.
+#[cfg(test)]
 use super::Message;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, VecDeque};
@@ -12,7 +13,7 @@ static MISS: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn header(id: u64) -> Option<u64> {
     let account = crate::discord::confirmed()?;
-    let cache = RECENT.try_read().ok()?;
+    let cache = crate::discord::try_read(&RECENT)?;
     let found = cache.as_ref().filter(|s| s.account == account).and_then(|s| s.authors.get(&id)).copied();
     if found.is_none() { MISS.store(true, Ordering::Relaxed); }
     found
@@ -54,7 +55,7 @@ pub(crate) fn start() {
                 cursor = 0;
                 last_empty_poll = None;
                 authors.clear();
-                *RECENT.write().unwrap() = None;
+                *RECENT.write().unwrap_or_else(|e| e.into_inner()) = None;
             }
             let Some(user) = shown else { continue };
             if last_empty_poll.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -76,14 +77,16 @@ pub(crate) fn start() {
             last_empty_poll = None;
             authors.extend(ids.into_iter().rev());
             authors.drain(..authors.len().saturating_sub(16384));
-            *RECENT.write().unwrap() = Some(Recent { account: user, authors: authors.iter().copied().collect() });
+            *RECENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Recent { account: user, authors: authors.iter().copied().collect() });
         }
     });
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct History { account: Option<u64>, authors: HashMap<Message, (Instant, Option<u64>)> }
 
+#[cfg(test)]
 impl History {
     pub(crate) fn reader(&mut self, account: Option<u64>) -> impl FnMut(Message) -> Option<u64> + '_ {
         if self.account != account {
@@ -113,6 +116,7 @@ fn store_for(install: &Path) -> Option<PathBuf> {
     Some(crate::messages::data_dir()?.join("store"))
 }
 
+#[cfg(test)]
 fn lookup(store: &Path, account: u64, (channel, msg): Message) -> Option<u64> {
     let db = open_cache(store, account)?;
     let key = format!("{channel:020}:{msg:020}");

@@ -249,10 +249,11 @@ fn build(l: &Loaded, blocked: u32, scope: u64, tag: u32, m: &MenuEntry, id: u64,
     let mut choices = &m.children;
     let reply;
     if m.conditional {
-        if matches!(menu_event(l.vt, tag, &m.menu, id, MenuEvent::Visible, line), Reply::Hidden | Reply::Cancel) {
+        let (_call, vt) = l.enter()?;
+        if matches!(menu_event(vt, tag, &m.menu, id, MenuEvent::Visible, line), Reply::Hidden | Reply::Cancel) {
             return None;
         }
-        reply = menu_event(l.vt, tag, &m.menu, id, MenuEvent::Children, line);
+        reply = menu_event(vt, tag, &m.menu, id, MenuEvent::Children, line);
         match &reply {
             Reply::Hidden | Reply::Cancel => return None,
             Reply::MenuTree(rows) => {
@@ -311,7 +312,8 @@ fn pending(l: &Loaded, scope: u64, line: &str, blocked: u32) -> Option<(Entry, T
     let req = {
         let s = l.ctx.people.try_lock().ok()?;
         if !s.current() || s.scope.0 != scope { return None; }
-        s.request.clone().filter(|r| r.live())?
+        let request = crate::try_lock(&l.ctx.choices)?.clone();
+        request.filter(|r| r.live())?
     };
     let mut tree = Tree::new(l.id.clone(), blocked);
     let mut children = tree.rows(&[req.row], 0)?;
@@ -355,7 +357,8 @@ pub(in crate::plugins) fn menu(l: &Loaded, blocked: u32, line: &str) -> Vec<Entr
 }
 
 pub(in crate::plugins) fn clicked(l: &Loaded, blocked: u32, item: &str, line: &str) -> bool {
-    let (ctx, vt) = (&l.ctx, l.vt);
+    let ctx = &l.ctx;
+    let Some((_call, vt)) = l.enter() else { return true };
     if dms::clicked(ctx, vt, item, line) { return true; }
     if !item.starts_with(PREFIX) { return false; }
     let (scope, menu_rev) = {

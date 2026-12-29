@@ -1,8 +1,8 @@
 //! Hooks written against Phoenix 2.0.101989 (stable, Windows x64), for any Phoenix: each names places
 //! in that build, places/ finds them in the one that's running, and what Evi's adapters read from
 //! Phoenix's functions (`Extra`, `offset`) is read from the code found there. Each integration owns
-//! its own call sites and checks the entire set before redirecting any of them onto a single
-//! `PAGE_EXECUTE_READ` page: one that Discord rewrote is off, the others work.
+//! its own call sites and checks the entire set before redirecting any of them onto
+//! `PAGE_EXECUTE_READ` pages: one that Discord rewrote is off, the others work.
 use crate::{scan::Image, tint};
 use crate::places::{code::{self, Memory}, known};
 use evi_plugin::extensions::{discord::DiscordOp, Action, Call, Look, Resource};
@@ -17,7 +17,7 @@ use std::{
 };
 use windows::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
-    Memory::{VirtualProtect, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS},
+    Memory::{VirtualFree, VirtualProtect, MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS},
     Threading::GetCurrentProcess,
 };
 
@@ -25,6 +25,7 @@ pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod client_ops;
+pub(crate) mod compose;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
@@ -39,6 +40,7 @@ pub(crate) mod identify;
 pub(crate) mod labels;
 pub(crate) mod menu;
 pub(crate) mod messages;
+pub(crate) mod motion;
 pub(crate) mod mounts;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
@@ -293,6 +295,49 @@ impl Group {
 
 /// Room for one adapter's stub
 const STUB: usize = 32;
+/// What `tint::alloc_near` gives
+const PAGE_BYTES: usize = 4096;
+const STUBS_PER_PAGE: usize = PAGE_BYTES / STUB;
+
+/// How many pages `total` stubs take
+fn pages_needed(total: usize) -> usize {
+    total.div_ceil(STUBS_PER_PAGE)
+}
+
+/// Where the stub with this index goes: (page, offset in it)
+fn stub_slot(index: usize) -> (usize, usize) {
+    (index / STUBS_PER_PAGE, index % STUBS_PER_PAGE * STUB)
+}
+
+/// `count` writable pages in reach of Phoenix's code, or none at all
+unsafe fn alloc_pages(base: usize, count: usize) -> Option<Vec<*mut u8>> {
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(page) = tint::alloc_near(base) else {
+            free_pages(&pages);
+            return None;
+        };
+        pages.push(page);
+    }
+    Some(pages)
+}
+
+/// Gives back pages of `alloc_pages`. Only while no call leads into them.
+unsafe fn free_pages(pages: &[*mut u8]) {
+    for page in pages {
+        let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+    }
+}
+
+/// Makes the pages code that can't be written to any more; stops at the first that can't be
+unsafe fn seal_pages(pages: &[*mut u8]) -> windows::core::Result<()> {
+    for page in pages {
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        VirtualProtect(page.cast(), PAGE_BYTES, PAGE_EXECUTE_READ, &mut old)?;
+        FlushInstructionCache(GetCurrentProcess(), Some(page.cast()), PAGE_BYTES)?;
+    }
+    Ok(())
+}
 
 impl Site {
     /// Where its call is, once that calls the function Evi's adapter stands in for
@@ -421,40 +466,65 @@ fn settle<'a>(found: &mut known::Places, bytes: &dyn Fn(usize, usize) -> Option<
     targets::settle(found, bytes);
 }
 
-fn groups() -> Vec<Group> {
+/// Whether plugins can ask for a group by its name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Able {
+    /// Yes, once it's in: `finalize` tells `host::able`
+    Name,
+    /// Being in isn't all there is to it, or its name isn't one for plugins: `finalize` has a rule of
+    /// its own for it, or what uses the group says whether it works
+    Elsewhere,
+}
+
+/// A group, and what Evi says about it
+struct Registered {
+    group: Group,
+    able: Able,
+    /// What it brings, for `check`. Empty: nothing a plugin asks for
+    brings: &'static str,
+}
+
+/// Every group, in the order they go in. All that's said about one by its name is here.
+fn registry() -> Vec<Registered> {
+    use Able::{Elsewhere, Name};
+    let on = |group, able, brings| Registered { group, able, brings };
     vec![
-        menu::group(),
-        crate::native_rows::group(),
-        crate::native_rows::text_group(),
-        crate::native_rows::actions::group(),
-        crate::native_rows::places::popout_group(),
-        crate::native_rows::places::profile_group(),
-        crate::native_rows::places::voice_group(),
-        crate::native_rows::places::active_now_group(),
-        sidebar::group(),
-        dm_headers::group(),
-        channels::group(),
-        header::group(),
-        composer_actions::group(),
-        mounts::text_group(),
-        mounts::members_group(),
-        mounts::panel_group(),
-        above_composer::group(),
-        gifs::group(),
-        viewer::group(),
-        labels::group(),
-        targets::group(),
-        history_ops::group(),
-        discord_ops::group(),
-        read_all::group(),
-        unread::group(),
-        rail::group(),
-        quests::group(),
-        rest::group(),
-        blur::group(),
-        entries::group(),
-        crate::page_element::group(),
+        on(menu::group(), Name, "attach_menu"),
+        on(crate::native_rows::group(), Name, "native_person_rows, chat_header, member_list, dm_list, friends_list"),
+        on(crate::native_rows::text_group(), Elsewhere, ""),
+        on(crate::native_rows::actions::group(), Elsewhere, "icons with a friend's round buttons"),
+        on(crate::native_rows::places::popout_group(), Elsewhere, "decorate_profile_popouts"),
+        on(crate::native_rows::places::profile_group(), Elsewhere, "icons after the name on a full profile"),
+        on(crate::native_rows::places::voice_group(), Elsewhere, "decorate_voice"),
+        on(crate::native_rows::places::active_now_group(), Elsewhere, "decorate_active_now"),
+        on(sidebar::group(), Name, "native_dm_list"),
+        on(dm_headers::group(), Elsewhere, "native_dm_headers"),
+        on(channels::group(), Elsewhere, "native_channel_pins"),
+        on(header::group(), Elsewhere, "native_header_actions"),
+        on(composer_actions::group(), Elsewhere, "native_composer_actions"),
+        on(mounts::text_group(), Elsewhere, "the text in native_above_composer, native_member_line and native_panel_line"),
+        on(mounts::members_group(), Elsewhere, "native_member_line"),
+        on(mounts::panel_group(), Elsewhere, "native_panel_line"),
+        on(above_composer::group(), Elsewhere, "native_above_composer"),
+        on(gifs::group(), Name, "native_gif_picker"),
+        on(viewer::group(), Name, "native_viewer_zoom"),
+        on(labels::group(), Name, "lookup"),
+        on(targets::group(), Name, ""),
+        on(history_ops::group(), Name, "native_history_ops"),
+        on(discord_ops::group(), Elsewhere, "native_discord_ops, discord_ops, ext.discord_ops"),
+        on(read_all::group(), Elsewhere, "native_read_all"),
+        on(unread::group(), Elsewhere, "native_unread"),
+        on(rail::group(), Elsewhere, "native_rail_button"),
+        on(quests::group(), Elsewhere, "native_quests, discord_ops, ext.discord_ops"),
+        on(rest::group(), Elsewhere, "discord, editing and deleting messages, custom statuses, Spotify and searching history"),
+        on(blur::group(), Name, "fast image previews"),
+        on(entries::group(), Elsewhere, "single rows in ext.stream_cover, and ext.on_screen"),
+        on(crate::page_element::group(), Elsewhere, "Evi's pages in GPUI's own frame"),
     ]
+}
+
+fn groups() -> Vec<Group> {
+    registry().into_iter().map(|r| r.group).collect()
 }
 
 /// Why a group stays off on a Phoenix nobody read by hand yet: quests read and write Phoenix's own
@@ -465,6 +535,7 @@ fn unchecked(img: &Image, name: &str) -> Option<String> {
 
 struct Pending {
     name: &'static str,
+    able: Able,
     active: &'static AtomicBool,
     hook: Option<unsafe fn(&Image) -> Result<(), String>>,
     result: Result<(), String>,
@@ -485,7 +556,7 @@ unsafe fn image_bytes(img: &Image, at: usize, n: usize) -> Option<&'static [u8]>
 }
 
 /// Runs in `DllMain` before Phoenix starts threads: finds the groups' places in this Phoenix, checks
-/// each group there, and points its call sites at one `PAGE_EXECUTE_READ` page. Defers I/O,
+/// each group there, and points its call sites at `PAGE_EXECUTE_READ` pages. Defers I/O,
 /// `host::able`, and `retour` detours to `finalize()` on the worker thread.
 pub(crate) unsafe fn install(img: &Image) {
     let found = if img.id == BUILD {
@@ -509,9 +580,10 @@ pub(crate) unsafe fn install(img: &Image) {
     let see = Seen { bytes: &bytes, find: &find };
     // Nothing is wrong with the groups then: evi.rest isn't told they don't fit this Phoenix
     let unread = found.as_ref().is_some_and(|f| f.is_empty());
-    let mut verified: Vec<(Group, Result<(), String>)> = groups()
+    let mut verified: Vec<(Registered, Result<(), String>)> = registry()
         .into_iter()
-        .map(|g| {
+        .map(|entry| {
+            let g = &entry.group;
             let r = match unchecked(img, g.name) {
                 Some(why) => Err(why),
                 None if unread && !g.differences(&see).is_empty() => Err("this Phoenix couldn't be read".into()),
@@ -523,19 +595,19 @@ pub(crate) unsafe fn install(img: &Image) {
                     }
                 }),
             };
-            (g, r)
+            (entry, r)
         })
         .collect();
     let mut offsets: Vec<(u32, i32)> = verified
         .iter()
-        .flat_map(|(g, _)| g.instructions().collect::<Vec<_>>())
+        .flat_map(|(e, _)| e.group.instructions().collect::<Vec<_>>())
         .filter_map(|i| Some((i.ip() as u32, see.instruction(i.ip() as u32).and_then(|i| number(&i).or(displacement(&i)))? as i32)))
         .collect();
     offsets.sort_unstable();
     offsets.dedup();
     let mut values: Vec<(u32, u64)> = verified
         .iter()
-        .flat_map(|(g, _)| g.layout.values)
+        .flat_map(|(e, _)| e.group.layout.values)
         .filter_map(|&p| Some((p as u32, code::constant(&see.instruction(p as u32)?)?)))
         .collect();
     values.sort_unstable();
@@ -548,32 +620,26 @@ pub(crate) unsafe fn install(img: &Image) {
     sidebar::ready_ids();
 
     let mut group_slots = vec![Vec::new(); verified.len()];
-    let fail_sites = |v: &mut [(Group, Result<(), String>)], msg: &str| {
-        for (g, r) in v {
-            if r.is_ok() && !g.sites.is_empty() {
+    let fail_sites = |v: &mut [(Registered, Result<(), String>)], msg: &str| {
+        for (e, r) in v {
+            if r.is_ok() && !e.group.sites.is_empty() {
                 *r = Err(msg.into());
             }
         }
     };
-    let total: usize = verified.iter().filter(|(_, r)| r.is_ok()).map(|(g, _)| g.sites.len()).sum();
-    let page = if total == 0 {
-        None
-    } else if total * STUB > 4096 {
-        fail_sites(&mut verified, "too many native UI sites");
-        None
-    } else {
-        let page = tint::alloc_near(img.base);
-        if page.is_none() {
-            fail_sites(&mut verified, "no space for native UI adapters");
-        }
-        page
-    };
-    if let Some(page) = page {
+    let total: usize = verified.iter().filter(|(_, r)| r.is_ok()).map(|(e, _)| e.group.sites.len()).sum();
+    let pages = alloc_pages(img.base, pages_needed(total)).unwrap_or_else(|| {
+        fail_sites(&mut verified, "no space for native UI adapters");
+        Vec::new()
+    });
+    if !pages.is_empty() {
+        // Never more than `total`, which the pages are for
         let mut cursor = 0usize;
-        for ((g, r), slots) in verified.iter_mut().zip(&mut group_slots) {
+        for ((entry, r), slots) in verified.iter_mut().zip(&mut group_slots) {
             if r.is_err() {
                 continue;
             }
+            let g = &entry.group;
             let mut planned = Vec::with_capacity(g.sites.len());
             for site in &g.sites {
                 let made = site.calls(&see).and_then(|at| Ok((img.base + at as usize, site.stub(&see, site.adapter as usize)?)));
@@ -585,7 +651,8 @@ pub(crate) unsafe fn install(img: &Image) {
                         break;
                     }
                 };
-                let slot = page.add(cursor * STUB);
+                let (page, offset) = stub_slot(cursor);
+                let slot = pages[page].add(offset);
                 if tint::rel32(at + 5, slot as usize).is_none() {
                     *r = Err("adapter out of range".into());
                     break;
@@ -598,19 +665,18 @@ pub(crate) unsafe fn install(img: &Image) {
                 *slots = planned;
             }
         }
-        let mut old = PAGE_PROTECTION_FLAGS(0);
-        if let Err(err) = VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old)
-            .and_then(|()| FlushInstructionCache(GetCurrentProcess(), Some(page.cast()), cursor * STUB))
-        {
+        // No call leads into the pages yet: that's below, for the slots that are left
+        if let Err(err) = seal_pages(&pages) {
             fail_sites(&mut verified, &err.to_string());
             group_slots.iter_mut().for_each(Vec::clear);
+            free_pages(&pages);
         }
     }
 
     let pending = verified
         .into_iter()
         .zip(group_slots)
-        .map(|((g, mut r), planned)| {
+        .map(|((Registered { group: g, able, .. }, mut r), planned)| {
             if r.is_ok() {
                 for (at, stub) in planned {
                     if let Err(e) = tint::recall(at, stub) {
@@ -622,7 +688,7 @@ pub(crate) unsafe fn install(img: &Image) {
                     g.active.store(true, Ordering::Release);
                 }
             }
-            Pending { name: g.name, active: g.active, hook: g.hook, result: r }
+            Pending { name: g.name, able, active: g.active, hook: g.hook, result: r }
         })
         .collect();
     let _ = PENDING.set(pending);
@@ -639,15 +705,7 @@ pub(crate) fn read_ahead() {
 /// `native_commands`), logs status, updates `host::able`, and finalizes `native_rows`.
 pub(crate) unsafe fn finalize(img: &Image) {
     let Some(pending) = PENDING.get() else { return };
-    let (
-        mut rows_ready,
-        mut channels_ready,
-        mut header_ready,
-        mut composer_ready,
-        mut history_ops_ready,
-        mut discord_ops_ready,
-        mut quests_ready,
-    ) = (false, false, false, false, false, false, false);
+    let mut went_in: Vec<&str> = Vec::with_capacity(pending.len());
     for entry in pending {
         let result = match (&entry.result, entry.hook) {
             (Ok(()), Some(install_hook)) => {
@@ -661,41 +719,10 @@ pub(crate) unsafe fn finalize(img: &Image) {
             (Err(e), _) => Err(e.clone()),
         };
         let ok = result.is_ok();
-        match entry.name {
-            "native_person_rows" => rows_ready = ok,
-            "native_channel_pins" => channels_ready = ok,
-            "native_header_actions" => header_ready = ok,
-            "native_composer_actions" => composer_ready = ok,
-            "native_history_ops" => history_ops_ready = ok,
-            "native_discord_ops" => discord_ops_ready = ok,
-            "native_quests" => quests_ready = ok,
-            _ => {}
+        if ok {
+            went_in.push(entry.name);
         }
-        if !matches!(
-            entry.name,
-            "native_channel_pins"
-                | "native_header_actions"
-                | "native_composer_actions"
-                | "native_discord_ops"
-                | "native_quests"
-                | "native_read_all"
-                | "native_unread"
-                | "native_rail_button"
-                | "native_rest"
-                | "native_page"
-                | "native_friend_actions"
-                | "native_profile_popout"
-                | "native_profile_full"
-                | "native_voice_rows"
-                | "native_active_now"
-                | "native_line_text"
-                | "native_row_text"
-                | "native_member_line"
-                | "native_panel_line"
-                | "native_above_composer"
-                | "native_dm_headers"
-                | "native_stream_entries"
-        ) {
+        if entry.able == Able::Name {
             crate::host::able(entry.name, ok);
         }
         match result {
@@ -703,14 +730,19 @@ pub(crate) unsafe fn finalize(img: &Image) {
             Err(e) => crate::log(&format!("Phoenix: {} off ({e})", entry.name)),
         }
     }
+    // The rules of those that are `Able::Elsewhere`
+    let ready = |name: &str| went_in.contains(&name);
+    let rows_ready = ready("native_person_rows");
+    let header_ready = ready("native_header_actions");
+    let history_ops_ready = ready("native_history_ops");
     crate::host::able("here", history_ops_ready);
-    let discord_ops_live = discord_ops_ready && history_ops_ready;
-    let quests_live = quests_ready && history_ops_ready;
+    let discord_ops_live = ready("native_discord_ops") && history_ops_ready;
+    let quests_live = ready("native_quests") && history_ops_ready;
     let read_all_live = read_all::available();
     let any_discord_ops = discord_ops_live || quests_live || read_all_live;
-    crate::host::able("native_channel_pins", channels_ready && rows_ready);
+    crate::host::able("native_channel_pins", ready("native_channel_pins") && rows_ready);
     crate::host::able("native_header_actions", header_ready && rows_ready);
-    crate::host::able("native_composer_actions", composer_ready && header_ready && rows_ready);
+    crate::host::able("native_composer_actions", ready("native_composer_actions") && header_ready && rows_ready);
     crate::host::able("native_above_composer", above_composer::available());
     crate::host::able("native_rail_button", rail::available());
     crate::host::able("native_unread", unread::available());
@@ -743,7 +775,7 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
         return match op {
             DiscordOp::SetStatus { .. } => Some("native_status_ops"),
             DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus
-            | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
+            | DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } | DiscordOp::SpotifyPlayer => Some("native_rest"),
             _ => None,
         };
     }
@@ -921,43 +953,11 @@ pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static 
     let find = |r: u32| found.as_ref().map_or(Some((r, true)), |f| f.get(&r).copied());
     let bytes = |at: usize, n: usize| image_bytes(img, at, n);
     let see = Seen { bytes: &bytes, find: &find };
-    out.extend(groups().into_iter().map(|g| {
-        let features = match g.name {
-            "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
-            "native_friend_actions" => "icons with a friend's round buttons",
-            "native_profile_popout" => "decorate_profile_popouts",
-            "native_profile_full" => "icons after the name on a full profile",
-            "native_voice_rows" => "decorate_voice",
-            "native_active_now" => "decorate_active_now",
-            "native_dm_list" => "native_dm_list",
-            "native_dm_headers" => "native_dm_headers",
-            "native_channel_pins" => "native_channel_pins",
-            "native_header_actions" => "native_header_actions",
-            "native_stream_entries" => "single rows in ext.stream_cover, and ext.on_screen",
-            "native_composer_actions" => "native_composer_actions",
-            "native_line_text" => "the text in native_above_composer, native_member_line and native_panel_line",
-            "native_member_line" => "native_member_line",
-            "native_panel_line" => "native_panel_line",
-            "native_above_composer" => "native_above_composer",
-            "native_gif_picker" => "native_gif_picker",
-            "native_viewer_zoom" => "native_viewer_zoom",
-            "native_menu_tree" => "attach_menu",
-            "lookup" => "lookup",
-            "native_history_ops" => "native_history_ops",
-            "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
-            "native_quests" => "native_quests, discord_ops, ext.discord_ops",
-            "native_read_all" => "native_read_all",
-            "native_unread" => "native_unread",
-            "native_rail_button" => "native_rail_button",
-            "native_rest" => "discord, editing and deleting messages, custom statuses, Spotify and searching history",
-            "native_blur" => "fast image previews",
-            "native_page" => "Evi's pages in GPUI's own frame",
-            _ => "",
-        };
+    out.extend(registry().into_iter().map(|Registered { group: g, brings, .. }| {
         let mut bad = g.differences(&see);
         bad.extend(unchecked(img, g.name));
         let res = if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) };
-        (g.name, features, res)
+        (g.name, brings, res)
     }));
     out
 }
@@ -1004,20 +1004,55 @@ mod tests {
                 assert!(evidence.contains(&p), "{}: +{p:#x} isn't in its evidence", group.name);
             }
         }
-        assert!(sites * STUB <= 4096, "all stubs must fit in one 4KB page");
+        assert!(sites > 0);
+    }
+
+    /// What plugins are told about each group, and what `probe` prints for it
+    #[test]
+    fn every_group_is_registered_once_with_what_it_brings() {
+        let all = registry();
+        let names: std::collections::HashSet<_> = all.iter().map(|e| e.group.name).collect();
+        assert_eq!(names.len(), all.len(), "two groups have the same name");
+        assert!(!names.contains(""));
+        // Parts of other features, with nothing of their own that a plugin asks for
+        let nothing: Vec<_> = all.iter().filter(|e| e.brings.is_empty()).map(|e| e.group.name).collect();
+        assert_eq!(nothing, ["native_row_text", "native_menu_targets"]);
+        let by_name: Vec<_> = all.iter().filter(|e| e.able == Able::Name).map(|e| e.group.name).collect();
+        assert_eq!(
+            by_name,
+            ["native_menu_tree", "native_person_rows", "native_dm_list", "native_gif_picker", "native_viewer_zoom", "lookup", "native_menu_targets", "native_history_ops", "native_blur"]
+        );
+        // `finalize` looks these up by name
+        for name in ["native_person_rows", "native_channel_pins", "native_header_actions", "native_composer_actions", "native_history_ops", "native_discord_ops", "native_quests"] {
+            assert!(names.contains(name), "{name}");
+        }
+        let registered: std::collections::BTreeSet<u32> = all.iter().flat_map(|e| e.group.places()).map(|p| p as u32).collect();
+        assert_eq!(registered, places());
+    }
+
+    #[test]
+    fn stubs_fill_one_page_after_the_other() {
+        const { assert!(STUB <= PAGE_BYTES && PAGE_BYTES % STUB == 0) };
+        assert_eq!([0, 1, 128, 129, 256, 257].map(pages_needed), [0, 1, 1, 2, 2, 3]);
+        assert_eq!([0, 1, 127, 128, 255, 256].map(stub_slot), [(0, 0), (0, 32), (0, 4064), (1, 0), (1, 4064), (2, 0)]);
+        for total in [0, 1, 128, 129, 256, 257] {
+            let slots: Vec<_> = (0..total).map(stub_slot).collect();
+            assert!(slots.iter().all(|&(page, offset)| page < pages_needed(total) && offset <= PAGE_BYTES - STUB));
+            // Each starts where the one before it ends, or on the next page
+            assert!(slots.windows(2).all(|w| w[1] == (w[0].0, w[0].1 + STUB) || w[0].1 == PAGE_BYTES - STUB && w[1] == (w[0].0 + 1, 0)));
+        }
     }
 
     /// Before the plugins load, only what's known goes in (or is known not to be there); a plugin that
     /// asked for the rest too early is remembered until that is in
     #[test]
     fn what_goes_in_late_is_told_to_plugins_that_asked() {
-        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("evi-late-test-{}", std::process::id()));
-        std::env::set_var("LOCALAPPDATA", &root);
+        let _env = crate::data::EnvGuard::set(&[("LOCALAPPDATA", root.as_path())]);
         let img = unsafe { Image::current() }.unwrap();
         crate::scans::get(img.id, "notif:submit1", |_| true, Vec::new);
         unsafe { install_scanned(&img, true) };
-        assert_eq!(*SETTLED.lock().unwrap(), ["native_message_sound"]);
+        assert_eq!(*crate::lock(&SETTLED), ["native_message_sound"]);
 
         let ctx = crate::host::HostCtx::new("asks-early");
         let ask = |r: Resource| crate::plugins::services::exchange(&ctx, &serde_json::to_string(&Call::Probe(r)).unwrap());

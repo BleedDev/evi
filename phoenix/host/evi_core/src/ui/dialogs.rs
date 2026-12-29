@@ -214,6 +214,11 @@ fn show_card(plugin: &str, id: &str) -> bool {
     true
 }
 
+/// The plugin whose dialog is open or about to be
+pub(super) fn shown_by() -> Option<String> {
+    ACTIVE.lock().ok()?.as_ref().map(|d| d.plugin_id.clone())
+}
+
 /// Monotonic generation counter bumped whenever the active plugin dialog changes.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
@@ -228,8 +233,7 @@ pub(crate) fn active() -> Option<DialogState> {
 /// Host backing for `Evi::show(id)` (`open = true`) and `Evi::hide(id)` (`open = false`).
 ///
 /// Opening queues `DialogKind::Pending` and wakes the renderer rather than calling back into
-/// `Vtable::dialog` synchronously, avoiding deadlocks if the plugin holds its own mutex or if
-/// `LOADED` is read-locked on the caller thread.
+/// `Vtable::dialog` synchronously, avoiding a deadlock if the plugin holds its own mutex.
 pub(crate) fn show(plugin_id: &str, dialog_id: &str, open: bool) -> bool {
     if plugin_id.is_empty() || !valid_dialog_id(dialog_id) {
         return false;

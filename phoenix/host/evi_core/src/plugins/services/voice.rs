@@ -147,7 +147,7 @@ fn ask_about(ctx: &Arc<HostCtx>, account: u64, current: Option<u64>, channel: u6
     std::thread::Builder::new()
         .name("evi voice".into())
         .spawn(move || {
-            let valid = || ticket.valid(&ctx) && ctx.alive.read().is_ok_and(|alive| *alive);
+            let valid = || ticket.valid(&ctx) && ctx.is_alive();
             let body = format!("{} wants to take you to {}. People there hear you unless you're muted.", consent::name(&ctx.id), place(channel));
             let Ok(question) = review::confirm(&ctx, "Join a voice channel?".into(), body, "Join", false) else {
                 crate::log(&format!("{}: Evi couldn't ask about joining a voice channel", ctx.id));
@@ -181,7 +181,7 @@ fn place(channel: u64) -> String {
 
 /// `was`: where you were when the plugin asked. If you've gone somewhere since, that stands.
 fn run(ctx: &Arc<HostCtx>, ticket: Ticket, account: u64, was: Option<u64>, change: Change) {
-    if stores::own_channel(account) != was || !ticket.valid(ctx) || crate::discord::confirmed() != Some(account) || !ctx.alive.read().is_ok_and(|alive| *alive) {
+    if stores::own_channel(account) != was || !ticket.valid(ctx) || crate::discord::confirmed() != Some(account) || !ctx.is_alive() {
         return;
     }
     let (what, done) = match change {

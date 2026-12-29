@@ -73,6 +73,15 @@ impl Registry {
         self.entries.iter().map(|(&id, e)| (id, e.tag, &e.resource))
     }
 
+    /// Whether a drawn row has an answer that this makes out of date. One without an icon has an answer too
+    pub(crate) fn outdates_a_row(&self, call: &Call) -> bool {
+        let Call::Invalidate { id, item } = call else { return false };
+        match item {
+            Some(item) => self.rendered.contains_key(&(*id, *item)),
+            None => self.rendered.keys().any(|(k, _)| k == id),
+        }
+    }
+
     pub(crate) fn clear_rendered(&mut self) {
         self.rendered.clear();
         self.item_rev.clear();

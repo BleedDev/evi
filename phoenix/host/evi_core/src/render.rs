@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::comp;
 use crate::in_frame::Which;
-use crate::log;
+use crate::{lock, log, try_lock};
 use crate::paint::{self, Painter, Rect};
 use crate::scan::Image;
 use crate::ui::{corners::Taken, Input, Ui};
@@ -28,15 +28,13 @@ static PENDING_DIALOG: Mutex<Option<String>> = Mutex::new(None);
 static CLOSE_DIALOG: AtomicBool = AtomicBool::new(false);
 
 pub fn wake() {
-    *WAKE.lock().unwrap() = true;
+    *lock(&WAKE) = true;
     WAKE_CV.notify_one();
 }
 
 pub(crate) fn open_plugin_dialog(id: String) {
     CLOSE_DIALOG.store(false, Ordering::Release);
-    if let Ok(mut pending) = PENDING_DIALOG.lock() {
-        *pending = Some(id);
-    }
+    *lock(&PENDING_DIALOG) = Some(id);
     wake();
 }
 
@@ -78,13 +76,13 @@ static NOTICE_HAND: AtomicBool = AtomicBool::new(false);
 /// else it goes on as before (the chat around them works as ever).
 unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     let over = |x: i32, y: i32| -> Option<f32> {
-        let g = NOTICE_RECTS.try_lock().ok()?;
+        let g = try_lock(&NOTICE_RECTS)?;
         (g.0 == hwnd.0 as isize && g.2.has(x as f32 / g.1, y as f32 / g.1)).then_some(g.1)
     };
     match msg {
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point(lp);
-            let mut n = NOTICE_INPUT.lock().unwrap();
+            let mut n = lock(&NOTICE_INPUT);
             if let Some(scale) = over(x, y) {
                 let at = (x as f32 / scale, y as f32 / scale);
                 n.mouse = Some(at);
@@ -111,7 +109,7 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
                 }
                 // Evi's page under a pop-up isn't pointed at either
-                if let Ok(mut i) = INPUT.try_lock() {
+                if let Some(mut i) = try_lock(&INPUT) {
                     i.mouse = None;
                 }
                 wake();
@@ -129,7 +127,7 @@ unsafe fn notice_msg(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
             over(x, y).map(|_| LRESULT(0))
         }
         MOUSE_LEFT => {
-            if NOTICE_INPUT.lock().unwrap().mouse.take().is_some() {
+            if lock(&NOTICE_INPUT).mouse.take().is_some() {
                 wake();
             }
             None
@@ -209,7 +207,7 @@ unsafe fn row_icon_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 }
 
 fn take_input(source: &Mutex<Input>) -> Input {
-    let mut g = source.lock().unwrap();
+    let mut g = lock(source);
     let input = std::mem::take(&mut *g);
     g.mouse = input.mouse;
     g.down = input.down;
@@ -242,7 +240,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     if let Some(r) = notice_msg(hwnd, msg, lp) {
         return Some(r);
     }
-    let pane = PANE.try_lock().ok().and_then(|g| *g);
+    let pane = try_lock(&PANE).and_then(|g| *g);
     if pages::main_hwnd() == Some(hwnd.0 as isize) {
         if let Some(r) = person_menu_msg(msg, lp) {
             return Some(r);
@@ -253,6 +251,10 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
             }
         } else if msg == WM_MOUSEMOVE {
             crate::native_rows::tips::mouse(None);
+        }
+        if matches!(msg, WM_MOUSEMOVE | MOUSE_LEFT) {
+            let over_phoenix = msg == WM_MOUSEMOVE && pane.is_none() && !MODAL.load(Ordering::Relaxed);
+            crate::native_ui::motion::mouse(over_phoenix.then(|| lparam_point(lp)));
         }
     }
     if pane.is_none() && !MODAL.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) {
@@ -266,7 +268,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
             match msg {
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP => {
                     let (x, y) = lparam_point(lp);
-                    let mut input = INPUT.lock().unwrap();
+                    let mut input = lock(&INPUT);
                     if inside(x, y) {
                         let (dx, dy) = to_dip(x, y);
                         input.mouse = Some((dx, dy));
@@ -304,7 +306,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                     }
                 }
                 MOUSE_LEFT => {
-                    INPUT.lock().unwrap().mouse = None;
+                    lock(&INPUT).mouse = None;
                     wake();
                 }
                 WM_MOUSEWHEEL => {
@@ -312,7 +314,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                     let _ = ScreenToClient(hwnd, &mut p);
                     if inside(p.x, p.y) {
                         let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
-                        INPUT.lock().unwrap().wheel += delta;
+                        lock(&INPUT).wheel += delta;
                         wake();
                         return Some(LRESULT(0));
                     }
@@ -331,7 +333,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                 }
                 WM_CHAR if TYPING.load(Ordering::Relaxed) => {
                     if let Some(c) = char::from_u32(wp.0 as u32) {
-                        let mut input = INPUT.lock().unwrap();
+                        let mut input = lock(&INPUT);
                         input.chars.push(c);
                         input.held = lp.0 & HELD_KEY != 0;
                         drop(input);
@@ -340,7 +342,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
                     return Some(LRESULT(0));
                 }
                 WM_KEYDOWN if TYPING.load(Ordering::Relaxed) => {
-                    INPUT.lock().unwrap().keys.push(wp.0 as u32);
+                    lock(&INPUT).keys.push(wp.0 as u32);
                     wake();
                     // Let WM_CHAR follow for printable keys. Phoenix's loop (gpui_platform_windows::
                     // platform, since 2.0.101989) translates every key before dispatching it, so its
@@ -384,10 +386,10 @@ unsafe fn take_key(msg: &mut MSG) {
     if msg.message != WM_KEYDOWN || !(typing || MODAL.load(Ordering::Relaxed) && popouts.is_some()) {
         return;
     }
-    if !PANE.lock().is_ok_and(|p| p.is_some_and(|(hwnd, ..)| hwnd == msg.hwnd.0 as isize)) {
+    if !lock(&PANE).is_some_and(|(hwnd, ..)| hwnd == msg.hwnd.0 as isize) {
         return;
     }
-    let mut input = INPUT.lock().unwrap();
+    let mut input = lock(&INPUT);
     input.keys.push(msg.wParam.0 as u32);
     if !typing {
         input.chars.extend(popouts);
@@ -408,24 +410,55 @@ unsafe fn subclass(hwnd: isize) {
     if let Err(e) = SetWindowsHookExW(WH_GETMESSAGE, Some(before_phoenix), None, GetWindowThreadProcessId(HWND(hwnd as _), None)) {
         log(&format!("pages: Phoenix's shortcuts hear keys before Evi's dialogs: {e}"));
     }
-    let prev = SetWindowLongPtrW(HWND(hwnd as _), GWLP_WNDPROC, wnd_proc as usize as isize);
+    let prev = SetWindowLongPtrW(HWND(hwnd as _), GWLP_WNDPROC, wnd_proc as *const () as usize as isize);
     ORIG_PROC.store(prev, Ordering::SeqCst);
     log("pages: listening to the mouse over Evi's pages");
 }
 
 pub fn start(base: usize) {
     std::thread::spawn(move || unsafe {
-        if let Err(e) = run(base) {
-            log(&format!("pages: render thread stopped: {e}"));
+        match std::panic::catch_unwind(|| run(base)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log(&format!("pages: render thread stopped: {e}")),
+            Err(_) => log("pages: render thread stopped: it panicked"),
         }
+        let_go();
     });
+}
+
+/// Nothing draws Evi's pages any more: the mouse and keys are Phoenix's again, and what was drawn
+/// last goes with Phoenix's next frame
+fn let_go() {
+    *lock(&PANE) = None;
+    *lock(&NOTICE_RECTS) = (0, 1.0, Taken::new());
+    for flag in [&MODAL, &TYPING, &RING] {
+        flag.store(false, Ordering::Relaxed);
+    }
+    crate::native_rows::person_menu::close();
+    crate::native_rows::tips::stop();
+    crate::in_frame::stop("Evi's drawing stopped");
+    for layer in lock(&comp::LAYERS).iter() {
+        layer.show(false);
+    }
+    // Phoenix may not draw: what's covered stays covered until it's off the screen. More than one look,
+    // as Phoenix's thread may queue a layer off anew, and its wait starts over
+    const STEP: Duration = Duration::from_millis(20);
+    const MOST: Duration = Duration::from_millis(500);
+    let since = Instant::now();
+    while comp::waiting() && since.elapsed() < MOST {
+        std::thread::sleep(STEP);
+        comp::commit_overdue();
+    }
+    // (what was just committed is on the screen with the next composition)
+    std::thread::sleep(STEP);
+    crate::cover::drawing(crate::cover::Drawn::Nothing);
 }
 
 unsafe fn run(base: usize) -> windows::core::Result<()> {
     let img = Image::at(base).map_err(|_| windows::core::Error::from_win32())?;
     // Waits for Evi's first layer (and with it the D3D device)
     let (d3d, _) = loop {
-        if let Some(d) = comp::D3D.lock().unwrap().clone() {
+        if let Some(d) = lock(&comp::D3D).clone() {
             break d;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -476,10 +509,11 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut over_unseen: Option<Instant> = None;
     // What's open over a plugin's icon in one of Phoenix's rows
     let mut row_tip: Option<(crate::native_rows::tips::Spot, crate::plugins::people::Popup)> = None;
+    let mut tip_missing = false;
     loop {
         followed = false;
         {
-            let mut w = WAKE.lock().unwrap();
+            let mut w = lock(&WAKE);
             let mut wait = if closing.as_ref().is_some_and(|c| c.start.elapsed().as_secs_f32() < CLOSE) { Duration::ZERO } else { ui.next_frame().unwrap_or(Duration::from_secs(3600)) };
             // One more frame when Evi's copies of the lines go, so they don't linger
             if let Some(t) = lines_until {
@@ -500,6 +534,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             for t in [over_idle.map(|t| t + KEEP_CANVAS), over_unseen.map(|t| t + OVER_WITHIN)].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             }
+            // The plugin was busy when the mouse came, and nothing else asks it again
+            if tip_missing {
+                wait = wait.min(Duration::from_millis(100));
+            }
             // A pop-up's clock running out (notices.rs)
             for d in [ui.notices_wait(), ui.cards_wait()].into_iter().flatten() {
                 wait = wait.min(d);
@@ -508,7 +546,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 wait = wait.min(d);
             }
             if !*w {
-                w = WAKE_CV.wait_timeout(w, wait).unwrap().0;
+                w = WAKE_CV.wait_timeout(w, wait).unwrap_or_else(|e| e.into_inner()).0;
             }
             *w = false;
         }
@@ -520,9 +558,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             ui.set_tokens(&tokens);
             log(&format!("pages: Phoenix's colours read again, theme {theme}"));
         }
-        if let Some(main) = *pages::MAIN.lock().unwrap() {
+        if let Some(main) = *lock(&pages::MAIN) {
             subclass(main);
         }
+        crate::native_ui::motion::windows(crate::ui::plugin_windows::plugins_with_windows());
         let mut open = pages::open();
         // Phoenix's own frames say where its settings are (frame.rs): followed exactly. Gone from the
         // frame is closed; scaling and fading, the page does the same in the same frame.
@@ -583,7 +622,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         crate::plugins::services::appearance::flush(&mut ui.p);
         crate::plugins::services::flush(&mut ui.data);
         ui.notices_sync();
-        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() || ui.cards_visible() { *pages::MAIN.lock().unwrap() } else { None };
+        let notices_on = if ui.notices_visible() || ui.notices_wait().is_some() || ui.cards_visible() { *lock(&pages::MAIN) } else { None };
         crate::native_rows::tips::tell_clicks();
         let tip = if open.is_none() && closing.is_none() && !chat_dialog {
             crate::native_rows::tips::showing()
@@ -592,20 +631,21 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             crate::native_rows::tips::mouse(None);
             None
         };
-        row_tip = tip.and_then(|spot| match crate::native_rows::tips::icon(spot.tag).and_then(crate::native_rows::popup) {
+        row_tip = tip.and_then(|spot| match crate::native_rows::popup(spot.tag) {
             Some(popup) => Some((spot, popup)),
             // The plugin was busy for a moment: what it said last stays
             None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
         });
+        tip_missing = tip.is_some() && row_tip.is_none();
         if open.is_some() || closing.is_some() || chat_dialog && !crate::ui::plugin_windows::any() {
             crate::native_rows::person_menu::close();
         }
         let person_menu = crate::native_rows::person_menu::current();
-        let tip_on = if row_tip.is_some() || person_menu.is_some() { *pages::MAIN.lock().unwrap() } else { None };
-        let mut layers = comp::LAYERS.lock().unwrap();
+        let tip_on = if row_tip.is_some() || person_menu.is_some() { *lock(&pages::MAIN) } else { None };
+        let mut layers = lock(&comp::LAYERS);
         let plugin_dialog_open = crate::ui::dialogs::is_open();
         if open.is_some() {
-            let _ = PENDING_DIALOG.lock().unwrap().take();
+            let _ = lock(&PENDING_DIALOG).take();
             CLOSE_DIALOG.store(false, Ordering::Release);
             if chat_dialog {
                 if !plugin_dialog_open {
@@ -623,32 +663,33 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             if CLOSE_DIALOG.swap(false, Ordering::AcqRel) && chat_dialog && !crate::ui::plugin_windows::any() {
                 ui.close_dialog();
             }
-            if let Some(id) = PENDING_DIALOG.lock().unwrap().take().filter(|id| !crate::ui::plugin_windows::ask_over(id)) {
+            if let Some(id) = lock(&PENDING_DIALOG).take().filter(|id| !crate::ui::plugin_windows::ask_over(id)) {
                 if plugin_dialog_open {
                     crate::ui::dialogs::close_from_ui();
                 }
                 ui.open_dialog(crate::ui::Dialog::Settings(id));
                 chat_dialog = true;
-                *INPUT.lock().unwrap() = Input::new();
+                *lock(&INPUT) = Input::new();
             } else if plugin_dialog_open && (!chat_dialog || ui.dialog != Some(crate::ui::Dialog::Plugin)) {
                 if ui.dialog != Some(crate::ui::Dialog::Plugin) {
                     ui.open_dialog(crate::ui::Dialog::Plugin);
                 }
                 chat_dialog = true;
-                *INPUT.lock().unwrap() = Input::new();
+                *lock(&INPUT) = Input::new();
             } else if !plugin_dialog_open && ui.dialog == Some(crate::ui::Dialog::Plugin) {
                 ui.focus = None;
                 ui.menu = None;
                 chat_dialog = ui.windows_gone();
             }
         }
-        let dialog_on = chat_dialog.then(|| *pages::MAIN.lock().unwrap()).flatten();
+        let dialog_on = chat_dialog.then(|| *lock(&pages::MAIN)).flatten();
         let target = open.map(|o| o.hwnd).or(closing.as_ref().map(|c| c.hwnd)).or(dialog_on).or(shown_on).or(notices_on).or(tip_on);
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
+            ui.rest();
             crate::cover::drawing(crate::cover::Drawn::Nothing);
-            *PANE.lock().unwrap() = None;
+            *lock(&PANE) = None;
             continue;
         };
         let size = comp::client_size(layer.hwnd);
@@ -672,7 +713,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // Settings closed while a page was shown at rest, with its frames not known:
         // finish the close from halfway rather than vanish
         if !follow && open.is_none() && closing.is_none() && last_s >= 0.999 {
-            if let (Some(h), Some((page, lay))) = (shown_on, *SHOWN.lock().unwrap()) {
+            if let (Some(h), Some((page, lay))) = (shown_on, *lock(&SHOWN)) {
                 closing = Some(Closing { page, hwnd: h, lay, start: now - Duration::from_secs_f32(CLOSE * 0.5) });
             }
         }
@@ -686,7 +727,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // Settings scaling or fading in Phoenix's latest frame, and an Evi page to show with it
         let moving_with = match look {
             crate::frame::Settings::Drawn { s, opacity, centre, rest } if framed.is_none() && !look.at_rest() => {
-                let shown = *SHOWN.lock().unwrap();
+                let shown = *lock(&SHOWN);
                 let page = open.map(|o| o.page).or(shown.map(|x| x.0));
                 let lay = shown.map(|x| x.1).or(steady.filter(|(_, ws)| *ws == size).map(|(r, _)| r));
                 page.zip(lay).map(|(p, l)| (p, l, s, opacity, centre, rest))
@@ -709,7 +750,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 };
                 // (while settings scales, the mouse isn't where the page is laid out)
                 let still = follow && look.at_rest() || !follow;
-                *PANE.lock().unwrap() = still.then_some((o.hwnd, o.pane, scale));
+                *lock(&PANE) = still.then_some((o.hwnd, o.pane, scale));
                 let pane = Rect::new(o.pane.left as f32 / scale, o.pane.top as f32 / scale, size.0 as f32 / scale, size.1 as f32 / scale);
                 let input = if still { take_input(&INPUT) } else { Input::new() };
                 ui.canvas = Some(to.bitmap.clone());
@@ -731,11 +772,11 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 // Only what's over the page is Evi's own layer's: a dialog
                 shown_on = (ui.modal() && !ui.over_apart).then_some(o.hwnd);
                 (last_s, lines_page, lines_until) = (1.0, None, None);
-                *SHOWN.lock().unwrap() = None;
+                *lock(&SHOWN) = None;
             }
             _ if moving_with.is_some() => {
                 let (page, lay, s, opacity, c, r) = moving_with.unwrap();
-                *PANE.lock().unwrap() = None;
+                *lock(&PANE) = None;
                 TYPING.store(false, Ordering::Relaxed);
                 MODAL.store(false, Ordering::Relaxed);
                 shown_on = open.map(|o| o.hwnd).or(shown_on);
@@ -752,7 +793,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             Some(o) if closing.is_none() || o.page != closing.as_ref().unwrap().page || closing_cancelled(&o, scale, &mut last_s) => {
                 closing = None;
-                *PANE.lock().unwrap() = Some((o.hwnd, o.pane, scale));
+                *lock(&PANE) = Some((o.hwnd, o.pane, scale));
                 let pane = Rect::new(
                     o.pane.left as f32 / scale,
                     o.pane.top as f32 / scale,
@@ -782,7 +823,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 }
                 last_s = s;
                 if closing.is_some() {
-                    *PANE.lock().unwrap() = None;
+                    *lock(&PANE) = None;
                     shown_on = Some(o.hwnd);
                     draw_closing(&mut ui, &mut closing, window, now, dt);
                 } else {
@@ -811,12 +852,12 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 TYPING.store(ui.typing(), Ordering::Relaxed);
                 MODAL.store(ui.modal(), Ordering::Relaxed);
                 shown_on = Some(o.hwnd);
-                SHOWN.lock().unwrap().replace((o.page, lay));
+                lock(&SHOWN).replace((o.page, lay));
                 }
             }
             _ if closing.is_some() => {
                 // Mid-close (settings may still be in the frame, or not)
-                *PANE.lock().unwrap() = None;
+                *lock(&PANE) = None;
                 TYPING.store(false, Ordering::Relaxed);
                 MODAL.store(false, Ordering::Relaxed);
                 shown_on = closing.as_ref().map(|c| c.hwnd);
@@ -825,14 +866,14 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 // nothing, so a late shrinking sample doesn't start it again)
                 if open.is_none() && closing.as_ref().is_some_and(|c| (now - c.start).as_secs_f32() >= CLOSE) {
                     closing = None;
-                    *SHOWN.lock().unwrap() = None;
+                    *lock(&SHOWN) = None;
                 }
             }
             _ => {
-                *SHOWN.lock().unwrap() = None;
+                *lock(&SHOWN) = None;
                 // Settings closed or another page: one transparent frame, then nothing
                 if !chat_dialog {
-                    *PANE.lock().unwrap() = None;
+                    *lock(&PANE) = None;
                     TYPING.store(false, Ordering::Relaxed);
                     MODAL.store(false, Ordering::Relaxed);
                 }
@@ -852,13 +893,13 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
         }
         if chat_dialog {
-            *PANE.lock().unwrap() = Some((layer.hwnd, RECT::default(), scale));
+            *lock(&PANE) = Some((layer.hwnd, RECT::default(), scale));
             MODAL.store(true, Ordering::Relaxed);
             TYPING.store(ui.typing(), Ordering::Relaxed);
             RING.store(ui.has_ring(), Ordering::Relaxed);
             HAND.store(ui.hand(), Ordering::Relaxed);
         } else if open.is_none() && MODAL.swap(false, Ordering::Relaxed) {
-            *PANE.lock().unwrap() = None;
+            *lock(&PANE) = None;
             TYPING.store(false, Ordering::Relaxed);
         }
         if chat_dialog { shown_on = Some(layer.hwnd); }
@@ -867,7 +908,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         ui.corner_cards(window);
         let noticed = ui.notices_visible() || ui.cards_visible();
         NOTICE_HAND.store(notice_in.mouse.is_some() && (hand || ui.corners.hand), Ordering::Relaxed);
-        *NOTICE_RECTS.lock().unwrap() = (layer.hwnd, scale, ui.corners.taken.clone());
+        *lock(&NOTICE_RECTS) = (layer.hwnd, scale, ui.corners.taken.clone());
         // Evi's own cards and menus, which get covers of their own
         let mut popups: Vec<crate::cover::Rect> = Vec::new();
         if let Some((spot, popup)) = row_tip.as_ref().filter(|_| !chat_dialog) {
@@ -1004,7 +1045,7 @@ static SHOWN: Mutex<Option<(&'static str, Rect)>> = Mutex::new(None);
 
 /// A close that turns out not to be one: the pane is back at rest, or growing again (reopened)
 fn closing_cancelled(o: &pages::Open, scale: f32, last_s: &mut f32) -> bool {
-    let Some(rest) = SHOWN.lock().unwrap().map(|(_, l)| l) else { return true };
+    let Some(rest) = lock(&SHOWN).map(|(_, l)| l) else { return true };
     let w = (o.pane.right - o.pane.left) as f32 / scale;
     let s = (w / rest.w).min(1.0);
     let back = s >= 0.999 || s > *last_s + 0.002;
@@ -1055,20 +1096,20 @@ mod tests {
                 assert_eq!((next(), next()), (Some((WM_KEYDOWN, 0x1b)), None), "{why}");
             };
             while next().is_some() {}
-            *PANE.lock().unwrap() = Some((window.0 as isize, RECT::default(), 1.0));
+            *lock(&PANE) = Some((window.0 as isize, RECT::default(), 1.0));
             passes("no dialog or field of Evi's is open");
             TYPING.store(true, Ordering::Relaxed);
             press();
             assert_eq!(next().map(|m| m.0), Some(WM_NULL));
             assert_eq!((next(), next()), (Some((WM_CHAR, 0x1b)), None), "what the dialog closes on, once");
-            assert_eq!(std::mem::take(&mut INPUT.lock().unwrap().keys), [0x1b]);
+            assert_eq!(std::mem::take(&mut lock(&INPUT).keys), [0x1b]);
             TYPING.store(false, Ordering::Relaxed);
             MODAL.store(true, Ordering::Relaxed);
             let popout_takes = |key: usize, held: isize| {
                 PostMessageW(window, WM_KEYDOWN, WPARAM(key), LPARAM(1 | held)).unwrap();
                 let taken = next().map(|m| m.0) == Some(WM_NULL);
                 while next().is_some() {}
-                let mut input = INPUT.lock().unwrap();
+                let mut input = lock(&INPUT);
                 (taken, std::mem::take(&mut input.keys), std::mem::take(&mut input.chars), std::mem::take(&mut input.held))
             };
             assert_eq!(popout_takes(0x1b, 0), (true, vec![0x1b], vec!['\u{1b}'], false));
@@ -1080,7 +1121,7 @@ mod tests {
             RING.store(false, Ordering::Relaxed);
             MODAL.store(false, Ordering::Relaxed);
             TYPING.store(true, Ordering::Relaxed);
-            *PANE.lock().unwrap() = None;
+            *lock(&PANE) = None;
             passes("not over this window");
             TYPING.store(false, Ordering::Relaxed);
             UnhookWindowsHookEx(hook).unwrap();

@@ -18,7 +18,7 @@ use crate::hook::call::{self, Redirect};
 use crate::scan::Image;
 
 mod absent;
-pub(crate) use absent::{above_composer, client_ops, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
+pub(crate) use absent::{above_composer, client_ops, compose, dm_headers, entries, gifs, mounts, presence, quests, rail, read_all, rest, unread};
 pub(crate) mod custom_status;
 pub(crate) mod messages;
 pub(crate) mod spotify;
@@ -33,6 +33,8 @@ pub(crate) mod identify;
 pub(crate) mod labels;
 #[path = "menu_linux.rs"]
 pub(crate) mod menu;
+#[path = "motion.rs"]
+pub(crate) mod motion;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod sidebar;

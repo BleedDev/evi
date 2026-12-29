@@ -7,14 +7,27 @@
 //! root. Children draw above their parent's content, so Evi's layer sits right on top of Phoenix's
 //! frame, in the same window, without a window or a browser of its own. Evi draws into that layer's
 //! swap chain from its own thread (render.rs); presenting it never needs Phoenix to commit.
+//!
+//! Locks, always taken in this order: LAYERS, then CONTENT, then STATE.
+//! - LAYERS: the layers themselves. The render thread holds it while it draws one.
+//! - CONTENT: held from deciding what a layer shows until its visual has it, so the last to decide is
+//!   the last to set it.
+//! - STATE: everything Phoenix's thread asks or tells, a few words copied in or out. Only `state` takes
+//!   it, and nothing is called under it: no other lock, no COM but AddRef, no other module.
+//!
+//! Evi's own SetContent and Commit come back through the hooks here, which take STATE (and a Commit
+//! CONTENT), so STATE is never held for either, nor CONTENT for a Commit.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, HRESULT, IUnknown};
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -22,8 +35,8 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetClientRect};
 
-use crate::log;
 use crate::scan::Image;
+use crate::{lock, log};
 
 type CreateDeviceFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
 type CreateTargetFn = unsafe extern "system" fn(*mut c_void, HWND, BOOL, *mut *mut c_void) -> HRESULT;
@@ -49,22 +62,22 @@ static ORIG_SC_HWND: AtomicUsize = AtomicUsize::new(0);
 
 fn present_orig(this: *mut c_void) -> (usize, usize) {
     let vt = unsafe { *(this as *const usize) };
-    PRESENT_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or((0, 0), |e| (e.1, e.2))
+    lock(&PRESENT_ORIGS).iter().find(|e| e.0 == vt).map_or((0, 0), |e| (e.1, e.2))
 }
 
 /// Hooks Present and Present1 on a swap chain's class (once per vtable, each with its own original)
 unsafe fn hook_presents(chain: *mut c_void, who: &str) {
     let vtable = *(chain as *const *mut usize);
-    let mut g = PRESENT_ORIGS.lock().unwrap();
+    let mut g = lock(&PRESENT_ORIGS);
     if g.iter().any(|e| e.0 == vtable as usize) {
         return;
     }
     let (p8, p22) = (vtable.add(8), vtable.add(22));
-    let o8 = match swap_ptr(p8, present as usize) {
+    let o8 = match swap_ptr(p8, present as *const () as usize) {
         Ok(o) => o,
         Err(e) => return log(&format!("composition: can't hook Present: {e}")),
     };
-    let o22 = match swap_ptr(p22, present1 as usize) {
+    let o22 = match swap_ptr(p22, present1 as *const () as usize) {
         Ok(o) => o,
         Err(e) => {
             let _ = swap_ptr(p8, o8);
@@ -138,15 +151,13 @@ pub unsafe fn hook_factory() {
     match CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) {
         Ok(f) => {
             // IDXGIFactory2: CreateSwapChainForHwnd is slot 15, CreateSwapChainForComposition 24
-            hook_vtable(f.as_raw(), 15, create_sc_hwnd as usize, &ORIG_SC_HWND);
-            hook_vtable(f.as_raw(), 24, create_sc_comp as usize, &ORIG_SC_COMP);
+            hook_vtable(f.as_raw(), 15, create_sc_hwnd as *const () as usize, &ORIG_SC_HWND);
+            hook_vtable(f.as_raw(), 24, create_sc_comp as *const () as usize, &ORIG_SC_COMP);
             log("composition: watching swap chains being made");
         }
         Err(e) => log(&format!("composition: no DXGI factory: {e}")),
     }
 }
-/// Evi's own swap chains (raw), so their Presents aren't counted as Phoenix's
-static EVI_CHAINS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static PRESENT_THREAD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How many frames Phoenix has presented (all its windows)
@@ -154,7 +165,7 @@ pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// One of Phoenix's frames went out
 unsafe fn phoenix_presented(this: *mut c_void) {
-    if EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
+    if state(|s| s.is_ours(this as usize)) {
         return;
     }
     // Evi's layers come and go with this frame (Phoenix presents a composition swap chain: its
@@ -186,7 +197,7 @@ unsafe extern "system" fn present1(this: *mut c_void, sync: u32, flags: u32, par
 
 /// What the frame no longer shows can lose its cover once this one is composed
 unsafe fn frame_out(this: *mut c_void) {
-    if crate::cover::asked() && !EVI_CHAINS.lock().unwrap().contains(&(this as usize)) {
+    if crate::cover::asked() && !state(|s| s.is_ours(this as usize)) {
         crate::cover::presented();
     }
 }
@@ -205,10 +216,6 @@ fn log_call(msg: String) {
     }
 }
 
-/// (Phoenix's root, Evi's visual on it, target): kept apart from LAYERS, which the render thread
-/// holds while it draws
-static ROOTS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
-
 thread_local! {
     /// The visual that last got a plain surface to show (Phoenix's frames are virtual ones)
     static PLAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -218,8 +225,8 @@ thread_local! {
 }
 
 /// The Evi visual on `root`, if `root` is one of Phoenix's roots holding an Evi layer
-fn evi_on(root: *mut c_void) -> Option<(usize, usize)> {
-    ROOTS.lock().ok()?.iter().find(|r| r.0 == root as usize).map(|r| (r.0, r.1))
+fn evi_on(root: *mut c_void) -> Option<usize> {
+    state(|s| s.evi_on(root as usize))
 }
 
 /// Phoenix added a visual to one of its roots: log it, and put Evi's layer back on top
@@ -229,7 +236,7 @@ unsafe extern "system" fn add_visual(this: *mut c_void, visual: *mut c_void, abo
     if !visual.is_null() && PLAIN.replace(0) == visual as usize && reference.is_null() && hr.is_ok() {
         BACKDROP.set((this as usize, visual as usize));
     }
-    if let Some((_, evi)) = evi_on(this) {
+    if let Some(evi) = evi_on(this) {
         if evi != visual as usize {
             log_call(format!("composition: Phoenix adds visual {:#x} to root {:#x} (above {}, ref {:#x}) -> {hr:?}", visual as usize, this as usize, above.as_bool(), reference as usize));
             let root = IDCompositionVisual::from_raw_borrowed(&this).unwrap();
@@ -255,7 +262,7 @@ unsafe fn put_down(root: *mut c_void, add: AddVisualFn, visual: &IDCompositionVi
 /// The wallpaper's layer back under all of Phoenix's visuals on this root but its backdrop
 unsafe fn keep_back_down(root: *mut c_void, add: AddVisualFn) {
     // (held for a moment only: the wallpaper is read and drawn without it)
-    let backs = crate::backdrop::BACKS.lock().unwrap();
+    let backs = lock(&crate::backdrop::BACKS);
     for b in backs.iter().filter(|b| b.root == root as usize) {
         let r = IDCompositionVisual::from_raw_borrowed(&root).unwrap();
         let _ = r.RemoveVisual(&b.visual);
@@ -272,7 +279,7 @@ unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -
         PLAIN.set(0);
     }
     // What Phoenix draws into: a swap chain's Presents are its frames
-    if !content.is_null() && !EVI_CHAINS.lock().unwrap().contains(&(content as usize)) {
+    if !content.is_null() && !state(|s| s.is_ours(content as usize)) {
         if let Some(unk) = IUnknown::from_raw_borrowed(&content) {
             if let Ok(chain) = unk.cast::<IDXGISwapChain1>() {
                 hook_presents(chain.as_raw(), "Phoenix");
@@ -294,10 +301,11 @@ unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -
 unsafe extern "system" fn remove_all(this: *mut c_void) -> HRESULT {
     let orig: NoArgFn = std::mem::transmute(ORIG_REMOVE_ALL.load(Ordering::SeqCst));
     let hr = orig(this);
-    if let Some((_, evi)) = evi_on(this) {
+    if let Some(evi) = evi_on(this) {
         log_call(format!("composition: Phoenix removes all visuals from root {:#x}; Evi goes back on", this as usize));
-        let add: AddVisualFn = std::mem::transmute(ORIG_ADD_VISUAL.load(Ordering::SeqCst));
-        if add as usize != 0 {
+        let add = ORIG_ADD_VISUAL.load(Ordering::SeqCst);
+        if add != 0 {
+            let add: AddVisualFn = std::mem::transmute(add);
             let _ = add(this, evi as *mut c_void, false.into(), std::ptr::null_mut());
             keep_back_down(this, add);
         }
@@ -306,6 +314,7 @@ unsafe extern "system" fn remove_all(this: *mut c_void) -> HRESULT {
 }
 
 /// A window Phoenix composes, and what Evi needs to attach to it.
+#[derive(Clone, Copy)]
 struct Target {
     hwnd: isize,
     /// IDCompositionTarget (raw, Phoenix's)
@@ -317,8 +326,6 @@ struct Target {
     topmost: bool,
 }
 
-static TARGETS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
-
 /// Evi's layer on one of Phoenix's windows.
 pub struct Layer {
     pub hwnd: isize,
@@ -327,80 +334,224 @@ pub struct Layer {
     /// Phoenix's IDCompositionTarget (raw) whose root holds this layer, and whether it's topmost
     target: usize,
     pub topmost: bool,
-    /// Phoenix's root visual (raw) Evi's visual is a child of
+    visual: IDCompositionVisual,
+    /// Phoenix's composition device and whether it's the v1 interface: to commit a change when
+    /// Phoenix isn't drawing
+    device: IUnknown,
+    v1: bool,
+}
+
+/// What STATE has of a Layer, as addresses. It's there no longer than the Layer (`let_go`), so the
+/// visual and the device are alive for whoever finds them here with STATE held
+struct Page {
+    hwnd: isize,
+    target: usize,
+    /// Phoenix's root visual Evi's visual is a child of
     root: usize,
-    _visual: IDCompositionVisual,
-    /// Phoenix's composition device (raw) and whether it's the v1 interface: to commit a change
-    /// when Phoenix isn't drawing
+    visual: usize,
+    chain: usize,
+    /// A change to the visual only shows once its own device commits, and Phoenix's frame may commit
+    /// another device (2026-12-20: Evi's page stayed on the chat after settings closed: taken off,
+    /// never committed)
+    device: usize,
+    v1: bool,
+    /// Off the screen its content is unset, and its swap chain keeps the last frame drawn for when it
+    /// comes back
+    on: bool,
+    /// Goes with Phoenix's next frame, since when
+    leaving: Option<Instant>,
+}
+
+/// A layer whose turn it is to go: its visual, its device and whether that's the v1 interface
+#[derive(Debug, PartialEq)]
+struct Going {
+    visual: usize,
     device: usize,
     v1: bool,
 }
 
-/// Evi's layers taken off the screen (visual, raw): their content is unset, and their swap chain
-/// keeps the last frame drawn for when they come back
-static OFF: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// Changes waiting for Phoenix's next Commit: (visual, its swap chain to show again or 0 to take it
-/// off, since when)
-static AT_COMMIT: Mutex<Vec<(usize, usize, std::time::Instant)>> = Mutex::new(Vec::new());
+/// The same, kept alive to be used without STATE
+struct Held {
+    visual: IDCompositionVisual,
+    device: IUnknown,
+    v1: bool,
+}
+
+/// What drawing a frame of Evi's means for its layer
+#[derive(Debug, PartialEq)]
+enum Show {
+    /// It's on: present the frame
+    Present,
+    /// It's off or about to be: don't
+    Keep,
+    /// It comes back now, with this frame
+    PutOn,
+    /// Phoenix drew no frame to take it off with: Evi does it
+    TakeOff,
+}
+
+struct CompState {
+    pages: Vec<Page>,
+    /// The wallpaper's swap chains (raw)
+    back_chains: Vec<usize>,
+    targets: Vec<Target>,
+    /// When Phoenix's thread last queued a page off
+    phoenix_off: Option<Instant>,
+}
+
 /// How long a change waits for Phoenix to commit a frame before Evi commits it itself (Phoenix
 /// isn't drawing then)
-const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_millis(80);
+const COMMIT_WAIT: Duration = Duration::from_millis(80);
+/// How long frames Evi drew before Phoenix's thread queued a page off may lag
+const STALE_FOR: Duration = Duration::from_millis(100);
 
-unsafe fn apply(visual: usize, chain: usize) {
-    let vp = visual as *mut c_void;
-    let Some(v) = IDCompositionVisual::from_raw_borrowed(&vp) else { return };
-    let r = if chain == 0 {
-        v.SetContent(None::<&IUnknown>)
-    } else {
-        let cp = chain as *mut c_void;
-        match IUnknown::from_raw_borrowed(&cp) {
-            Some(c) => v.SetContent(c),
-            None => return,
+impl CompState {
+    const fn new() -> CompState {
+        CompState { pages: Vec::new(), back_chains: Vec::new(), targets: Vec::new(), phoenix_off: None }
+    }
+
+    /// Whether a swap chain is one of Evi's: its Presents aren't Phoenix's frames
+    fn is_ours(&self, chain: usize) -> bool {
+        self.back_chains.contains(&chain) || self.pages.iter().any(|p| p.chain == chain)
+    }
+
+    fn evi_on(&self, root: usize) -> Option<usize> {
+        self.pages.iter().find(|p| p.root == root).map(|p| p.visual)
+    }
+
+    /// Everything about the layers on a target of Phoenix's, what waits for a frame too
+    fn forget(&mut self, target: usize) {
+        self.pages.retain(|p| p.target != target);
+    }
+
+    fn show(&mut self, visual: usize, on: bool, now: Instant) -> Show {
+        let Some(p) = self.pages.iter_mut().find(|p| p.visual == visual) else {
+            return if on { Show::Present } else { Show::Keep };
+        };
+        if on {
+            // Phoenix's thread just queued it off: a frame Evi drew before hearing so doesn't undo it.
+            // (Off already, there's nothing to present into: it comes back)
+            if p.on && p.leaving.is_some() && self.phoenix_off.is_some_and(|t| now.saturating_duration_since(t) < STALE_FOR) {
+                return Show::Present;
+            }
+            p.leaving = None;
+            return if p.on { Show::Present } else { Show::PutOn };
         }
-    };
-    if r.is_ok() {
-        let mut off = OFF.lock().unwrap();
-        off.retain(|&o| o != visual);
-        if chain == 0 {
-            off.push(visual);
+        if !p.on {
+            p.leaving = None;
+            return Show::Keep;
+        }
+        let since = *p.leaving.get_or_insert(now);
+        if now.saturating_duration_since(since) < COMMIT_WAIT {
+            return Show::Keep;
+        }
+        p.leaving = None;
+        Show::TakeOff
+    }
+
+    /// Its visual shows its swap chain now, or nothing: then it waits to go no more, also when
+    /// Phoenix's thread queued it off again while it was being taken off
+    fn shown(&mut self, visual: usize, on: bool) {
+        if let Some(p) = self.pages.iter_mut().find(|p| p.visual == visual) {
+            p.on = on;
+            if !on {
+                p.leaving = None;
+            }
         }
     }
+
+    fn off_with_phoenix(&mut self, hwnd: isize, now: Instant) {
+        for p in self.pages.iter_mut().filter(|p| p.hwnd == hwnd && p.on) {
+            p.leaving = Some(now);
+            self.phoenix_off = Some(now);
+        }
+    }
+
+    /// The layers that have waited at least this long to go. They wait no more
+    fn take_leaving(&mut self, least: Duration, now: Instant) -> Vec<Going> {
+        let due = |p: &&mut Page| p.leaving.is_some_and(|t| now.saturating_duration_since(t) >= least);
+        self.pages
+            .iter_mut()
+            .filter(due)
+            .map(|p| {
+                p.leaving = None;
+                Going { visual: p.visual, device: p.device, v1: p.v1 }
+            })
+            .collect()
+    }
+
+    fn waiting(&self) -> bool {
+        self.pages.iter().any(|p| p.leaving.is_some())
+    }
+}
+
+static STATE: Mutex<CompState> = Mutex::new(CompState::new());
+static CONTENT: Mutex<()> = Mutex::new(());
+
+/// The only way to STATE, held just for `f`: which calls nothing outside it (see the top)
+fn state<R>(f: impl FnOnce(&mut CompState) -> R) -> R {
+    f(&mut lock(&STATE))
+}
+
+/// `take_leaving`, with what it takes kept alive
+unsafe fn leaving(least: Duration) -> Vec<Held> {
+    let hold = |g: Going| {
+        let (visual, device) = (g.visual as *mut c_void, g.device as *mut c_void);
+        Some(Held { visual: IDCompositionVisual::from_raw_borrowed(&visual)?.clone(), device: IUnknown::from_raw_borrowed(&device)?.clone(), v1: g.v1 })
+    };
+    state(|s| s.take_leaving(least, Instant::now()).into_iter().filter_map(hold).collect())
+}
+
+/// A layer's visual shows its swap chain, or nothing. CONTENT is held; it shows once committed
+unsafe fn fill(visual: &IDCompositionVisual, chain: Option<&IDXGISwapChain1>) {
+    let r = match chain {
+        Some(c) => visual.SetContent(c),
+        None => visual.SetContent(None::<&IUnknown>),
+    };
+    if r.is_ok() {
+        state(|s| s.shown(visual.as_raw() as usize, chain.is_some()));
+    }
+}
+
+/// Takes the layers off that have waited this long: still to be committed, each on its device
+unsafe fn take_off(least: Duration) -> Vec<Held> {
+    // (nearly always: Phoenix's thread asks with every frame)
+    if !waiting() {
+        return Vec::new();
+    }
+    let _content = lock(&CONTENT);
+    let going = leaving(least);
+    for g in &going {
+        fill(&g.visual, None);
+    }
+    going
 }
 
 /// Phoenix's Commit (its UI thread, before the frame goes): Evi's layers come and go in the same
 /// composition as Phoenix's frame. An Evi page taken away a frame early showed the staff page under
 /// it as settings closed (2026-12-20); a swap chain's Present doesn't wait for Phoenix's frame
 unsafe fn commit_changes(this: *mut c_void) {
-    let Ok(mut g) = AT_COMMIT.try_lock() else { return };
-    if g.is_empty() {
+    let gone = take_off(Duration::ZERO);
+    if gone.is_empty() {
         return;
     }
-    let devices = DEVICES.lock().unwrap().clone();
     // The device Phoenix is committing, as an identity (any interface of it)
-    let same = |d: usize| -> bool {
-        let (a, b) = (d as *mut c_void, this);
-        match (IUnknown::from_raw_borrowed(&a), IUnknown::from_raw_borrowed(&b)) {
-            (Some(x), Some(y)) => x.cast::<IUnknown>().ok().map(|u| u.as_raw()) == y.cast::<IUnknown>().ok().map(|u| u.as_raw()),
-            _ => false,
-        }
-    };
-    let mut others: Vec<(usize, bool)> = Vec::new();
-    for (visual, chain, _) in g.drain(..) {
-        apply(visual, chain);
-        if let Some(&(_, d, v1)) = devices.iter().find(|e| e.0 == visual) {
-            if !same(d) && !others.iter().any(|o| o.0 == d) {
-                others.push((d, v1));
-            }
+    let identity = |u: &IUnknown| u.cast::<IUnknown>().ok().map(|u| u.as_raw());
+    let phoenixs = IUnknown::from_raw_borrowed(&this).and_then(identity);
+    let mut others: Vec<&Held> = Vec::new();
+    for g in &gone {
+        let same = phoenixs.is_some() && identity(&g.device) == phoenixs;
+        if !same && !others.iter().any(|o| o.device.as_raw() == g.device.as_raw()) {
+            others.push(g);
         }
     }
-    drop(g);
     // Evi's layer on another device than this frame's: committed with it, on Phoenix's thread
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
         log(&format!("composition: Evi's page changed with Phoenix's frame ({} other device(s) committed with it)", others.len()));
     }
-    for (d, v1) in others {
-        commit_device(d, v1);
+    for g in others {
+        commit_device(g.device.as_raw() as usize, g.v1);
     }
 }
 
@@ -409,67 +560,37 @@ impl Layer {
     /// frame just drawn (not while the layer waits to go: it keeps its last frame until Phoenix's
     /// frame takes it off)
     pub fn show(&self, on: bool) -> bool {
-        let visual = self._visual.as_raw() as usize;
-        let chain = if on { self.swapchain.as_raw() as usize } else { 0 };
-        let is_on = !OFF.lock().unwrap().contains(&visual);
-        let mut g = AT_COMMIT.lock().unwrap();
-        let waiting = g.iter().position(|e| e.0 == visual);
-        // Phoenix's thread just queued it off: a frame Evi drew before hearing so doesn't undo it
-        if on && waiting.is_some_and(|i| g[i].1 == 0 && PHOENIX_OFF.lock().unwrap().is_some_and(|t| t.elapsed() < STALE_FOR)) {
-            return true;
-        }
-        if is_on == on {
-            if let Some(i) = waiting {
-                g.remove(i);
-            }
-            return on;
-        }
-        if on {
-            // Coming back: at once, with the frame just drawn (presented right after this)
-            if let Some(i) = waiting {
-                g.remove(i);
-            }
-            drop(g);
-            unsafe {
-                apply(visual, chain);
-                self.commit();
-            }
-            return true;
-        }
-        match waiting {
-            Some(i) if g[i].1 == chain => {
-                // Phoenix hasn't drawn since: Evi commits it itself
-                if g[i].2.elapsed() >= COMMIT_WAIT {
-                    g.remove(i);
-                    drop(g);
-                    unsafe {
-                        apply(visual, chain);
-                        self.commit();
-                    }
-                }
-            }
-            Some(i) => g[i] = (visual, chain, std::time::Instant::now()),
-            None => g.push((visual, chain, std::time::Instant::now())),
-        }
-        false
+        let content = lock(&CONTENT);
+        let (chain, present) = match state(|s| s.show(self.visual.as_raw() as usize, on, Instant::now())) {
+            Show::Present => return true,
+            Show::Keep => return false,
+            // At once, with the frame just drawn (presented right after this)
+            Show::PutOn => (Some(&self.swapchain), true),
+            Show::TakeOff => (None, false),
+        };
+        unsafe { fill(&self.visual, chain) };
+        drop(content);
+        unsafe { commit_device(self.device.as_raw() as usize, self.v1) };
+        present
     }
 
-    unsafe fn commit(&self) {
-        commit_device(self.device, self.v1);
+    /// For STATE, off as every new layer is
+    fn page(&self, root: usize) -> Page {
+        Page {
+            hwnd: self.hwnd,
+            target: self.target,
+            root,
+            visual: self.visual.as_raw() as usize,
+            chain: self.swapchain.as_raw() as usize,
+            device: self.device.as_raw() as usize,
+            v1: self.v1,
+            on: false,
+            leaving: None,
+        }
     }
 }
 
-/// When Phoenix's thread last queued a page off, and how long frames Evi drew before that may lag
-static PHOENIX_OFF: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-const STALE_FOR: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Evi's page layers (window, visual raw), for taking a page off from Phoenix's thread
-static PAGE_LAYERS: Mutex<Vec<(isize, usize)>> = Mutex::new(Vec::new());
-/// Each Evi layer's composition device (visual, device raw, v1): a change to a visual only shows
-/// once its own device commits, and Phoenix's frame may commit another device (2026-12-20: Evi's
-/// page stayed on the chat after settings closed: taken off, never committed)
-static DEVICES: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
-
+/// Neither CONTENT nor STATE may be held: Phoenix's Commit is hooked, and this comes through it
 pub(crate) unsafe fn commit_device(device: usize, v1: bool) {
     let dp = device as *mut c_void;
     let _ = if v1 {
@@ -482,50 +603,33 @@ pub(crate) unsafe fn commit_device(device: usize, v1: bool) {
 /// Changes Phoenix's frames didn't take within COMMIT_WAIT (it isn't drawing): Evi makes and
 /// commits them itself (render.rs, each time round)
 pub fn commit_overdue() {
-    let due: Vec<(usize, usize)> = {
-        let Ok(mut g) = AT_COMMIT.try_lock() else { return };
-        let due = g.iter().filter(|e| e.2.elapsed() >= COMMIT_WAIT).map(|e| (e.0, e.1)).collect();
-        g.retain(|e| e.2.elapsed() < COMMIT_WAIT);
-        due
-    };
-    if due.is_empty() {
-        return;
-    }
-    let devices = DEVICES.lock().unwrap().clone();
-    for (visual, chain) in due {
-        unsafe {
-            apply(visual, chain);
-            if let Some(&(_, d, v1)) = devices.iter().find(|e| e.0 == visual) {
-                commit_device(d, v1);
-            }
-        }
-        log(&format!("composition: Phoenix drew no frame to take Evi's page {} with; Evi committed it", if chain == 0 { "off" } else { "on" }));
+    for g in unsafe { take_off(COMMIT_WAIT) } {
+        unsafe { commit_device(g.device.as_raw() as usize, g.v1) };
+        log("composition: Phoenix drew no frame to take Evi's page off with; Evi committed it");
     }
 }
 
 /// Whether a change waits for Phoenix's frame (render.rs comes back to commit it itself if
 /// Phoenix doesn't draw)
 pub fn waiting() -> bool {
-    AT_COMMIT.try_lock().map_or(true, |g| !g.is_empty())
+    state(|s| s.waiting())
 }
 
 /// Phoenix is drawing a frame with no Evi page in it (settings closing, or one of its own pages):
 /// Evi's page goes with that frame's Commit. Called on Phoenix's thread as it decides, so the
 /// change is queued before that frame commits (Evi's drawing thread could be a frame late)
 pub fn off_with_phoenix(hwnd: isize) {
-    let Ok(layers) = PAGE_LAYERS.try_lock() else { return };
-    let Ok(off) = OFF.try_lock() else { return };
-    let Ok(mut g) = AT_COMMIT.try_lock() else { return };
-    for &(_, visual) in layers.iter().filter(|l| l.0 == hwnd) {
-        if off.contains(&visual) {
-            continue;
-        }
-        g.retain(|e| e.0 != visual);
-        g.push((visual, 0, std::time::Instant::now()));
-        if let Ok(mut t) = PHOENIX_OFF.try_lock() {
-            *t = Some(std::time::Instant::now());
-        }
-    }
+    state(|s| s.off_with_phoenix(hwnd, Instant::now()));
+}
+
+/// The layers on a target of Phoenix's are done with. (Waits for a frame Evi is drawing on one)
+fn let_go(target: usize) {
+    let mut layers = lock(&LAYERS);
+    state(|s| s.forget(target));
+    let (gone, kept): (Vec<Layer>, Vec<Layer>) = layers.drain(..).partition(|l| l.target == target);
+    *layers = kept;
+    drop(layers);
+    drop(gone);
 }
 
 // The swap chain is only used from the render thread once attached.
@@ -603,11 +707,11 @@ unsafe fn imports(img: &Image, apply: bool) -> Result<(), String> {
                     let f = std::ffi::CStr::from_ptr((base + thunk as usize + 2) as *const i8).to_string_lossy();
                     let slot = (base + iat + i * 8) as *mut usize;
                     let (hook, orig): (usize, &AtomicUsize) = match &*f {
-                        "DCompositionCreateDevice" => (create_device as usize, &ORIG_CREATE),
-                        "DCompositionCreateDevice3" => (create_device3 as usize, &ORIG_CREATE3),
+                        "DCompositionCreateDevice" => (create_device as *const () as usize, &ORIG_CREATE),
+                        "DCompositionCreateDevice3" => (create_device3 as *const () as usize, &ORIG_CREATE3),
                         "SetWindowDisplayAffinity" | "GetWindowDisplayAffinity" => {
                             if apply {
-                                swap_ptr(slot, if f.starts_with('S') { crate::cover::phoenix_affinity as usize } else { crate::cover::phoenix_reads_affinity as usize })?;
+                                swap_ptr(slot, if f.starts_with('S') { crate::cover::phoenix_affinity as *const () as usize } else { crate::cover::phoenix_reads_affinity as *const () as usize })?;
                             }
                             i += 1;
                             continue;
@@ -650,7 +754,7 @@ type CreateSurfaceFn = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32
 /// Hooks one entry of an interface that makes surfaces, once for each vtable
 unsafe fn hook_surfaces(object: *mut c_void, slot: usize, hook: usize) {
     let vtable = *(object as *const *mut usize);
-    let mut g = SURFACE_ORIGS.lock().unwrap();
+    let mut g = lock(&SURFACE_ORIGS);
     if g.iter().any(|e| (e.0, e.1) == (vtable as usize, slot)) {
         return;
     }
@@ -662,7 +766,7 @@ unsafe fn hook_surfaces(object: *mut c_void, slot: usize, hook: usize) {
 
 unsafe fn surface_orig(this: *mut c_void, slot: usize) -> usize {
     let vt = *(this as *const usize);
-    SURFACE_ORIGS.lock().unwrap().iter().find(|e| (e.0, e.1) == (vt, slot)).map_or(0, |e| e.2)
+    lock(&SURFACE_ORIGS).iter().find(|e| (e.0, e.1) == (vt, slot)).map_or(0, |e| e.2)
 }
 
 /// A window's frame is a virtual surface (its pictures and videos are other kinds, and stay as they are).
@@ -684,7 +788,7 @@ unsafe extern "system" fn create_factory(this: *mut c_void, rendering: *mut c_vo
     let orig: CreateFactoryFn = std::mem::transmute(surface_orig(this, CREATE_FACTORY));
     let hr = orig(this, rendering, out);
     if hr.is_ok() && !out.is_null() && !(*out).is_null() {
-        hook_surfaces(*out, FACTORY_VSURFACE, factory_vsurface as usize);
+        hook_surfaces(*out, FACTORY_VSURFACE, factory_vsurface as *const () as usize);
     }
     hr
 }
@@ -710,7 +814,7 @@ static END_DRAW_ORIGS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// here, on Phoenix's thread (its tree for this frame is out), and Evi draws them without holding it.
 unsafe extern "system" fn end_draw(this: *mut c_void) -> HRESULT {
     let vt = *(this as *const usize);
-    let orig = END_DRAW_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
+    let orig = lock(&END_DRAW_ORIGS).iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
     let orig: NoArgFn = std::mem::transmute(orig);
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     // (Reading UI Automation here, on Phoenix's thread mid-frame, crashed Phoenix: never do that)
@@ -725,11 +829,11 @@ unsafe extern "system" fn end_draw(this: *mut c_void) -> HRESULT {
 /// IDCompositionSurface::EndDraw is slot 4 (after IUnknown and BeginDraw)
 unsafe fn hook_end_draw(iface: *mut c_void) {
     let vtable = *(iface as *const *mut usize);
-    let mut g = END_DRAW_ORIGS.lock().unwrap();
+    let mut g = lock(&END_DRAW_ORIGS);
     if g.iter().any(|e| e.0 == vtable as usize) {
         return;
     }
-    match swap_ptr(vtable.add(4), end_draw as usize) {
+    match swap_ptr(vtable.add(4), end_draw as *const () as usize) {
         Ok(o) => {
             g.push((vtable as usize, o));
             log(&format!("composition: watching Phoenix's frames (surface class {:#x})", vtable as usize));
@@ -745,7 +849,7 @@ static COMMIT_ORIGS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// don't come through here
 unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
     let vt = *(this as *const usize);
-    let orig = COMMIT_ORIGS.lock().unwrap().iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
+    let orig = lock(&COMMIT_ORIGS).iter().find(|e| e.0 == vt).map_or(0, |e| e.1);
     let orig: NoArgFn = std::mem::transmute(orig);
     crate::cost::ui(crate::cost::Group::Layers, || phoenix_presented(this));
     let hr = orig(this);
@@ -756,11 +860,11 @@ unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
 /// Hooks Commit (slot 3 on every composition device interface) on an interface's vtable
 unsafe fn hook_commit(iface: *mut c_void) {
     let vtable = *(iface as *const *mut usize);
-    let mut g = COMMIT_ORIGS.lock().unwrap();
+    let mut g = lock(&COMMIT_ORIGS);
     if g.iter().any(|e| e.0 == vtable as usize) {
         return;
     }
-    match swap_ptr(vtable.add(3), commit as usize) {
+    match swap_ptr(vtable.add(3), commit as *const () as usize) {
         Ok(o) => {
             g.push((vtable as usize, o));
             log(&format!("composition: watching Phoenix's Commits (device interface {:#x})", vtable as usize));
@@ -782,20 +886,20 @@ unsafe fn watch_device(device: *mut c_void, iid: *const GUID) {
         ];
         for d in newer.iter().flatten() {
             hook_commit(d.as_raw());
-            hook_surfaces(d.as_raw(), CREATE_FACTORY, create_factory as usize);
-            hook_surfaces(d.as_raw(), CREATE_VSURFACE, create_vsurface as usize);
+            hook_surfaces(d.as_raw(), CREATE_FACTORY, create_factory as *const () as usize);
+            hook_surfaces(d.as_raw(), CREATE_VSURFACE, create_vsurface as *const () as usize);
         }
     }
     let iid = *iid;
     if iid == IDCompositionDevice::IID {
-        hook_vtable(device, V1_CREATE_TARGET, create_target_v1 as usize, &ORIG_TARGET_V1);
-        hook_surfaces(device, V1_CREATE_VSURFACE, create_vsurface_v1 as usize);
+        hook_vtable(device, V1_CREATE_TARGET, create_target_v1 as *const () as usize, &ORIG_TARGET_V1);
+        hook_surfaces(device, V1_CREATE_VSURFACE, create_vsurface_v1 as *const () as usize);
         return;
     }
     // Device2/Device3 objects: their desktop-device interface is the one that makes targets
     let Some(unk) = IUnknown::from_raw_borrowed(&device) else { return };
     if let Ok(desktop) = unk.cast::<IDCompositionDesktopDevice>() {
-        hook_vtable(desktop.as_raw(), DESKTOP_CREATE_TARGET, create_target_desktop as usize, &ORIG_TARGET_DESKTOP);
+        hook_vtable(desktop.as_raw(), DESKTOP_CREATE_TARGET, create_target_desktop as *const () as usize, &ORIG_TARGET_DESKTOP);
     }
 }
 
@@ -836,9 +940,9 @@ unsafe fn watch_visuals(device: *mut c_void, v1: bool) {
         IUnknown::from_raw_borrowed(&device).and_then(|u| u.cast::<IDCompositionDevice2>().ok()).and_then(|d| d.CreateVisual().ok()).and_then(|v| v.cast().ok())
     };
     if let Some(v) = visual {
-        hook_vtable(v.as_raw(), VISUAL_ADD, add_visual as usize, &ORIG_ADD_VISUAL);
-        hook_vtable(v.as_raw(), VISUAL_SET_CONTENT, set_content as usize, &ORIG_SET_CONTENT);
-        hook_vtable(v.as_raw(), VISUAL_REMOVE_ALL, remove_all as usize, &ORIG_REMOVE_ALL);
+        hook_vtable(v.as_raw(), VISUAL_ADD, add_visual as *const () as usize, &ORIG_ADD_VISUAL);
+        hook_vtable(v.as_raw(), VISUAL_SET_CONTENT, set_content as *const () as usize, &ORIG_SET_CONTENT);
+        hook_vtable(v.as_raw(), VISUAL_REMOVE_ALL, remove_all as *const () as usize, &ORIG_REMOVE_ALL);
     }
 }
 
@@ -847,8 +951,13 @@ unsafe fn created_target(this: *mut c_void, hwnd: HWND, out: *mut *mut c_void, v
         return;
     }
     let target = *out;
-    hook_vtable(target, TARGET_SET_ROOT, set_root as usize, &ORIG_SET_ROOT);
-    TARGETS.lock().unwrap().push(Target { hwnd: hwnd.0 as isize, target: target as usize, device: this as usize, v1, topmost });
+    hook_vtable(target, TARGET_SET_ROOT, set_root as *const () as usize, &ORIG_SET_ROOT);
+    let made = Target { hwnd: hwnd.0 as isize, target: target as usize, device: this as usize, v1, topmost };
+    state(|s| {
+        // (one that's gone may have been at this address)
+        s.targets.retain(|t| t.target != made.target);
+        s.targets.push(made);
+    });
     watch_visuals(this, v1);
     log(&format!("composition: Phoenix window {:#x} has a target {:#x} (topmost {topmost}, v1 {v1})", hwnd.0 as usize, target as usize));
 }
@@ -876,15 +985,12 @@ unsafe extern "system" fn set_root(this: *mut c_void, visual: *mut c_void) -> HR
     let hr = orig(this, visual);
     if visual.is_null() {
         log(&format!("composition: Phoenix clears target {:#x}'s root", this as usize));
-        ROOTS.lock().unwrap().retain(|r| r.2 != this as usize);
-        if let Ok(mut l) = LAYERS.lock() {
-            l.retain(|l| l.target != this as usize);
-        }
+        let_go(this as usize);
         crate::backdrop::forget(this as usize);
     }
     if hr.is_ok() && !visual.is_null() {
-        let found = TARGETS.lock().unwrap().iter().find(|t| t.target == this as usize).map(|t| (t.hwnd, t.device, t.v1, t.topmost));
-        if let Some((hwnd, device, v1, topmost)) = found {
+        let found = state(|s| s.targets.iter().find(|t| t.target == this as usize).copied());
+        if let Some(Target { hwnd, device, v1, topmost, .. }) = found {
             if let Err(e) = attach(HWND(hwnd as _), device as *mut c_void, v1, visual, this as usize, topmost) {
                 log(&format!("composition: couldn't add Evi's layer: {e}"));
             }
@@ -899,7 +1005,7 @@ fn d3d() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
 }
 
 fn kept(place: &Mutex<Option<(ID3D11Device, IDXGIFactory2)>>) -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
-    let mut g = place.lock().unwrap();
+    let mut g = lock(place);
     if let Some(d) = g.as_ref() {
         return Ok(d.clone());
     }
@@ -911,19 +1017,26 @@ fn kept(place: &Mutex<Option<(ID3D11Device, IDXGIFactory2)>>) -> windows::core::
 /// A D3D11 device one thread draws on. Another thread may make swap chains on it, but not draw:
 /// Direct2D keeps its state on the device, and two threads' drawing mixes it up for good
 pub(crate) unsafe fn new_device() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
-    let mut dev = None;
-    D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&mut dev),
-        None,
-        None,
-    )?;
-    let dev: ID3D11Device = dev.unwrap();
+    let create = |driver| -> windows::core::Result<Option<ID3D11Device>> {
+        let mut dev = None;
+        D3D11CreateDevice(
+            None,
+            driver,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            None,
+        )?;
+        Ok(dev)
+    };
+    let made = create(D3D_DRIVER_TYPE_HARDWARE);
+    // Only for tests: a build machine has no graphics card
+    #[cfg(test)]
+    let made = made.or_else(|_| create(D3D_DRIVER_TYPE_WARP));
+    let dev: ID3D11Device = made?.unwrap();
     // Phoenix's UI thread makes swap chains on it, one of Evi's threads draws with it
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
         let _ = mt.SetMultithreadProtected(true);
@@ -941,14 +1054,14 @@ pub fn back_device() -> windows::core::Result<(ID3D11Device, IDXGIFactory2)> {
 pub unsafe fn back_chain(size: (u32, u32)) -> windows::core::Result<IDXGISwapChain1> {
     let (d3d, factory) = back_device()?;
     let chain = our_chain(&factory, &d3d, &layer_desc(size))?;
-    EVI_CHAINS.lock().unwrap().push(chain.as_raw() as usize);
+    state(|s| s.back_chains.push(chain.as_raw() as usize));
     hook_presents(chain.as_raw(), "Evi");
     Ok(chain)
 }
 
 /// One of them isn't used any more (its address may be one of Phoenix's next)
 pub fn back_chain_gone(chain: &IDXGISwapChain1) {
-    EVI_CHAINS.lock().unwrap().retain(|&c| c != chain.as_raw() as usize);
+    state(|s| s.back_chains.retain(|&c| c != chain.as_raw() as usize));
 }
 
 fn layer_desc(size: (u32, u32)) -> DXGI_SWAP_CHAIN_DESC1 {
@@ -977,15 +1090,13 @@ pub fn client_size(hwnd: isize) -> (u32, u32) {
 unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, target: usize, topmost: bool) -> Result<(), String> {
     let root_raw = root as usize;
     // Watch Phoenix's calls on its roots (shared vtable; the hooks only act on roots holding Evi)
-    hook_vtable(root, VISUAL_ADD, add_visual as usize, &ORIG_ADD_VISUAL);
-    hook_vtable(root, VISUAL_SET_CONTENT, set_content as usize, &ORIG_SET_CONTENT);
-    hook_vtable(root, VISUAL_REMOVE_ALL, remove_all as usize, &ORIG_REMOVE_ALL);
+    hook_vtable(root, VISUAL_ADD, add_visual as *const () as usize, &ORIG_ADD_VISUAL);
+    hook_vtable(root, VISUAL_SET_CONTENT, set_content as *const () as usize, &ORIG_SET_CONTENT);
+    hook_vtable(root, VISUAL_REMOVE_ALL, remove_all as *const () as usize, &ORIG_REMOVE_ALL);
     let root = IDCompositionVisual::from_raw_borrowed(&root).ok_or("no root")?.clone();
-    let mut layers = LAYERS.lock().unwrap();
     // Phoenix set this target's root again (a new swap chain after a device loss): Evi's visual is
     // on the old root. Layers on the window's other target stay.
-    layers.retain(|l| l.target != target);
-    ROOTS.lock().unwrap().retain(|r| r.2 != target);
+    let_go(target);
     let visual: IDCompositionVisual = if v1 {
         let dev = IDCompositionDevice::from_raw_borrowed(&device).ok_or("no device")?;
         dev.CreateVisual().map_err(|e| e.to_string())?
@@ -999,14 +1110,8 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
     let swapchain = our_chain(&factory, &d3d, &layer_desc(size)).map_err(|e| e.to_string())?;
     // Swap chains share a vtable: Phoenix's Presents come through here too (IDXGISwapChain::Present
     // is slot 8, IDXGISwapChain1::Present1 slot 22)
-    EVI_CHAINS.lock().unwrap().push(swapchain.as_raw() as usize);
     hook_presents(swapchain.as_raw(), "Evi");
     // No content until Evi has something to show (`show`): Windows has nothing of Evi's to compose
-    {
-        let mut off = OFF.lock().unwrap();
-        off.retain(|&o| o != visual.as_raw() as usize);
-        off.push(visual.as_raw() as usize);
-    }
     // insertAbove FALSE with no reference = above every sibling (TRUE would put Evi under Phoenix)
     let add: AddVisualFn = std::mem::transmute(ORIG_ADD_VISUAL.load(Ordering::SeqCst));
     add(root.as_raw(), visual.as_raw(), false.into(), std::ptr::null_mut()).ok().map_err(|e| e.to_string())?;
@@ -1041,14 +1146,11 @@ unsafe fn attach(hwnd: HWND, device: *mut c_void, v1: bool, root: *mut c_void, t
         unk.cast::<IDCompositionDevice2>().map_err(|e| e.to_string())?.Commit().map_err(|e| e.to_string())?;
     }
     log(&format!("composition: Evi's layer is on window {:#x} target {target:#x} (topmost {topmost}, {}x{})", hwnd.0 as usize, size.0, size.1));
-    ROOTS.lock().unwrap().push((root_raw, visual.as_raw() as usize, target));
-    {
-        let mut pl = PAGE_LAYERS.lock().unwrap();
-        pl.retain(|l| l.0 != hwnd.0 as isize || layers.iter().any(|x| x._visual.as_raw() as usize == l.1));
-        pl.push((hwnd.0 as isize, visual.as_raw() as usize));
-        DEVICES.lock().unwrap().push((visual.as_raw() as usize, device as usize, v1));
-    }
-    layers.push(Layer { hwnd: hwnd.0 as isize, swapchain, size, target, topmost, root: root_raw, _visual: visual, device: device as usize, v1 });
+    let device = IUnknown::from_raw_borrowed(&device).ok_or("no device")?.clone();
+    let layer = Layer { hwnd: hwnd.0 as isize, swapchain, size, target, topmost, visual, device, v1 };
+    // In STATE first: the render thread draws on it as soon as it's in LAYERS
+    state(|s| s.pages.push(layer.page(root_raw)));
+    lock(&LAYERS).push(layer);
     crate::render::wake();
     Ok(())
 }
@@ -1081,6 +1183,123 @@ pub(crate) mod tests {
             let mut at = windows::Win32::Foundation::POINT::default();
             let _target: ID3D11Texture2D = surface.BeginDraw(None, &mut at).unwrap();
             surface.EndDraw().unwrap();
+        }
+    }
+
+    /// Two windows with a layer each, the first with one on its other target too. Their addresses are
+    /// made up: this state isn't STATE, so nothing follows them
+    fn three_layers() -> CompState {
+        let mut s = CompState::new();
+        for (n, hwnd) in [(1, 10), (2, 10), (3, 20)] {
+            s.pages.push(Page { hwnd, target: n, root: 100 + n, visual: 200 + n, chain: 300 + n, device: 400, v1: false, on: true, leaving: None });
+        }
+        s
+    }
+
+    fn visuals(going: &[Going]) -> Vec<usize> {
+        going.iter().map(|g| g.visual).collect()
+    }
+
+    #[test]
+    fn a_page_goes_with_phoenixs_frame() {
+        let (mut s, t) = (three_layers(), Instant::now());
+        s.shown(202, false);
+        assert!(!s.waiting());
+        s.off_with_phoenix(10, t);
+        assert!(s.waiting());
+        assert_eq!(s.take_leaving(Duration::ZERO, t), [Going { visual: 201, device: 400, v1: false }], "not what's off, nor another window's");
+        assert!(!s.waiting() && s.take_leaving(Duration::ZERO, t).is_empty(), "once");
+        // Its visual's content is out
+        s.shown(201, false);
+        s.off_with_phoenix(10, t);
+        assert!(!s.waiting(), "it's off already");
+        assert_eq!(s.show(201, true, t), Show::PutOn);
+    }
+
+    #[test]
+    fn a_late_frame_of_evis_doesnt_keep_a_page() {
+        let (mut s, t) = (three_layers(), Instant::now());
+        s.off_with_phoenix(10, t);
+        assert_eq!(s.show(201, true, t + Duration::from_millis(20)), Show::Present);
+        assert!(s.waiting(), "drawn before Evi heard");
+        assert_eq!(s.show(201, true, t + STALE_FOR), Show::Present);
+        assert_eq!(visuals(&s.take_leaving(Duration::ZERO, t + STALE_FOR)), [202], "it's wanted again");
+    }
+
+    #[test]
+    fn a_page_queued_off_while_it_goes_can_come_back() {
+        let (mut s, t) = (three_layers(), Instant::now());
+        s.off_with_phoenix(20, t);
+        // `take_off` has it, and Phoenix's thread queues it once more before its content is out
+        assert_eq!(visuals(&s.take_leaving(Duration::ZERO, t)), [203]);
+        s.off_with_phoenix(20, t);
+        assert!(s.waiting());
+        s.shown(203, false);
+        assert!(!s.waiting(), "it's off: nothing is left to wait for");
+        assert_eq!(s.show(203, true, t + STALE_FOR / 2), Show::PutOn, "not presented into a swap chain nothing shows");
+    }
+
+    #[test]
+    fn evi_takes_a_page_off_when_phoenix_draws_nothing() {
+        let (mut s, t) = (three_layers(), Instant::now());
+        let soon = t + COMMIT_WAIT / 2;
+        assert_eq!(s.show(203, false, t), Show::Keep);
+        assert_eq!(s.show(203, false, soon), Show::Keep);
+        assert!(s.take_leaving(COMMIT_WAIT, soon).is_empty() && s.waiting());
+        assert_eq!(visuals(&s.take_leaving(COMMIT_WAIT, t + COMMIT_WAIT)), [203]);
+        // The same from drawing
+        assert_eq!(s.show(201, false, t), Show::Keep);
+        assert_eq!(s.show(201, false, t + COMMIT_WAIT), Show::TakeOff);
+        assert!(!s.waiting());
+    }
+
+    #[test]
+    fn nothing_of_a_gone_layer_is_left() {
+        let (mut s, t) = (three_layers(), Instant::now());
+        s.back_chains.push(999);
+        s.off_with_phoenix(10, t);
+        s.forget(1);
+        assert_eq!((s.evi_on(101), s.evi_on(102)), (None, Some(202)));
+        assert!(!s.is_ours(301) && s.is_ours(302) && s.is_ours(999));
+        assert_eq!(visuals(&s.take_leaving(Duration::ZERO, t)), [202], "its visual may be freed");
+        assert_eq!((s.show(201, true, t), s.show(201, false, t)), (Show::Present, Show::Keep));
+    }
+
+    /// With real visuals, and the state in use elsewhere as Phoenix's thread asks: the page goes all the same
+    #[test]
+    fn a_page_goes_while_the_state_is_in_use() {
+        unsafe {
+            let (d3d, factory) = new_device().unwrap();
+            let dxgi: IDXGIDevice = d3d.cast().unwrap();
+            let desktop: IDCompositionDesktopDevice = DCompositionCreateDevice3(&dxgi).unwrap();
+            let device: IDCompositionDevice2 = desktop.cast().unwrap();
+            let visual: IDCompositionVisual = device.CreateVisual().unwrap().cast().unwrap();
+            let swapchain = our_chain(&factory, &d3d, &layer_desc((8, 8))).unwrap();
+            let (hwnd, target) = (-71, usize::MAX);
+            let layer = Layer { hwnd, swapchain, size: (8, 8), target, topmost: false, visual, device: device.cast().unwrap(), v1: false };
+            state(|s| s.pages.push(layer.page(usize::MAX)));
+            // (CONTENT: another test's frame may be the one taking it off)
+            let on = || {
+                let _content = lock(&CONTENT);
+                state(|s| s.pages.iter().find(|p| p.target == target).map(|p| p.on))
+            };
+            assert_eq!(on(), Some(false), "a new layer has nothing on it");
+            assert!(layer.show(true));
+            assert_eq!(on(), Some(true));
+
+            let (held, holds) = std::sync::mpsc::channel();
+            let busy = std::thread::spawn(move || {
+                state(|_| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                })
+            });
+            holds.recv().unwrap();
+            off_with_phoenix(hwnd);
+            busy.join().unwrap();
+            commit_changes(device.as_raw());
+            assert_eq!(on(), Some(false));
+            state(|s| s.forget(target));
         }
     }
 }

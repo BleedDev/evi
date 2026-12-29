@@ -132,6 +132,15 @@ pub(crate) mod redraw {
     }
 
     pub fn seen(_scene: *const u8, _size: [f32; 2]) {}
+
+    /// Showing the last frame again isn't there yet: what moves by that stands still (native_ui/motion.rs)
+    #[cfg(target_os = "linux")]
+    pub fn ready() -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn replay() {}
 }
 
 /// Discord's own sounds

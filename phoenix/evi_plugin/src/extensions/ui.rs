@@ -14,7 +14,15 @@ pub enum Image {
     /// plugin, other sites when they are in `HOSTS`, and `Evi::file_url` for a file the plugin kept.
     /// Up to 8 MB; redirects aren't followed.
     Url(String),
+    /// A moving SVG: up to 60 pictures, over and over, in Evi's windows and in Phoenix's own views (see `Cued`).
+    /// Phoenix's views show each for at least 33 ms, and take up to 8,192 bytes for each. Everywhere else, such
+    /// as beside a person's name, the first one shows.
     Frames { svgs: Vec<String>, frame_ms: u32 },
+    /// The same pictures once: the first at rest, on to the last while it's pointed at or a dialog or popout of
+    /// the plugin's is open, and back the same way, each for at least 8 ms. For icons in Phoenix's own views:
+    /// `Mount::HeaderActions`, `ComposerActions`, `AboveComposer`, `MemberList`, `UserPanel` and `ServerList`.
+    /// `Evi::probe` says whether this Evi has it, and `Frames` there.
+    Cued { svgs: Vec<String>, frame_ms: u32 },
 }
 
 impl From<crate::Icon> for Image {
@@ -325,11 +333,15 @@ pub(super) fn choices_valid<'a>(choices: &[(String, String)], selected: impl Ite
     !keys.is_empty() && keys.len() == choices.len() && selected.into_iter().all(|s| keys.contains(s) && seen.insert(s))
 }
 
+/// Where a view goes, registered as `Resource::View`. `Node::validate` checks a tree by itself; ask
+/// `Evi::probe` whether its place takes it. `examples/icons.rs` has a view in each of Phoenix's own places.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Mount {
-    /// A single `Widget::Icon` (named or SVG) in the channel or DM toolbar.
+    /// One icon in the channel or DM toolbar: named, SVG or moving, without a style. The first view of each
+    /// plugin shows, for up to eight plugins. A press is `Input::Header`; an unanswered one opens the plugin's
+    /// settings.
     HeaderActions,
     /// In the plugin's settings dialog, under its settings. A `Widget::Styled` root is a design of your own, as
     /// wide as the dialog's inside and as high as it is; it's cut off where its place ends, scrolls with the
@@ -338,11 +350,14 @@ pub enum Mount {
     SettingsPage,
     /// Interactive banner bar at the top of the open chat (e.g. unread/catch-up bar).
     ChatBanner,
-    /// Icon action(s) beside the message composer controls.
+    /// As `HeaderActions`, beside the controls in the message box.
     ComposerActions,
     /// A row of buttons above the message box, laid out by Phoenix: one `Widget::Button` or
     /// `Widget::Icon`, or a horizontal `Widget::Stack` of up to four. Labels are one line of up to
-    /// 40 characters, icons named or SVG. An empty `Stack` hides it. A press is `Input::Press`.
+    /// 40 characters, icons named, SVG or moving. Only the row takes a style, its `gap`. Without a gap, and
+    /// with every button `ButtonStyle::Secondary`, the row is one rounded bar with lines between the buttons.
+    /// `active` makes a button stand out. Eight buttons show at once for all plugins together. An empty
+    /// `Stack` hides it. A press is `Input::Press`.
     AboveComposer,
     /// Button in the message hover action toolbar.
     MessageActions,
@@ -364,15 +379,19 @@ pub enum Mount {
     Card { id: String, corner: Corner, ms: u32 },
     /// A line at the top of the member list: one `Widget::Text`, `Icon` or `Button`, or a horizontal
     /// `Stack` of up to eight. A button sends `Input::Press`. An empty stack hides the line.
+    /// `TextStyle::Title` is its largest text. The `Stack` takes a `gap` of up to 32 and `justify` (`Start` or
+    /// `Center`), every piece a `tip`, text and icons a `colour`, and an icon a square `size` of 8 to 24.
+    /// Texts and tips have up to 120 characters, button labels 32. Four lines show at once for all plugins
+    /// together. `Evi::probe` says whether this Evi has them.
     MemberList,
     /// The same kind of line above your name in the bottom left, under Voice Connected when that's there.
     UserPanel,
     /// A round button in the server list, between the line under Home and the first server: one
-    /// `Node::icon` (named or SVG) with `press`. Its `background` and `colour` are its looks, those of its
-    /// `hover` what they become under the mouse, and its `tip` shows on its right. The size (40px), the
-    /// place and the corners, which get tighter under the mouse like a server's, are Evi's. An empty
-    /// `Stack` hides it, and the list closes up. A press is `Input::Press`. `Evi::probe` says whether this
-    /// Evi has it.
+    /// `Node::icon` (named, SVG or moving) with `press`. Its `background` and `colour` are its looks, those of
+    /// its `hover` what they become under the mouse, and its `tip` (up to 100 characters) shows on its right.
+    /// The size (40px), the place and the corners, which get tighter under the mouse like a server's, are
+    /// Evi's. An empty `Stack` hides it, and the list closes up. A press is `Input::Press`. `Evi::probe` says
+    /// whether this Evi has it.
     ServerList,
 }
 
@@ -543,7 +562,9 @@ impl Image {
     /// Shape check only; renderers must still verify URLs and sanitize SVG safely.
     pub fn valid(&self) -> bool {
         match self {
-            Self::Frames { svgs, frame_ms } => *frame_ms > 0 && (1..=60).contains(&svgs.len()) && svgs.iter().all(|s| !s.trim().is_empty()),
+            Self::Frames { svgs, frame_ms } | Self::Cued { svgs, frame_ms } => {
+                *frame_ms > 0 && (1..=60).contains(&svgs.len()) && svgs.iter().all(|s| !s.trim().is_empty())
+            }
             Self::Svg(s) => !s.trim().is_empty(),
             Self::Named(s) => crate::Icon::valid(s),
             Self::Url(url) => valid_image_url(url),

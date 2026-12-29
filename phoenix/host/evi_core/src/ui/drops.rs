@@ -74,7 +74,7 @@ fn words(language: &str) -> Words {
 }
 
 fn today() -> Day {
-    let (year, month, day) = crate::sys::local_day(crate::rest::now_ms());
+    let (year, month, day) = crate::sys::local_day(crate::util::now_ms());
     Day { year, month: month as u8, day: day as u8 }
 }
 

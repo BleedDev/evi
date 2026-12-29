@@ -114,7 +114,7 @@ pub(crate) fn dispatch(window: Option<isize>) {
     for job in jobs.drain(..) {
         let stale = job.at.elapsed() > Duration::from_millis(250);
         if (!matches!(job.gesture, Gesture::Global(_)) && Some(job.window) != window) || stale { continue; }
-        let Ok(plugins) = LOADED.try_read() else { continue };
+        let Some(plugins) = try_snapshot() else { continue };
         for (ctx, key, scope) in job.targets {
             let Some(l) = plugins.iter().find(|l| std::ptr::eq(ctx.as_ptr(), &*l.ctx)) else { continue };
             let tag = {
@@ -122,7 +122,7 @@ pub(crate) fn dispatch(window: Option<isize>) {
                 if scope.is_some_and(|s| s != state.scope) || !state.current() { continue; }
                 let found = state.registry.entries().find_map(|(id, tag, r)| {
                     let valid = match job.gesture {
-                        Gesture::Global(token) => state.hotkeys.active.as_ref().is_some_and(|b| b.key == id && b.token == token),
+                        Gesture::Global(token) => crate::lock(&l.ctx.hotkeys).active.as_ref().is_some_and(|b| b.key == id && b.token == token),
                         _ => job.gesture.matches(r),
                     };
                     (key == id && valid).then_some(tag)
@@ -130,7 +130,8 @@ pub(crate) fn dispatch(window: Option<isize>) {
                 found
             };
             let Some(tag) = tag else { continue };
-            unsafe { send(l.vt, &Event::Shortcut { tag }) };
+            let Some((_call, vt)) = l.enter() else { continue };
+            unsafe { send(vt, &Event::Shortcut { tag }) };
         }
     }
 }

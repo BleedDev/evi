@@ -1,5 +1,5 @@
 //! The plugin owns the answer until the sink returns. Everything kept for layout belongs to Evi.
-use super::{registry::{Kept, Registry, Render}, LOADED};
+use super::{registry::{Kept, Registry, Render}, try_snapshot};
 use crate::host::{HostCtx, Subject};
 use crate::paint::Tokens;
 use evi_plugin::extensions::{ui::{Decorate, InlineIcon}, Answer, Call, Capability, Error, Event, Input, Reply, Resource};
@@ -81,13 +81,6 @@ enum About { Person, Message(u64) }
 pub(crate) struct People {
     pub(super) scope: Scope,
     pub(super) registry: Registry,
-    pub(super) tiles: super::services::gifs::Tiles,
-    pub(super) request: Option<super::services::choices::Pending>,
-    pub(super) hotkeys: super::services::hotkeys::Hotkeys,
-    pub(super) sound: Option<std::sync::Arc<Vec<u8>>>,
-    pub(super) sound_picker: Option<u64>,
-    pub(super) viewer: Option<super::services::viewer::Viewer>,
-    pub(super) review: Option<super::services::review::Review>,
     pub(super) settings: serde_json::Value,
     // Only bounded switches and choices. Text and secret fields never enter a native menu.
     pub(super) options: Vec<super::UiItem>,
@@ -133,6 +126,8 @@ impl People {
         jobs.into_iter().map(|(_, id, about, slot)| (id, about, slot)).collect()
     }
 
+    /// Releasing a global shortcut also takes its key back from Windows: that's `HostCtx::hotkeys`, for
+    /// whoever calls this
     pub(super) fn apply(&mut self, call: Call) -> Answer {
         if let Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. } = &call {
             let supported = match r {
@@ -145,7 +140,6 @@ impl People {
                 return Answer::Error(Error::Refused);
             }
         }
-        if let Call::Release(key) = &call { self.hotkeys.release(*key); }
         let touches = |pred: &dyn Fn(&Resource) -> bool, include_register: bool| match &call {
             Call::Register { resource, .. } if include_register => pred(resource),
             Call::Update { resource, .. } => pred(resource),
@@ -157,6 +151,7 @@ impl People {
         let repaint = layout || touches(&|r| matches!(r, Resource::View { .. }), true);
         let mutates = matches!(call, Call::Register { .. } | Call::Update { .. } | Call::Release(_));
         let answer = self.registry.apply(call, |cap| match cap {
+            Capability::Composer => crate::native_ui::compose::available(),
             Capability::DiscordOps => crate::native_ui::discord_ops::available() || cfg!(test),
             Capability::Decorations | Capability::Menus | Capability::Gateway | Capability::Commands
             | Capability::Messages | Capability::Shortcuts | Capability::GlobalShortcuts | Capability::Sounds
@@ -237,7 +232,7 @@ pub(super) unsafe fn subtitle(ctx: &HostCtx, vt: *const Vtable, user: u64) -> Op
     row.subtitle().map(str::trim).filter(|s| !s.is_empty() && s.len() < 200).map(str::to_owned)
 }
 
-// LOADED keeps the DLL around. Don't keep the registry locked across plugin callbacks.
+// `vt` is from `Loaded::enter`, whose guard keeps the DLL around. Don't keep anything locked across plugin callbacks.
 pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return Reply::Pass; }
     let Ok(json) = serde_json::to_string(event) else { return Reply::Pass };
@@ -341,24 +336,25 @@ unsafe fn deliver_popup(ctx: &HostCtx, vt: *const Vtable, from: Click, user: u64
 
 /// What you did in the popup over `user`'s icon
 pub(crate) fn popup_said(from: Click, user: u64, said: &(u32, Input, bool)) {
-    let Ok(loaded) = LOADED.try_read() else { return };
-    loaded.iter().any(|l| unsafe { deliver_popup(&l.ctx, l.vt, from, user, said) });
+    let Some(loaded) = try_snapshot() else { return };
+    loaded.iter().any(|l| l.enter().is_some_and(|(_call, vt)| unsafe { deliver_popup(&l.ctx, vt, from, user, said) }));
 }
 
 /// `at` is where the icon is, in client pixels
 pub(crate) fn clicked(click: Click, user: u64, double: bool, at: [f32; 4]) {
-    let Ok(loaded) = LOADED.try_read() else { return };
+    let Some(loaded) = try_snapshot() else { return };
     let Some(l) = loaded.iter().find(|l| heard_by(&l.ctx, click).is_some()) else { return };
+    let Some((_call, vt)) = l.enter() else { return };
     // Before it hears of the click: it may open a popout there
     crate::ui::plugin_windows::pressed_icon(&l.id, at);
-    unsafe { deliver(&l.ctx, l.vt, click, user, double) };
+    unsafe { deliver(&l.ctx, vt, click, user, double) };
 }
 
 thread_local! { static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-fn each(asked: Asked, caller: Option<&HostCtx>, mut add: impl FnMut(&super::Loaded)) -> Result<(), Error> {
+fn each(asked: Asked, caller: Option<&HostCtx>, mut add: impl FnMut(&super::Loaded, *const Vtable)) -> Result<(), Error> {
     if asked.user == 0 { return Err(Error::Invalid("missing user".into())); }
-    let loaded = LOADED.try_read().map_err(|_| Error::Refused)?;
+    let loaded = try_snapshot().ok_or(Error::Refused)?;
     if BUILDING.replace(true) { return Err(Error::Refused); }
     struct Reset;
     impl Drop for Reset { fn drop(&mut self) { BUILDING.set(false); } }
@@ -366,14 +362,15 @@ fn each(asked: Asked, caller: Option<&HostCtx>, mut add: impl FnMut(&super::Load
     for l in loaded.iter() {
         if caller.is_some_and(|ctx| std::ptr::eq(ctx, &*l.ctx)) { continue; }
         if !l.ctx.people.try_lock().is_ok_and(|s| s.current()) { continue; }
-        add(l);
+        let Some((_call, vt)) = l.enter() else { continue };
+        add(l, vt);
     }
     Ok(())
 }
 
 fn collect_row(asked: Asked, caller: Option<&HostCtx>) -> Result<InlineRow<Mark>, Error> {
     let mut row = InlineRow::new(asked.place);
-    each(asked, caller, |l| unsafe { append(&mut row, &l.ctx, l.vt, asked) })?;
+    each(asked, caller, |l, vt| unsafe { append(&mut row, &l.ctx, vt, asked) })?;
     Ok(row)
 }
 
@@ -381,9 +378,9 @@ fn collect_row(asked: Asked, caller: Option<&HostCtx>) -> Result<InlineRow<Mark>
 pub(crate) fn on_profile(user: u64) -> Vec<(String, InlineRow<Mark>)> {
     let asked = Asked { user, place: Place::Profile, message: None };
     let mut rows = Vec::new();
-    let _ = each(asked, None, |l| {
+    let _ = each(asked, None, |l, vt| {
         let mut row = InlineRow::new(asked.place);
-        unsafe { append(&mut row, &l.ctx, l.vt, asked) };
+        unsafe { append(&mut row, &l.ctx, vt, asked) };
         rows.push((l.id.clone(), row));
     });
     rows

@@ -10,6 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GW_OWNER,
 };
 
+use crate::lock;
+
 use super::{main_hwnd, wake, ACCOUNT_CHANGED, MAIN, PAGES, WORKER};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,7 +26,7 @@ pub struct Open {
 
 pub static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 pub fn open() -> Option<Open> {
-    *OPEN.lock().unwrap()
+    *lock(&OPEN)
 }
 
 // ---- Settings --------------------------------------------------------------------------------------
@@ -74,7 +76,7 @@ fn client_size(hwnd: isize) -> (i32, i32) {
 
 /// An Evi page where settings was last seen at this window size
 fn open_page(hwnd: isize, page: &'static str) -> Option<Open> {
-    let p = (*PLACE.lock().unwrap())?;
+    let p = (*lock(&PLACE))?;
     (p.hwnd == hwnd && p.size == client_size(hwnd)).then_some(Open { hwnd, page, pane: p.pane, frame: p.frame })
 }
 
@@ -92,14 +94,14 @@ static ELEMENT: Mutex<Option<((i32, i32), RECT)>> = Mutex::new(None);
 pub fn element_at(pane: RECT) {
     let Some(h) = main_hwnd() else { return };
     let now = (client_size(h), pane);
-    if std::mem::replace(&mut *ELEMENT.lock().unwrap(), Some(now)) == Some(now) {
+    if std::mem::replace(&mut *lock(&ELEMENT), Some(now)) == Some(now) {
         return;
     }
     let mut moved = false;
-    if let Some(p) = PLACE.lock().unwrap().as_mut().filter(|p| p.size == now.0) {
+    if let Some(p) = lock(&PLACE).as_mut().filter(|p| p.size == now.0) {
         p.pane = pane;
     }
-    if let Some(o) = OPEN.lock().unwrap().as_mut() {
+    if let Some(o) = lock(&OPEN).as_mut() {
         moved = o.pane != pane;
         o.pane = pane;
     }
@@ -115,8 +117,8 @@ pub fn element_at(pane: RECT) {
 pub fn phoenix_shows(row: Option<&'static str>) {
     let page = of_row(row);
     crate::in_frame::opens(page.unwrap_or(""));
-    *SETTINGS_SAID.lock().unwrap() = Some(Instant::now());
-    *PHOENIX_PAGE.lock().unwrap() = Some(page);
+    *lock(&SETTINGS_SAID) = Some(Instant::now());
+    *lock(&PHOENIX_PAGE) = Some(page);
     crate::frame::settings_opening();
     wake();
     let Some(h) = main_hwnd() else { return };
@@ -125,7 +127,7 @@ pub fn phoenix_shows(row: Option<&'static str>) {
     if page.is_some() && now.is_none() {
         return;
     }
-    let before = std::mem::replace(&mut *OPEN.lock().unwrap(), now);
+    let before = std::mem::replace(&mut *lock(&OPEN), now);
     if before.map(|o| o.page) != page {
         if page.is_none() {
             crate::comp::off_with_phoenix(h);
@@ -139,7 +141,7 @@ pub fn phoenix_shows(row: Option<&'static str>) {
 /// quad in client px, at this display scale
 pub fn settings_at(hwnd: isize, quad: [f32; 4], scale: f32) {
     let (frame, mut pane) = place(quad, scale * crate::paint::appearance().1);
-    if let Some((size, exact)) = *ELEMENT.lock().unwrap() {
+    if let Some((size, exact)) = *lock(&ELEMENT) {
         // (the settings window can be of another size in the same window: then it's about to be said)
         let near = |a: i32, b: i32| (a - b).abs() <= 3;
         if size == client_size(hwnd) && near(exact.left, pane.left) && near(exact.top, pane.top) && near(exact.right, pane.right) && near(exact.bottom, pane.bottom) {
@@ -150,9 +152,9 @@ pub fn settings_at(hwnd: isize, quad: [f32; 4], scale: f32) {
         return;
     }
     let p = Place { hwnd, size: client_size(hwnd), pane, frame };
-    *PLACE.lock().unwrap() = Some(p);
-    if let Some(Some(page)) = *PHOENIX_PAGE.lock().unwrap() {
-        *OPEN.lock().unwrap() = Some(Open { hwnd, page, pane, frame });
+    *lock(&PLACE) = Some(p);
+    if let Some(Some(page)) = *lock(&PHOENIX_PAGE) {
+        *lock(&OPEN) = Some(Open { hwnd, page, pane, frame });
     }
     crate::log(&format!("pages: settings at {:?}, pane {:?}", (frame.left, frame.top, frame.right, frame.bottom), (pane.left, pane.top, pane.right, pane.bottom)));
     crate::render::wake();
@@ -165,7 +167,7 @@ const APPEARS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Is settings open? Forgets the page once it's closed
 fn settings_open() -> bool {
-    let mut said = SETTINGS_SAID.lock().unwrap();
+    let mut said = lock(&SETTINGS_SAID);
     let Some(t) = *said else { return false };
     let gone = crate::frame::settings_gone_for();
     let over = match gone {
@@ -174,8 +176,8 @@ fn settings_open() -> bool {
     };
     if over {
         *said = None;
-        *PHOENIX_PAGE.lock().unwrap() = None;
-        *OPEN.lock().unwrap() = None;
+        *lock(&PHOENIX_PAGE) = None;
+        *lock(&OPEN) = None;
         crate::frame::settings_closed();
         drop(said);
         crate::log("pages: settings closed");
@@ -220,7 +222,7 @@ pub fn start() {
                     crate::frame::new_window();
                     crate::log(&format!("pages: Phoenix's window is {w:#x}"));
                 }
-                *MAIN.lock().unwrap() = window;
+                *lock(&MAIN) = window;
             }
             if ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
                 crate::discord::refresh_panel();

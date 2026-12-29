@@ -61,7 +61,7 @@ fn a_bar_above_the_message_box_is_a_few_plain_buttons() {
     assert!(accepts(button(1, "17:30, short")) && accepts(row(true, vec![])));
     assert!(accepts(Node::new(1, Widget::Icon(Image::Named("Clock".into())))));
     let four = row(true, (2..6).map(|t| button(t, "x")).collect());
-    assert_eq!(bar(&four).unwrap().iter().map(|b| b.0).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    assert_eq!(bar(&four).unwrap().1.iter().map(|b| b.node).collect::<Vec<_>>(), [2, 3, 4, 5]);
     assert!(accepts(four));
     assert!(!accepts(row(true, (2..7).map(|t| button(t, "x")).collect())));
     assert!(!accepts(row(false, vec![button(2, "x")])) && !accepts(Node::text(1, "text")));
@@ -200,7 +200,7 @@ fn exchange_rejects_non_release_when_unloading() {
     let ctx = HostCtx::new("unloading");
     let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
     let Answer::Registered(id) = ask(Call::Register { tag: 1, resource: Resource::VoiceJoin }) else { panic!() };
-    *ctx.alive.write().unwrap() = false;
+    ctx.stop_calls();
     assert_eq!(ask(Call::ProbeAction(Action::RecordShortcut)), Answer::Error(Error::Refused));
     assert_eq!(ask(Call::Register { tag: 2, resource: Resource::MessageClick }), Answer::Error(Error::Refused));
     assert_eq!(ask(Call::Release(id)), Answer::Ok);
@@ -295,8 +295,8 @@ fn action_and_query_probes_never_queue_work() {
     assert_eq!(ask(Call::ProbeQuery(Query::FavoriteGifs)), Answer::Error(Error::Unsupported));
     assert_eq!(ask(Call::ProbeAction(Action::ImportSound("discord".into()))), Answer::Error(Error::Unsupported));
     assert_eq!(read(&ctx, Query::SoundNames), Ok(json!(["plugin-alert"])));
-    let s = ctx.people.lock().unwrap();
-    assert!(s.review.is_none() && s.viewer.is_none() && s.hotkeys.active.is_none());
+    assert!(ctx.review.lock().unwrap().is_none() && ctx.viewer.lock().unwrap().is_none());
+    assert!(ctx.choices.lock().unwrap().is_none() && ctx.hotkeys.lock().unwrap().active.is_none());
 }
 
 #[test]
@@ -650,7 +650,7 @@ fn wave3_composer_actions_and_mark_read_probes() {
             reply_to: None,
             mention_replied_user: None,
         }))),
-        Answer::Error(Error::Unsupported)
+        Answer::Ok
     );
 }
 
@@ -826,8 +826,8 @@ fn silent_typing_through_its_dll() {
     assert!(hides_typing());
     // Busy (its state locked): still hidden, not a request slipping out
     {
-        let loaded = LOADED.read().unwrap();
-        let _busy = loaded.iter().find(|l| l.id == id).unwrap().ctx.people.lock().unwrap();
+        let plugin = by_id(id).unwrap();
+        let _busy = plugin.ctx.people.lock().unwrap();
         assert!(hides_typing());
     }
     plugins::unload(id);

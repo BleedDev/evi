@@ -61,6 +61,8 @@ pub(crate) mod menus {
 
 /// Evi's updates: there are no releases for the Mac
 pub(crate) mod update {
+    pub(crate) const REPO: &str = "BleedDev/evi";
+
     use serde_json::Value;
 
     pub struct Found {

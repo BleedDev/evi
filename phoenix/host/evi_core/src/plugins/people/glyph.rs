@@ -77,7 +77,7 @@ impl Mark {
     }
 
     pub(crate) fn png(pixels: &Pixmap) -> Option<String> {
-        Some(format!("data:image/png;base64,{}", crate::rest::base64(&pixels.encode_png().ok()?)))
+        Some(format!("data:image/png;base64,{}", crate::util::base64(&pixels.encode_png().ok()?)))
     }
 
     pub(crate) fn named(name: &str, token: &str, tip: &str) -> Option<Self> {
@@ -104,6 +104,10 @@ impl Mark {
                 Some(Self { themed: Some(svg.as_str().into()), ..Self::in_colour(svg, "interactive-text-default", tip)? })
             }
             Image::Svg(svg) => Self::svg(&in_theme(svg), glyph.argb, tip),
+            // Only `native_ui::motion` can move them
+            Image::Frames { svgs, .. } | Image::Cued { svgs, .. } => {
+                Self::glyph(&Glyph { image: Image::Svg(svgs.first()?.clone()), ..glyph.clone() }, text)
+            }
             _ => None,
         }
     }

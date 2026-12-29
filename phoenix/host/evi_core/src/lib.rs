@@ -37,13 +37,13 @@ mod marks;
 mod media;
 mod messages;
 mod net;
+pub(crate) mod util;
 mod notices;
 mod pages;
 pub mod paint;
 pub mod phoenix;
 pub mod plugins;
 mod pulls;
-mod rest;
 pub mod scans;
 mod secret;
 mod start;
@@ -145,7 +145,7 @@ pub use start::{goodbye, in_phoenix, start};
 #[cfg(target_os = "macos")]
 pub use start::{in_phoenix, start};
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// For evi_linux's examples, where nobody is signed in: as if Phoenix's user panel showed this account
 #[cfg(target_os = "linux")]
@@ -186,7 +186,25 @@ fn open_log(path: &std::path::Path, most: u64) -> std::io::Result<std::fs::File>
     sys::open_shared(path)
 }
 
-/// Says in the log what went wrong and where before a panic takes Phoenix down (release builds abort)
+/// Holds a lock, also one a panic was caught under (`catch_unwind`): that panic cost one call, and
+/// mustn't cost every call after it
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The same without waiting: None only while someone else holds it
+pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Says in the log what went wrong and where, for every panic. One under a `catch_unwind` ends there
+/// and what it guards goes off or is skipped; one that gets as far as an `extern "C"`/`"system"` hook
+/// aborts, as nothing may unwind into Phoenix. Functions Phoenix calls as Rust's would let it through:
+/// those (native_ui/rest.rs, native_ui/requests.rs) do all of Evi's own work under a `catch_unwind`
 fn log_panics() {
     std::panic::set_hook(Box::new(|p| {
         let thread = std::thread::current();
@@ -234,6 +252,21 @@ mod log_tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("evi_core: panic on thread") && text.contains("lib.rs:") && text.trim_end().ends_with("on purpose"), "{text}");
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_caught_panic_doesnt_cost_the_lock() {
+        let m = Mutex::new(1);
+        let caught = std::panic::catch_unwind(|| {
+            let mut g = lock(&m);
+            *g = 2;
+            panic!("on purpose, holding the lock");
+        });
+        assert!(caught.is_err() && m.is_poisoned());
+        assert_eq!(*lock(&m), 2);
+        assert_eq!(try_lock(&m).map(|g| *g), Some(2));
+        let _held = lock(&m);
+        assert!(try_lock(&m).is_none(), "someone holds it");
     }
 }
 

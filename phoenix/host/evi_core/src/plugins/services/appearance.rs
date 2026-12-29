@@ -40,8 +40,7 @@ struct Asked {
 fn asked() -> Option<Asked> {
     let mut a = Asked::default();
     {
-        let loaded = LOADED.read().ok()?;
-        for plugin in loaded.iter() {
+        for plugin in &snapshot() {
             let Ok(state) = plugin.ctx.people.lock() else { continue };
             if !state.current() { continue; }
             for (_, _, r) in state.registry.entries() {

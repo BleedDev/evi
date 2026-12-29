@@ -149,7 +149,7 @@ pub(crate) fn save(
                 let path = crate::sys::pick_save_path(owner, &worker_ctx.id, &suggested, &ext)?;
                 let still_valid = ticket.valid(&worker_ctx)
                     && crate::discord::confirmed() == Some(account)
-                    && worker_ctx.alive.read().is_ok_and(|alive| *alive);
+                    && worker_ctx.is_alive();
                 if !still_valid {
                     return Err(Error::Refused);
                 }

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::log;
+use crate::{lock, log};
 use crate::sys::STORE_TARGET;
 
 /// A pulled plugin: every version (`versions` None) or some
@@ -134,7 +134,7 @@ fn pulls_in(v: &Value) -> HashMap<String, Pull> {
         let versions = match p.get("versions") {
             Some(Value::String(s)) if s == "all" => None,
             Some(Value::Array(a)) => {
-                let list: Vec<String> = a.iter().filter_map(Value::as_str).filter(|s| crate::rest::is_version(s)).take(100).map(String::from).collect();
+                let list: Vec<String> = a.iter().filter_map(Value::as_str).filter(|s| crate::net::is_version(s)).take(100).map(String::from).collect();
                 if list.is_empty() {
                     continue;
                 }
@@ -229,7 +229,7 @@ pub fn left_out() -> Vec<String> {
 #[cfg(test)]
 pub fn turn_off(id: &str, build: u64) {
     let off = Off { id: id.into(), builds: Some(vec![format!("{build:016x}")]), evi: None, reason: "test".into() };
-    *OFF.lock().unwrap() = Some(vec![off].leak());
+    *lock(&OFF) = Some(vec![off].leak());
 }
 
 /// The hooks in `failed`, as a report's lines (at most 8, of at most 300 characters)
@@ -251,19 +251,19 @@ pub fn tell_hooks() {
     failed.sort_unstable();
     failed.dedup();
     let body = json!({ "plugin": "evi-hooks", "version": env!("CARGO_PKG_VERSION"), "phoenixBuild": phoenix_build(), "system": STORE_TARGET, "kind": "load", "detail": hook_lines(&failed) });
-    std::thread::spawn(move || match crate::rest::api_request("POST", "/phoenix/health/reports", Some(body)) {
+    std::thread::spawn(move || match crate::net::api_request("POST", "/phoenix/health/reports", Some(body)) {
         Ok(_) => log(&format!("hooks: told evi.rest what isn't in on this Phoenix ({})", failed.join(", "))),
         Err(e) => log(&format!("hooks: couldn't tell evi.rest what isn't in on this Phoenix: {e}")),
     });
 }
 
 fn pulled() -> HashMap<String, Pull> {
-    if let Some(m) = PULLED.read().unwrap().as_ref() {
+    if let Some(m) = PULLED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return m.clone();
     }
     // First ask: the copy from last time, so a pulled plugin doesn't start before evi.rest answers
     let saved = saved().map(|v| parse(&v)).unwrap_or_default();
-    let mut g = PULLED.write().unwrap();
+    let mut g = PULLED.write().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
         GEN.fetch_add(1, Ordering::SeqCst);
     }
@@ -284,7 +284,7 @@ pub fn pull_for(id: &str, version: &str) -> Option<Pull> {
 /// next start. Whether it turns off a hook that wasn't off
 #[cfg(target_os = "linux")]
 pub(crate) fn news() -> Result<bool, String> {
-    let v = crate::rest::api_request("GET", "/phoenix/health", None)?;
+    let v = crate::net::api_request("GET", "/phoenix/health", None)?;
     let before = saved().map(|v| parse_hooks(&v)).unwrap_or_default();
     let new = parse_hooks(&v).iter().any(|h| !before.contains(h));
     crate::data::write_atomic(&cache_path(), &kept(&v))?;
@@ -293,7 +293,7 @@ pub(crate) fn news() -> Result<bool, String> {
 
 /// Asks evi.rest which plugins are pulled now; starts and stops plugins when that changed
 fn refresh() -> Result<(), String> {
-    let v = crate::rest::api_request("GET", "/phoenix/health", None)?;
+    let v = crate::net::api_request("GET", "/phoenix/health", None)?;
     let now = parse(&v);
     let before = pulled();
     let hooks = parse_hooks(&v);
@@ -321,7 +321,7 @@ fn refresh() -> Result<(), String> {
     for id in before.keys().filter(|id| !now.contains_key(*id)) {
         log(&format!("pulls: {id} may run again"));
     }
-    *PULLED.write().unwrap() = Some(now);
+    *PULLED.write().unwrap_or_else(|e| e.into_inner()) = Some(now);
     GEN.fetch_add(1, Ordering::SeqCst);
     crate::plugins::resync();
     crate::render::wake();
@@ -385,16 +385,16 @@ fn blank(line: &str) -> String {
 
 /// A plugin's Phoenix part failed here ("load", "start" or "crash"): told to evi.rest once per run
 pub fn report(id: &str, version: &str, kind: &'static str, detail: &str) {
-    if !crate::rest::is_version(version) {
+    if !crate::net::is_version(version) {
         return;
     }
     let key = format!("{id}\n{version}\n{kind}");
-    if !REPORTED.lock().unwrap().get_or_insert_with(HashSet::new).insert(key) {
+    if !lock(&REPORTED).get_or_insert_with(HashSet::new).insert(key) {
         return;
     }
     let body = json!({ "plugin": id, "version": version, "phoenixBuild": phoenix_build(), "system": STORE_TARGET, "kind": kind, "detail": [blank(detail)] });
     let id = id.to_string();
-    std::thread::spawn(move || match crate::rest::api_request("POST", "/phoenix/health/reports", Some(body)) {
+    std::thread::spawn(move || match crate::net::api_request("POST", "/phoenix/health/reports", Some(body)) {
         Ok(_) => log(&format!("pulls: told evi.rest about {id} ({kind})")),
         // A plugin that isn't in the store (one being made) is refused: nothing to tell
         Err(e) => log(&format!("pulls: couldn't tell evi.rest about {id}: {e}")),

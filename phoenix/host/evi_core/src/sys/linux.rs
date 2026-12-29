@@ -52,6 +52,9 @@ static KEPT: OnceLock<[Option<OsString>; 9]> = OnceLock::new();
 /// environment later while Evi's threads ask for them, and C's library isn't made for that: it can crash.
 pub(crate) fn keep_folders() {
     KEPT.get_or_init(|| KEPT_VARIABLES.map(|v| std::env::var_os(v)));
+    if let Some(local) = evi_local() {
+        evi_shared::update::set_folders(evi_dir(), local.join("updates"));
+    }
 }
 
 /// One of `KEPT_VARIABLES`, when it's set to something

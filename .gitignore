@@ -30,6 +30,10 @@ tests/bans.test.ts
 tests/pluginDrop.test.ts
 tests/autoReview.test.ts
 tests/clashes.test.ts
+tests/phoenixBuild.test.ts
+tests/phoenixHealth.test.ts
+tests/phoenixScans.test.ts
+tests/phoenixSubmissions.test.ts
 
 # Evi for Phoenix (Rust) build output
 /phoenix/**/target/

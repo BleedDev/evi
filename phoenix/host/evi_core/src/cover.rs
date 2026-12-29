@@ -14,12 +14,13 @@
 mod asked;
 mod shade;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use evi_plugin::extensions::cover::{Area, CoverState, Covered, Sharing};
+#[cfg(test)]
 use evi_plugin::extensions::Resource;
 
 pub(crate) use asked::*;

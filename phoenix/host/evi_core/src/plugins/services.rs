@@ -1,5 +1,5 @@
 //! Shared services use the same lifetime and callback table as a person's decorations.
-use super::{people::send, Loaded, LOADED};
+use super::{by_ctx, by_id, people::send, snapshot, try_by_id, try_snapshot, Loaded};
 use crate::host::HostCtx;
 use evi_plugin::{
     data::Payload,
@@ -9,10 +9,13 @@ use evi_plugin::{
 use serde_json::{json, Value};
 use std::{num::NonZeroU64, path::Path, sync::atomic::{AtomicBool, AtomicU64, Ordering}, sync::Arc};
 
+use crate::{native_rows::tips::Piece, native_ui::motion};
+
 pub(crate) mod appearance;
 pub(crate) mod chats;
-pub(super) mod choices;
+pub(crate) mod choices;
 pub(crate) use choices::alerts_on;
+pub(crate) mod compose;
 pub(crate) mod consent;
 pub(crate) mod discord_ops;
 pub(crate) mod dms;
@@ -62,13 +65,11 @@ pub(super) fn supported(resource: &Resource) -> bool {
         }
         Resource::View { at: Mount::HeaderActions, root } => {
             (crate::native_ui::header::available() || crate::preview::shows_windows() || cfg!(test))
-                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
-                && panel::supported(root)
+                && lone_icon(root).is_some()
         }
         Resource::View { at: Mount::ComposerActions, root } => {
             (crate::native_ui::composer_actions::available() || cfg!(test))
-                && matches!(&root.widget, Widget::Icon(Image::Named(_) | Image::Svg(_)))
-                && panel::supported(root)
+                && lone_icon(root).is_some()
         }
         Resource::View { at: Mount::AboveComposer, root } => {
             (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
@@ -107,12 +108,22 @@ pub(super) fn supported(resource: &Resource) -> bool {
 
 /// Visit every loaded plugin whose state is unlocked and matches the active account.
 pub(super) fn for_current_plugins(mut visit: impl FnMut(&Loaded, &super::people::People)) -> Option<()> {
-    let loaded = LOADED.try_read().ok()?;
-    for plugin in loaded.iter() {
+    for plugin in &try_snapshot()? {
         let Ok(state) = plugin.ctx.people.try_lock() else { continue };
         if state.current() { visit(plugin, &state); }
     }
     Some(())
+}
+
+/// Phoenix's own views can't load a picture from elsewhere
+pub(super) fn local(image: &Image) -> bool {
+    let fits = |svg: &String| svg.len() <= 8192;
+    image.valid() && match image {
+        Image::Named(_) => true,
+        Image::Svg(svg) => fits(svg),
+        Image::Frames { svgs, .. } | Image::Cued { svgs, .. } => svgs.iter().all(fits),
+        _ => false,
+    }
 }
 
 /// One launcher per plugin, even if it registers more than one view.
@@ -124,15 +135,32 @@ pub(crate) struct HeaderIcon {
     key: NonZeroU64,
 }
 
+/// `Node::icon` and `Node::row` start with an empty style, which is none either
+fn unstyled(node: &Node) -> Option<&Widget> {
+    node.widget.style().is_none_or(|s| *s == Style::default()).then(|| node.widget.plain())
+}
+
+fn lone_icon(root: &Node) -> Option<&Image> {
+    match unstyled(root)? {
+        Widget::Icon(image) if local(image) => Some(image),
+        _ => None,
+    }
+}
+
+impl HeaderIcon {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.id, piece: Piece { scope: self.scope.0, key: self.key, nth: 0 } }
+    }
+}
+
 fn mount_icons(target: Mount) -> Option<Vec<HeaderIcon>> {
     let mut icons = Vec::new();
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
-            if let Resource::View { at, root: Node { widget: Widget::Icon(image), .. } } = resource {
-                if *at == target {
-                    icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
-                    break;
-                }
+            let Resource::View { at, root } = resource else { continue };
+            if let Some(image) = lone_icon(root).filter(|_| *at == target) {
+                icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
+                break;
             }
         }
     })?;
@@ -154,13 +182,18 @@ pub(crate) struct BarButton {
     pub label: String,
     pub image: Option<Image>,
     pub style: ButtonStyle,
+    pub active: bool,
     pub disabled: bool,
     scope: super::people::Scope,
     key: NonZeroU64,
     node: u32,
+    nth: u32,
 }
 
 impl BarButton {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.plugin, piece: Piece { scope: self.scope.0, key: self.key, nth: self.nth } }
+    }
     pub(crate) fn press(&self) {
         press(self.plugin.clone(), self.scope.0, self.key, self.node);
     }
@@ -171,32 +204,65 @@ pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
     let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || window_input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press, true));
 }
 
-/// The buttons of a bar: one, or a horizontal `Stack` of up to four (none hides it)
-fn bar(root: &Node) -> Option<Vec<(u32, &str, Option<&Image>, ButtonStyle, bool)>> {
-    let nodes = match &root.widget {
-        Widget::Stack { horizontal: true, .. } if root.children.len() <= 4 => root.children.as_slice(),
-        Widget::Stack { .. } => return None,
-        _ => std::slice::from_ref(root),
-    };
-    nodes.iter().map(|n| {
-        let (label, image, style, disabled) = match &n.widget {
-            Widget::Button { label, icon, style, active, disabled, .. } => (label.as_str(), icon.as_ref(), if *active { ButtonStyle::Primary } else { *style }, *disabled),
-            Widget::Icon(image) => ("", Some(image), ButtonStyle::Secondary, false),
-            _ => return None,
-        };
-        let drawn = image.is_none_or(|i| matches!(i, Image::Named(_) | Image::Svg(_))) && !(label.trim().is_empty() && image.is_none());
-        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some((n.tag, label, image, style, disabled))
-    }).collect()
+pub(crate) struct Bar {
+    /// One bar with lines between the buttons
+    pub joined: bool,
+    pub buttons: Vec<BarButton>,
 }
 
-pub(crate) fn above_composer() -> Option<Vec<BarButton>> {
+struct Written<'a> {
+    node: u32,
+    label: &'a str,
+    image: Option<&'a Image>,
+    style: ButtonStyle,
+    active: bool,
+    disabled: bool,
+}
+
+/// Whether they're joined, and the buttons. None for what Evi doesn't draw there
+fn bar(root: &Node) -> Option<(bool, Vec<Written<'_>>)> {
+    let mut style = root.widget.style().cloned().unwrap_or_default();
+    let (nodes, gap) = match root.widget.plain() {
+        Widget::Stack { horizontal: true, gap, .. } if root.children.len() <= 4 => (root.children.as_slice(), Some(style.gap.take().unwrap_or(f32::from(*gap)))),
+        Widget::Stack { .. } => return None,
+        _ => (std::slice::from_ref(root), None),
+    };
+    if style != Style::default() {
+        return None;
+    }
+    let buttons = nodes.iter().map(|n| {
+        let written = match unstyled(n)? {
+            Widget::Button { label, icon, style, active, disabled, .. } => Written { node: n.tag, label, image: icon.as_ref(), style: *style, active: *active, disabled: *disabled },
+            Widget::Icon(image) => Written { node: n.tag, label: "", image: Some(image), style: ButtonStyle::Secondary, active: false, disabled: false },
+            _ => return None,
+        };
+        let Written { label, image, .. } = written;
+        let drawn = image.is_none_or(local) && !(label.trim().is_empty() && image.is_none());
+        (drawn && label.chars().count() <= 40 && review::plain(label) && !label.contains('\n')).then_some(written)
+    });
+    let buttons = buttons.collect::<Option<Vec<_>>>()?;
+    Some((gap == Some(0.0) && buttons.iter().all(|b| b.style == ButtonStyle::Secondary), buttons))
+}
+
+pub(crate) fn above_composer() -> Option<Vec<Bar>> {
     let mut out = Vec::new();
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
             let Resource::View { at: Mount::AboveComposer, root } = resource else { continue };
-            for (node, label, image, style, disabled) in bar(root).unwrap_or_default() {
-                out.push(BarButton { plugin: plugin.id.clone(), label: label.into(), image: image.cloned(), style, disabled, scope: state.scope, key, node });
-            }
+            let Some((joined, written)) = bar(root).filter(|(_, b)| !b.is_empty()) else { continue };
+            let button = |(nth, w): (u32, Written)| BarButton {
+                plugin: plugin.id.clone(),
+                label: w.label.into(),
+                image: w.image.cloned(),
+                style: w.style,
+                active: w.active,
+                disabled: w.disabled,
+                scope: state.scope,
+                key,
+                node: w.node,
+                nth,
+            };
+            out.push(Bar { joined, buttons: (0..).zip(written).map(button).collect() });
         }
     })?;
     Some(out)
@@ -215,6 +281,9 @@ pub(crate) struct ListButton {
 }
 
 impl ListButton {
+    pub(crate) fn owner(&self) -> motion::Owner<'_> {
+        motion::Owner { plugin: &self.plugin, piece: Piece { scope: self.scope.0, key: self.key, nth: 0 } }
+    }
     pub(crate) fn press(&self) {
         press(self.plugin.clone(), self.scope.0, self.key, self.node);
     }
@@ -232,7 +301,10 @@ fn empty(root: &Node) -> bool {
 /// The icon, tooltip and colours of a button in the server list. Anything else a node can say is refused,
 /// as Evi wouldn't draw it.
 fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
-    let (Widget::Icon(image @ (Image::Named(_) | Image::Svg(_))), Some(style)) = (root.widget.plain(), root.widget.style()) else { return None };
+    let (Widget::Icon(image), Some(style)) = (root.widget.plain(), root.widget.style()) else { return None };
+    if !local(image) {
+        return None;
+    }
     let mut rest = style.clone();
     let mut hover = rest.hover.take().unwrap_or_default();
     let back = rest.background.take().unwrap_or_else(|| Paint::token("background-surface-high", 0xff24_2429));
@@ -247,10 +319,9 @@ fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
 
 /// None while a plugin is busy: which of them has buttons there can't be told then
 pub(crate) fn server_list() -> Option<Vec<ListButton>> {
-    let loaded = LOADED.try_read().ok()?;
     let mut out = Vec::new();
-    for plugin in loaded.iter() {
-        let state = plugin.ctx.people.try_lock().ok()?;
+    for plugin in &try_snapshot()? {
+        let state = crate::try_lock(&plugin.ctx.people)?;
         if !state.current() {
             continue;
         }
@@ -285,8 +356,7 @@ impl LocalCommand {
 }
 
 pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, NonZeroU64, Node)> {
-    let g = LOADED.try_read().ok()?;
-    let l = g.iter().find(|l| l.id == plugin_id)?;
+    let l = try_by_id(plugin_id)?;
     let s = l.ctx.people.try_lock().ok()?;
     if !s.current() {
         return None;
@@ -301,7 +371,7 @@ pub(crate) fn dialog_mount(plugin_id: &str, dialog_id: &str) -> Option<(u64, Non
 /// A view that is a window of its plugin's own design: (its mount, scope, key and root). The outer None: that
 /// can't be told right now
 pub(crate) fn window_mount(plugin_id: &str, id: &str) -> Option<Option<(Mount, u64, NonZeroU64, Node)>> {
-    let g = LOADED.try_read().ok()?;
+    let g = try_snapshot()?;
     let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return Some(None) };
     let state = l.ctx.people.try_lock().ok()?;
     let found = state.registry.entries().find_map(|(key, _, r)| match r {
@@ -380,6 +450,7 @@ fn supports_action(action: &Action) -> bool {
         Action::SaveFile { extension, .. } => files::sanitize_extension(extension).is_ok(),
         Action::HistoryFetch(_) | Action::HistorySearch(_) | Action::HistoryCancel { .. } | Action::Navigate(_) | Action::OpenProfile(_) => true,
         Action::DiscordOp(op) => discord_ops::supports(op),
+        Action::InsertComposer(_) | Action::ReplaceComposer(_) => crate::native_ui::compose::available(),
         Action::Choose { .. } | Action::Copy(_) | Action::Notify { .. } | Action::Fetch { .. } | Action::OpenUrl(_)
         | Action::OpenImage(_) | Action::OpenThemesFolder | Action::SetSetting { .. } => true,
         _ => false,
@@ -457,7 +528,7 @@ fn shifts(now: &super::registry::Registry, call: &Call) -> bool {
 pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     let call = parse_call(request);
     if let Some(ref call) = call {
-        if !matches!(call, Call::Release(_)) && !ctx.alive.try_read().is_ok_and(|alive| *alive) {
+        if !matches!(call, Call::Release(_)) && !ctx.is_alive() {
             return serde_json::to_string(&Answer::Error(Error::Refused)).expect("extension answer");
         }
     }
@@ -478,8 +549,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
             } else {
-                if let Action::DiscordOp(op) = &action {
-                    discord_ops::probed(ctx, op);
+                match &action {
+                    Action::DiscordOp(op) => discord_ops::probed(ctx, op),
+                    Action::InsertComposer(_) | Action::ReplaceComposer(_) => compose::WRITING.may_ask(ctx),
+                    _ => {}
                 }
                 Answer::Ok
             }
@@ -511,7 +584,9 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let (mut redraws, mut dms) = (false, false);
+                let mut rows = false;
                 let (mut covers, mut follows) = (false, false);
+                let mut shortcut = None;
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
                     dms = changes_dms(&state.registry, &call);
@@ -523,12 +598,13 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
+                    rows = state.registry.outdates_a_row(&call);
                     match &call {
                         Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id } | Mount::Card { id: dialog_id, .. }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
                         }
                         Call::Release(key) => {
-                            dropped_hotkey = state.hotkeys.take_release(*key);
+                            dropped_hotkey = crate::lock(&ctx.hotkeys).take_release(*key);
                             if state.registry.entries().any(|(k, _, r)| {
                                 k == *key && matches!(r, Resource::View { at: Mount::Dialog { .. } | Mount::Popout { .. } | Mount::Card { .. }, .. })
                             }) {
@@ -537,8 +613,15 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                         }
                         _ => {}
                     }
-                    hotkeys::apply(ctx, &mut state, call)
+                    let (answer, approved) = hotkeys::apply(ctx, &mut state, call);
+                    shortcut = approved;
+                    answer
                 });
+                // Windows is asked for its key with nothing locked
+                let ans = match shortcut {
+                    Some(approved) => hotkeys::finish(ctx, approved),
+                    None => ans,
+                };
                 if !matches!(ans, Answer::Error(_)) {
                     if redraws {
                         crate::redraw::soon();
@@ -551,6 +634,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     }
                     if let Some(key) = dialog_release {
                         crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                    // Not at once: plugins hear of an event before Phoenix does, and these may come by the dozen
+                    if rows {
+                        crate::redraw::soon();
                     }
                     refresh_frames((covers, follows));
                 }
@@ -609,8 +696,10 @@ fn read(ctx: &Arc<HostCtx>, query: Query) -> Result<Value, Error> {
 
 fn perform(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
     match action {
+        Action::InsertComposer(text) => compose::request(ctx, Some(tag), &text, false),
+        Action::ReplaceComposer(text) => compose::request(ctx, Some(tag), &text, true),
         // Needed Phoenix's accessibility tree (pages.rs)
-        Action::InsertComposer(_) | Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
+        Action::Voice(_) | Action::OpenSharePicker => Err(Error::Unsupported),
         Action::Notify { title, body, sticky } => {
             crate::notices::plugin(&ctx.id, &title, &body, "info", sticky).then_some(()).ok_or(Error::Refused)
         }
@@ -648,10 +737,9 @@ impl Ticket {
 }
 
 pub(crate) fn complete(ctx: &HostCtx, ticket: Ticket, tag: u32, result: Result<Value, Error>) {
-    let Ok(g) = LOADED.read() else { return };
-    if let Some(l) = g.iter().find(|l| std::ptr::eq(ctx, &*l.ctx)) {
-        if ticket.valid(ctx) { unsafe { send(l.vt, &Event::Completed { tag, result }) }; }
-    }
+    let Some(l) = by_ctx(ctx) else { return };
+    let Some((_call, vt)) = l.enter() else { return };
+    if ticket.valid(ctx) { unsafe { send(vt, &Event::Completed { tag, result }) }; }
 }
 
 fn files(dir: &Path, decode: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, Error> {
@@ -701,8 +789,7 @@ pub(super) fn configure(ctx: &HostCtx, vt: *const Vtable, json: &str) {
 
 /// Whether the plugin runs and has your yes to changing your status, for what it left to be done later
 pub(crate) fn may_change_status(id: &str) -> bool {
-    let ctx = LOADED.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx));
-    ctx.is_some_and(|ctx| ctx.alive.read().is_ok_and(|alive| *alive) && discord_ops::STATUS.answer(&ctx) == Some(true))
+    by_id(id).is_some_and(|l| l.ctx.is_alive() && discord_ops::STATUS.answer(&l.ctx) == Some(true))
 }
 
 pub(crate) fn panel_changed() {
@@ -722,16 +809,15 @@ pub(crate) fn panel_changed() {
     crate::notices::clear_plugin_toasts();
     appearance::changed();
     let mut dropped_hotkeys = Vec::new();
-    if let Ok(loaded) = LOADED.read() {
-        for plugin in loaded.iter() {
-            if let Some(binding) = account(plugin) { dropped_hotkeys.push(binding); }
-        }
-        notify_store_reset(&loaded);
+    let loaded = snapshot();
+    for plugin in &loaded {
+        if let Some(binding) = account(plugin) { dropped_hotkeys.push(binding); }
     }
+    notify_store_reset(&loaded);
     drop(dropped_hotkeys);
 }
 
-fn notify_store_reset(loaded: &[Loaded]) {
+fn notify_store_reset(loaded: &[Arc<Loaded>]) {
     for l in loaded {
         let subs: Vec<(u32, evi_plugin::extensions::stores::StoreDomain)> = {
             let Ok(s) = l.ctx.people.lock() else { continue };
@@ -743,14 +829,15 @@ fn notify_store_reset(loaded: &[Loaded]) {
                 })
                 .collect()
         };
+        let Some((_call, vt)) = l.enter() else { continue };
         for (tag, store) in subs {
-            unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+            unsafe { send(vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
         }
     }
 }
 
 pub(super) fn notify_stores(
-    loaded: &[Loaded],
+    loaded: &[Arc<Loaded>],
     deltas: &[(evi_plugin::extensions::stores::StoreDomain, Vec<u64>, bool)],
     bytes: &[u8],
 ) {
@@ -787,13 +874,14 @@ pub(super) fn notify_stores(
         if subs.is_empty() {
             continue;
         }
+        let Some((_call, vt)) = l.enter() else { continue };
         for (tag, store, filter) in subs {
             for (domain, ids, reset) in deltas {
                 if *domain != store {
                     continue;
                 }
                 if *reset {
-                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
+                    unsafe { send(vt, &Event::StoreChanged { tag, store, ids: Vec::new(), reset: true }) };
                     continue;
                 }
                 let matched_ids = if filter == StoreFilter::default() {
@@ -830,7 +918,7 @@ pub(super) fn notify_stores(
                     }
                 };
                 if !matched_ids.is_empty() || (filter == StoreFilter::default() && ids.is_empty()) {
-                    unsafe { send(l.vt, &Event::StoreChanged { tag, store, ids: matched_ids, reset: false }) };
+                    unsafe { send(vt, &Event::StoreChanged { tag, store, ids: matched_ids, reset: false }) };
                 }
             }
         }
@@ -845,10 +933,9 @@ pub(crate) fn invalidate_layout() { LAYOUT.fetch_add(1, Ordering::AcqRel); }
 /// right now, as a plugin is busy
 pub(crate) fn sidebar() -> Option<Option<(dms::Owner, DmList)>> {
     let Some(account) = crate::discord::confirmed() else { return Some(None) };
-    let loaded = LOADED.try_read().ok()?;
-    let mut providers: Vec<_> = loaded.iter().collect();
-    providers.sort_unstable_by_key(|p| &p.id);
-    for plugin in providers {
+    let mut providers = try_snapshot()?;
+    providers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    for plugin in &providers {
         let state = match plugin.ctx.people.try_lock() {
             Ok(state) => state,
             Err(std::sync::TryLockError::WouldBlock) => return None,
@@ -903,25 +990,27 @@ pub(super) fn refresh_frames((covers, follows): (bool, bool)) {
 /// What each plugin wants covered, if anything, whatever account is shown. None while one is busy
 pub(crate) fn cover_areas() -> Option<std::collections::HashMap<String, crate::cover::Asked>> {
     let mut all = std::collections::HashMap::new();
-    for plugin in LOADED.try_read().ok()?.iter() {
-        let want = crate::cover::Asked::of(plugin.ctx.people.try_lock().ok()?.registry.entries().map(|e| e.2));
+    for plugin in &try_snapshot()? {
+        let want = crate::cover::Asked::of(crate::try_lock(&plugin.ctx.people)?.registry.entries().map(|e| e.2));
         if !want.is_empty() { all.insert(plugin.id.clone(), want); }
     }
     Some(all)
 }
 
 pub(crate) fn cover_areas_of(id: &str) -> crate::cover::Asked {
-    let Ok(loaded) = LOADED.read() else { return Default::default() };
-    loaded.iter().find(|l| l.id == id).and_then(|l| l.ctx.people.lock().ok().map(|s| crate::cover::Asked::of(s.registry.entries().map(|e| e.2)))).unwrap_or_default()
+    let Some(l) = by_id(id) else { return Default::default() };
+    let state = crate::lock(&l.ctx.people);
+    let asked = crate::cover::Asked::of(state.registry.entries().map(|e| e.2));
+    asked
 }
 
 pub(crate) fn cover_changed(state: evi_plugin::extensions::cover::CoverState) {
-    let Ok(loaded) = LOADED.read() else { return };
-    for l in loaded.iter() {
+    for l in &snapshot() {
         let tags: Vec<u32> = l.ctx.people.lock().map_or(Vec::new(), |s| {
             s.registry.entries().filter_map(|(_, tag, r)| is_cover(r).then_some(tag)).collect()
         });
-        for tag in tags { unsafe { send(l.vt, &Event::StreamCover { tag, state }) }; }
+        let Some((_call, vt)) = l.enter() else { continue };
+        for tag in tags { unsafe { send(vt, &Event::StreamCover { tag, state }) }; }
     }
 }
 
@@ -931,10 +1020,9 @@ pub(crate) type Told = std::collections::HashMap<(String, NonZeroU64), Vec<on_sc
 /// Tells each plugin what of its parts and chats is on the screen, if that's new to it. False when
 /// one was busy or is changing accounts
 pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> bool {
-    let Ok(loaded) = LOADED.read() else { return true };
     let mut all = true;
     let mut still = std::collections::HashSet::new();
-    for l in loaded.iter() {
+    for l in &snapshot() {
         let Ok(state) = l.ctx.people.try_lock() else {
             still.extend(told.keys().filter(|k| k.0 == l.id).cloned());
             all = false;
@@ -949,6 +1037,7 @@ pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> boo
             _ => None,
         }).collect();
         drop(state);
+        let Some((_call, vt)) = l.enter() else { continue };
         for (key, tag, its) in asked {
             let key = (l.id.clone(), key);
             still.insert(key.clone());
@@ -956,7 +1045,7 @@ pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> boo
                 all = false;
             } else if told.get(&key) != Some(&its) {
                 told.insert(key, its.clone());
-                unsafe { send(l.vt, &Event::OnScreen { tag, shown: its }) };
+                unsafe { send(vt, &Event::OnScreen { tag, shown: its }) };
             }
         }
     }
@@ -969,10 +1058,9 @@ pub(crate) fn tell_on_screen(shown: &[on_screen::Shown], told: &mut Told) -> boo
 /// and restricts to the confirmed account once one is active.
 pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, Option<String>)> {
     let confirmed = crate::discord::confirmed();
-    let loaded = LOADED.try_read().ok()?;
-    let mut providers: Vec<_> = loaded.iter().collect();
-    providers.sort_unstable_by_key(|p| &p.id);
-    for plugin in providers {
+    let mut providers = try_snapshot()?;
+    providers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    for plugin in &providers {
         let Ok(state) = plugin.ctx.people.try_lock() else { continue };
         if let Some(account) = confirmed {
             if !state.current() || state.current_user != Some(account) {
@@ -1002,9 +1090,9 @@ pub(crate) fn identify_properties() -> Option<(Option<String>, Option<String>, O
 /// was last, so a request never slips out because something else held a lock.
 pub(crate) fn hides_typing() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
-    let Ok(loaded) = LOADED.try_read() else { return LAST.load(Ordering::Relaxed) };
+    let Some(loaded) = try_snapshot() else { return LAST.load(Ordering::Relaxed) };
     let (mut hides, mut unsure) = (false, false);
-    for plugin in loaded.iter() {
+    for plugin in &loaded {
         match plugin.ctx.people.try_lock() {
             Ok(state) => hides |= state.registry.entries().any(|(_, _, r)| matches!(r, Resource::HideTyping)),
             Err(_) => unsure = true,
@@ -1017,9 +1105,23 @@ pub(crate) fn hides_typing() -> bool {
     hides
 }
 
-// Delivered by panel readers or on load. Returned hotkey binding must drop outside LOADED.
+/// Empties all a plugin has of its own beside `people`: for another account, or as it stops. With
+/// `people` held, so nothing is put back for the account before. The hotkey is for dropping once
+/// nothing is locked, as that waits for its thread.
+pub(super) fn clear_leaves(ctx: &HostCtx) -> Option<hotkeys::Binding> {
+    *crate::lock(&ctx.review) = None;
+    *crate::lock(&ctx.choices) = None;
+    *crate::lock(&ctx.viewer) = None;
+    *crate::lock(&ctx.sound) = Default::default();
+    *crate::lock(&ctx.tiles) = Default::default();
+    let hotkeys = std::mem::take(&mut *crate::lock(&ctx.hotkeys));
+    hotkeys.active
+}
+
+// Delivered by panel readers or on load. Returned hotkey binding must drop with nothing locked.
 pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
-    let Ok(mut state) = l.ctx.people.lock() else { return None };
+    let (_call, vt) = l.enter()?;
+    let mut state = crate::lock(&l.ctx.people);
     if state.changing_account || state.current() { return None; }
     state.changing_account = true;
     let mut released_hotkey = None;
@@ -1028,23 +1130,16 @@ pub(super) fn account(l: &Loaded) -> Option<hotkeys::Binding> {
         let (revision, current) = crate::discord::panel_snapshot();
         state.scope = Default::default();
         state.menu_rev = state.menu_rev.wrapping_add(1);
-        state.review = None;
-        state.request = None;
-        state.viewer = None;
         had_appearance |= appearance::has_sheet(&state);
-        if let Some(binding) = state.hotkeys.active.take() {
+        if let Some(binding) = clear_leaves(&l.ctx) {
             state.apply(Call::Release(binding.key));
             released_hotkey = Some(binding);
         }
-        state.hotkeys.approval = None;
-        state.sound_picker = None;
         state.voice_channel = None;
-        state.tiles = Default::default();
-        state.sound = None;
         state.clear_cache();
         drop(state);
-        unsafe { send(l.vt, &Event::AccountChanged(current.unwrap_or_default())) };
-        state = match l.ctx.people.lock() { Ok(s) => s, Err(_) => return released_hotkey };
+        unsafe { send(vt, &Event::AccountChanged(current.unwrap_or_default())) };
+        state = crate::lock(&l.ctx.people);
         if revision == crate::discord::revision() {
             state.current_user = current;
             state.revision = revision;

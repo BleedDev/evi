@@ -50,6 +50,23 @@ pub(crate) mod quests {
     }
 }
 
+/// Writing in Phoenix's message box
+pub(crate) mod compose {
+    pub(crate) type Done = Box<dyn FnOnce(Result<(), &'static str>) + Send>;
+
+    pub(crate) fn available() -> bool {
+        false
+    }
+
+    pub(crate) fn open_channel() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn put(_channel: u64, _text: String, _all: bool, done: Done) {
+        done(Err("not on this system yet"));
+    }
+}
+
 macro_rules! off {
     ($($name:ident)*) => {
         $(pub(crate) mod $name {
@@ -212,6 +229,17 @@ pub(crate) mod entries {
 
 pub(crate) mod mounts {
     use evi_plugin::extensions::ui::Mount;
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::native_ui) fn can_draw() -> bool {
+        false
+    }
+
+    /// (only asked for what moves, which takes `can_draw`)
+    #[cfg(target_os = "linux")]
+    pub(in crate::native_ui) unsafe fn cut_off(div: crate::native_rows::lists::Div) -> crate::native_rows::lists::Div {
+        div
+    }
 
     pub(crate) fn available(_at: &Mount) -> bool {
         false

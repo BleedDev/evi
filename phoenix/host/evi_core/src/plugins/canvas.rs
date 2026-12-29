@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 use evi_plugin::{Colour as PColour, RawCanvas, RawMessage, Rect as PRect, Str, TextStyle as PStyle};
 
-use super::{called, ChatMessage, LOADED};
+use super::{called, try_snapshot, ChatMessage};
 use crate::paint::{self, Colour, Rect};
 use crate::ui::{ts, Ui};
 
@@ -17,7 +17,7 @@ fn er(r: PRect) -> Rect {
 
 /// Lets each plugin draw over the chat
 pub fn draw_chat(ui: &mut Ui, messages: &[ChatMessage], clip: Rect, mouse: Option<(f32, f32)>) {
-    let Ok(g) = LOADED.try_read() else { return };
+    let Some(g) = try_snapshot() else { return };
     if g.is_empty() {
         return;
     }
@@ -32,7 +32,8 @@ pub fn draw_chat(ui: &mut Ui, messages: &[ChatMessage], clip: Rect, mouse: Optio
         })
         .collect();
     let (has, mx, my) = mouse.map_or((false, 0.0, 0.0), |(x, y)| (true, x, y));
-    for l in g.iter() {
+    for l in &g {
+        let Some((_call, vt)) = l.enter() else { continue };
         let mut cx = CanvasCtx { ui: &mut *ui, plugin: &l.id };
         let canvas = RawCanvas {
             ctx: &mut cx as *mut CanvasCtx as *mut c_void,
@@ -48,7 +49,7 @@ pub fn draw_chat(ui: &mut Ui, messages: &[ChatMessage], clip: Rect, mouse: Optio
             push_layer: c_push,
             pop_layer: c_pop,
         };
-        called(l.vt, "chat drawing", || unsafe { ((*l.vt).draw_chat)((*l.vt).state, &canvas, raw.as_ptr(), raw.len(), pr(clip), has, mx, my) });
+        called(vt, "chat drawing", || unsafe { ((*vt).draw_chat)((*vt).state, &canvas, raw.as_ptr(), raw.len(), pr(clip), has, mx, my) });
     }
 }
 

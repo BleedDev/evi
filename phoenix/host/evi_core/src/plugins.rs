@@ -7,8 +7,8 @@
 //!
 //! Evi owns every hook in Phoenix. A plugin only answers what Evi passes on: gateway events it asked
 //! for (gateway.rs), its settings, and drawing over chat messages it asked to have found (uia.rs,
-//! render.rs). While a call runs, the plugin list is read-locked, so unloading (write lock) waits
-//! for it to finish before the DLL goes.
+//! render.rs). The plugin list isn't locked while a call runs: each call goes through the plugin's
+//! `CallGate` (`Loaded::enter`), and unloading waits for those running before the DLL goes.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -24,6 +24,7 @@ mod canvas;
 pub(crate) mod install;
 pub(crate) mod people;
 pub(crate) mod registry;
+mod reload;
 pub(crate) mod services;
 
 use crate::host::HostCtx;
@@ -50,6 +51,8 @@ struct Loaded {
     /// The file it was loaded from: an update names a new one, and the plugin is swapped
     dll: PathBuf,
     module: sys::Library,
+    /// Its DLL may be gone unless a call is under way: only `enter` gives it out, but for starting
+    /// and stopping the plugin
     vt: *const Vtable,
     events: Vec<String>,
     /// The settings JSON last passed on, so unchanged settings aren't sent again (its own lock, so
@@ -64,11 +67,48 @@ struct Loaded {
 unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
 
-static LOADED: RwLock<Vec<Loaded>> = RwLock::new(Vec::new());
+impl Loaded {
+    /// The plugin's table for a call into it, which lasts until the guard is dropped. None once it's
+    /// stopping.
+    fn enter(&self) -> Option<(crate::host::CallGuard<'_>, *const Vtable)> {
+        let guard = self.ctx.enter_call()?;
+        Some((guard, self.vt))
+    }
+}
+
+/// Never held over a call into a plugin: those go over a `snapshot`
+static LOADED: RwLock<Vec<Arc<Loaded>>> = RwLock::new(Vec::new());
+
+/// The running plugins as they are now
+fn snapshot() -> Vec<Arc<Loaded>> {
+    LOADED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The same without waiting: None while the list is being changed
+fn try_snapshot() -> Option<Vec<Arc<Loaded>>> {
+    match LOADED.try_read() {
+        Ok(g) => Some(g.clone()),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().clone()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn by_id(id: &str) -> Option<Arc<Loaded>> {
+    LOADED.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.id == id).cloned()
+}
+
+/// `by_id` without waiting: also None while that can't be told
+fn try_by_id(id: &str) -> Option<Arc<Loaded>> {
+    try_snapshot()?.into_iter().find(|l| l.id == id)
+}
+
+fn by_ctx(ctx: &HostCtx) -> Option<Arc<Loaded>> {
+    LOADED.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| std::ptr::eq(ctx, &*l.ctx)).cloned()
+}
 
 // ---- calls into plugins ---------------------------------------------------------------------------
 
-/// Running plugins by their table, for the log: read without `LOADED`, which a stuck call holds
+/// Running plugins by their table, for the log
 static NAMES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
 fn name_of(vt: *const Vtable) -> String {
@@ -146,6 +186,7 @@ pub(crate) fn watch() {
         std::thread::sleep(Duration::from_secs(1));
         say_stuck();
     });
+    reload::start();
 }
 
 /// A call into a plugin has been running a while. It may hold the plugin's own lock, which reading
@@ -203,7 +244,7 @@ pub(crate) fn has_crashed(id: &str) {
 }
 
 pub fn crashed(id: &str) -> bool {
-    CRASHED.lock().is_ok_and(|g| g.iter().any(|c| c == id))
+    crate::lock(&CRASHED).iter().any(|c| c == id)
 }
 
 /// Starts a plugin again after a crash, on a thread of its own (stopping waits for its calls)
@@ -330,11 +371,11 @@ pub(crate) fn load_with(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), S
 fn join(loaded: Loaded) -> Option<Loaded> {
     let ctx = loaded.ctx.clone();
     {
-        let mut g = LOADED.write().unwrap();
+        let mut g = LOADED.write().unwrap_or_else(|e| e.into_inner());
         if g.iter().any(|l| l.id == loaded.id) {
             return Some(loaded);
         }
-        g.push(loaded);
+        g.push(Arc::new(loaded));
     }
     // What it registered as it was made was asked for before it was here
     services::refresh_frames(services::reads_frames(&ctx));
@@ -342,7 +383,7 @@ fn join(loaded: Loaded) -> Option<Loaded> {
 }
 
 fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
-    if LOADED.read().unwrap().iter().any(|l| l.id == id) {
+    if by_id(id).is_some() {
         return Ok(());
     }
     let loaded = unsafe {
@@ -356,6 +397,8 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         let vt = called_by(Who::Id(id.to_string()), "start", || entry(&*host));
         // Its table has at least what this interface family started with (it only grows)
         if vt.is_null() || (*vt).abi != ABI || !evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, hosts), std::mem::size_of::<Str>()) {
+            // An answer to what it asked for as it was made may be on its way
+            ctx.stop_calls();
             if !vt.is_null() && (*vt).abi == ABI {
                 called_by(Who::Id(id.to_string()), "stop", || ((*vt).stop)((*vt).state));
             }
@@ -375,8 +418,11 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
     };
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((loaded.vt as usize, id.to_string()));
     if let Some(l) = join(loaded) {
-        *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
-        let dropped_hotkey = l.ctx.people.lock().ok().and_then(|mut s| s.hotkeys.active.take());
+        l.ctx.stop_calls();
+        let dropped_hotkey = {
+            let _people = crate::lock(&l.ctx.people);
+            services::clear_leaves(&l.ctx)
+        };
         drop(dropped_hotkey);
         unsafe {
             called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
@@ -386,10 +432,7 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         return Ok(());
     }
     // A plugin enabled after READY must receive the already visible account too.
-    let dropped_hotkey = LOADED
-        .read()
-        .ok()
-        .and_then(|loaded| loaded.iter().find(|p| p.id == id).and_then(services::account));
+    let dropped_hotkey = by_id(id).and_then(|l| services::account(&l));
     drop(dropped_hotkey);
     // Its settings, noted now (they show while it's off too)
     let _ = ui(id);
@@ -412,8 +455,7 @@ pub fn unload(id: &str) {
 
 /// How much is unread is another number (native_ui/unread.rs)
 pub(crate) fn unread_changed() {
-    let Ok(g) = LOADED.read() else { return };
-    services::notify_stores(&g, &[(evi_plugin::extensions::stores::StoreDomain::Unread, Vec::new(), false)], &[]);
+    services::notify_stores(&snapshot(), &[(evi_plugin::extensions::stores::StoreDomain::Unread, Vec::new(), false)], &[]);
 }
 
 /// `by_you`: you switched it off or removed it
@@ -422,17 +464,17 @@ fn unload_locked(id: &str, by_you: bool) {
         crate::cover::keep(id);
     }
     let l = {
-        let mut g = LOADED.write().unwrap();
+        let mut g = LOADED.write().unwrap_or_else(|e| e.into_inner());
         let Some(i) = g.iter().position(|l| l.id == id) else { return };
         g.remove(i)
     };
-    let (had_sheet, dropped_hotkey) = l
-        .ctx
-        .people
-        .lock()
-        .map_or((false, None), |mut s| {
-            (services::appearance::has_sheet(&s), s.hotkeys.active.take())
-        });
+    // Calls that run now finish first, and web answers still on their way stop here. Before what it
+    // has is cleared: a call could still add a timer or a dialog
+    l.ctx.stop_calls();
+    let (had_sheet, dropped_hotkey) = {
+        let people = crate::lock(&l.ctx.people);
+        (services::appearance::has_sheet(&people), services::clear_leaves(&l.ctx))
+    };
     drop(dropped_hotkey);
     services::invalidate_layout();
     services::native_menu::clear_plugin(id);
@@ -443,21 +485,17 @@ fn unload_locked(id: &str, by_you: bool) {
     if had_sheet {
         services::appearance::changed();
     }
-    if let Ok(mut g) = HAS_UI.lock() {
-        if let Some(map) = g.as_mut() {
-            map.remove(id);
-        }
+    if let Some(map) = crate::lock(&HAS_UI).as_mut() {
+        map.remove(id);
     }
-    if let Ok(mut cache) = UI_CACHE.lock() {
-        cache.remove(id);
-    }
+    crate::lock(&UI_CACHE).remove(id);
     crate::timers::forget(id);
-    // Web answers still on their way stop here (a callback running now finishes first)
-    *l.ctx.alive.write().unwrap_or_else(|e| e.into_inner()) = false;
     unsafe {
         called(l.vt, "stop", || ((*l.vt).stop)((*l.vt).state));
         sys::free_library(l.module);
     }
+    // Here, not where the last snapshot of it is dropped: that may be Phoenix's UI thread
+    l.ctx.uses.end();
     forget_table(l.vt);
     CRASHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != id);
     crate::native_ui::custom_status::plugin_stopped(id);
@@ -482,12 +520,10 @@ pub fn remove(id: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(folder.join("manifest.json"));
     unload_locked(id, true);
     crate::cover::let_go(id);
-    if let Ok(mut g) = HAS_UI.lock() {
-        if let Some(map) = g.as_mut() { map.remove(id); }
+    if let Some(map) = crate::lock(&HAS_UI).as_mut() {
+        map.remove(id);
     }
-    if let Ok(mut cache) = UI_CACHE.lock() {
-        cache.remove(id);
-    }
+    crate::lock(&UI_CACHE).remove(id);
     // One rename takes it all away at once, then the leftovers are deleted
     let staging = crate::data::dir().join("store-staging");
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -513,7 +549,7 @@ static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 pub fn resync() {
     // Read with the lifecycle held: settings changed meanwhile would be undone by older ones
     let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    let s = LAST_SETTINGS.lock().unwrap().clone();
+    let s = crate::lock(&LAST_SETTINGS).clone();
     if let Some(s) = s {
         sync_locked(&s);
     }
@@ -521,7 +557,7 @@ pub fn resync() {
 
 /// `sync` on a thread of its own. (What's switched after this is newer, and stays)
 pub fn follow(settings: &Value) {
-    *LAST_SETTINGS.lock().unwrap() = Some(settings.clone());
+    *crate::lock(&LAST_SETTINGS) = Some(settings.clone());
     let _ = std::thread::Builder::new().name("evi plugins".into()).spawn(resync);
 }
 
@@ -529,7 +565,7 @@ pub fn follow(settings: &Value) {
 /// A plugin evi.rest pulled doesn't run, whatever its switch says (pulls.rs)
 pub fn sync(settings: &Value) {
     let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    *LAST_SETTINGS.lock().unwrap() = Some(settings.clone());
+    *crate::lock(&LAST_SETTINGS) = Some(settings.clone());
     sync_locked(settings);
 }
 
@@ -539,7 +575,7 @@ fn sync_locked(settings: &Value) {
     let pulled = |p: &Installed| crate::pulls::pull_for(&p.id, &p.version).is_some();
     let switched_on = |p: &Installed| settings.pointer(&format!("/plugins/{}/enabled", p.id)).and_then(|v| v.as_bool()).unwrap_or(p.enabled_by_default);
     {
-        let mut held = HELD.lock().unwrap();
+        let mut held = crate::lock(&HELD);
         for p in installed.iter().filter(|p| switched_on(p) && pulled(p)) {
             if !held.contains(&p.id) {
                 log(&format!("plugins: {} {} isn't started: evi.rest pulled it", p.id, p.version));
@@ -548,12 +584,17 @@ fn sync_locked(settings: &Value) {
         }
         held.retain(|id| installed.iter().any(|p| &p.id == id && pulled(p)));
     }
+    let mut swapped: HashMap<String, PathBuf> = HashMap::new();
     let enabled = |p: &Installed| switched_on(p) && !pulled(p);
-    let running: Vec<(String, PathBuf)> = LOADED.read().unwrap().iter().map(|l| (l.id.clone(), l.dll.clone())).collect();
+    let running: Vec<(String, PathBuf)> = snapshot().iter().map(|l| (l.id.clone(), l.dll.clone())).collect();
     for (id, dll) in &running {
-        if !installed.iter().any(|p| &p.id == id && enabled(p) && &p.dll == dll) {
-            unload_locked(id, installed.iter().any(|p| &p.id == id && !switched_on(p)));
+        if let Some(p) = installed.iter().find(|p| &p.id == id && enabled(p)) {
+            if &p.dll == dll || !reload::accepts(p) {
+                continue;
+            }
+            swapped.insert(id.clone(), dll.clone());
         }
+        unload_locked(id, installed.iter().any(|p| &p.id == id && !switched_on(p)));
     }
     for p in installed.iter().filter(|p| !switched_on(p)) {
         crate::cover::let_go(&p.id);
@@ -562,32 +603,37 @@ fn sync_locked(settings: &Value) {
         if let Err(e) = load_locked(&p.id, &p.dll, HostCtx::new(&p.id)) {
             log(&format!("plugins: {} didn't start: {e}", p.id));
             crate::pulls::report(&p.id, &p.version, "load", &e);
+            if let Some(last) = swapped.get(&p.id) {
+                reload::refuse(p);
+                match load_locked(&p.id, last, HostCtx::new(&p.id)) {
+                    Ok(()) => log(&format!("plugins: {} runs its last build again", p.id)),
+                    Err(e) => log(&format!("plugins: {}'s last build didn't start either: {e}", p.id)),
+                }
+            }
         }
     }
     let mut pending = Vec::new();
-    {
-        // Read only: waiting for a write would hold up every plugin's marks and lines
-        let g = LOADED.read().unwrap();
-        for l in g.iter() {
-            // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
-            let json = settings
-                .pointer(&format!("/plugins/{}/settings", l.id))
-                .and_then(|v| v.as_object())
-                .map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
-            let mut now = l.settings.lock().unwrap_or_else(|e| e.into_inner());
-            if json != *now {
+    for l in snapshot() {
+        // Secret values decrypted (secret.rs): the plugin gets text, settings.json keeps them protected
+        let json = settings
+            .pointer(&format!("/plugins/{}/settings", l.id))
+            .and_then(|v| v.as_object())
+            .map_or("{}".to_string(), |o| Value::Object(crate::secret::for_plugin(o)).to_string());
+        let changed = {
+            let mut now = crate::lock(&l.settings);
+            let changed = json != *now;
+            if changed {
                 now.clone_from(&json);
-                pending.push((l.id.clone(), json));
             }
+            changed
+        };
+        if changed {
+            pending.push((l, json));
         }
     }
-    if !pending.is_empty() {
-        if let Ok(g) = LOADED.read() {
-            for (id, json) in pending {
-                if let Some(l) = g.iter().find(|l| l.id == id) {
-                    services::configure(&l.ctx, l.vt, &json);
-                }
-            }
+    for (l, json) in &pending {
+        if let Some((_call, vt)) = l.enter() {
+            services::configure(&l.ctx, vt, json);
         }
     }
     sweep(&installed);
@@ -610,9 +656,9 @@ fn sweep(installed: &[Installed]) {
 
 /// Passes settings to one loaded plugin (previews, which don't read settings.json)
 pub fn sync_preview(id: &str, json: &str) {
-    if let Some(l) = LOADED.read().unwrap().iter().find(|l| l.id == id) {
-        services::configure(&l.ctx, l.vt, json);
-    }
+    let Some(l) = by_id(id) else { return };
+    let Some((_call, vt)) = l.enter() else { return };
+    services::configure(&l.ctx, vt, json);
 }
 
 /// A gateway payload (JSON) on its way to Phoenix: to every plugin that asked for its event
@@ -669,8 +715,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    // Waits out a plugin starting or stopping, so no event is missed
-    let Ok(g) = LOADED.read() else { return None };
+    let g = snapshot();
     if g.is_empty() {
         return None;
     }
@@ -682,14 +727,15 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
     crate::host::with_messages(about, || for l in g.iter() {
         let legacy = l.events.contains(&event);
         if !legacy && !services::listens(&l.ctx, &event) { continue; }
+        let Some((_call, vt)) = l.enter() else { continue };
         let now: &mut [u8] = match replaced.as_mut() {
             Some(v) => v.as_mut_slice(),
             None => &mut *buf,
         };
         let (ptr, len) = (now.as_mut_ptr(), now.len());
         if let Some(v) = crate::host::replacing(|| {
-            services::deliver(&l.ctx, l.vt, &event, now);
-            if legacy { called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(&event), ptr, len) }); }
+            services::deliver(&l.ctx, vt, &event, now);
+            if legacy { called(vt, "gateway", || unsafe { ((*vt).gateway)((*vt).state, Str::new(&event), ptr, len) }); }
         }) {
             // Presences come by the dozen: the first few are logged
             static PRESENCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -721,7 +767,7 @@ fn gateway_now(connection: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
 /// Whether a running plugin asked for an event. True while that can't be told without waiting, as
 /// this is asked on Phoenix's threads.
 pub(crate) fn wanted(event: &str) -> bool {
-    LOADED.try_read().map_or(true, |g| {
+    try_snapshot().map_or(true, |g| {
         g.iter().any(|l| l.events.iter().any(|e| e == event) || l.ctx.people.try_lock().map_or(true, |s| services::listening(&s, event)))
     })
 }
@@ -729,17 +775,17 @@ pub(crate) fn wanted(event: &str) -> bool {
 /// Something you did in Phoenix, to the plugins that asked for it. Each gets its own copy, and
 /// nothing reads what it changes there.
 pub(crate) fn local(event: &str, data: &Value) {
-    let Ok(g) = LOADED.read() else { return };
     let mut told = false;
-    for l in g.iter() {
+    for l in &snapshot() {
         let legacy = l.events.iter().any(|e| e == event);
         if !legacy && !services::listens(&l.ctx, event) || !services::chats::may_hear(&l.ctx, event) {
             continue;
         }
+        let Some((_call, vt)) = l.enter() else { continue };
         let mut buf = format!(r#"{{"t":"{event}","s":null,"op":0,"d":{data}}}"#).into_bytes();
-        services::deliver(&l.ctx, l.vt, event, &buf);
+        services::deliver(&l.ctx, vt, event, &buf);
         if legacy {
-            called(l.vt, "gateway", || unsafe { ((*l.vt).gateway)((*l.vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
+            called(vt, "gateway", || unsafe { ((*vt).gateway)((*vt).state, Str::new(event), buf.as_mut_ptr(), buf.len()) });
         }
         told = true;
     }
@@ -781,12 +827,13 @@ unsafe extern "C" fn push_id(sink: *mut c_void, id: Str) {
 
 /// Everything plugins report about chat messages: ids to find on screen, "tint:<id>" for messages
 /// Phoenix should tint, "label:<id>" with a label's text and tooltip, and "note:<id>" with a note's
-/// place, text and tooltip. None when a plugin is starting or stopping and `wait` is off
+/// place, text and tooltip. None when the plugins that run are just changing and `wait` is off
 fn reported(wait: bool) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    let g = if wait { LOADED.read().ok()? } else { LOADED.try_read().ok()? };
-    for l in g.iter() {
-        called(l.vt, "marks", || unsafe { ((*l.vt).watched)((*l.vt).state, &mut out as *mut Vec<String> as *mut c_void, push_id) });
+    let g = if wait { snapshot() } else { try_snapshot()? };
+    for l in &g {
+        let Some((_call, vt)) = l.enter() else { continue };
+        called(vt, "marks", || unsafe { ((*vt).watched)((*vt).state, &mut out as *mut Vec<String> as *mut c_void, push_id) });
     }
     out.sort();
     out.dedup();
@@ -889,13 +936,11 @@ static UI_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> 
 
 /// Whether a plugin has settings or rows of its own, as last asked
 pub fn has_options(id: &str) -> bool {
-    HAS_UI.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())).unwrap_or(false)
+    crate::lock(&HAS_UI).as_ref().and_then(|m| m.get(id).copied()).unwrap_or(false)
 }
 
 fn note_ui(id: &str, items: Vec<UiItem>) -> Vec<UiItem> {
-    if let Ok(mut g) = HAS_UI.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), !items.is_empty());
-    }
+    crate::lock(&HAS_UI).get_or_insert_with(HashMap::new).insert(id.to_string(), !items.is_empty());
     items
 }
 
@@ -927,13 +972,13 @@ fn asked(id: &str) -> Vec<UiItem> {
     let mut running = false;
     let mut extra = Vec::new();
     let mut parsed: Option<Vec<UiItem>> = None;
-    if let Ok(g) = LOADED.try_read() {
-        if let Some(l) = g.iter().find(|l| l.id == id) {
+    if let Some(l) = try_by_id(id) {
+        if let Some((_call, vt)) = l.enter() {
             running = true;
             extra = services::items(&l.ctx);
             unsafe {
-                if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, ui), std::mem::size_of::<usize>()) {
-                    called(l.vt, "settings page", || ((*l.vt).ui)((*l.vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id));
+                if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, ui), std::mem::size_of::<usize>()) {
+                    called(vt, "settings page", || ((*vt).ui)((*vt).state, &mut lines as *mut Vec<String> as *mut c_void, push_id));
                 }
             }
             let items = parse_ui(&lines);
@@ -948,19 +993,15 @@ fn asked(id: &str) -> Vec<UiItem> {
                 })
                 .take(64)
                 .collect();
-            if let Ok(mut state) = l.ctx.people.lock() {
-                state.options = options;
-            }
+            crate::lock(&l.ctx.people).options = options;
             parsed = Some(items);
         }
     }
     if !running {
-        let cached = UI_CACHE.lock().ok().and_then(|c| c.get(id).cloned());
+        let cached = crate::lock(&UI_CACHE).get(id).cloned();
         let text = cached.unwrap_or_else(|| {
             let disk = crate::data::read_text(&ui_cache(id), crate::data::MOST_MANIFEST).unwrap_or_default();
-            if let Ok(mut cache) = UI_CACHE.lock() {
-                cache.insert(id.to_string(), disk.clone());
-            }
+            crate::lock(&UI_CACHE).insert(id.to_string(), disk.clone());
             disk
         });
         lines = text.lines().map(String::from).collect();
@@ -971,31 +1012,25 @@ fn asked(id: &str) -> Vec<UiItem> {
         .filter(|l| l.starts_with("opt") || l.starts_with("field_v1"))
         .map(|l| format!("{}\n", l.replace('\n', " ")))
         .collect();
-    let unchanged = UI_CACHE
-        .lock()
-        .ok()
-        .is_some_and(|c| c.get(id).map(String::as_str) == Some(options.as_str()));
+    let unchanged = crate::lock(&UI_CACHE).get(id) == Some(&options);
     if !unchanged {
         if crate::data::read_text(&ui_cache(id), crate::data::MOST_MANIFEST).as_deref() != Some(options.as_str()) {
             let _ = crate::data::write_atomic(&ui_cache(id), &options);
         }
-        if let Ok(mut cache) = UI_CACHE.lock() {
-            cache.insert(id.to_string(), options);
-        }
+        crate::lock(&UI_CACHE).insert(id.to_string(), options);
     }
     let mut items = parsed.unwrap_or_else(|| parse_ui(&lines));
     items.extend(extra);
     items
 }
 
-/// A plugin's timer is due (timers.rs, on its thread). The list stays read meanwhile, so the plugin
-/// can't stop in the middle of it.
+/// A plugin's timer is due (timers.rs, on its thread). The plugin can't stop in the middle of it.
 pub fn timer(id: &str, timer: &str) {
-    let Ok(g) = LOADED.read() else { return };
-    let Some(l) = g.iter().find(|l| l.id == id) else { return };
+    let Some(l) = by_id(id) else { return };
+    let Some((_call, vt)) = l.enter() else { return };
     unsafe {
-        if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, timer), std::mem::size_of::<usize>()) {
-            called(l.vt, "timer", || ((*l.vt).timer)((*l.vt).state, Str::new(timer)));
+        if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, timer), std::mem::size_of::<usize>()) {
+            called(vt, "timer", || ((*vt).timer)((*vt).state, Str::new(timer)));
             changed();
         }
     }
@@ -1003,29 +1038,29 @@ pub fn timer(id: &str, timer: &str) {
 
 /// Whether a plugin is running now
 pub fn any_running(id: &str) -> bool {
-    LOADED.try_read().is_ok_and(|g| g.iter().any(|l| l.id == id))
+    try_by_id(id).is_some()
 }
 
 pub(crate) fn ctx_of(id: &str) -> Option<Arc<HostCtx>> {
-    LOADED.try_read().ok()?.iter().find(|l| l.id == id).map(|l| Arc::clone(&l.ctx))
+    try_by_id(id).map(|l| Arc::clone(&l.ctx))
 }
 
 /// Queries a running plugin's legacy `Vtable::dialog` callback (non-blocking on `LOADED`).
 pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<String>> {
-    let g = LOADED.try_read().ok()?;
-    let l = g.iter().find(|l| l.id == plugin_id)?;
-    called(l.vt, "dialog", || unsafe { crate::ui::dialogs::query_vtable(l.vt, dialog_id) })
+    let l = try_by_id(plugin_id)?;
+    let (_call, vt) = l.enter()?;
+    called(vt, "dialog", || unsafe { crate::ui::dialogs::query_vtable(vt, dialog_id) })
 }
 
 /// Sends a legacy dialog input event (`Vtable::input`) to a running plugin.
 pub(crate) fn dialog_input(plugin_id: &str, dialog_id: &str, item_id: &str, value: &str, pressed: bool) {
-    let Ok(g) = LOADED.try_read() else { return };
-    let Some(l) = g.iter().find(|l| l.id == plugin_id) else { return };
+    let Some(l) = try_by_id(plugin_id) else { return };
+    let Some((_call, vt)) = l.enter() else { return };
     if pressed {
         l.ctx.pressed();
     }
-    called(l.vt, "dialog", || unsafe {
-        let _ = crate::ui::dialogs::send_vtable_input(l.vt, dialog_id, item_id, value);
+    called(vt, "dialog", || unsafe {
+        let _ = crate::ui::dialogs::send_vtable_input(vt, dialog_id, item_id, value);
     });
     changed();
 }
@@ -1037,14 +1072,14 @@ pub fn press(id: &str, row: &str, meant: bool) {
     if services::consent::pressed(id, row) {
         return;
     }
-    if let Ok(g) = LOADED.read() {
-        if let Some(l) = g.iter().find(|l| l.id == id) {
+    if let Some(l) = by_id(id) {
+        if let Some((_call, vt)) = l.enter() {
             if meant {
                 l.ctx.pressed();
             }
             unsafe {
-                if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, pressed), std::mem::size_of::<usize>()) {
-                    called(l.vt, "button", || ((*l.vt).pressed)((*l.vt).state, Str::new(row)));
+                if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, pressed), std::mem::size_of::<usize>()) {
+                    called(vt, "button", || ((*vt).pressed)((*vt).state, Str::new(row)));
                 }
             }
         }
@@ -1058,15 +1093,16 @@ pub fn press(id: &str, row: &str, meant: bool) {
 /// (plugin, item); never waits for a plugin being loaded or stopped
 pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
     let mut out = Vec::new();
-    let Ok(g) = LOADED.try_read() else { return out };
+    let Some(g) = try_snapshot() else { return out };
     let blocked=services::choices::taken(&g);
-    for l in g.iter() {
+    for l in &g {
+        let Some((_call, vt)) = l.enter() else { continue };
         let mut lines: Vec<String> = Vec::new();
         unsafe {
-            if !evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu), std::mem::size_of::<usize>()) {
+            if !evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, menu), std::mem::size_of::<usize>()) {
                 continue;
             }
-            called(l.vt, "menu", || ((*l.vt).menu)((*l.vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id));
+            called(vt, "menu", || ((*vt).menu)((*vt).state, Str::new(target), &mut lines as *mut Vec<String> as *mut c_void, push_id));
         }
         let extra = services::menu(l, blocked, target);
         out.extend(lines.iter().filter_map(|line| evi_plugin::MenuItem::parse(line)).filter(|i|!i.id.starts_with('\u{1e}')).map(crate::menus::Entry::from).take(8).chain(extra).take(16).map(|i| (l.id.clone(), i)));
@@ -1077,10 +1113,13 @@ pub(crate) fn menu_items(target: &str) -> Vec<(String, crate::menus::Entry)> {
 /// The first running plugin's line under someone's name (`Plugin::under_name`); never waits
 /// for a plugin being loaded or stopped
 pub fn under_name(user: u64) -> Option<String> {
-    let g = LOADED.try_read().ok()?;
+    let g = try_snapshot()?;
     g.iter()
         .filter(|l| l.ctx.people.try_lock().is_ok_and(|s| s.current()))
-        .find_map(|l| unsafe { people::subtitle(&l.ctx, l.vt, user) })
+        .find_map(|l| {
+            let (_call, vt) = l.enter()?;
+            unsafe { people::subtitle(&l.ctx, vt, user) }
+        })
 }
 
 /// What a menu is about: the person or the channel it was opened on
@@ -1096,13 +1135,14 @@ fn about(target: &evi_plugin::MenuTarget) -> Option<crate::host::Subject> {
 
 /// A plugin's menu item was clicked
 pub fn menu_pressed(id: &str, item: &str, target: &str) {
-    if let Ok(g) = LOADED.read() {
-        if let Some(l) = g.iter().find(|l| l.id == id) {
+    let g = snapshot();
+    if let Some(l) = g.iter().find(|l| l.id == id) {
+        if let Some((_call, vt)) = l.enter() {
             l.ctx.pressed_about(about(&evi_plugin::MenuTarget::parse(target)));
             unsafe {
                 if services::clicked(l, services::choices::taken(&g), item, target) { return; }
-                if evi_plugin::covers((*l.vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
-                    called(l.vt, "menu item", || ((*l.vt).menu_pressed)((*l.vt).state, Str::new(item), Str::new(target)));
+                if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, menu_pressed), std::mem::size_of::<usize>()) {
+                    called(vt, "menu item", || ((*vt).menu_pressed)((*vt).state, Str::new(item), Str::new(target)));
                 }
             }
         }
@@ -1180,7 +1220,7 @@ pub fn tinted() -> Vec<String> {
 }
 
 pub fn any() -> bool {
-    LOADED.try_read().is_ok_and(|g| !g.is_empty())
+    try_snapshot().is_some_and(|g| !g.is_empty())
 }
 
 /// A chat message found on screen, in window CSS px
@@ -1283,14 +1323,63 @@ pub(crate) mod tests {
         let host = crate::host::table(&ctx);
         let vt = evi_plugin::__export::<P>(&*host);
         let events = events.split(',').map(String::from).collect();
-        LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: sys::Library::default(), vt, events, settings: Mutex::default(), _host: host, ctx: ctx.clone() });
+        LOADED.write().unwrap().push(Arc::new(Loaded { id: id.into(), dll: PathBuf::new(), module: sys::Library::default(), vt, events, settings: Mutex::default(), _host: host, ctx: ctx.clone() }));
         f(&ctx);
         let l = {
             let mut g = LOADED.write().unwrap();
             let i = g.iter().position(|l| l.id == id).unwrap();
             g.remove(i)
         };
+        // Other tests may be calling it from a snapshot
+        l.ctx.stop_calls();
         ((*l.vt).stop)((*l.vt).state);
+    }
+
+    #[test]
+    fn a_call_holds_up_its_own_plugins_end_and_no_list() {
+        use std::sync::atomic::AtomicBool;
+        static INSIDE: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        struct Slow;
+        impl Plugin for Slow {
+            fn new(_: Evi) -> Self { Self }
+            fn timer(&self, _: &str) {
+                INSIDE.store(true, Ordering::SeqCst);
+                while !GO.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "slow-call-test";
+        unsafe {
+            with_plugin::<Slow>(id, "", |ctx| {
+                std::thread::scope(|s| {
+                    let call = s.spawn(|| timer(id, "t"));
+                    while !INSIDE.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Tried a few times, as other tests look at the list too
+                    let free = (0..1000).any(|_| {
+                        std::thread::sleep(Duration::from_millis(1));
+                        LOADED.try_write().is_ok()
+                    });
+                    let stopping = s.spawn(|| ctx.stop_calls());
+                    while ctx.is_alive() {
+                        std::thread::yield_now();
+                    }
+                    let waits = !stopping.is_finished();
+                    let plugin = by_id(id).unwrap();
+                    let turned_away = plugin.enter().is_none();
+                    GO.store(true, Ordering::SeqCst);
+                    stopping.join().unwrap();
+                    call.join().unwrap();
+                    assert!(free, "the list can change while the call runs");
+                    assert!(waits, "the DLL can't go while the call runs");
+                    assert!(turned_away);
+                });
+            });
+        }
     }
 
     static HEARD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -1327,7 +1416,7 @@ pub(crate) mod tests {
 
                 assert!(hears_typing().is_empty(), "not before you said yes");
                 let token = loop {
-                    if let Some(r) = &ctx.people.lock().unwrap().review { break r.token; }
+                    if let Some(r) = &*ctx.review.lock().unwrap() { break r.token; }
                     std::thread::sleep(Duration::from_millis(5));
                 };
                 services::review::reply(token, true);
@@ -1376,7 +1465,7 @@ pub(crate) mod tests {
         crate::discord::fixture_accounts();
         unsafe {
             with_plugin::<Listener>("opens-test", "", |ctx| {
-                drop(LOADED.read().unwrap().iter().find_map(services::account));
+                drop(snapshot().iter().find_map(|l| services::account(l)));
                 let chat = Place::Chat(Destination { guild: None, channel: 7.try_into().unwrap(), message: None });
                 let person = Place::Person(8.try_into().unwrap());
                 for (first, then) in [(chat, person), (person, chat)] {
@@ -1418,7 +1507,7 @@ pub(crate) mod tests {
                 assert_eq!(moved(2, "102", Some("20")), ["VOICE_STATE_UPDATE"], "an account that isn't shown");
             });
             with_plugin::<Joins>("joins-test", "", |_| {
-                drop(LOADED.read().unwrap().iter().find_map(services::account));
+                drop(snapshot().iter().find_map(|l| services::account(l)));
                 for channel in [Some("40"), Some("40"), None, Some("50")] {
                     moved(1, "101", channel);
                     moved(2, "102", channel);
@@ -1538,7 +1627,7 @@ mod followers {
             let ctx = HostCtx::new(id);
             let host = crate::host::table(&ctx);
             let vt = unsafe { evi_plugin::__export::<Private>(&*host) };
-            LOADED.write().unwrap().push(Loaded { id: id.into(), dll: PathBuf::new(), module: sys::Library::default(), vt, events: Vec::new(), settings: Default::default(), _host: host, ctx });
+            LOADED.write().unwrap().push(Arc::new(Loaded { id: id.into(), dll: PathBuf::new(), module: sys::Library::default(), vt, events: Vec::new(), settings: Default::default(), _host: host, ctx }));
         };
         let _alone = crate::cover::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());

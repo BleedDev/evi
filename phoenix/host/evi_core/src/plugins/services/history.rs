@@ -10,7 +10,7 @@
 //! `search_discord`) also takes the route in the plugin's `API` list and your yes to that, as if the
 //! plugin asked itself (`rest::Permit`). Without them it stays with the cache, or is refused when
 //! it's `FetchPolicy::NetworkOnly`.
-use super::{rest::{self, Permit}, send, Ticket, LOADED};
+use super::{by_ctx, rest::{self, Permit}, send, Ticket};
 use crate::host::HostCtx;
 use crate::native_ui::{history_ops, messages, rest::HttpError};
 use evi_plugin::{
@@ -260,12 +260,12 @@ impl Drop for JobCleanup {
 }
 
 fn emit(ctx: &HostCtx, ticket: Ticket, event: &Event) -> bool {
-    let Ok(loaded) = LOADED.read() else { return false };
-    let Some(plugin) = loaded.iter().find(|l| std::ptr::eq(ctx, &*l.ctx)) else { return false };
-    if !ticket.valid(ctx) || !ctx.alive.try_read().is_ok_and(|alive| *alive) {
+    let Some(plugin) = by_ctx(ctx) else { return false };
+    let Some((_call, vt)) = plugin.enter() else { return false };
+    if !ticket.valid(ctx) {
         return false;
     }
-    unsafe { send(plugin.vt, event) };
+    unsafe { send(vt, event) };
     true
 }
 
@@ -2577,7 +2577,7 @@ mod tests {
                     })
                 };
                 let token = loop {
-                    if let Some(r) = &ctx.people.lock().unwrap().review {
+                    if let Some(r) = &*ctx.review.lock().unwrap() {
                         assert_eq!(r.title, "Let history-ask-test use Discord as you?");
                         break r.token;
                     }
@@ -2904,9 +2904,9 @@ mod tests {
             let ctx = HostCtx::new(id);
             let table = crate::host::table(&ctx);
             let vt = unsafe { evi_plugin::__export::<Quiet>(&*table) };
-            LOADED.write().unwrap().push(crate::plugins::Loaded {
+            crate::plugins::LOADED.write().unwrap().push(Arc::new(crate::plugins::Loaded {
                 id: id.into(), dll: Default::default(), module: Default::default(), vt, events: Vec::new(), settings: Mutex::default(), _host: table, ctx: ctx.clone(),
-            });
+            }));
             rest::REQUESTS.set(&ctx, false);
             let (key, cancel) = register_job(&ctx, 1).unwrap();
             assert!(consent::pressed(id, rest::REQUESTS.row));
@@ -2915,7 +2915,8 @@ mod tests {
             assert_eq!((rest::REQUESTS.answer(&ctx), cancel.load(Ordering::Acquire)), (Some(false), true));
 
             unregister_job(key);
-            LOADED.write().unwrap().retain(|l| l.id != id);
+            crate::plugins::LOADED.write().unwrap().retain(|l| l.id != id);
+            ctx.stop_calls();
             unsafe { ((*vt).stop)((*vt).state) };
             consent::forget(id);
         });

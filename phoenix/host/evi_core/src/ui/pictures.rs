@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn pictures_keep_within_limits() {
         assert_eq!(bounded(&vec![0u8; MAX_FILE as usize + 1][..]).unwrap_err(), "over 8 MB");
-        let inline = |bytes: &[u8]| load(&Source::Inline(crate::rest::base64(bytes)));
+        let inline = |bytes: &[u8]| load(&Source::Inline(crate::util::base64(bytes)));
         let px = inline(&png(4096, 256)).unwrap();
         assert_eq!((px.width(), px.height()), (2048, 128));
         assert_eq!(inline(&png(8, 8)).unwrap().width(), 8);
@@ -338,7 +338,7 @@ mod tests {
     fn a_picture_that_comes_later_is_in_the_next_frame() {
         use crate::paint::{tests::{pixels, target}, Painter};
         use windows::core::Interface;
-        let url = format!("data:image/png;base64,{}", crate::rest::base64(&png(9, 9)));
+        let url = format!("data:image/png;base64,{}", crate::util::base64(&png(9, 9)));
         let widget = Widget::Image { image: Image::Url(url.clone()), width: 40, height: 40 };
         unsafe {
             let (dev, _) = crate::comp::new_device().unwrap();

@@ -107,7 +107,7 @@ pub fn can_show() {
 
 /// Phoenix's frame has no alpha, and only gets it as Discord starts with a wallpaper on
 pub fn needs_restart() -> bool {
-    !SEE_THROUGH.load(Ordering::SeqCst) && !BACKS.lock().unwrap().is_empty()
+    !SEE_THROUGH.load(Ordering::SeqCst) && !BACKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 fn packed(size: (u32, u32)) -> u64 {
@@ -129,7 +129,7 @@ pub fn frame() {
 #[derive(Clone, PartialEq)]
 pub struct Wall {
     pub path: PathBuf,
-    pub look: Look,
+    pub(crate) look: Look,
     pub dim: f32,
     pub blur: f32,
     pub neutral: bool,
@@ -210,25 +210,25 @@ pub fn refresh() {
     GEN.fetch_add(1, Ordering::SeqCst);
     // (nothing runs until the first wallpaper)
     if !STARTED.load(Ordering::SeqCst) {
-        if BACKS.lock().unwrap().is_empty() || wall().is_none() || STARTED.swap(true, Ordering::SeqCst) {
+        if BACKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || wall().is_none() || STARTED.swap(true, Ordering::SeqCst) {
             return;
         }
         std::thread::spawn(run);
     }
-    *WAKE.lock().unwrap() = true;
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = true;
     WAKE_CV.notify_one();
 }
 
 /// comp.rs made this window's layer (its main target): keep it, and draw it when a wallpaper is on
 pub fn add(back: Back) {
     forget(back.target);
-    BACKS.lock().unwrap().push(back);
+    BACKS.lock().unwrap_or_else(|e| e.into_inner()).push(back);
     refresh();
 }
 
 pub fn forget(target: usize) {
     let gone: Vec<Back> = {
-        let mut g = BACKS.lock().unwrap();
+        let mut g = BACKS.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, kept) = g.drain(..).partition(|b| b.target == target);
         *g = kept;
         gone
@@ -264,12 +264,12 @@ fn run() {
     let (mut failed, mut said) = (0u32, 0);
     loop {
         {
-            let mut w = WAKE.lock().unwrap();
+            let mut w = WAKE.lock().unwrap_or_else(|e| e.into_inner());
             while !*w {
                 match wait {
-                    None => w = WAKE_CV.wait(w).unwrap(),
+                    None => w = WAKE_CV.wait(w).unwrap_or_else(|e| e.into_inner()),
                     Some(d) => {
-                        w = WAKE_CV.wait_timeout(w, d).unwrap().0;
+                        w = WAKE_CV.wait_timeout(w, d).unwrap_or_else(|e| e.into_inner()).0;
                         break;
                     }
                 }
@@ -315,7 +315,7 @@ fn run() {
 fn take_off(gpu: &mut Option<Gpu>) {
     SHOWN.store(0, Ordering::Relaxed);
     let was: Vec<Back> = {
-        let mut g = BACKS.lock().unwrap();
+        let mut g = BACKS.lock().unwrap_or_else(|e| e.into_inner());
         let was = g.iter().filter(|b| b.chain.is_some()).cloned().collect();
         for b in g.iter_mut() {
             (b.chain, b.size) = (None, (0, 0));
@@ -327,13 +327,13 @@ fn take_off(gpu: &mut Option<Gpu>) {
         crate::comp::back_chain_gone(b.chain.as_ref().unwrap());
     }
     *gpu = None;
-    *crate::comp::BACK_D3D.lock().unwrap() = None;
+    *crate::comp::BACK_D3D.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Each window's layer that changed: its size, or what the settings say
 unsafe fn draw_all(gpu: &mut Option<Gpu>, wall: Option<&Wall>, gen: u64) -> windows::core::Result<()> {
     // (Phoenix's thread takes this lock too: not while the picture is read or drawn)
-    let backs = BACKS.lock().unwrap().clone();
+    let backs = BACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mut b in backs {
         let size = crate::comp::client_size(b.hwnd);
         // (a minimized window has none)
@@ -352,7 +352,7 @@ unsafe fn draw_all(gpu: &mut Option<Gpu>, wall: Option<&Wall>, gen: u64) -> wind
         };
         let drawn = draw_one(gpu, &chain, wall, size).and_then(|()| if fresh { b.show(Some(&chain)) } else { Ok(()) });
         let kept = drawn.is_ok() && {
-            let mut g = BACKS.lock().unwrap();
+            let mut g = BACKS.lock().unwrap_or_else(|e| e.into_inner());
             match g.iter_mut().find(|x| x.target == b.target && x.visual == b.visual) {
                 Some(x) => {
                     (x.chain, x.size, x.drawn) = (Some(chain.clone()), size, gen);
@@ -586,7 +586,7 @@ mod tests {
             let s = stand_in();
             assert!(SEE_THROUGH.load(Ordering::SeqCst), "Evi doesn't know that Phoenix's frame has its alpha");
             assert!(!needs_restart() && !STARTED.load(Ordering::SeqCst), "nothing runs without a wallpaper");
-            let showing = || BACKS.lock().unwrap()[0].chain.is_some();
+            let showing = || BACKS.lock().unwrap_or_else(|e| e.into_inner())[0].chain.is_some();
             assert!(!showing());
 
             // Turned on while Discord runs: under Phoenix's frame
@@ -615,7 +615,7 @@ mod tests {
             soon("the picture once more", || near(composed(s.hwnd, [(780, 480)])[0], RED));
             set(false, "red.png");
             soon("no layer", || !showing());
-            soon("the device given back", || crate::comp::BACK_D3D.lock().unwrap().is_none());
+            soon("the device given back", || crate::comp::BACK_D3D.lock().unwrap_or_else(|e| e.into_inner()).is_none());
             soon("no picture", || near(composed(s.hwnd, [(780, 480)])[0], [0, 0, 0]));
         }
     }

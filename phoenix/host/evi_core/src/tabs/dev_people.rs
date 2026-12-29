@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use crate::paint::{self, Rect};
 use crate::tabs::developer::{date, get, json_body, list, n, reload, s, send, take, user_name, Action, Ask, Bit, Body, Confirm, Picked, BADGES};
-use crate::tabs::store::time_ago;
 use crate::ui::{ts, Ui};
+use crate::util::time_ago;
 
 const PAGE_SIZE: usize = 25;
 /// Ban lengths in days, "For good" last (PersonDialog DURATIONS)
@@ -715,7 +715,7 @@ impl Ui {
 
     /// Answers from the file dialog and evi.rest
     fn dev_badge_results(&mut self) {
-        let picked = self.tabs.developer.picked.lock().unwrap().take();
+        let picked = crate::lock(&self.tabs.developer.picked).take();
         match picked {
             Some(Ok(Some(path))) => match std::fs::read(&path) {
                 Ok(bytes) if bytes.len() > 1024 * 1024 => self.tabs.developer.badge_error = Some("That image is over 1 MB.".into()),
@@ -844,7 +844,7 @@ impl Ui {
             let slot: Picked = self.tabs.developer.picked.clone();
             let owner = crate::sys::foreground();
             std::thread::spawn(move || {
-                *slot.lock().unwrap() = Some(pick_image(owner));
+                *crate::lock(&slot) = Some(pick_image(owner));
                 crate::render::wake();
             });
         }

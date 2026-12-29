@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::log;
-use crate::rest::base64;
+use crate::{lock, log};
+use crate::util::base64;
 use crate::scan::Image;
 
 mod reads;
@@ -139,7 +139,7 @@ fn wording(id: &str, info: &Value, since: Option<u64>) -> (String, String) {
     }
     if let Some((_, level)) = LEVELS.iter().find(|l| l.0 == id) {
         let line = match since {
-            Some(ms) => format!("Supporting Evi since {}", crate::rest::format_day(crate::sys::local_day(ms as f64))),
+            Some(ms) => format!("Supporting Evi since {}", crate::util::format_day(crate::util::local_day(ms as f64))),
             None => "Supports Evi. The badge levels up the longer they do.".into(),
         };
         return (format!("{level} Supporter"), line);
@@ -200,8 +200,8 @@ pub fn start() {
         return;
     }
     std::thread::spawn(|| {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build();
-        let url = format!("{}/badges", crate::rest::api_base());
+        let agent = crate::net::agent();
+        let url = format!("{}/badges", crate::net::api_base());
         let mut icons: HashMap<String, String> = HashMap::new();
         let mut etag = String::new();
         let mut seen = u64::MAX;
@@ -266,13 +266,13 @@ fn with_badges(json: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let plugins = crate::plugins::any();
-    if !plugins && BY_USER.read().ok()?.as_ref().is_none_or(HashMap::is_empty) {
+    if !plugins && BY_USER.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(HashMap::is_empty) {
         return None;
     }
     let mut v: Value = serde_json::from_slice(json).ok()?;
     let id = v.pointer("/user/id").and_then(Value::as_str)?;
     // Don't hold the badge list across plugin calls.
-    let ours = BY_USER.read().ok()?.as_ref().and_then(|by| by.get(id)).cloned().unwrap_or_default();
+    let ours = BY_USER.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|by| by.get(id)).cloned().unwrap_or_default();
     let mut extra = Vec::new();
     if let Some(user) = id.parse::<u64>().ok().filter(|u| *u != 0 && plugins) {
         let row = crate::plugins::people::row(user, evi_plugin::Place::Profile);
@@ -428,7 +428,7 @@ fn send_soon() {
     }
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(400));
-        let (order, hidden) = std::mem::take(&mut *PENDING.lock().unwrap());
+        let (order, hidden) = std::mem::take(&mut *lock(&PENDING));
         SENDING.store(0, Ordering::SeqCst);
         // A list that didn't have Evi's badges says nothing about them: what evi.rest has stays
         if !names_ours(&order) && !names_ours(&hidden) {
@@ -443,7 +443,8 @@ fn send_soon() {
             body["hidden"] = json!(h);
         }
         // Shown right away (Phoenix reads the list again after saving), then evi.rest's answer
-        if let Ok(mut g) = DOC.write() {
+        {
+            let mut g = DOC.write().unwrap_or_else(|e| e.into_inner());
             if let Some(doc) = g.as_mut() {
                 if let Some(prefs) = doc.as_object_mut().map(|o| o.entry("prefs").or_insert_with(|| json!({}))) {
                     let mine = prefs.as_object_mut().map(|p| p.entry(me.clone()).or_insert_with(|| json!({})));
@@ -458,7 +459,7 @@ fn send_soon() {
                 }
             }
         }
-        match crate::rest::api_request("PUT", "/me/badges", Some(body)) {
+        match crate::net::api_request("PUT", "/me/badges", Some(body)) {
             Ok(_) => {
                 log("badges: your Evi badges' order and hidden ones saved");
                 crate::stream::BADGES_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -481,12 +482,12 @@ unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const 
     let list = std::slice::from_raw_parts(begin, n);
     let theirs: Vec<u32> = list.iter().copied().filter(|&id| id < FIRST_ID).collect();
     // Only when Evi's badges are in play (as on desktop): a Discord-only save leaves evi.rest alone
-    let doc = DOC.read().ok().and_then(|g| g.clone());
+    let doc = DOC.read().unwrap_or_else(|e| e.into_inner()).clone();
     let me = crate::discord::me();
     let has_ours = me.as_ref().zip(doc.as_ref()).is_some_and(|(me, d)| d.pointer(&format!("/users/{me}")).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
     if let (Some(doc), true) = (doc.as_ref(), has_ours || theirs.len() != n) {
         let prefs = to_prefs(list, hidden, &keys_by_number(doc));
-        let mut p = PENDING.lock().unwrap();
+        let mut p = lock(&PENDING);
         if hidden { p.1 = Some(prefs) } else { p.0 = Some(prefs) }
         drop(p);
         send_soon();
@@ -761,7 +762,7 @@ fn with_directory(json: &[u8], asked: u64, me: Option<String>, now: u64) -> Opti
     let mine = me.as_deref() == Some(user.as_str());
     // Don't hold the badge list across plugin calls
     let plugins = by_plugins(&user);
-    let g = DOC.read().ok()?;
+    let g = DOC.read().unwrap_or_else(|e| e.into_inner());
     let doc = g.as_ref().unwrap_or(&Value::Null);
     let ours = directory(doc, &user, mine, now);
     if ours.is_empty() && plugins.is_empty() {
@@ -886,7 +887,7 @@ mod tests {
 
     #[test]
     fn adds_to_the_directory_in_their_order() {
-        *DOC.write().unwrap() = Some(doc());
+        *DOC.write().unwrap_or_else(|e| e.into_inner()) = Some(doc());
         let list = br#"{"badges":[{"badge_id":1,"name":"Nitro"},{"badge_id":3,"name":"Quest"}]}"#;
         let me = Some("405352176098213888".to_string());
         let v: Value = serde_json::from_slice(&with_directory(list, ME, me.clone(), now_ms()).unwrap()).unwrap();
@@ -947,7 +948,7 @@ mod tests {
     #[test]
     #[ignore = "needs EVI_PLUGIN pointing at the people example"]
     fn profile_through_sample_dll() {
-        let _guard = crate::data::TEST_APPDATA.lock().unwrap();
+        let _guard = lock(&crate::data::TEST_APPDATA);
         let dll = std::env::var_os("EVI_PLUGIN").unwrap();
         let input = br#"{"user":{"id":"42"},"badges":[{"id":"premium"}]}"#;
         crate::plugins::load("people-example", std::path::Path::new(&dll)).unwrap();
@@ -971,7 +972,7 @@ mod tests {
             "users": {"405352176098213888": ["developer"]}
         });
         let icons = HashMap::from([("https://x/d.png".to_string(), "data:image/png;base64,AA".to_string())]);
-        *BY_USER.write().unwrap() = Some(build(&doc, &icons));
+        *BY_USER.write().unwrap_or_else(|e| e.into_inner()) = Some(build(&doc, &icons));
         let profile = br#"{"user":{"id":"405352176098213888","username":"a"},"badges":[{"id":"premium","description":"Nitro","icon":"abc"}]}"#;
         let v: Value = serde_json::from_slice(&with_badges(profile).unwrap()).unwrap();
         assert_eq!(v["badges"][0]["id"], "evi-developer");

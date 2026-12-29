@@ -682,7 +682,7 @@ unsafe fn ours(items: *const u8, len: usize) -> Vec<Vec<u64>> {
             })
             .collect();
     }
-    let mut g = ENTRIES.lock().unwrap();
+    let mut g = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for (plugin, item) in wanted {
         if !item.children.is_empty(){continue;}

@@ -11,7 +11,7 @@ use crate::discord::{self, Channel, Client, Discord};
 use crate::install::{self, VERSION};
 use crate::place::Folders;
 use crate::surface::control;
-use crate::{entries, log, update};
+use crate::{entries, log};
 
 const HELP: &str = "\
   evi settings [tab]   opens Evi's settings (plugins, themes, general, ...)
@@ -96,7 +96,8 @@ fn run(f: &Folders, ask: Ask, words: &[&str], args: &[OsString]) -> Result<Strin
         }
         Some("update") => {
             let current = install::installed(f).ok_or("Evi isn't installed. Run: evi install")?;
-            let said = update::newest(&current, beta(f))?;
+            evi_shared::update::set_folders(f.config.join("evi"), f.kept().join("updates"));
+            let said = evi_shared::update::newest(&current, beta(f))?;
             log(&format!("setup: update: {said}"));
             Ok(match install::installed(f) {
                 Some(new) if new != current => format!("Evi {new} is installed. It starts with Discord next time."),

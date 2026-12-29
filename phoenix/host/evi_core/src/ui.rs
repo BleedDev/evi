@@ -194,14 +194,14 @@ fn settings_room(window: Rect) -> (f32, f32) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Filter {
+pub(crate) enum Filter {
     All,
     Enabled,
     Disabled,
     Settings,
 }
 
-struct Undo {
+pub(crate) struct Undo {
     message: String,
     previous: Vec<(String, Option<bool>)>,
 }
@@ -414,7 +414,7 @@ impl Ui {
         }
         self.data.read_only = true;
         // Its fetches (the tab list asks /link) block once instead of loading in the background
-        crate::tabs::store::set_preview(true);
+        crate::net::set_preview(true);
     }
 
     pub fn painter(&self) -> &Painter {
@@ -436,6 +436,13 @@ impl Ui {
         } else {
             None
         }
+    }
+
+    /// For when nothing of Evi's is drawn: no frame uses up this input, and `next_frame` would ask for one forever
+    pub(crate) fn rest(&mut self) {
+        (self.clicked_any, self.released, self.pressed, self.animating) = (false, false, false, false);
+        self.input.chars.clear();
+        self.input.keys.clear();
     }
 
     pub fn hand(&self) -> bool {

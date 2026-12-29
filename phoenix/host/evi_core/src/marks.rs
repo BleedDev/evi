@@ -3,7 +3,7 @@
 //! which never waits for it: tint.rs and label.rs (Windows), rows.rs (Linux).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::log;
@@ -58,17 +58,46 @@ pub(crate) fn is_tinted(id: u64) -> bool {
     hit
 }
 
-/// Every label text ever shown, kept for good: Phoenix may hold on to a static str
-pub(crate) fn intern(s: &str) -> &'static str {
-    static SEEN: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let set = g.get_or_insert_with(HashSet::new);
-    if let Some(&k) = set.get(s) {
-        return k;
+/// The most texts kept for good, and their bytes together. An old version of a message can be
+/// thousands of bytes, so this is room for a long session's.
+const MOST_KEPT: usize = 16_384;
+const MOST_KEPT_BYTES: usize = 4 << 20;
+/// Shown in place of a text there's no room for
+pub(crate) const NO_ROOM: &str = "…";
+
+/// Texts that are never freed, up to a limit
+#[derive(Default)]
+struct Kept {
+    seen: HashSet<&'static str>,
+    bytes: usize,
+}
+
+impl Kept {
+    /// `s`, kept for good. None if it isn't kept yet and there's no room for it.
+    fn intern(&mut self, s: &str, most: usize, most_bytes: usize) -> Option<&'static str> {
+        if let Some(&k) = self.seen.get(s) {
+            return Some(k);
+        }
+        if self.seen.len() >= most || s.len() > most_bytes.saturating_sub(self.bytes) {
+            return None;
+        }
+        let k: &'static str = Box::leak(s.to_string().into_boxed_str());
+        self.bytes += k.len();
+        self.seen.insert(k);
+        Some(k)
     }
-    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
-    set.insert(k);
-    k
+}
+
+/// `s`, kept for good: Phoenix may hold on to a static str, so none is ever freed. None once there's
+/// no room for more.
+pub(crate) fn intern(s: &str) -> Option<&'static str> {
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    static FULL: AtomicBool = AtomicBool::new(false);
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Kept::default).intern(s, MOST_KEPT, MOST_KEPT_BYTES);
+    if kept.is_none() && !FULL.swap(true, Ordering::Relaxed) {
+        log("labels: no room to keep more texts; new ones show as \"…\"");
+    }
+    kept
 }
 
 /// The labels plugins want now: (message id, text, tooltip)
@@ -85,9 +114,11 @@ pub fn set_labels(labels: Vec<(u64, String, String)>) {
     }
     let mut v: Vec<(u64, Label)> = by_id
         .into_iter()
-        .map(|(id, (t, tip))| {
+        .filter_map(|(id, (t, tip))| {
             let (t, tip) = (t.trim(), tip.trim_end());
-            (id, ((!t.is_empty()).then(|| intern(t)), intern(if tip.trim().is_empty() { t } else { tip })))
+            let text = (!t.is_empty()).then(|| intern(t).unwrap_or(NO_ROOM));
+            let tip = if tip.trim().is_empty() { text } else { intern(tip).or(text) };
+            Some((id, (text, tip?)))
         })
         .collect();
     v.sort_unstable_by_key(|e| e.0);
@@ -136,7 +167,9 @@ pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
             continue;
         }
         let tip = tip.trim_end();
-        let entry = (intern(&text), intern(if tip.trim().is_empty() { &text } else { tip }), formatted);
+        let text = intern(&text).unwrap_or(NO_ROOM);
+        let tip = if tip.trim().is_empty() { text } else { intern(tip).unwrap_or(text) };
+        let entry = (text, tip, formatted);
         match v.last_mut() {
             Some((last, lines)) if *last == id => lines.push(entry),
             _ => v.push((id, vec![entry])),
@@ -211,7 +244,7 @@ pub(crate) fn as_marker(line: Shown) -> (String, &'static str) {
 /// Notes as Phoenix's markers, a line and its tooltip each
 #[cfg(any(test, not(windows)))]
 pub(crate) fn drawn(lines: &[NoteLine]) -> Vec<(&'static str, &'static str)> {
-    shown(lines).into_iter().map(as_marker).map(|(text, tip)| (intern(&text), tip)).collect()
+    shown(lines).into_iter().map(as_marker).map(|(text, tip)| (intern(&text).unwrap_or(NO_ROOM), tip)).collect()
 }
 
 /// Two Rust Strings (cap, ptr, len) as Phoenix reads them in an "(edited)" marker's pair: the tooltip,
@@ -243,6 +276,29 @@ pub(crate) static TESTS: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
 
+    #[test]
+    fn kept_texts_are_shared_and_limited() {
+        let mut kept = super::Kept::default();
+        let a = kept.intern("one", 3, 10).unwrap();
+        // The same text is the same str, kept once
+        assert!(std::ptr::eq(a, kept.intern(&String::from("one"), 3, 10).unwrap()));
+        assert_eq!((kept.seen.len(), kept.bytes), (1, 3));
+        // Too many bytes together, then as many as fit
+        assert_eq!(kept.intern("12345678", 3, 10), None);
+        assert_eq!((kept.seen.len(), kept.bytes), (1, 3));
+        assert_eq!(kept.intern("1234567", 3, 10), Some("1234567"));
+        assert_eq!(kept.intern("x", 3, 10), None);
+        // Too many texts, however short
+        assert_eq!(kept.intern("", 3, 10), Some(""));
+        for i in 0..100 {
+            assert_eq!(kept.intern(&format!("more {i}"), 3, usize::MAX), None);
+        }
+        assert_eq!((kept.seen.len(), kept.bytes), (3, 10));
+        // What's kept is still found when it's full
+        assert!(std::ptr::eq(a, kept.intern("one", 3, 10).unwrap()));
+    }
+
+    /// Writes the cave for a made-up layout to %TEMP%/evi_label_cave.bin (checked by disassembly)
     #[test]
     fn smol_inline_and_static() {
         let s = smol("Deleted 6:17 AM");

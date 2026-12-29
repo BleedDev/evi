@@ -13,11 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-#[path = "../../../evi_chain/src/guard.rs"]
-#[allow(dead_code)]
-mod guard;
-
-pub(super) use guard::{Pair, HEALTHY};
+use evi_shared::guard;
+pub(super) use evi_shared::guard::{Pair, HEALTHY};
 
 /// This start's file, open with its lock. Never freed, and changed in one step: Phoenix can end in a
 /// signal's handler, which can have stopped any thread anywhere, so waiting for a lock or giving memory

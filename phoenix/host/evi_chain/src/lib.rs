@@ -7,14 +7,11 @@
 //! every way of starting a process goes through) and:
 //! - Phoenix (`<Discord>\phoenix-*\Discord.exe`): made suspended, evi_core.dll (next to this DLL)
 //!   is queued to load on its first thread, then it runs. Not when it just crashed there twice in a
-//!   row (guard.rs).
+//!   row (evi_shared's guard.rs).
 //! - Another of Discord's launchers (an .exe right in `<Discord>`): the same with evi_chain.dll, so
 //!   it's followed too.
 //! - Anything else (the Electron app, its helpers): left alone.
 
+// (Only Windows has such a launcher to follow)
 #[cfg(windows)]
 mod follow;
-#[cfg_attr(not(windows), allow(dead_code))]
-pub mod guard;
-#[cfg_attr(not(windows), allow(dead_code))]
-pub mod inject;

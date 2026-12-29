@@ -18,7 +18,6 @@ use crate::{
     gpui_abi::rgb_to_hsla,
     native_rows::{
         actions::{GROUP_HOVER, THREAD_F32, ZOOM},
-        glyph_url,
         lists::{fill, px, Arena, Div, CORNER_RADII, INTO_ANY, SHARED_STR_NEW},
     },
     plugins::{
@@ -26,12 +25,11 @@ use crate::{
         services::{self, ListButton},
     },
 };
-use evi_plugin::extensions::ui::Glyph;
 use std::{
     cell::RefCell,
     mem::{transmute, MaybeUninit},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{atomic::AtomicU32, Arc},
+    sync::atomic::AtomicU32,
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -46,7 +44,7 @@ const HEIGHT_FN: usize = 0x0265_1164;
 const LINE_SITE: usize = 0x0269_a782;
 
 /// `(*mut Div, *mut Div, name, len)`: what `GROUP_HOVER` goes by
-const SET_GROUP_FN: usize = 0x0a5c_1270;
+pub(super) const SET_GROUP_FN: usize = 0x0a5c_1270;
 /// `(*mut Div, *mut Div, &ElementId)`
 const SET_ID_FN: usize = 0x0b7e_b540;
 /// `(*mut Tip, *mut Div, &SharedString, &TipHow)`
@@ -183,7 +181,7 @@ struct Drawn {
     colours: [u32; 4],
     /// What the pictures were made for
     size: u32,
-    pictures: [Arc<str>; 2],
+    pictures: [motion::Art; 2],
 }
 
 thread_local! {
@@ -197,7 +195,7 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// Between items, before the zoom (f32): Discord's setting for how close together things are
 static GAP: AtomicU32 = AtomicU32::new(0);
 
-unsafe fn zoom() -> f32 {
+pub(super) unsafe fn zoom() -> f32 {
     let thread_f32: unsafe extern "C" fn(usize) -> f32 = transmute(at(THREAD_F32));
     thread_f32(at(ZOOM))
 }
@@ -219,7 +217,7 @@ unsafe fn look() -> usize {
                 drawn.push(had.swap_remove(i));
                 continue;
             }
-            let picture = |argb| glyph_url(&Glyph { image: button.image.clone(), argb: Some(argb), fallback: None }, PICTURE * zoom);
+            let picture = |argb| motion::art(&button.image, button.owner(), argb, PICTURE * zoom);
             if let (Some(resting), Some(hovered)) = (picture(colours[1]), picture(colours[3])) {
                 drawn.push(Drawn { button, colours, size, pictures: [resting, hovered] });
             }
@@ -303,14 +301,14 @@ unsafe fn buttons(room: usize) -> Vec<[u64; 4]> {
 }
 
 /// What one of Phoenix's functions makes of a div, which is moved into it
-unsafe fn made(f: impl FnOnce(*mut Div)) -> Div {
+pub(super) unsafe fn made(f: impl FnOnce(*mut Div)) -> Div {
     let mut out = MaybeUninit::<Div>::uninit();
     f(out.as_mut_ptr());
     out.assume_init()
 }
 
 /// `div`, and what of its style changes while the mouse is on the group of that name
-unsafe fn hovering(mut div: Div, name: &str, argb: u32, change: impl FnOnce(*mut u8)) -> Div {
+pub(super) unsafe fn hovering(mut div: Div, name: &str, argb: u32, change: impl FnOnce(*mut u8)) -> Div {
     let group_hover: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize, u32) -> *mut Div = transmute(at(GROUP_HOVER));
     // (RGBA, red in the highest byte)
     let mut div = made(|out| { group_hover(out, &mut div, name.as_ptr(), name.len(), argb.rotate_left(8)); });
@@ -322,13 +320,13 @@ unsafe fn hovering(mut div: Div, name: &str, argb: u32, change: impl FnOnce(*mut
     div
 }
 
-unsafe fn corners(style: *mut u8, radius: f32) {
+pub(super) unsafe fn corners(style: *mut u8, radius: f32) {
     for corner in 0..4 {
         px(style, CORNER_RADII + 8 * corner, radius);
     }
 }
 
-unsafe fn opacity(style: *mut u8, value: f32) {
+pub(super) unsafe fn opacity(style: *mut u8, value: f32) {
     style.add(OPACITY).cast::<[u32; 2]>().write([1, value.to_bits()]);
 }
 
@@ -342,14 +340,14 @@ unsafe fn button(arena: &Arena, d: &Drawn, name: &'static str, zoom: f32) -> [u6
     fill(s, argb_hsla(back));
     let mut circle = hovering(circle, name, back_hovered, |s| corners(s, side * 0.3));
     // One over the other: a picture can't change its colour, so one goes as the other comes
-    for (url, [resting, hovered]) in d.pictures.iter().zip([[1.0, 0.0], [0.0, 1.0]]) {
+    for (art, [resting, hovered]) in d.pictures.iter().zip([[1.0, 0.0], [0.0, 1.0]]) {
         let mut layer = arena.cell(picture, picture);
         let s = arena.style_mut(&mut layer);
         *s.add(0x275) = 1; // Position::Absolute
         px(s, 0x1c8, (side - picture) / 2.0);
         px(s, 0x1e0, (side - picture) / 2.0);
         opacity(s, resting);
-        arena.push_image((&mut layer as *mut Div).cast(), url);
+        arena.child((&mut layer as *mut Div).cast(), &mut art.icon(arena));
         let mut layer = hovering(layer, name, 0, |s| opacity(s, hovered));
         arena.child((&mut circle as *mut Div).cast(), &mut layer);
     }
@@ -359,6 +357,9 @@ unsafe fn button(arena: &Arena, d: &Drawn, name: &'static str, zoom: f32) -> [u6
     flex_none(s);
     *s.add(0x27d) = 5; // CursorStyle::PointingHand
     arena.child((&mut whole as *mut Div).cast(), &mut circle);
+    for art in &d.pictures {
+        art.follow(arena, &mut whole);
+    }
     let button = d.button.clone();
     attach_mouse_up(&mut whole, Box::new(move |_| button.press()));
     let set_group: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize) -> *mut Div = transmute(at(SET_GROUP_FN));

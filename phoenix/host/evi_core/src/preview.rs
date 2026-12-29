@@ -62,7 +62,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         Ui::new(painter, tokens)
     };
     if matches!(page, "row" | "counter" | "settings") {
-        // "settings": any plugin's page, called EVI_PLUGIN_NAME
+        // "settings": the page of any plugin, its DLL at EVI_PLUGIN, titled EVI_PLUGIN_NAME ("Plugin" without)
         let name = match page {
             "row" => "Row inspector".to_string(),
             "counter" => "Message counter".to_string(),
@@ -74,7 +74,7 @@ pub unsafe fn render(img: &Image, theme: &str, page: &'static str, tab: usize, s
         });
         ui.open_dialog(crate::ui::Dialog::Settings(people::ID.into()));
     } else if page == "chat" {
-        preview_plugin();
+        preview_plugin()?;
     } else if page == "card" {
         // Drawn below
     } else if page == "notices" {
@@ -289,11 +289,11 @@ fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The chat preview's plugin: the DLL at EVI_PLUGIN (message_logger.dll by default), fed a few
-/// gateway events so it has something to mark
-fn preview_plugin() {
-    let dll = std::env::var("EVI_PLUGIN").unwrap_or_else(|_| r"C:\Users\Public\evi-phoenix\plugins\tgt\release\message_logger.dll".into());
-    crate::plugins::load("preview", std::path::Path::new(&dll)).expect("plugin");
+/// The chat preview's plugin: the DLL at EVI_PLUGIN (Message Logger's, say), fed a few gateway
+/// events so it has something to mark
+fn preview_plugin() -> Result<(), String> {
+    let dll = std::env::var_os("EVI_PLUGIN").ok_or("Set EVI_PLUGIN to a plugin's DLL, such as Message Logger's")?;
+    crate::plugins::load("preview", Path::new(&dll))?;
     crate::plugins::sync_preview("preview", r#"{}"#);
     for e in [
         r#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"111"}}}"#,
@@ -307,6 +307,7 @@ fn preview_plugin() {
     ] {
         crate::plugins::gateway(&mut e.as_bytes().to_vec());
     }
+    Ok(())
 }
 
 /// The tree in the JSON file at EVI_POPUP, over an icon in the middle

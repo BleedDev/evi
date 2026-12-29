@@ -1,5 +1,6 @@
-//! Platform icons from Discord's client_status. The preview supplies its own presences.
-use evi_plugin::extensions::{ui::{Decorate, Glyph, Piece, Rendered}, Event, Handle, Reply, Resource};
+//! Platform icons from Discord's client_status beside people's names, and a popup over them. The preview supplies
+//! its own presences.
+use evi_plugin::extensions::{ui::{Decorate, Glyph, Node, Piece, Rendered, TextStyle, Widget}, Event, Handle, Reply, Resource};
 use evi_plugin::{Evi, Place, Plugin};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, RwLock, TryLockError}};
@@ -23,7 +24,7 @@ impl Clients {
             (&self.console, "Console", "M6 5h12l3 3 2 11-2 2-6-5H9l-6 5-2-2L3 8z M6 8v2H4v2h2v2h2v-2h2v-2H8V8z M14 10v2h2v-2z M17 8v2h2V8z"),
             (&self.web, "Web", "M1 2h22v20H1z M3 8v12h18V8z M3 4v2h2V4z M7 4v2h2V4z"),
         ];
-        let pieces = devices.into_iter().filter_map(|(status, label, path)| {
+        let pieces = devices.iter().filter_map(|(status, label, path)| {
             let tint = match status.as_str() {
                 "online" => 0xff43be83,
                 "idle" => 0xffefb541,
@@ -31,9 +32,15 @@ impl Clients {
                 _ => return None,
             };
             let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="{path}"/></svg>"#);
-            Some(Piece { text: label.into(), icons: vec![Glyph::svg(svg, Some(tint))], ..Piece::default() })
+            Some(Piece { text: label.to_string(), icons: vec![Glyph::svg(svg, Some(tint))], ..Piece::default() })
         }).collect();
-        Rendered { pieces, ..Rendered::default() }
+        let shown: Vec<_> = devices.iter().filter(|(status, ..)| !status.is_empty()).collect();
+        // Replaces the icons' tooltips, which an Evi without `Feature::RowPopups` shows
+        let popup = (!shown.is_empty()).then(|| {
+            let line = |(status, label, _): &&(&String, &str, &str)| Node::new(0, Widget::Text { value: format!("{label}: {status}"), style: TextStyle::Body, rgb: None });
+            Node::column(0).gap(4.0).children(shown.iter().map(line))
+        });
+        Rendered { pieces, popup, ..Rendered::default() }
     }
 }
 

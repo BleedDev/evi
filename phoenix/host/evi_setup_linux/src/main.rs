@@ -14,14 +14,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod place;
 
-/// evi_core's own updater
-#[cfg(target_os = "linux")]
-#[path = "../../evi_core/src/update.rs"]
-#[allow(dead_code)]
-mod update;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod surface;
+/// What that has from evi_core
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod host {
@@ -30,26 +26,11 @@ mod host {
     }
 }
 
-/// What those two have from evi_core
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-mod data {
-    /// Where Evi's settings are
-    pub fn dir() -> std::path::PathBuf {
-        crate::place::Folders::here().map(|f| f.config.join("evi")).unwrap_or_default()
-    }
-}
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod sys {
     pub(crate) fn evi_local() -> Option<std::path::PathBuf> {
         crate::place::Folders::here().ok().map(|f| f.kept())
-    }
-}
-#[cfg(target_os = "linux")]
-mod rest {
-    pub fn sha256(bytes: &[u8]) -> String {
-        ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 /// A line in Evi's log

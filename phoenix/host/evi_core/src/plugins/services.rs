@@ -505,6 +505,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 let mut dialog_update: Option<(String, u64, NonZeroU64, Node)> = None;
                 let mut dialog_release: Option<NonZeroU64> = None;
                 let (mut redraws, mut dms) = (false, false);
+                let mut rows = false;
                 let (mut covers, mut follows) = (false, false);
                 let ans = ctx.people.lock().map_or(Answer::Error(Error::Refused), |mut state| {
                     redraws = redraws_phoenix(&state.registry, &call);
@@ -517,6 +518,7 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     if shifts(&state.registry, &call) {
                         ctx.moved();
                     }
+                    rows = state.registry.outdates_a_row(&call);
                     match &call {
                         Call::Update { id, resource: Resource::View { at: Mount::Dialog { id: dialog_id } | Mount::Popout { id: dialog_id } | Mount::Card { id: dialog_id, .. }, root } } => {
                             dialog_update = Some((dialog_id.clone(), state.scope.0, *id, root.clone()));
@@ -545,6 +547,10 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                     }
                     if let Some(key) = dialog_release {
                         crate::ui::dialogs::release_mount(&ctx.id, key);
+                    }
+                    // Not at once: plugins hear of an event before Phoenix does, and these may come by the dozen
+                    if rows {
+                        crate::redraw::soon();
                     }
                     refresh_frames((covers, follows));
                 }

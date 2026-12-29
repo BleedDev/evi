@@ -471,6 +471,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
     let mut over_unseen: Option<Instant> = None;
     // What's open over a plugin's icon in one of Phoenix's rows
     let mut row_tip: Option<(crate::native_rows::tips::Spot, crate::plugins::people::Popup)> = None;
+    let mut tip_missing = false;
     loop {
         followed = false;
         {
@@ -494,6 +495,10 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             }
             for t in [over_idle.map(|t| t + KEEP_CANVAS), over_unseen.map(|t| t + OVER_WITHIN)].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+            }
+            // The plugin was busy when the mouse came, and nothing else asks it again
+            if tip_missing {
+                wait = wait.min(Duration::from_millis(100));
             }
             // A pop-up's clock running out (notices.rs)
             for d in [ui.notices_wait(), ui.cards_wait()].into_iter().flatten() {
@@ -592,6 +597,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
             // The plugin was busy for a moment: what it said last stays
             None => row_tip.take().filter(|(s, _)| s.tag == spot.tag).map(|(_, popup)| (spot, popup)),
         });
+        tip_missing = tip.is_some() && row_tip.is_none();
         if open.is_some() || closing.is_some() || chat_dialog && !crate::ui::plugin_windows::any() {
             crate::native_rows::person_menu::close();
         }

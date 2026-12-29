@@ -642,6 +642,7 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
         // A window can have two targets: draw on the topmost one (above Phoenix's content), else the newest
         let pick = target.and_then(|h| layers.iter().enumerate().filter(|(_, l)| l.hwnd == h).max_by_key(|(i, l)| (l.topmost, *i)).map(|(i, _)| i));
         let Some(layer) = pick.map(|i| &mut layers[i]) else {
+            ui.rest();
             crate::cover::drawing(crate::cover::Drawn::Nothing);
             *PANE.lock().unwrap() = None;
             continue;

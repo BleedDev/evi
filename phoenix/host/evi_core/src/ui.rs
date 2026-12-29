@@ -429,6 +429,13 @@ impl Ui {
         }
     }
 
+    /// For when nothing of Evi's is drawn: no frame uses up this input, and `next_frame` would ask for one forever
+    pub(crate) fn rest(&mut self) {
+        (self.clicked_any, self.released, self.pressed, self.animating) = (false, false, false, false);
+        self.input.chars.clear();
+        self.input.keys.clear();
+    }
+
     pub fn hand(&self) -> bool {
         self.hand
     }

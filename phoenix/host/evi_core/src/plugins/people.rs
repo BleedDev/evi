@@ -252,9 +252,10 @@ pub(super) unsafe fn send(vt: *const Vtable, event: &Event) -> Reply {
 unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64, about: About) -> Option<Kept> {
     if !covers((*vt).size, offset_of!(Vtable, extension), size_of::<usize>()) { return None; }
     let (pending, scope) = {
-        let state = ctx.people.try_lock().ok()?;
+        let mut state = crate::try_lock(&ctx.people)?;
         if !state.current() { return None; }
         let (item, author) = match about { About::Person => (user, None), About::Message(message) => (message, Some(user)) };
+        state.registry.draws(id, item);
         match state.registry.render(id, item, author).ok()? {
             Render::Cached(value) => return Some(value.clone()),
             Render::Request(pending) => (pending, state.scope),
@@ -270,7 +271,7 @@ unsafe fn render(ctx: &HostCtx, vt: *const Vtable, id: NonZeroU64, user: u64, ab
         value.popup = None;
     }
     let value = Kept::from(value);
-    let mut state = ctx.people.try_lock().ok()?;
+    let mut state = crate::try_lock(&ctx.people)?;
     (state.current() && state.scope == scope && state.registry.remember(pending, value.clone())).then_some(value)
 }
 
@@ -288,7 +289,7 @@ unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, as
         }
     }
     let (scope, jobs) = {
-        let Ok(state) = ctx.people.try_lock() else { return };
+        let Some(state) = crate::try_lock(&ctx.people) else { return };
         (state.scope, state.decorators(asked, native_badges))
     };
     for (id, about, slot) in jobs {
@@ -313,7 +314,7 @@ unsafe fn append(row: &mut InlineRow<Mark>, ctx: &HostCtx, vt: *const Vtable, as
 
 /// The tag a decorator is still registered under
 fn heard_by(ctx: &HostCtx, click: Click) -> Option<u32> {
-    let state = ctx.people.lock().ok()?;
+    let state = crate::lock(&ctx.people);
     if state.scope != click.scope || !state.current() { return None; }
     let found = state.registry.entries().find_map(|(key, tag, r)| (key == click.key && matches!(r, Resource::Decorator { .. })).then_some(tag));
     found
@@ -361,7 +362,7 @@ fn each(asked: Asked, caller: Option<&HostCtx>, mut add: impl FnMut(&super::Load
     let _reset = Reset;
     for l in loaded.iter() {
         if caller.is_some_and(|ctx| std::ptr::eq(ctx, &*l.ctx)) { continue; }
-        if !l.ctx.people.try_lock().is_ok_and(|s| s.current()) { continue; }
+        if !crate::try_lock(&l.ctx.people).is_some_and(|s| s.current()) { continue; }
         let Some((_call, vt)) = l.enter() else { continue };
         add(l, vt);
     }

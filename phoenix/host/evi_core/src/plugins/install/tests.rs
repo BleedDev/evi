@@ -202,7 +202,8 @@ fn an_update_leaves_only_the_new_file() {
     assert_eq!(get("swapped", &publish(&at, &files, "swapped", "1.1.0", &two)), Ok(false));
     let folder = plugins::dir().join("swapped");
     // Two installs that were stopped: one just now, maybe still going
-    for (name, hours) in [("old.tmp", 2), ("new.tmp", 0)] {
+    let one = format!("swapped-1.0.0-{}.{}", &sha256(&library("one"))[..8], crate::sys::LIBRARY);
+    for (name, hours) in [("old.tmp", 2), ("new.tmp", 0), (&*one, 1)] {
         let f = std::fs::File::create(folder.join(name)).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
     }

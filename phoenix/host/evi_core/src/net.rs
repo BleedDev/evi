@@ -57,16 +57,17 @@ impl Kind {
 
 // ---- agents -----------------------------------------------------------------------------------------
 
-/// The agent for most requests. One for all of them, so connections are kept and used again
+/// The agent for most requests. No connection is kept for the next one: after sleep or on another network
+/// it may be half open, and the request would fail or hang on it (a plugin evi.rest pulled would run on)
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("Evi-Phoenix").build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).max_idle_connections(0).user_agent("Evi-Phoenix").build())
 }
 
 /// The one for what Phoenix's start waits on: it gives up after a few seconds
 pub(crate) fn agent_fast() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).user_agent("Evi-Phoenix").build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).max_idle_connections(0).user_agent("Evi-Phoenix").build())
 }
 
 // ---- evi.rest ---------------------------------------------------------------------------------------

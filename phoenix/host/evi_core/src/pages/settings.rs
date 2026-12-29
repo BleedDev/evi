@@ -216,28 +216,35 @@ pub fn start() {
         let _ = WORKER.set(std::thread::current());
         let mut window: Option<isize> = None;
         loop {
-            if window.is_none_or(|w| !unsafe { IsWindow(HWND(w as _)) }.as_bool()) {
-                window = main_window();
-                if let Some(w) = window {
-                    crate::frame::new_window();
-                    crate::log(&format!("pages: Phoenix's window is {w:#x}"));
-                }
-                *lock(&MAIN) = window;
-            }
-            if ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
-                crate::discord::refresh_panel();
-            }
-            let settings = settings_open();
-            let front = window.filter(|w| !settings && *w == unsafe { GetForegroundWindow() }.0 as isize);
-            crate::plugins::services::gestures::dispatch(front);
-            // What plugins mark in the chat: Phoenix draws it (tint.rs, label.rs). A plugin's
-            // `refresh` wakes this
-            if crate::plugins::marks_due() {
-                crate::plugins::hand_over_marks(false);
-            }
-            std::thread::park_timeout(Duration::from_millis(if settings { 50 } else { 150 }));
+            // One round that panics (lib.rs says so in the log) mustn't end every round after it
+            let round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| round(&mut window)));
+            std::thread::park_timeout(round.unwrap_or(Duration::from_secs(5)));
         }
     });
+}
+
+/// What the worker does each time; returns how long until the next
+fn round(window: &mut Option<isize>) -> Duration {
+    if window.is_none_or(|w| !unsafe { IsWindow(HWND(w as _)) }.as_bool()) {
+        *window = main_window();
+        if let Some(w) = *window {
+            crate::frame::new_window();
+            crate::log(&format!("pages: Phoenix's window is {w:#x}"));
+        }
+        *lock(&MAIN) = *window;
+    }
+    if ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
+        crate::discord::refresh_panel();
+    }
+    let settings = settings_open();
+    let front = window.filter(|w| !settings && *w == unsafe { GetForegroundWindow() }.0 as isize);
+    crate::plugins::services::gestures::dispatch(front);
+    // What plugins mark in the chat: Phoenix draws it (tint.rs, label.rs). A plugin's
+    // `refresh` wakes this
+    if crate::plugins::marks_due() {
+        crate::plugins::hand_over_marks(false);
+    }
+    Duration::from_millis(if settings { 50 } else { 150 })
 }
 
 #[cfg(test)]

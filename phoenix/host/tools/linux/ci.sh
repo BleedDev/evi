@@ -13,7 +13,7 @@ step() { echo; echo "== $*"; }
 step tests
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/evi-linux/targets/ci}
 mkdir -p "$CARGO_TARGET_DIR"
-bash "$here/build.sh" test --release -p evi_core -p evi_chain -p evi_linux -p evi_setup_linux
+bash "$here/build.sh" test --release -p evi_core -p evi_shared -p evi_chain -p evi_linux -p evi_setup_linux
 
 # For the oldest system Phoenix runs on. Paths in panic messages would say where it was built
 step 'release build'

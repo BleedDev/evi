@@ -640,14 +640,17 @@ fn sync_locked(settings: &Value) {
 }
 
 /// Deletes DLLs an update replaced, once nothing has them loaded (a locked one waits for next time), and
-/// what an install that was stopped left
+/// what an install that was stopped left. One just written stays: its manifest, which comes after it, may
+/// not name it yet
 fn sweep(installed: &[Installed]) {
     for p in installed {
         let Some(folder) = p.dll.parent() else { continue };
         let Ok(entries) = std::fs::read_dir(folder) else { continue };
         for e in entries.flatten() {
             let f = e.path();
-            if (f != p.dll && f.extension().is_some_and(|x| x.eq_ignore_ascii_case(sys::LIBRARY))) || install::left_over(&f) {
+            let new = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |d| d < Duration::from_secs(60)));
+            let old = f != p.dll && f.extension().is_some_and(|x| x.eq_ignore_ascii_case(sys::LIBRARY));
+            if old && !new() || install::left_over(&f) {
                 let _ = std::fs::remove_file(&f);
             }
         }

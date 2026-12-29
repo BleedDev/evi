@@ -102,28 +102,31 @@ pub fn start() {
         #[cfg(target_os = "macos")]
         let mut tended = None;
         loop {
-            if super::ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
-                crate::discord::refresh_panel();
-            }
-            crate::plugins::services::gestures::dispatch(None);
-            crate::plugins::services::appearance::flush_phoenix();
-            if crate::plugins::marks_due() {
-                crate::plugins::hand_over_marks(false);
-            }
-            // Nobody sees a pop-up in a closed window
-            // (the Mac has no notices of Evi's yet: they wait for the window)
-            #[cfg(target_os = "linux")]
-            if !surface::shown() {
-                for (title, body) in crate::notices::unseen() {
-                    crate::sys::notify(&title, &body);
+            // One round that panics (lib.rs says so in the log) mustn't end every round after it
+            let round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if super::ACCOUNT_CHANGED.swap(false, Ordering::AcqRel) {
+                    crate::discord::refresh_panel();
                 }
-            }
-            #[cfg(target_os = "macos")]
-            if tended.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2)) {
-                tended = Some(Instant::now());
-                surface::cocoa::tend();
-            }
-            std::thread::park_timeout(Duration::from_millis(150));
+                crate::plugins::services::gestures::dispatch(None);
+                crate::plugins::services::appearance::flush_phoenix();
+                if crate::plugins::marks_due() {
+                    crate::plugins::hand_over_marks(false);
+                }
+                // Nobody sees a pop-up in a closed window
+                // (the Mac has no notices of Evi's yet: they wait for the window)
+                #[cfg(target_os = "linux")]
+                if !surface::shown() {
+                    for (title, body) in crate::notices::unseen() {
+                        crate::sys::notify(&title, &body);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if tended.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2)) {
+                    tended = Some(Instant::now());
+                    surface::cocoa::tend();
+                }
+            }));
+            std::thread::park_timeout(if round.is_ok() { Duration::from_millis(150) } else { Duration::from_secs(5) });
         }
     });
 }

@@ -1061,7 +1061,7 @@ fn api_error(e: ureq::Error) -> String {
 
 fn api_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("Evi-Phoenix").build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).max_idle_connections(0).user_agent("Evi-Phoenix").build())
 }
 
 /// GET /link: whether this install is linked to an account

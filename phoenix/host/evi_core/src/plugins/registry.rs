@@ -13,7 +13,17 @@ use std::{collections::{BTreeMap, HashMap}, mem::discriminant, num::NonZeroU64, 
 const MAX_RENDERED: usize = 4096;
 const EVICT_BATCH: usize = 1024;
 
-struct Entry { tag: u32, resource: Resource, rev: u64 }
+/// More rows than one place shows at once
+const MOST_ROWS: usize = 128;
+
+struct Entry {
+    tag: u32,
+    resource: Resource,
+    rev: u64,
+    /// The rows Phoenix last drew with it, the latest last. By their number and not by time: GPUI shows a row
+    /// again and again without drawing it anew
+    drawn: Vec<u64>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -73,13 +83,22 @@ impl Registry {
         self.entries.iter().map(|(&id, e)| (id, e.tag, &e.resource))
     }
 
-    /// Whether a drawn row has an answer that this makes out of date. One without an icon has an answer too
+    /// Phoenix draws a row this decorates, whether it gets an icon or not
+    pub(crate) fn draws(&mut self, id: NonZeroU64, item: u64) {
+        let Some(Entry { drawn, .. }) = self.entries.get_mut(&id) else { return };
+        if let Some(i) = drawn.iter().position(|d| *d == item) {
+            drawn.remove(i);
+        } else if drawn.len() == MOST_ROWS {
+            drawn.remove(0);
+        }
+        drawn.push(item);
+    }
+
+    /// Whether a row that may be on the screen is out of date with this. Answers are kept for far more rows,
+    /// and Phoenix's whole window is drawn again for it
     pub(crate) fn outdates_a_row(&self, call: &Call) -> bool {
         let Call::Invalidate { id, item } = call else { return false };
-        match item {
-            Some(item) => self.rendered.contains_key(&(*id, *item)),
-            None => self.rendered.keys().any(|(k, _)| k == id),
-        }
+        self.entries.get(id).is_some_and(|e| item.map_or(!e.drawn.is_empty(), |item| e.drawn.contains(&item)))
     }
 
     pub(crate) fn clear_rendered(&mut self) {
@@ -114,7 +133,7 @@ impl Registry {
                     return Answer::Error(Error::Refused);
                 };
                 self.next_id = next.get();
-                self.entries.insert(next, Entry { tag, resource, rev: 0 });
+                self.entries.insert(next, Entry { tag, resource, rev: 0, drawn: Vec::new() });
                 Answer::Registered(next)
             }
             Call::Update { id, resource } => {
@@ -139,6 +158,8 @@ impl Registry {
                 }
                 match item {
                     Some(item) => {
+                        // Once is enough until it's drawn again
+                        entry.drawn.retain(|d| *d != item);
                         self.rendered.remove(&(id, item));
                         if !self.item_rev.contains_key(&(id, item)) && self.item_rev.len() >= MAX_RENDERED {
                             self.item_rev.clear();
@@ -149,6 +170,7 @@ impl Registry {
                     }
                     None => {
                         entry.rev = entry.rev.wrapping_add(1);
+                        entry.drawn.clear();
                         self.clear_entry_cache(id);
                     }
                 }
@@ -260,6 +282,34 @@ mod tests {
         assert!(reg.remember(b1, Kept::default()));
         assert!(matches!(reg.render(a, 20, None).unwrap(), Render::Cached(_)));
         assert!(matches!(reg.render(b, 10, None).unwrap(), Render::Cached(_)));
+    }
+
+    #[test]
+    fn only_rows_drawn_lately_are_out_of_date() {
+        let mut reg = Registry::default();
+        let Answer::Registered(a) = reg.apply(decorator(1, Place::DmList), |_| true) else { panic!() };
+        let Answer::Registered(b) = reg.apply(decorator(2, Place::MemberList), |_| true) else { panic!() };
+        let one = |id, item| Call::Invalidate { id, item: Some(item) };
+        let all = |id| Call::Invalidate { id, item: None };
+        assert!(!reg.outdates_a_row(&one(a, 1)) && !reg.outdates_a_row(&all(a)));
+        reg.draws(a, 1);
+        for item in 2..=MOST_ROWS as u64 {
+            reg.draws(a, item);
+            reg.draws(a, 1);
+        }
+        for item in 0..1000 {
+            reg.draws(b, item);
+        }
+        assert!(reg.outdates_a_row(&one(a, 1)) && reg.outdates_a_row(&one(a, 2)), "other places' rows don't count");
+        assert!(!reg.outdates_a_row(&one(b, 1)) && reg.outdates_a_row(&one(b, 999)), "scrolled away long ago");
+        reg.draws(a, 5000);
+        assert!(!reg.outdates_a_row(&one(a, 2)) && reg.outdates_a_row(&one(a, 1)), "the one drawn longest ago goes");
+        assert_eq!(reg.apply(one(a, 1), |_| true), Answer::Ok);
+        assert!(!reg.outdates_a_row(&one(a, 1)), "until it's drawn again");
+        reg.draws(a, 1);
+        assert!(reg.outdates_a_row(&one(a, 1)));
+        assert_eq!(reg.apply(all(a), |_| true), Answer::Ok);
+        assert!(!reg.outdates_a_row(&all(a)) && reg.outdates_a_row(&all(b)));
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub(crate) mod motion {
     }
 
     pub(crate) fn drawn(_spots: Vec<Spot>) {}
+
+    pub(crate) fn forget(_strips: &[u32]) {}
 }
 
 macro_rules! off {

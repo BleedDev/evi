@@ -160,8 +160,7 @@ pub(crate) fn strip_url(svgs: &[String], argb: u32, size: f32) -> Option<Arc<str
     let mut strip = Pixmap::new(side * svgs.len() as u32, side)?;
     let row = strip.width() as usize * 4;
     for (i, svg) in svgs.iter().enumerate() {
-        let glyph = evi_plugin::extensions::ui::Glyph::svg(svg.as_str(), Some(argb));
-        let picture = shrink(&Mark::glyph(&glyph, "")?.pixels, side)?;
+        let picture = shrink(&Mark::unkept(svg, argb)?, side)?;
         if (picture.width(), picture.height()) != (side, side) {
             return None;
         }

@@ -17,6 +17,9 @@ const ALPHA: f32 = 19.0 / 255.0;
 /// As the frame shows it: less than one step of an 8-bit colour
 pub(crate) const UNSEEN: f32 = 1.0 / 1024.0;
 const TAGS: usize = 1 << 16;
+/// How many of those pieces get. A plugin may register its line anew all the time, and people's icons mustn't
+/// run out for it
+const PIECES: usize = 1 << 12;
 /// A click sooner than this after the icon came or moved was meant for what was there before
 const STEADY: Duration = Duration::from_millis(500);
 /// How long the popup waits for the mouse to come over from its icon
@@ -64,6 +67,9 @@ struct Tags {
     by_piece: HashMap<Piece, u32>,
     by_moving: HashMap<Piece, [u32; 2]>,
     all: Vec<Tagged>,
+    /// How many pieces were given, and those of pieces that are gone
+    pieces: usize,
+    spare: Vec<u32>,
 }
 
 impl Tags {
@@ -72,7 +78,46 @@ impl Tags {
             return 0;
         }
         self.all.push(tagged);
+        ANY.store(true, Ordering::Relaxed);
         self.all.len() as u32
+    }
+
+    fn add_piece(&mut self, tagged: Tagged) -> u32 {
+        if let Some(tag) = self.spare.pop() {
+            self.all[tag as usize - 1] = tagged;
+            return tag;
+        }
+        if self.pieces == PIECES {
+            return 0;
+        }
+        let tag = self.add(tagged);
+        self.pieces += usize::from(tag != 0);
+        tag
+    }
+
+    fn has_room(&self, pieces: usize) -> bool {
+        self.spare.len() + PIECES - self.pieces >= pieces
+    }
+
+    /// The tags that were for pieces which are gone: other pieces get them
+    fn take_back(&mut self, there: impl Fn(&Piece) -> bool) -> Vec<u32> {
+        let mut gone = Vec::new();
+        self.by_piece.retain(|piece, tag| {
+            let stays = there(piece);
+            if !stays {
+                gone.push(*tag);
+            }
+            stays
+        });
+        self.by_moving.retain(|piece, both| {
+            let stays = there(piece);
+            if !stays {
+                gone.extend(*both);
+            }
+            stays
+        });
+        self.spare.extend(&gone);
+        gone
     }
 }
 
@@ -109,11 +154,33 @@ struct Clicks {
     at: (i32, i32),
 }
 
+/// Whether anything was ever given a tag: until then a frame has none to look for
+static ANY: AtomicBool = AtomicBool::new(false);
 static ICONS: LazyLock<Mutex<Tags>> = LazyLock::new(Default::default);
 static HOVER: LazyLock<Mutex<Hover>> = LazyLock::new(Default::default);
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn any() -> bool {
+    ANY.load(Ordering::Relaxed)
+}
+
+/// With tags for that many pieces, if there can be. Those of pieces that are gone are only taken back once none
+/// are left, so most were off the screen long ago
+fn with_room(pieces: usize) -> MutexGuard<'static, Tags> {
+    let tags = locked(&ICONS);
+    if tags.has_room(pieces) {
+        return tags;
+    }
+    drop(tags);
+    // Asks plugins' own locks, so with none of these held
+    if let Some(there) = crate::plugins::services::registered() {
+        let gone = locked(&ICONS).take_back(|p| there.contains(&(p.scope, p.key)));
+        crate::native_ui::motion::forget(&gone);
+    }
+    locked(&ICONS)
 }
 
 /// 0 when there's no number left for it
@@ -131,11 +198,12 @@ pub(super) fn tag(icon: Icon) -> u32 {
 }
 
 pub(crate) fn piece_tag(piece: Piece) -> u32 {
-    let mut tags = locked(&ICONS);
-    if let Some(&tag) = tags.by_piece.get(&piece) {
+    let known = locked(&ICONS).by_piece.get(&piece).copied();
+    if let Some(tag) = known {
         return tag;
     }
-    let tag = tags.add(Tagged::Piece(piece));
+    let mut tags = with_room(1);
+    let tag = tags.add_piece(Tagged::Piece(piece));
     if tag != 0 {
         tags.by_piece.insert(piece, tag);
     }
@@ -144,14 +212,17 @@ pub(crate) fn piece_tag(piece: Piece) -> u32 {
 
 /// `Tagged::Moving` and `Tagged::Strip`
 pub(crate) fn moving_tags(piece: Piece) -> [u32; 2] {
-    let mut tags = locked(&ICONS);
-    if let Some(&both) = tags.by_moving.get(&piece) {
+    let known = locked(&ICONS).by_moving.get(&piece).copied();
+    if let Some(both) = known {
         return both;
     }
-    let both = [Tagged::Moving(piece), Tagged::Strip(piece)].map(|tagged| tags.add(tagged));
-    if !both.contains(&0) {
-        tags.by_moving.insert(piece, both);
+    let mut tags = with_room(2);
+    let both = [Tagged::Moving(piece), Tagged::Strip(piece)].map(|tagged| tags.add_piece(tagged));
+    if both.contains(&0) {
+        tags.spare.extend(both.into_iter().filter(|tag| *tag != 0));
+        return [0; 2];
     }
+    tags.by_moving.insert(piece, both);
     both
 }
 
@@ -455,6 +526,30 @@ mod tests {
         }
         assert_eq!(tag_of([0.0, 0.5, 0.0, 1.0]), None);
         assert_eq!(icon(0), None);
+    }
+
+    #[test]
+    fn pieces_that_are_gone_give_their_tags_back() {
+        let mut tags = Tags::default();
+        let piece = |key: u64| Piece { scope: 1, key: NonZeroU64::new(key).unwrap(), nth: 0 };
+        for key in 1..=PIECES as u64 - 2 {
+            let tag = tags.add_piece(Tagged::Piece(piece(key)));
+            tags.by_piece.insert(piece(key), tag);
+        }
+        assert!(tags.has_room(2) && !tags.has_room(3));
+        let moving = piece(9000);
+        let both = [Tagged::Moving(moving), Tagged::Strip(moving)].map(|t| tags.add_piece(t));
+        tags.by_moving.insert(moving, both);
+        assert!(!tags.has_room(1) && tags.add_piece(Tagged::Piece(piece(9001))) == 0);
+        let icon = Icon { user: 42, place: Place::DmList, nth: 0, click: None };
+        assert_eq!(tags.add(Tagged::Icon(icon)) as usize, PIECES + 1, "people's icons still get theirs");
+        let mut gone = tags.take_back(|p| p.key.get() > 1 && *p != moving);
+        gone.sort();
+        assert_eq!(gone, [1, both[0], both[1]]);
+        assert!(tags.has_room(3) && tags.by_moving.is_empty() && tags.by_piece.len() == PIECES - 3);
+        let again = tags.add_piece(Tagged::Piece(piece(9001)));
+        assert!(gone.contains(&again) && tags.all[again as usize - 1] == Tagged::Piece(piece(9001)));
+        assert!(tags.take_back(|_| true).is_empty() && tags.has_room(2) && !tags.has_room(3));
     }
 
     #[test]

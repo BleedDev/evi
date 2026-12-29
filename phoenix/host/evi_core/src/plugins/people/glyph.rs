@@ -140,6 +140,12 @@ impl Mark {
         Some(Self::new(pixels, tip))
     }
 
+    /// One of a moving icon's pictures. It may have nearly as many as `IMAGES` holds, so in there they'd push
+    /// out the other icons, and they're kept side by side in one anyway
+    pub(crate) fn unkept(svg: &str, argb: u32) -> Option<Pixmap> {
+        Self::rasterize(&in_theme(svg), Some(argb))
+    }
+
     fn rasterize(svg: &str, tint: Option<u32>) -> Option<Pixmap> {
         let tree = svg_tree(svg)?;
         let (w, h) = (tree.size().width(), tree.size().height());

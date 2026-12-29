@@ -39,7 +39,7 @@ for m in $remap; do RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$m"; CFLAGS="$CFLA
 export RUSTFLAGS CFLAGS
 
 step tests
-bash "$here/build.sh" test --release -p evi_core -p evi_chain -p evi_linux -p evi_setup_linux
+bash "$here/build.sh" test --release -p evi_core -p evi_shared -p evi_chain -p evi_linux -p evi_setup_linux
 
 step 'release build'
 unset EVI_PAYLOAD_DIR

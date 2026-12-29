@@ -71,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
-      - run: cargo test --release --locked -p evi_core -p evi_chain
+      - run: cargo test --release --locked -p evi_core -p evi_shared -p evi_chain
         working-directory: ${{ env.HOST }}
       - name: Hook engine, signed as Discord will be
         if: "!cancelled()"

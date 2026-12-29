@@ -276,7 +276,7 @@ fn general_take<T>(slot: &mut Option<Slot<T>>) -> Option<T> {
 
 fn general_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent("evi-app").build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).max_idle_connections(0).user_agent("evi-app").build())
 }
 
 fn general_transport(t: &ureq::Transport) -> String {

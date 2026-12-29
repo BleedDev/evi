@@ -96,6 +96,8 @@ pub(super) fn site() -> Site {
 
 struct Held {
     channel: u64,
+    /// The GPUI window it's in: a chat can be popped out as well. None until that window's frame is made
+    window: Option<usize>,
     app: *mut u8,
     text: Entity,
 }
@@ -120,15 +122,38 @@ unsafe extern "C" fn composer_prepare_hook(out: *mut c_void, pane: *mut u8, chan
         }
         let text = Composer::text(pane);
         BOXES.with_borrow_mut(|boxes| {
-            boxes.retain(|b| b.channel != channel);
+            boxes.retain(|b| b.window.is_some() || b.channel != channel);
             if boxes.len() == MOST_BOXES {
                 boxes.remove(0);
             }
-            boxes.push(Held { channel, app, text });
+            boxes.push(Held { channel, window: None, app, text });
         });
     }));
     let orig: ComposerPrepareFn = transmute(at(COMPOSER_PREPARE_FN));
     orig(out, pane, channel, cx)
+}
+
+/// A frame of this window is made, on Phoenix's UI thread. The hook can't tell the window, but GPUI builds and
+/// makes one window's frame at a time
+pub(crate) fn framed(window: usize) {
+    BOXES.with_borrow_mut(|boxes| settle(boxes, window));
+}
+
+/// The boxes built since the last frame are this window's, in place of those it had for the same chats
+fn settle(boxes: &mut Vec<Held>, window: usize) {
+    let new: Vec<u64> = boxes.iter().filter(|b| b.window.is_none()).map(|b| b.channel).collect();
+    if new.is_empty() {
+        return;
+    }
+    boxes.retain(|b| b.window != Some(window) || !new.contains(&b.channel));
+    boxes.iter_mut().filter(|b| b.window.is_none()).for_each(|b| b.window = Some(window));
+}
+
+/// A chat's boxes, the main window's first, then the latest. Plugins' buttons only take presses in the main window
+fn of_chat(boxes: &[Held], channel: u64, main: Option<usize>) -> Vec<&Held> {
+    let mut found: Vec<&Held> = boxes.iter().rev().filter(|b| b.channel == channel).collect();
+    found.sort_by_key(|b| main.is_none() || b.window != main);
+    found
 }
 
 pub(crate) type Done = Box<dyn FnOnce(Result<(), &'static str>) + Send>;
@@ -196,15 +221,18 @@ unsafe fn apply(write: &Write) -> Option<Result<(), &'static str>> {
     if open_channel() != Some(write.channel) {
         return Some(Err("another chat is open"));
     }
-    let Some((app, text)) = BOXES.with_borrow(|boxes| boxes.iter().find(|b| b.channel == write.channel).map(|b| (b.app, b.text))) else {
+    let main = crate::redraw::main_window();
+    let boxes: Vec<(*mut u8, Entity)> = BOXES.with_borrow(|boxes| of_chat(boxes, write.channel, main).into_iter().map(|b| (b.app, b.text)).collect());
+    // There's one `App` for all windows
+    let Some(&(app, _)) = boxes.first() else {
         return Some(Err("this chat has no message box"));
     };
     if App::borrowed(app) != 0 {
         return None;
     }
-    if !App::has(app, &text) {
+    let Some(text) = boxes.into_iter().map(|(_, text)| text).find(|text| App::has(app, text)) else {
         return Some(Err("this chat's message box is gone"));
-    }
+    };
     let mut changed = false;
     App::update_entity(app, &text, &mut |state, cx| {
         let before = RichText::text(state).to_vec();
@@ -325,5 +353,29 @@ impl RichText {
     /// Phoenix clamps both ends to the text, between characters and outside mentions
     unsafe fn replace(state: *mut u8, range: Range<usize>, text: &str, cx: &mut Context) {
         transmute::<usize, ReplaceFn>(at(RICH_TEXT_REPLACE_FN))(state, range.start, range.end, text.as_ptr(), text.len(), cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_goes_into_the_main_windows_box_first() {
+        const MAIN: usize = 0x1000;
+        const POPPED_OUT: usize = 0x2000;
+        let held = |id, channel| Held { channel, window: None, app: std::ptr::null_mut(), text: Entity { id, counts: std::ptr::null(), of: [0; 2] } };
+        let ids = |boxes: &[Held], main| of_chat(boxes, 7, main).iter().map(|b| b.text.id).collect::<Vec<_>>();
+        let mut boxes = vec![held(1, 7), held(2, 8)];
+        settle(&mut boxes, MAIN);
+        boxes.push(held(3, 7));
+        settle(&mut boxes, POPPED_OUT);
+        assert_eq!(ids(&boxes, Some(MAIN)), [1, 3], "though the other was built last");
+        assert_eq!(ids(&boxes, None), [3, 1]);
+        boxes.push(held(4, 7));
+        settle(&mut boxes, MAIN);
+        settle(&mut boxes, POPPED_OUT);
+        assert_eq!(ids(&boxes, Some(MAIN)), [4, 3], "in place of the one it had");
+        assert_eq!(boxes.len(), 3, "the other chat's stays");
     }
 }

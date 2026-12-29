@@ -60,8 +60,8 @@ pub(crate) fn is_tinted(id: u64) -> bool {
 
 /// The most texts kept for good, and their bytes together. An old version of a message can be
 /// thousands of bytes, so this is room for a long session's.
-const MOST_KEPT: usize = 16_384;
-const MOST_KEPT_BYTES: usize = 4 << 20;
+const MOST_KEPT: usize = 65_536;
+const MOST_KEPT_BYTES: usize = 32 << 20;
 /// Shown in place of a text there's no room for
 pub(crate) const NO_ROOM: &str = "…";
 

@@ -199,19 +199,21 @@ fn is_strip([x, y, w, h]: [f32; 4], mask: [f32; 4], [hx, hy, hw, hh]: [f32; 4], 
     near(y, hy) && near(h, hh) && near(w, hw * count as f32) && x < hx + 1.5 && x + w > hx + hw - 1.5 && mask[0] > hx - 1.5 && mask[0] + mask[2] < hx + hw + 1.5
 }
 
-/// `holes` by the tags of their pictures, `sprites` with their masks
-pub(crate) fn play(holes: &[(u32, [f32; 4])], sprites: &mut [(&mut [f32; 4], [f32; 4])]) {
+/// `holes` by the tags of their pictures, `sprites` with their masks. Whether one past the first was an icon's:
+/// they are where Evi looks for them then, each as big as it thinks
+pub(crate) fn play(holes: &[(u32, [f32; 4])], sprites: &mut [(&mut [f32; 4], [f32; 4])]) -> bool {
     static SINCE: LazyLock<Instant> = LazyLock::new(Instant::now);
     let (still, elapsed, now) = (crate::ui::boxes::reduced_motion(), SINCE.elapsed(), Instant::now());
     let mut motion = motion();
-    let (mut frames, mut next) = (HashMap::new(), None::<Duration>);
+    let (mut frames, mut next, mut past_first) = (HashMap::new(), None::<Duration>, false);
     for &(tag, hole) in holes {
         let Some((at, due)) = *frames.entry(tag).or_insert_with(|| motion.frame(tag, still, elapsed, now)) else { continue };
         let count = motion.clips[&tag].count;
         let mut found = false;
-        for (bounds, _) in sprites.iter_mut().filter(|(b, m)| is_strip(**b, *m, hole, count)) {
+        for (i, (bounds, _)) in sprites.iter_mut().enumerate().filter(|(_, (b, m))| is_strip(**b, *m, hole, count)) {
             bounds[0] = hole[0] - at as f32 * bounds[2] / count as f32;
             found = true;
+            past_first |= i > 0;
         }
         // Phoenix makes a frame by itself once it has loaded the picture
         if let Some(due) = due.filter(|_| found) {
@@ -222,6 +224,7 @@ pub(crate) fn play(holes: &[(u32, [f32; 4])], sprites: &mut [(&mut [f32; 4], [f3
     if let Some(wait) = next {
         replay_after(wait);
     }
+    past_first
 }
 
 fn replay_after(wait: Duration) {
@@ -256,6 +259,15 @@ pub(crate) fn mouse(at: Option<(i32, i32)>) {
     motion.mouse = at;
     if motion.point() {
         redraw::replay();
+    }
+}
+
+/// The icons with these pictures are gone, and other pieces get their tags
+pub(crate) fn forget(strips: &[u32]) {
+    let mut motion = motion();
+    for tag in strips {
+        motion.clips.remove(tag);
+        motion.cues.remove(tag);
     }
 }
 

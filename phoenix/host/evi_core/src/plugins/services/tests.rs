@@ -971,3 +971,86 @@ fn a_long_dm_list_fits_and_nothing_else_does() {
     assert!(long.len() > MAX_EXCHANGE_BYTES && parse_call(&long).is_some());
     assert!(parse_call(&call((0..60_000).map(|n| 1_000_000_000_000_000_000 + n).collect())).is_none());
 }
+
+#[test]
+fn an_icon_hears_its_clicks_wherever_it_is() {
+    use std::{sync::Mutex, time::{Duration, Instant}};
+    static HEARD: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    struct Icons;
+    impl evi_plugin::Plugin for Icons {
+        fn new(_: evi_plugin::Evi) -> Self { Self }
+        fn extension(&self, event: Event) -> Reply {
+            let Event::Input { tag, node, input: Input::Press | Input::Header(_), .. } = event else { return Reply::Pass };
+            HEARD.lock().unwrap().push((tag, node));
+            Reply::Handled
+        }
+    }
+    let heard = |tag: u32| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while HEARD.lock().unwrap().is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(1)); }
+        assert_eq!(std::mem::take(&mut *HEARD.lock().unwrap()), [(tag, 7)], "view {tag}");
+    };
+    let _alone = crate::discord::fixture_alone();
+    let id = "icon-clicks-test";
+    let clock = || Image::Named("Clock".into());
+    let anchor = evi_plugin::extensions::HeaderAnchor { window: 0, left: 20, top: 15, right: 60, bottom: 55 };
+    let own = |icons: Option<Vec<HeaderIcon>>| icons.unwrap().into_iter().find(|i| i.id == id).unwrap();
+    let test = |ctx: &Arc<HostCtx>| {
+        let ask = |call: Call| -> Answer { serde_json::from_str(&exchange(ctx, &serde_json::to_string(&call).unwrap())).unwrap() };
+        let show = |tag: u32, at: Mount, root: Node| match ask(Call::Register { tag, resource: Resource::View { at, root } }) {
+            Answer::Registered(key) => key,
+            other => panic!("view {tag}: {other:?}"),
+        };
+        for (n, icon) in [Node::new(7, Widget::Icon(clock())), Node::icon(7, clock())].into_iter().enumerate() {
+            let n = 10 * n as u32;
+            for (tag, at) in [(n + 1, Mount::HeaderActions), (n + 2, Mount::ComposerActions)] {
+                let key = show(tag, at.clone(), icon.clone());
+                let shown = own(mount_icons(at.clone()));
+                press_icon(at.clone(), shown.clone(), anchor);
+                heard(tag);
+
+                let busy = crate::lock(&ctx.people);
+                press_icon(at.clone(), shown.clone(), anchor);
+                std::thread::sleep(Duration::from_millis(20));
+                drop(busy);
+                heard(tag);
+
+                let changed = Resource::View { at: at.clone(), root: Node::icon(7, Image::Named("Eye".into())) };
+                assert_eq!(ask(Call::Update { id: key, resource: changed }), Answer::Ok);
+                press_icon(at.clone(), shown.clone(), anchor);
+                heard(tag);
+
+                ask(Call::Release(key));
+                assert_eq!(mount_icon_pressed(at, &shown, anchor), None, "it's gone");
+            }
+            for (tag, root) in [(n + 3, icon.clone()), (n + 4, Node::row(1).child(icon.clone()))] {
+                let key = show(tag, Mount::AboveComposer, root);
+                above_composer().unwrap().iter().flat_map(|b| &b.buttons).find(|b| b.plugin == id).unwrap().press();
+                heard(tag);
+                ask(Call::Release(key));
+            }
+        }
+        let button = || Node::new(7, Widget::Button { label: String::new(), icon: Some(clock()), style: ButtonStyle::Icon, active: false, disabled: false, active_rgb: None });
+        for (tag, at) in [(31, Mount::MemberList), (32, Mount::UserPanel)] {
+            show(tag, at.clone(), Node::row(1).child(button()));
+            let line = lines::at(&at).into_iter().find(|l| l.plugin == id).unwrap();
+            press(line.plugin, line.scope, line.key, line.pieces[0].tag);
+            heard(tag);
+        }
+        show(33, Mount::ServerList, Node::icon(7, clock()).press().tip("Go"));
+        server_list().unwrap().iter().find(|b| b.plugin == id).unwrap().press();
+        heard(33);
+
+        let scope = crate::lock(&ctx.people).scope.0;
+        let corner = evi_plugin::extensions::ui::Corner::TopLeft;
+        for (tag, at) in [
+            (34, Mount::Dialog { id: "a".into() }), (35, Mount::Popout { id: "b".into() }),
+            (36, Mount::Card { id: "c".into(), corner, ms: 5000 }), (37, Mount::SettingsPage),
+        ] {
+            let key = show(tag, at, Node::column(1).child(Node::icon(7, clock()).press()));
+            window_input(id, scope, key, 7, Input::Press, true);
+            heard(tag);
+        }
+    };
+    unsafe { crate::plugins::tests::with_plugin::<Icons>(id, "", test) };
+}

@@ -210,8 +210,20 @@ impl BarButton {
 }
 
 /// Off Phoenix's UI thread: the plugin may take its time
+fn off_ui(press: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("evi press".into()).spawn(press);
+}
+
 pub(crate) fn press(plugin: String, scope: u64, key: NonZeroU64, node: u32) {
-    let _ = std::thread::Builder::new().name("evi press".into()).spawn(move || window_input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press, true));
+    off_ui(move || window_input(&plugin, scope, key, node, evi_plugin::extensions::Input::Press, true));
+}
+
+pub(crate) fn press_icon(mount: Mount, icon: HeaderIcon, anchor: evi_plugin::extensions::HeaderAnchor) {
+    off_ui(move || {
+        if matches!(mount_icon_pressed(mount, &icon, anchor), Some(Reply::Pass)) {
+            crate::render::open_plugin_dialog(icon.id);
+        }
+    });
 }
 
 pub(crate) struct Bar {

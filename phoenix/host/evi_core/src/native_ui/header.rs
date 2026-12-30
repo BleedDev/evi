@@ -11,10 +11,7 @@ use crate::{
         services::{self, HeaderIcon},
     },
 };
-use evi_plugin::extensions::{
-    ui::Mount,
-    HeaderAnchor, Reply,
-};
+use evi_plugin::extensions::{ui::Mount, HeaderAnchor};
 use std::{
     ffi::c_void,
     mem::transmute,
@@ -256,11 +253,7 @@ pub(super) unsafe fn append_icon_buttons(
         arena.child((&mut btn as *mut Div).cast(), &mut art.icon(&arena));
         art.follow(&arena, &mut btn);
 
-        attach_mouse_up(&mut btn, Box::new(move |anchor| {
-            if matches!(services::mount_icon_pressed(mount.as_mount(), &icon, anchor), Some(Reply::Pass)) {
-                crate::render::open_plugin_dialog(icon.id.clone());
-            }
-        }));
+        attach_mouse_up(&mut btn, Box::new(move |anchor| services::press_icon(mount.as_mount(), icon.clone(), anchor)));
         arena.child(parent.cast(), &mut btn);
     }
 }

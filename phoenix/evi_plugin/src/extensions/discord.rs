@@ -63,7 +63,7 @@ pub enum Status {
 #[non_exhaustive]
 pub enum DiscordOp {
     /// Sends a message as the person, under the rules of [`crate::Evi::discord`]: [`crate::Plugin::API`] must list
-    /// `POST /channels/*/messages`, and the person must have said yes to that list (Evi asks once).
+    /// `POST /channels/*/messages`, and the person must have said yes to that list (`Permission::Discord` in [`crate::Plugin::CONSENT`]).
     /// The outcome has the new message's id as `message` and Discord's JSON of it as `body`.
     SendMessage {
         channel: NonZeroU64,
@@ -75,7 +75,7 @@ pub enum DiscordOp {
     },
     /// Replace the text of one of your messages. The host holds it to the same rules as a request
     /// made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
-    /// `PATCH /channels/*/messages/*`, and the person must have said yes to that list (Evi asks once).
+    /// `PATCH /channels/*/messages/*`, and the person must have said yes to that list (`Permission::Discord` in [`crate::Plugin::CONSENT`]).
     /// A message over an hour old also needs a recent press of something of the plugin's, as
     /// `Evi::discord` describes for what can't be undone; a newer one doesn't.
     EditMessage {
@@ -85,7 +85,7 @@ pub enum DiscordOp {
     },
     /// Delete a message: yours, or another's where you may. The host holds it to the same rules as a
     /// request made with [`crate::Evi::discord`]: the plugin's [`crate::Plugin::API`] must list
-    /// `DELETE /channels/*/messages/*`, the person must have said yes to that list (Evi asks once), and
+    /// `DELETE /channels/*/messages/*`, the person must have said yes to that list (`Permission::Discord` in [`crate::Plugin::CONSENT`]), and
     /// it always needs a recent press of something of the plugin's, however new the message is.
     DeleteMessage {
         channel: NonZeroU64,
@@ -115,13 +115,13 @@ pub enum DiscordOp {
         #[serde(default)]
         message: Option<NonZeroU64>,
     },
-    /// Evi asks the person first, once for each plugin, together with [`DiscordOp::SetStatus`].
+    /// Takes `Permission::Status`.
     SetCustomStatus(CustomStatusInput),
-    /// Asks as [`DiscordOp::SetCustomStatus`] does.
+    /// Takes `Permission::Status`.
     ClearCustomStatus,
     /// Set your status. With `expires_at_ms` (Unix milliseconds) the end is kept in your account's
-    /// settings, so it ends on every device, and you're `Online` again. Evi asks the person first, once
-    /// for each plugin.
+    /// settings, so it ends on every device, and you're `Online` again. Takes
+    /// `Permission::Status`.
     SetStatus {
         status: Status,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,8 +171,7 @@ pub enum DiscordOp {
         location: Option<u16>,
     },
     /// Read what the user's Spotify is playing now, on any device, through the Spotify account
-    /// connected to Discord. Evi asks the person for access to their Spotify first, once for each
-    /// plugin; without a yes it's refused. The plugin never gets a Spotify or Discord token.
+    /// connected to Discord. Takes `Permission::Spotify`; without a yes it's refused. The plugin never gets a Spotify or Discord token.
     ///
     /// The result is an object that always has these fields:
     /// - `connected` (bool): whether a Spotify account is connected to Discord

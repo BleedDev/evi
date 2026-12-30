@@ -28,6 +28,7 @@ struct User {
     seq: u64,
     /// Its username and display name, to tell which account Phoenix shows (never logged)
     names: Vec<String>,
+    avatar: Option<String>,
 }
 
 #[derive(Default)]
@@ -122,6 +123,12 @@ pub(crate) fn panel_account() -> Option<u64> {
     let shown = crate::pages::account();
     let g = state();
     g.as_ref()?.users.iter().any(|u| id(&u.id) == Some(shown)).then_some(shown)
+}
+
+/// (id, username, avatar)
+pub(crate) fn signed_in() -> Vec<(u64, String, Option<String>)> {
+    let g = state();
+    g.iter().flat_map(|s| &s.users).filter_map(|u| Some((id(&u.id)?, u.names.first()?.clone(), u.avatar.clone()))).collect()
 }
 
 /// Your user id: the account Phoenix shows, once Discord has said
@@ -268,6 +275,8 @@ struct ReadyUser {
     username: Option<String>,
     #[serde(default)]
     global_name: Option<String>,
+    #[serde(default)]
+    avatar: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -412,6 +421,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
         "READY" => {
             let r: Msg<Ready> = serde_json::from_slice(buf).map_err(e)?;
             let u = r.d.user;
+            let avatar = u.avatar;
             let names = [u.username, u.global_name].into_iter().flatten().collect();
             let mut channels = 0;
             let mut accounts = 0;
@@ -427,7 +437,7 @@ fn read(event: &str, buf: &[u8], seq: u64) -> Result<(), String> {
                 // A reconnect's READY replaces its own account's; another account's is added
                 s.online = None;
                 s.users.retain(|x| x.id != u.id);
-                s.users.push(User { id: u.id, seq, names });
+                s.users.push(User { id: u.id, seq, names, avatar });
                 accounts = s.users.len();
             });
             refresh_panel();

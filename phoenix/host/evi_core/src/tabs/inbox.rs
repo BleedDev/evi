@@ -311,7 +311,7 @@ impl Ui {
         match link {
             Link::Plugin(id) => {
                 self.store_show(Kind::Plugin, Some(id));
-                self.tab.insert("plugins", 1);
+                self.show_plugins_tab("store");
             }
             // The inbox is on the Plugins page, and Phoenix switches its own pages
             Link::Theme(id) => {
@@ -320,7 +320,7 @@ impl Ui {
             }
             Link::Author => {
                 self.store_show(Kind::Plugin, None);
-                self.tab.insert("plugins", 1);
+                self.show_plugins_tab("store");
             }
             Link::Url(u) => {
                 if !self.data.read_only {

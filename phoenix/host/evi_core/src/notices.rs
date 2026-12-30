@@ -164,6 +164,7 @@ enum Open {
     Note(Link),
     Inbox,
     Plugins,
+    Consent,
 }
 
 #[derive(Clone)]
@@ -213,13 +214,21 @@ pub(crate) fn clear_plugin_toasts() {
 }
 
 pub(crate) fn plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool) -> bool {
+    push_plugin(id, title, body, tone, sticky, Open::Plugins)
+}
+
+pub(crate) fn needs_consent(id: &str, name: &str) {
+    push_plugin(id, &format!("{name} needs your consent"), "Open Plugins > Consent to allow it.", "", false, Open::Consent);
+}
+
+fn push_plugin(id: &str, title: &str, body: &str, tone: &str, sticky: bool, open: Open) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if title.trim().is_empty() || title.len() > 512 || body.len() > 2048 { return false; }
     let mut queue = lock(&PLUGIN_TOASTS);
     if queue.len() >= 16 || queue.iter().any(|t| t.from == id) { return false; }
     let key = format!("plugin:{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let kind = match tone { "success" => "fixed", "danger" | "error" | "failure" => "broken", _ => "update" };
-    let mut toast = Toast::new(key, kind, id.into(), title.into(), body.into(), Open::Plugins);
+    let mut toast = Toast::new(key, kind, id.into(), title.into(), body.into(), open);
     if sticky { toast.left = f32::INFINITY; }
     queue.push_back(toast);
     drop(queue);
@@ -752,11 +761,12 @@ impl Ui {
                 match t.open {
                     Open::Note(link) => self.inbox_open(&link),
                     Open::Inbox => {
-                        self.tab.insert("plugins", 2);
+                        self.show_plugins_tab("inbox");
                     }
                     Open::Plugins => {
-                        self.tab.insert("plugins", 0);
+                        self.show_plugins_tab("installed");
                     }
+                    Open::Consent => self.show_plugins_tab("consent"),
                 }
             }
         }

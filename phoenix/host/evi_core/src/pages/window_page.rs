@@ -75,6 +75,10 @@ pub(crate) fn open_plugin_dialog(id: String) {
     show();
 }
 
+pub(crate) fn consent_wanted() {
+    show();
+}
+
 pub(crate) fn close_chat_dialog() {
     CLOSE_DIALOG.store(true, Ordering::Release);
     wake();
@@ -525,7 +529,7 @@ mod tests {
     fn tabs_are_found_by_name() {
         assert_eq!(find_tab("Themes"), Some(("themes", None)));
         assert_eq!(find_tab("themes/Editor"), Some(("themes", Some(2))));
-        assert_eq!(find_tab("store"), Some(("plugins", Some(1))));
+        assert_eq!(find_tab("store"), Some(("plugins", Some(2))));
         assert_eq!(find_tab("Quick CSS"), Some(("themes", Some(4))));
         assert_eq!(find_tab("themes/none"), Some(("themes", None)));
         assert_eq!(find_tab("none"), None);

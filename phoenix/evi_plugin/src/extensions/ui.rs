@@ -364,18 +364,16 @@ pub enum Mount {
     /// Modal dialog view opened via `Evi::show(id)`. With a `Widget::Styled` root the whole window is
     /// yours: no title bar, no footer, the root's size (at most Phoenix's less 32px across and 64px
     /// down), and dialogs opened from it lie over it. `Input::Closed` on the root says the user closed it.
-    /// Evi writes your plugin's name under it, outside it and over anything you draw.
     Dialog { id: String },
     /// A `Widget::Styled` box under what was last pressed of the plugin's (its toolbar icon, something in
     /// one of its windows), opened via `Evi::show(id)`. A click outside, Escape or a dialog closes it.
-    /// Evi writes your plugin's name under it when it has a text field or didn't open from a press.
     Popout { id: String },
     /// A small `Widget::Styled` box in a corner of Phoenix, for something that just happened, opened via
     /// `Evi::show(id)` (again, to start it over). Evi closes it after `ms`, 1,000 to 60,000, and says
     /// `Input::Closed`; the time stands still while the mouse is on it and while Phoenix isn't in front.
     /// It never takes the focus or a key, so text fields and dates are refused. Four show at once for all
     /// plugins together: yours make way for each other, never for another plugin's, and wait their turn.
-    /// Evi writes your plugin's name outside it. `Evi::probe` says whether this Evi has them.
+    /// `Evi::probe` says whether this Evi has them.
     Card { id: String, corner: Corner, ms: u32 },
     /// A line at the top of the member list: one `Widget::Text`, `Icon` or `Button`, or a horizontal
     /// `Stack` of up to eight. A button sends `Input::Press`. An empty stack hides the line.

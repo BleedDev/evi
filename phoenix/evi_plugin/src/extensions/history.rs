@@ -5,16 +5,16 @@
 //! explicitly distinguishes complete ranges from partial/cached/gapped results via
 //! [`HistoryPage::complete`] and [`HistoryPage::partial_reason`].
 //!
-//! Evi asks the person before a plugin's first read of saved chats (this module, and drafts in
-//! [`super::stores`]) and keeps the answer. Until then a query is `Error::Refused`; a fetch or search
+//! Saved chats (this module, and drafts in [`super::stores`]) take `Permission::SavedChats` in
+//! [`crate::Plugin::CONSENT`]. Until the person answers a query is `Error::Refused`; a fetch or search
 //! waits for the answer, and ends in `HistoryDone` with `Error::Refused` when it's no. They can
-//! change the answer in the plugin's settings, so be ready for `Refused` at any time. Every fetch and
+//! change the answer in Plugins > Consent, so be ready for `Refused` at any time. Every fetch and
 //! search needs this yes, whatever its [`FetchPolicy`].
 //!
 //! Asking Discord for messages, as [`FetchPolicy::CacheThenNetwork`] and [`FetchPolicy::NetworkOnly`]
 //! do, takes more. The host holds it to the same rules as a request made with [`crate::Evi::discord`]:
 //! the plugin's [`crate::Plugin::API`] must list the route, and the person must have said yes to that
-//! list (Evi asks once, apart from the question about saved chats). The routes are:
+//! list (`Permission::Discord`, apart from the one for saved chats). The routes are:
 //!
 //! - `GET /channels/*/messages` to fetch a channel's history
 //! - `GET /channels/*/messages/search` to search a DM or another private channel

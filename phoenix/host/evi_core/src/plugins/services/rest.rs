@@ -131,8 +131,10 @@ pub(super) static SENDING: Consent = Consent {
     file: "sending-access.json",
     row: "evi.sending-access",
     title: "Changing messages you send",
-    asks: "change messages you send?",
+    icon: "chat",
+    short: "Changes messages you send",
     allowed: |_| "It sees the text of each message as you send it, and can change it before Discord gets it.".into(),
+    can: |_| vec!["See the text of each message as you send it".into(), "Change that text before Discord gets it".into()],
     refused: "It can't see or change the messages you send.",
     scope: |_| "",
     bit: 16,
@@ -143,21 +145,32 @@ pub(super) static REQUESTS: Consent = Consent {
     file: "discord-access.json",
     row: "evi.discord-access",
     title: "Using Discord as you",
-    asks: "use Discord as you?",
+    icon: "people",
+    short: "Uses Discord as you",
     allowed: |ctx| {
         let api = ctx.rest.api();
-        let deletes = if declared(api).any(|(m, p)| ROUTES.iter().any(|r| lasting(&m, r, "/0") && meant(r, &m, p))) {
-            " It can only delete, kick, ban, block, change roles and channels, or edit messages over an hour old after you press something of its."
-        } else {
-            ""
-        };
+        let deletes = if lasts(api) { format!(" It can only {LASTING}") } else { String::new() };
         format!("Without asking each time, it can {}.{deletes}", words(api).join("; "))
+    },
+    can: |api| {
+        let capital = |s: &str| s[..1].to_ascii_uppercase() + &s[1..];
+        let mut out: Vec<String> = words(api).into_iter().map(capital).collect();
+        if lasts(api) {
+            out.push("Anything permanent, such as deleting or banning, only after you press something of its".into());
+        }
+        out
     },
     refused: "It can't use Discord as you.",
     scope: |ctx| ctx.rest.opened.get().map_or("", String::as_str),
     bit: 8,
     answers: Mutex::new(None),
 };
+
+const LASTING: &str = "delete, kick, ban, block, change roles and channels, or edit messages over an hour old after you press something of its.";
+
+fn lasts(api: &str) -> bool {
+    declared(api).any(|(m, p)| ROUTES.iter().any(|r| lasting(&m, r, "/0") && meant(r, &m, p)))
+}
 
 /// What Evi keeps of a running plugin's use of Discord's API
 #[derive(Default)]
@@ -423,7 +436,6 @@ fn change(channel: &str, content: &str) -> Option<String> {
     let mut text = content.to_owned();
     each(SEND, |l, legacy| {
         if SENDING.answer(&l.ctx) != Some(true) {
-            ask_sending(&l.ctx);
             return;
         }
         let mut buf = event(SEND, json!({ "channel_id": channel, "content": text }));
@@ -440,17 +452,12 @@ fn change(channel: &str, content: &str) -> Option<String> {
     (text != content).then_some(text)
 }
 
-fn ask_sending(ctx: &Arc<HostCtx>) {
-    if SENDING.answer(ctx).is_none() {
-        SENDING.may_ask(ctx);
-        let _ = SENDING.ask(ctx, |_, _, _| ());
-    }
-}
-
-/// Asks about changing messages as the plugin starts, rather than while you write the first one
-pub(crate) fn started(ctx: &Arc<HostCtx>, events: &[String]) {
+pub(crate) fn started(ctx: &HostCtx, events: &[String]) {
     if host::has("sending") && events.iter().any(|e| e == SEND) {
-        ask_sending(ctx);
+        SENDING.may_ask(ctx);
+    }
+    if ctx.rest.opened.get().is_some_and(|o| !o.is_empty()) {
+        REQUESTS.may_ask(ctx);
     }
 }
 
@@ -1151,16 +1158,9 @@ mod tests {
         // The first one waits for your yes, and nothing leaves meanwhile
         assert_eq!(ask(), Ok(()));
         assert!(ask().is_err(), "one at a time");
-        let question = loop {
-            if let Some(r) = &*ctx.review.lock().unwrap() {
-                break (r.token, r.title.clone(), r.body.clone());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
         assert!(ANSWERS.lock().unwrap().is_empty());
-        assert_eq!(question.1, "Let rest-test use Discord as you?");
-        assert!(question.2.contains(READ_MESSAGES), "{}", question.2);
-        super::super::review::reply(question.0, true);
+        assert_eq!((REQUESTS.can)((REQUESTS.scope)(&ctx)), ["Read and search messages in any chat you're in, DMs included"]);
+        consent::reply(&ctx, &REQUESTS, Some(true));
         while ANSWERS.lock().unwrap().is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }

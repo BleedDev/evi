@@ -1,7 +1,7 @@
 //! Text into the open chat's message box, then a message sent, edited and deleted. The pencil by the message
 //! box opens it.
 use evi_plugin::extensions::{discord::DiscordOp, ui::*, Action, Error, Event, Handle, Input, Reply, Resource};
-use evi_plugin::{Dialog, Evi, Plugin, Row};
+use evi_plugin::{Dialog, Evi, Need, Permission, Plugin, Row};
 use std::{
     num::NonZeroU64,
     sync::{Mutex, MutexGuard},
@@ -85,6 +85,10 @@ impl Messages {
 
 impl Plugin for Messages {
     const API: &'static str = "POST /channels/*/messages,PATCH /channels/*/messages/*,DELETE /channels/*/messages/*";
+    const CONSENT: &'static [Need] = &[
+        Need::new(Permission::Discord, "Sends, edits and deletes the message you test with."),
+        Need::new(Permission::Writing, "Puts the sample text into your message box."),
+    ];
 
     fn new(evi: Evi) -> Self {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="{PENCIL}"/></svg>"#);

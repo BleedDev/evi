@@ -40,8 +40,12 @@ pub(super) static STATUS: Consent = Consent {
     file: "status-access.json",
     row: "evi.status-access",
     title: "Changing your status",
-    asks: "change your status?",
+    icon: "clock",
+    short: "Changes your status",
     allowed: |_| "It can set online, idle, do not disturb or invisible, and your custom status, also while you're away. Others see it.".into(),
+    can: |_| {
+        ["Set online, idle, do not disturb or invisible", "Set or clear your custom status, also while you're away", "Other people see these changes"].map(String::from).into()
+    },
     refused: "It can't change your status.",
     // A yes to "" didn't cover custom statuses
     scope: |_| "custom",
@@ -53,8 +57,12 @@ pub(super) static SPOTIFY: Consent = Consent {
     file: "spotify-access.json",
     row: "evi.spotify-access",
     title: "Seeing what your Spotify plays",
-    asks: "see what your Spotify is playing?",
+    icon: "music",
+    short: "Sees what your Spotify plays",
     allowed: |_| "It can check what's playing on the Spotify account connected to your Discord, on any of your devices, also while you're away. It never gets access to the account itself.".into(),
+    can: |_| {
+        ["See what's playing on the Spotify account connected to your Discord, also while you're away", "It never gets access to the account itself"].map(String::from).into()
+    },
     refused: "It can't see what your Spotify is playing.",
     scope: |_| "",
     bit: 64,
@@ -578,26 +586,16 @@ mod tests {
         assert!(matches!(perform(&ctx, 3, long), Err(Error::Invalid(_))));
 
         // Unanswered: it's asked, and the caller doesn't wait
-        for (id, op, title) in [
-            ("op-asks-spotify", DiscordOp::SpotifyPlayer, "Let op-asks-spotify see what your Spotify is playing?"),
-            ("op-asks-delete", delete(1, 2), "Let op-asks-delete use Discord as you?"),
+        for (id, op, question) in [
+            ("op-asks-spotify", DiscordOp::SpotifyPlayer, &SPOTIFY),
+            ("op-asks-delete", delete(1, 2), &rest::REQUESTS),
         ] {
             let ctx = HostCtx::new(id);
             ctx.rest.declare(id, "DELETE /channels/*/messages/*");
             rest::pressed(&ctx);
             assert_eq!(perform(&ctx, 1, op), Ok(()));
-            let token = loop {
-                if let Some(r) = &*ctx.review.lock().unwrap() {
-                    assert_eq!(r.title, title);
-                    break r.token;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            };
             assert!(!used(id));
-            review::reply(token, false);
-            while consent::ASKING.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            consent::reply(&ctx, question, Some(false));
             consent::forget(id);
         }
 

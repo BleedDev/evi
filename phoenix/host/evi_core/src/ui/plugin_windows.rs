@@ -2,7 +2,7 @@
 //! one over the other, with Evi's own questions over all of them.
 use super::boxes::{bezier, EASE_OUT};
 use super::layout::blinks;
-use super::{dialogs, panels, ts, Colour, Dialog, Rect, Ui};
+use super::{dialogs, panels, Colour, Dialog, Rect, Ui};
 use crate::paint;
 use crate::plugins::{services, UiItem};
 use evi_plugin::extensions::{ui::{Node, Widget}, Input};
@@ -14,14 +14,8 @@ use std::time::{Duration, Instant};
 const DIALOG_MARGIN: (f32, f32) = (32.0, 64.0);
 pub(super) const POPOUT_MARGIN: f32 = 8.0;
 const POPOUT_GAP: f32 = 8.0;
-/// From a window to its plugin's name under it, where `DIALOG_MARGIN` leaves room
-const LABEL_GAP: f32 = 8.0;
-const LABEL_H: f32 = 16.0;
-/// Around one that has a plate of its own
-const PILL: (f32, f32) = (8.0, 1.0);
-/// How long after a press a popout still opens where that was, and how soon it opens because of it
+/// How long after a press a popout still opens where that was
 const PRESS_KEPT: Duration = Duration::from_secs(10);
-const JUST_PRESSED: Duration = Duration::from_secs(1);
 /// Evi's desktop toolkit moves its dialogs with these (`--evi-spring-in`)
 const SPRING: [f32; 17] = [0.0, 0.08, 0.252, 0.447, 0.625, 0.769, 0.875, 0.946, 0.99, 1.014, 1.024, 1.026, 1.023, 1.018, 1.013, 1.009, 1.0];
 
@@ -44,8 +38,6 @@ struct Window {
     key: NonZeroU64,
     root: Arc<Node>,
     anchor: Option<Anchor>,
-    /// Its plugin's name goes under it
-    named: bool,
     /// How long it has been open
     age: f32,
     fresh: bool,
@@ -57,15 +49,6 @@ impl Window {
     fn name(&self) -> String {
         format!("{}/{}", self.plugin, self.id)
     }
-}
-
-/// The name of a window's plugin, and where it's written
-#[derive(Clone)]
-pub(super) struct Label {
-    pub at: Rect,
-    pub text: String,
-    pub pill: bool,
-    pub opacity: f32,
 }
 
 #[derive(Default)]
@@ -137,10 +120,9 @@ pub(super) fn adopt(plugin: &str, id: &str, popout: bool, scope: u64, key: NonZe
     }
     let gone: Vec<Window> = open.windows.extract_if(.., |w| w.plugin != plugin || w.id == id || !popout && w.popout).collect();
     let press = last_press().filter(|(who, _, when)| popout && who == plugin && when.elapsed() < PRESS_KEPT);
-    let named = !popout || has_field(&root) || press.as_ref().is_none_or(|(_, _, when)| when.elapsed() >= JUST_PRESSED);
     let anchor = press.map(|(_, at, _)| at);
     open.leaving.retain(|k| *k != key);
-    open.windows.push(Window { plugin: plugin.into(), id: id.into(), popout, scope, key, root: Arc::new(root), anchor, named, age: 0.0, fresh: true, again: false });
+    open.windows.push(Window { plugin: plugin.into(), id: id.into(), popout, scope, key, root: Arc::new(root), anchor, age: 0.0, fresh: true, again: false });
     drop(open);
     gone.iter().filter(|w| w.id != id || w.plugin != plugin).for_each(tell_closed);
 }
@@ -193,11 +175,9 @@ pub(super) fn hide(plugin: &str, id: &str) -> bool {
 }
 
 pub(super) fn update(plugin: &str, scope: u64, key: NonZeroU64, root: &Node) -> bool {
-    let typed = has_field(root);
     let mut open = open();
     let Some(w) = open.windows.iter_mut().find(|w| w.plugin == plugin && w.key == key) else { return super::corners::update(plugin, scope, key, root) };
     w.scope = scope;
-    w.named |= typed;
     w.root = Arc::new(root.clone());
     true
 }
@@ -333,7 +313,7 @@ impl Ui {
         if shown.iter().any(|w| !w.popout) {
             self.under = None;
         }
-        let (still, light) = self.boxes.as_ref().map_or((false, false), |b| (b.still, b.light()));
+        let still = self.boxes.as_ref().is_some_and(|b| b.still);
         let mouse = self.mouse;
         let places: Vec<(Rect, bool)> = shown.iter().map(|w| self.place_window(window, w)).collect();
         let at: Vec<Rect> = places.iter().map(|p| p.0).collect();
@@ -354,7 +334,6 @@ impl Ui {
         let heard = mouse.filter(|_| question.is_none() && !carded && !toggling());
         let beside_all = |(x, y): &(f32, f32)| !at.iter().any(|r| r.contains(*x, *y));
         let mut told = if question.is_none() { self.settings_beneath(window, heard.filter(beside_all)) } else { vec![] };
-        let mut named = None;
         let from_card = shown.iter().position(|w| matches!(w.anchor, Some(Anchor::Card(_))));
         for (n, w) in shown.iter().enumerate() {
             if from_card == Some(n) {
@@ -399,10 +378,6 @@ impl Ui {
                 pressed_at(&w.plugin, r);
             }
             told.extend(out.into_iter().map(|(node, input, meant)| (w.plugin.clone(), w.scope, w.key, node, input, meant)));
-            if w.named {
-                // A light theme's muted grey can't be read on the scrim
-                named = Some((w.plugin.clone(), card, w.popout || light, opacity));
-            }
         }
         self.mouse = mouse.filter(|_| question.is_none());
         let top = &shown[last];
@@ -415,8 +390,6 @@ impl Ui {
         if let Some((rect, text)) = self.box_tip.take() {
             self.draw_box_tip(window, rect, &text);
         }
-        let label = named.filter(|_| question.is_none()).map(|(plugin, card, pill, opacity)| self.name_for(window, &plugin, card, pill, opacity));
-        self.boxes.iter_mut().for_each(|b| b.label.clone_from(&label));
         let asked = question.is_some();
         if let Some((plugin, token)) = question {
             self.menu = None;
@@ -441,11 +414,6 @@ impl Ui {
             self.windows_gone();
         }
         true
-    }
-
-    fn whole(&self, v: f32) -> f32 {
-        let k = self.p.scale();
-        (v * k).round() / k
     }
 
     /// `Node::focused`. A window that comes up by itself doesn't take what's being typed elsewhere.
@@ -541,31 +509,6 @@ impl Ui {
         self.dialog_open = true;
     }
 
-    pub(super) fn name_for(&self, window: Rect, plugin: &str, card: Rect, pill: bool, opacity: f32) -> Label {
-        let name = self.data.plugins.iter().find(|p| p.id == plugin).map(|p| p.name.as_str()).filter(|n| services::review::plain(n) && !n.contains('\n')).unwrap_or(plugin);
-        let text = format!("Plugin: {name}");
-        let (pad, lift) = if pill { PILL } else { (0.0, 0.0) };
-        let most = if pill { card.w.max(120.0) } else { window.w - 32.0 } - 2.0 * pad;
-        let w = self.p.measure(&text, &ts(12.0, 400, self.c.muted, LABEL_H)).ceil().min(most);
-        let x = self.whole((card.x + (card.w - w) / 2.0).min(window.right() - 8.0 - pad - w).max(window.x + 8.0 + pad));
-        let y = self.whole((card.bottom() + LABEL_GAP + lift).min(window.bottom() - LABEL_H - lift));
-        Label { at: Rect::new(x, y, w, LABEL_H), text, pill, opacity }
-    }
-
-    /// Whose window it is, over anything the plugin drew: after its menus too
-    pub(super) fn draw_window_name(&mut self) {
-        let Some(label) = self.boxes.as_ref().and_then(|b| b.label.clone()).filter(|_| any() && self.dialog == Some(Dialog::Plugin)) else { return };
-        self.draw_label(&label);
-    }
-
-    /// A name's own plate, for where there's no scrim behind it
-    pub(super) fn draw_label(&mut self, label: &Label) {
-        if label.pill {
-            self.p.fill(label.at.inset(-8.0, -1.0), 9.0, self.c.tooltip.alpha(label.opacity));
-        }
-        self.p.text_lines(&label.text, label.at.x, label.at.y, label.at.w + 1.0, &ts(12.0, 400, self.c.muted.alpha(label.opacity), label.at.h), 1);
-    }
-
     /// The plugin's popouts lie over its settings: draws the dialog under them. `heard` is the mouse where none
     /// of them is.
     pub(super) fn settings_beneath(&mut self, window: Rect, heard: Option<(f32, f32)>) -> Vec<panels::Told> {
@@ -627,17 +570,10 @@ mod tests {
         add("b", "other", false, 5);
         assert!(open().windows[0].age == 3.0 && open().windows[0].again, "shown again it stays as it is");
         add("b", "typed", true, 6);
-        let popout = |root: Node, just: bool| {
-            *PRESSED.lock().unwrap() = Some(("b".into(), Anchor::Css(Rect::default()), Instant::now() - if just { Duration::ZERO } else { JUST_PRESSED }));
-            adopt("b", "typed", true, 1, key(6), root);
-            open().windows.last().is_some_and(|w| w.named)
-        };
-        assert!(!popout(Node::column(1), true) && popout(Node::column(1), false), "one that opens by itself says whose it is");
-        assert!(popout(Node::column(1).child(Node::bare_field(2, "", "")), true) && open().windows[0].named, "so does one you can type in");
         assert!(hide("b", "other") && !leaves_keys(), "nothing is open");
         add("b", "typed", true, 6);
         assert!(any() && leaves_keys(), "typing goes to Discord under a popout");
-        popout(Node::column(1).child(Node::bare_field(2, "", "")), true);
+        adopt("b", "typed", true, 1, key(6), Node::column(1).child(Node::bare_field(2, "", "")));
         assert!(!leaves_keys(), "but not when one can type in it");
         add("b", "other", false, 5);
         assert!(!leaves_keys());

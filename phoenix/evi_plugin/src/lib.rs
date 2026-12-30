@@ -34,8 +34,8 @@
 //!   open already, nor for a thread beside it.
 //! - `DRAFT_CHANGE` (`Feature::Drafts`): `{channel_id, content}` as you type: the first change at
 //!   once, then one every half second at most, always ending with the last. `content` is what would
-//!   be sent (a mention is `<@id>`), and "" once it's sent or emptied. Evi asks the person before a
-//!   plugin's first one; until they allow it none arrive.
+//!   be sent (a mention is `<@id>`), and "" once it's sent or emptied. It takes
+//!   `Permission::Typing`; until they allow it none arrive.
 //! - `API_REQUEST` (`Feature::Requests`): `{method, path}` of a request Phoenix itself is making to
 //!   Discord's API ("DELETE", "/users/@me/relationships/5"), the path without its query. Never a
 //!   body, never a route Evi refuses plugins (`Evi::discord`), and never a plugin's own requests.
@@ -44,7 +44,7 @@
 //! - `MESSAGE_SEND` (`Feature::Sending`): `{channel_id, content}` of a message you're sending,
 //!   before it leaves. Discord gets the `content` that comes out of `gateway`, changed in place or
 //!   with `replace_event`; Evi takes only that from it, so a plugin can't send elsewhere. Evi asks
-//!   the person first; until they allow it none arrive. The chat shows what they typed until
+//!   the person first (`Permission::Sending`); until they allow it none arrive. The chat shows what they typed until
 //!   Discord answers, then what was sent.
 //!
 //! ```ignore
@@ -372,6 +372,8 @@ pub struct Vtable {
     pub input: unsafe extern "C" fn(*mut c_void, Str, Str, Str),
     /// `extensions::Event` in, `extensions::Reply` out. Missing or unknown replies mean pass.
     pub extension: extensions::Exchange,
+    /// `Plugin::CONSENT`, a line each (`Need::line`)
+    pub consent: Str,
     // New entries go here, at the end
 }
 
@@ -379,6 +381,119 @@ pub struct Vtable {
 #[doc(hidden)]
 pub const fn covers(size: u32, offset: usize, len: usize) -> bool {
     size as usize >= offset + len
+}
+
+/// What a plugin does only with the person's consent. Each one it uses goes in `Plugin::CONSENT`.
+///
+/// - `Discord`: requests to Discord as them (`Plugin::API`, and the message operations of `DiscordOp`)
+/// - `Voice`: joining and leaving voice for them (`Evi::voice`)
+/// - `Writing`: putting text into their message box (`Evi::insert_text`, `Evi::set_draft`)
+/// - `Typing`: reading what they type (`DRAFT_CHANGE`)
+/// - `Sending`: changing messages they send (`MESSAGE_SEND`)
+/// - `Status`: setting their status or custom status
+/// - `Spotify`: seeing what their Spotify plays
+/// - `SavedChats`: reading the messages saved on their PC, and their drafts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Permission {
+    Discord,
+    Voice,
+    Writing,
+    Typing,
+    Sending,
+    Status,
+    Spotify,
+    SavedChats,
+}
+
+impl Permission {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Permission::Discord => "discord",
+            Permission::Voice => "voice",
+            Permission::Writing => "writing",
+            Permission::Typing => "typing",
+            Permission::Sending => "sending",
+            Permission::Status => "status",
+            Permission::Spotify => "spotify",
+            Permission::SavedChats => "chat",
+        }
+    }
+}
+
+/// One permission a plugin needs, and why, as the person reads it when Evi asks them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub permission: Permission,
+    pub why: &'static str,
+}
+
+impl Need {
+    pub const MAX_WHY: usize = 160;
+
+    /// `why` is one plain sentence about what it's for: "Puts you back when someone moves you."
+    pub const fn new(permission: Permission, why: &'static str) -> Need {
+        Need { permission, why }
+    }
+
+    /// `name`, U+001F, `why`: one line of `Vtable::consent`
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
+        format!("{}\u{1f}{}", self.permission.name(), self.why.replace(['\n', '\r', '\u{1f}'], " "))
+    }
+}
+
+const fn lists(list: &str, item: &str) -> bool {
+    let (list, item) = (list.as_bytes(), item.as_bytes());
+    let mut at = 0;
+    while at < list.len() {
+        while at < list.len() && (list[at] == b' ' || list[at] == b',') {
+            at += 1;
+        }
+        let mut same = 0;
+        while at + same < list.len() && same < item.len() && list[at + same] == item[same] {
+            same += 1;
+        }
+        let end = at + same;
+        if same == item.len() && (end == list.len() || list[end] == b',' || list[end] == b' ') {
+            return true;
+        }
+        while at < list.len() && list[at] != b',' {
+            at += 1;
+        }
+    }
+    false
+}
+
+const fn needs(all: &[Need], permission: Permission) -> bool {
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].permission as u8 == permission as u8 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn check_consent(events: &str, api: &str, all: &[Need]) {
+    assert!(api.is_empty() || needs(all, Permission::Discord), "API lists requests, so CONSENT needs Permission::Discord");
+    assert!(!api.is_empty() || !needs(all, Permission::Discord), "CONSENT has Permission::Discord, so API needs the requests it's for");
+    assert!(!lists(events, "DRAFT_CHANGE") || needs(all, Permission::Typing), "EVENTS has DRAFT_CHANGE, so CONSENT needs Permission::Typing");
+    assert!(!lists(events, "MESSAGE_SEND") || needs(all, Permission::Sending), "EVENTS has MESSAGE_SEND, so CONSENT needs Permission::Sending");
+    let mut i = 0;
+    while i < all.len() {
+        let (one, rest) = (all[i], all.split_at(i + 1).1);
+        assert!(!one.why.is_empty() && one.why.len() <= Need::MAX_WHY, "each Need in CONSENT says why, in up to 160 bytes");
+        assert!(!needs(rest, one.permission), "CONSENT has the same permission twice");
+        i += 1;
+    }
+}
+
+/// Run by `export!` as the plugin is compiled
+#[doc(hidden)]
+pub const fn __check<P: Plugin>() {
+    check_consent(P::EVENTS, P::API, P::CONSENT);
 }
 
 /// What a plugin can ask Evi for (`Evi::has`)
@@ -795,8 +910,8 @@ impl Evi {
     /// 202 with its `retry_after`. The next request can be made from `done`. The plugin never holds
     /// your token: of its own headers only `X-Audit-Log-Reason` goes, and a body is JSON.
     ///
-    /// Evi asks the person once per list of routes, in plain words, when the first request is made;
-    /// `done` waits for the answer. What can't be undone (a DELETE, a ban or a block, roles, a
+    /// It takes `Permission::Discord` in `Plugin::CONSENT`. Evi asks the person once, in plain words, as
+    /// the plugin is installed, and again only when `API` grows. What can't be undone (a DELETE, a ban or a block, roles, a
     /// member's or a channel's settings) is only made in a run they started: by pressing a button or
     /// menu item of the plugin's or running its command, up to an hour ago, with no more than five
     /// minutes between such requests since. Shortcuts don't count.
@@ -936,7 +1051,7 @@ impl Evi {
     }
     /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
     /// On hosts that ask first, true means queued for approval, not that the mic changed.
-    /// `Voice::Join` needs the person's yes once, and then a reason to believe they want that channel,
+    /// `Voice::Join` takes `Permission::Voice`, and then a reason to believe they want that channel,
     /// by Evi's own knowledge rather than the plugin's:
     /// - they were in it a few minutes ago and didn't leave by themselves, or
     /// - their press just now was about it: `Event::IconClick` with `double` on someone who is in it, or
@@ -949,8 +1064,8 @@ impl Evi {
     }
     /// Puts text into the open chat's message box at the caret, in place of what's selected, as
     /// typing it would, up to 4,000 characters of plain text. Nothing is sent. Right after a press on
-    /// something of the plugin's own it goes in at once, one for each press. Any other time Evi asks the
-    /// person first, once for the plugin. True means it's on its way or asked about.
+    /// something of the plugin's own it goes in at once, one for each press, unless they said no. Any other
+    /// time it needs their yes. It takes `Permission::Writing`. True means it's on its way or asked about.
     /// Use `extensions::Action::InsertComposer` for a completion event (`Feature::Compose`).
     pub fn insert_text(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), false) }
@@ -2130,6 +2245,11 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     /// Discord's API, `*` for any one part of it ("GET /users/*/profile,DELETE
     /// /users/@me/relationships/*"). Store review checks the list; empty (the default) means none.
     const API: &'static str = "";
+    /// Everything it does that takes the person's consent, and why. Evi asks for all of it once, right
+    /// after the plugin is installed or an update adds to it, and they can change their answer any time
+    /// in Plugins > Consent. What isn't listed is refused, whatever else the plugin does. Expect a no:
+    /// it comes back as false or `Error::Refused`, and the rest of the plugin should still work.
+    const CONSENT: &'static [Need] = &[];
     fn new(evi: Evi) -> Self;
     /// A gateway event's JSON payload (`{"t":…,"s":…,"op":0,"d":…}`), before Phoenix reads it.
     /// Change it only in place: the length can't change.
@@ -2421,6 +2541,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         return std::ptr::null();
     };
     let state = Box::into_raw(Box::new(Boxed { plugin, evi, broken: AtomicBool::new(false) })) as *mut c_void;
+    let consent = P::CONSENT.iter().map(Need::line).collect::<Vec<_>>().join("\n").leak();
     // One table per load (tiny); Evi keeps it until it unloads the DLL
     Box::into_raw(Box::new(Vtable {
         abi: ABI,
@@ -2444,6 +2565,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
         dialog: dialog::<P>,
         input: input::<P>,
         extension: extensions::receive::<P>,
+        consent: Str::new(consent),
     }))
 }
 
@@ -2454,6 +2576,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
 #[macro_export]
 macro_rules! export {
     ($t:ty) => {
+        const _: () = $crate::__check::<$t>();
         #[cfg(not(evi_store_build))]
         #[no_mangle]
         pub unsafe extern "C" fn evi_plugin(host: *const $crate::Host) -> *const $crate::Vtable {
@@ -2467,6 +2590,30 @@ macro_rules! export {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_is_checked_against_what_a_plugin_uses() {
+        use Permission::*;
+        const fn need(p: Permission) -> Need {
+            Need::new(p, "It's for this.")
+        }
+        check_consent("", "", &[]);
+        check_consent("READY, DRAFT_CHANGE,MESSAGE_SEND", "GET /users/*", &[need(Typing), need(Sending), need(Discord)]);
+        check_consent("DRAFT_CHANGED,MY_MESSAGE_SEND", "", &[need(Voice)]);
+        let refused: [(&str, &str, &[Need]); 7] = [
+            ("", "GET /users/*", &[need(Voice)]),
+            ("", "", &[need(Discord)]),
+            ("READY,DRAFT_CHANGE", "", &[]),
+            ("MESSAGE_SEND", "", &[need(Typing)]),
+            ("", "", &[Need::new(Voice, "")]),
+            ("", "", &[Need::new(Voice, "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789+")]),
+            ("", "", &[need(Voice), need(Voice)]),
+        ];
+        for (events, api, all) in refused {
+            assert!(std::panic::catch_unwind(|| check_consent(events, api, all)).is_err(), "{events} {api} {all:?}");
+        }
+        assert_eq!(need(SavedChats).line(), "chat\u{1f}It's for this.");
+    }
 
     #[test]
     fn storage_round_trip() {
@@ -2765,6 +2912,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Vtable, dialog), std::mem::offset_of!(Vtable, api) + 16);
         assert_eq!(std::mem::offset_of!(Vtable, input), std::mem::offset_of!(Vtable, dialog) + 8);
         assert_eq!(std::mem::offset_of!(Vtable, extension), std::mem::offset_of!(Vtable, input) + 8);
+        assert_eq!(std::mem::offset_of!(Vtable, consent), std::mem::offset_of!(Vtable, extension) + 8);
     }
 
     #[test]

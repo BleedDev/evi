@@ -896,7 +896,7 @@ fn one_decimal(v: f64) -> String {
 }
 
 /// discordAvatarUrl: the user's avatar, or Discord's default one for their id
-fn avatar_url(user_id: &str, avatar: Option<&str>, size: u32) -> String {
+pub(crate) fn avatar_url(user_id: &str, avatar: Option<&str>, size: u32) -> String {
     match avatar.filter(|a| !a.is_empty()) {
         Some(a) => format!("https://cdn.discordapp.com/avatars/{user_id}/{a}.png?size={size}"),
         None => {

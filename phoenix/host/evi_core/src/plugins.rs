@@ -414,6 +414,9 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
         if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, api), std::mem::size_of::<Str>()) {
             ctx.rest.declare(id, (*vt).api.get());
         }
+        if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, consent), std::mem::size_of::<Str>()) {
+            services::consent::declare(&ctx, (*vt).consent.get());
+        }
         Loaded { id: id.to_string(), dll: dll.to_path_buf(), module, vt, events, settings: Mutex::default(), _host: host, ctx }
     };
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((loaded.vt as usize, id.to_string()));
@@ -1048,6 +1051,27 @@ pub(crate) fn ctx_of(id: &str) -> Option<Arc<HostCtx>> {
     try_by_id(id).map(|l| Arc::clone(&l.ctx))
 }
 
+/// Empty for a plugin that isn't running.
+pub(crate) fn other_access(id: &str) -> Vec<String> {
+    let Some(l) = try_by_id(id) else { return vec![] };
+    let hears = |names: &[&str]| l.events.iter().any(|e| names.contains(&e.as_str()));
+    let mut out: Vec<String> = [
+        (&["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "LOAD_MESSAGES_SUCCESS"][..], "Sees messages as Discord gets them"),
+        (&["PRESENCE_UPDATE"], "Sees who's online"),
+        (&["VOICE_STATE_UPDATE"], "Sees who's in voice"),
+        (&["RELATIONSHIP_ADD", "RELATIONSHIP_UPDATE", "RELATIONSHIP_REMOVE"], "Sees when your friends list changes"),
+        (&["CHANNEL_SELECT"], "Sees which chat you open"),
+    ]
+    .into_iter()
+    .filter(|(names, _)| hears(names))
+    .map(|(_, words)| words.to_string())
+    .collect();
+    if let Some(hosts) = l.ctx.hosts.get().filter(|h| !h.is_empty()) {
+        out.push(format!("Connects to {}", hosts.join(", ")));
+    }
+    out
+}
+
 /// Queries a running plugin's legacy `Vtable::dialog` callback (non-blocking on `LOADED`).
 pub(crate) fn dialog_query(plugin_id: &str, dialog_id: &str) -> Option<Vec<String>> {
     let l = try_by_id(plugin_id)?;
@@ -1418,14 +1442,8 @@ pub(crate) mod tests {
                 assert_eq!(heard(), [("CHANNEL_SELECT".to_string(), r#"{"t":"CHANNEL_SELECT","s":null,"op":0,"d":{"channel_id":"80","guild_id":null}}"#.to_string())]);
 
                 assert!(hears_typing().is_empty(), "not before you said yes");
-                let token = loop {
-                    if let Some(r) = &*ctx.review.lock().unwrap() { break r.token; }
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                services::review::reply(token, true);
-                while !services::items(ctx).iter().any(|i| matches!(i, UiItem::Row { button: Some(b), .. } if b == "Turn off")) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                assert!(services::consent::pressed(id, "evi.typing-access"));
+                assert!(services::items(ctx).iter().any(|i| matches!(i, UiItem::Row { button: Some(b), .. } if b == "Turn off")));
                 assert_eq!(hears_typing(), [("DRAFT_CHANGE".to_string(), r#"{"t":"DRAFT_CHANGE","s":null,"op":0,"d":{"channel_id":"80","content":"a \"b\""}}"#.to_string())]);
                 assert!(services::consent::pressed(id, "evi.typing-access"));
                 assert!(hears_typing().is_empty(), "turned off in its settings");

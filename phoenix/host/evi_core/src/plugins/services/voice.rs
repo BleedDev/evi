@@ -18,8 +18,19 @@ pub(crate) static VOICE: Consent = Consent {
     file: "voice-access.json",
     row: "evi.voice-access",
     title: "Joining voice",
-    asks: "join and leave voice for you?",
+    icon: "mic",
+    short: "Joins voice for you",
     allowed: |_| "It can bring you back to a voice channel you were just moved or disconnected from, take you to the one someone is in when you double-click its icon by their name or pick its item in their menu, or to the one whose menu you pick it in, and disconnect you. People there hear you unless you're muted. Evi still asks before it takes you to any other channel.".into(),
+    can: |_| {
+        [
+            "Bring you back to a voice channel you were just moved or disconnected from",
+            "Take you to someone's voice channel when you double-click their icon or pick it in a menu",
+            "Disconnect you from voice",
+            "People there hear you unless you're muted. Evi still asks before any other channel",
+        ]
+        .map(String::from)
+        .into()
+    },
     refused: "It can't bring you into a voice channel or disconnect you.",
     scope: |_| "",
     bit: 4,

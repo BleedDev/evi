@@ -66,18 +66,30 @@ static SHOW_TYPING: Does = does("shows", "you typing", "Show you as typing");
 static THREADS: Does = does("joins", "threads", "Start and join threads");
 static CHANNELS: Does = does("manages", "channels", "Change channels where you can");
 static CLOSE: Does = does("closes", "DMs", "Close DMs, leave groups, delete channels where you can");
-static SERVERS: Does = does("sees", "your servers", "See your servers and their members");
+static SERVERS: Does = does("sees", "your servers", "See your servers");
+static SERVER_INFO: Does = does("sees", "server details", "See a server's details, channels and roles");
+static SERVER_MEMBERS: Does = does("sees", "server members", "See server members");
 static LOGS: Does = does("sees", "audit logs", "See audit logs and bans where you can");
 static LEAVE: Does = does("leaves", "servers", "Leave servers");
 static SERVER_PROFILE: Does = does("changes", "your server profile", "Change your nickname, picture and bio in servers");
-static MODERATE: Does = does("manages", "members", "Manage members where you can: roles, timeouts, kicks, bans");
-static EXPRESSIONS: Does = does("manages", "emojis", "Manage emojis, stickers and sounds where you can");
+static EDIT_MEMBERS: Does = does("changes", "members", "Change members' roles, nicknames and timeouts where you can");
+static ROLES: Does = does("changes", "members' roles", "Give and take members' roles where you can");
+static KICK: Does = does("kicks", "members", "Kick members where you can");
+static BAN: Does = does("bans", "members", "Ban members where you can");
+static UNBAN: Does = does("unbans", "members", "Unban members where you can");
+static EMOJIS: Does = does("manages", "emojis", "Manage emojis where you can");
+static STICKERS: Does = does("manages", "stickers", "Manage stickers where you can");
+static SOUNDS: Does = does("manages", "sounds", "Manage soundboard sounds where you can");
 static PEOPLE: Does = does("sees", "profiles", "See people's profiles");
 static FRIENDS_LIST: Does = does("sees", "your friends", "See your friends list");
-static FRIENDS: Does = does("manages", "friends", "Manage friends: add, remove, block, rename");
+static ADD_FRIENDS: Does = does("adds and blocks", "people", "Add friends and block people");
+static RENAME_FRIENDS: Does = does("renames", "friends", "Give friends nicknames");
+static REMOVE_FRIENDS: Does = does("removes", "friends", "Remove friends, requests and blocks");
 static INBOX: Does = does("sees", "your inbox", "See your inbox and mentions");
-static DMS: Does = does("opens", "DMs", "See and open your DMs");
-static NOTES: Does = does("edits", "your notes", "Read and change your notes about people");
+static DMS: Does = does("sees", "your DMs list", "See who your DMs are with");
+static OPEN_DMS: Does = does("opens", "DMs", "Open DMs");
+static NOTES: Does = does("reads", "your notes", "Read your notes about people");
+static WRITE_NOTES: Does = does("changes", "your notes", "Change your notes about people");
 static PUBLIC: Does = does("looks up", "invites and GIFs", "Look up public things, like invites and GIFs");
 
 static ROUTES: &[Route] = &[
@@ -107,40 +119,45 @@ static ROUTES: &[Route] = &[
     route("POST", "/channels/#/threads", &THREADS),
     route("POST", "/channels/#/messages/#/threads", &THREADS),
     route("PUT DELETE", "/channels/#/thread-members/@me", &THREADS),
-    route("GET", "/guilds/#", &SERVERS),
-    route("GET", "/guilds/#/preview", &SERVERS),
-    route("GET", "/guilds/#/profile", &SERVERS),
-    route("GET", "/guilds/#/channels", &SERVERS),
-    route("GET", "/guilds/#/roles", &SERVERS),
-    route("GET", "/guilds/#/members/#", &SERVERS),
-    route("GET", "/guilds/#/emojis", &SERVERS),
-    route("GET", "/guilds/#/stickers", &SERVERS),
-    route("GET", "/guilds/#/soundboard-sounds", &SERVERS),
-    route("GET", "/guilds/#/scheduled-events", &SERVERS),
+    route("GET", "/guilds/#", &SERVER_INFO),
+    route("GET", "/guilds/#/preview", &SERVER_INFO),
+    route("GET", "/guilds/#/profile", &SERVER_INFO),
+    route("GET", "/guilds/#/channels", &SERVER_INFO),
+    route("GET", "/guilds/#/roles", &SERVER_INFO),
+    route("GET", "/guilds/#/members/#", &SERVER_MEMBERS),
+    route("GET", "/guilds/#/emojis", &SERVER_INFO),
+    route("GET", "/guilds/#/stickers", &SERVER_INFO),
+    route("GET", "/guilds/#/soundboard-sounds", &SERVER_INFO),
+    route("GET", "/guilds/#/scheduled-events", &SERVER_INFO),
     route("GET", "/users/@me/guilds", &SERVERS),
     route("GET", "/guilds/#/audit-logs", &LOGS),
     route("GET", "/guilds/#/bans", &LOGS),
     route("GET", "/guilds/#/bans/#", &LOGS),
     route("DELETE", "/users/@me/guilds/#", &LEAVE),
     route("PATCH", "/guilds/#/members/@me", &SERVER_PROFILE),
-    route("PATCH DELETE", "/guilds/#/members/#", &MODERATE),
-    route("PUT DELETE", "/guilds/#/members/#/roles/#", &MODERATE),
-    route("PUT DELETE", "/guilds/#/bans/#", &MODERATE),
-    route("POST", "/guilds/#/emojis", &EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/emojis/#", &EXPRESSIONS),
-    route("POST", "/guilds/#/stickers", &EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/stickers/#", &EXPRESSIONS),
-    route("POST", "/guilds/#/soundboard-sounds", &EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/soundboard-sounds/#", &EXPRESSIONS),
+    route("PATCH", "/guilds/#/members/#", &EDIT_MEMBERS),
+    route("DELETE", "/guilds/#/members/#", &KICK),
+    route("PUT DELETE", "/guilds/#/members/#/roles/#", &ROLES),
+    route("PUT", "/guilds/#/bans/#", &BAN),
+    route("DELETE", "/guilds/#/bans/#", &UNBAN),
+    route("POST", "/guilds/#/emojis", &EMOJIS),
+    route("PATCH DELETE", "/guilds/#/emojis/#", &EMOJIS),
+    route("POST", "/guilds/#/stickers", &STICKERS),
+    route("PATCH DELETE", "/guilds/#/stickers/#", &STICKERS),
+    route("POST", "/guilds/#/soundboard-sounds", &SOUNDS),
+    route("PATCH DELETE", "/guilds/#/soundboard-sounds/#", &SOUNDS),
     route("GET", "/users/#", &PEOPLE),
     route("GET", "/users/#/profile", &PEOPLE),
     route("GET", "/users/@me/relationships", &FRIENDS_LIST),
     route("GET", "/users/@me/notification-center/items", &INBOX),
-    route("PUT PATCH DELETE", "/users/@me/relationships/#", &FRIENDS),
+    route("PUT", "/users/@me/relationships/#", &ADD_FRIENDS),
+    route("PATCH", "/users/@me/relationships/#", &RENAME_FRIENDS),
+    route("DELETE", "/users/@me/relationships/#", &REMOVE_FRIENDS),
     route("GET", "/users/@me/channels", &DMS),
-    route("POST", "/users/@me/channels", &DMS),
+    route("POST", "/users/@me/channels", &OPEN_DMS),
     route("GET", "/users/@me/notes", &NOTES),
-    route("GET PUT", "/users/@me/notes/#", &NOTES),
+    route("GET", "/users/@me/notes/#", &NOTES),
+    route("PUT", "/users/@me/notes/#", &WRITE_NOTES),
     route("GET", "/invites/*", &PUBLIC),
     route("GET", "/gifs/search", &PUBLIC),
     route("GET", "/gifs/trending", &PUBLIC),
@@ -860,9 +877,9 @@ mod tests {
         said("GET /channels/*/messages/search,GET /guilds/*/messages/search,DELETE /channels/*/messages/*,GET /users/*/profile", "reads and deletes messages, sees profiles");
         said(
             "POST /users/@me/channels,POST /channels/*/messages,DELETE /users/@me/relationships/*,GET /channels/*/messages",
-            "reads and sends messages, manages friends, opens DMs",
+            "reads and sends messages, removes friends, opens DMs",
         );
-        said("GET /guilds/*/profile", "sees your servers");
+        said("GET /guilds/*/profile", "sees server details");
         said("", "");
         for r in ROUTES {
             assert!(r.does.full.len() <= 60, "{}", r.does.full);
@@ -977,7 +994,7 @@ mod tests {
     #[test]
     fn a_plugins_routes_in_plain_words() {
         let api = "POST /users/@me/channels,POST /channels/*/messages, delete /users/@me/relationships/*,GET /channels/*/messages,GET /channels/*/messages/search";
-        assert_eq!(words(api), [&READ_MESSAGES, &SEND_MESSAGES, &FRIENDS, &DMS]);
+        assert_eq!(words(api), [&READ_MESSAGES, &SEND_MESSAGES, &REMOVE_FRIENDS, &OPEN_DMS]);
         assert!(words("POST /auth/login,GET /users/@me,PATCH /guilds/*").is_empty());
         assert_eq!(words("DELETE /channels/*/messages/*/reactions/*/@me"), [&REACT]);
     }

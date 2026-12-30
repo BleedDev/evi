@@ -33,11 +33,11 @@ pub(crate) struct Consent {
     pub(crate) can: fn(&str) -> Vec<String>,
     pub(super) refused: &'static str,
     pub(super) scope: fn(&HostCtx) -> &str,
-    pub(super) bit: u8,
+    pub(super) bit: u16,
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
 }
 
-static ALL: [&Consent; 8] = [&chats::SAVED, &chats::TYPING, &compose::WRITING, &voice::VOICE, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS, &discord_ops::SPOTIFY];
+static ALL: [&Consent; 9] = [&chats::SAVED, &chats::TYPING, &compose::WRITING, &voice::VOICE, &voice::RETURN, &rest::REQUESTS, &rest::SENDING, &discord_ops::STATUS, &discord_ops::SPOTIFY];
 
 pub(super) fn rows(ctx: &HostCtx) -> impl Iterator<Item = UiItem> + '_ {
     ALL.into_iter().filter_map(|c| c.item(ctx))
@@ -316,6 +316,10 @@ impl Consent {
         self.row.trim_start_matches("evi.").trim_end_matches("-access")
     }
 
+    pub(super) fn listed(&self, ctx: &HostCtx) -> bool {
+        ctx.consent.get().is_some_and(|c| c.contains_key(self.name()))
+    }
+
     fn unlisted(&self, ctx: &HostCtx) -> bool {
         ctx.consent.get().is_some_and(|c| !c.contains_key(self.name()))
     }
@@ -454,14 +458,14 @@ mod tests {
 
     #[test]
     fn each_question_is_its_own() {
-        assert_eq!(ALL.len(), 8);
+        assert_eq!(ALL.len(), 9);
         assert!(ALL.iter().any(|c| std::ptr::eq(*c, &discord_ops::SPOTIFY)));
-        assert_eq!(ALL.iter().fold(0u8, |bits, c| {
+        assert_eq!(ALL.iter().fold(0u16, |bits, c| {
             assert!(c.bit.is_power_of_two() && bits & c.bit == 0, "{} shares its bit", c.row);
             bits | c.bit
-        }), 0xff);
+        }), 0x1ff);
         for of in [|c: &Consent| c.file, |c: &Consent| c.row, |c: &Consent| c.title] {
-            assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), 8);
+            assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), ALL.len());
         }
         assert!(ALL.iter().all(|c| c.row.starts_with("evi.")));
     }
@@ -604,6 +608,7 @@ mod tests {
             assert_eq!(wanted().as_deref(), Some("lists"), "all of it at once, before it's used");
 
             assert_eq!(voice::VOICE.answer(&ctx), None);
+            assert_eq!(voice::RETURN.answer(&ctx), Some(false), "a permission of its own");
             assert_eq!(compose::WRITING.answer(&ctx), Some(false), "not listed");
             compose::WRITING.may_ask(&ctx);
             assert_eq!(compose::WRITING.ask(&ctx, |_, _, _| ()), Err(Error::Refused));
@@ -622,7 +627,7 @@ mod tests {
     #[test]
     fn every_permission_of_the_sdk_has_its_question() {
         use evi_plugin::Permission::*;
-        let mut sdk = [Discord, Voice, Writing, Typing, Sending, Status, Spotify, SavedChats].map(|p| p.name());
+        let mut sdk = [Discord, Voice, ReturnToVoice, Writing, Typing, Sending, Status, Spotify, SavedChats].map(|p| p.name());
         let mut here = ALL.map(|c| c.name());
         sdk.sort_unstable();
         here.sort_unstable();

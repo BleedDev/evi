@@ -387,6 +387,7 @@ pub const fn covers(size: u32, offset: usize, len: usize) -> bool {
 ///
 /// - `Discord`: requests to Discord as them (`Plugin::API`, and the message operations of `DiscordOp`)
 /// - `Voice`: joining and leaving voice for them (`Evi::voice`)
+/// - `ReturnToVoice`: only rejoining the channel they were just moved out of or disconnected from
 /// - `Writing`: putting text into their message box (`Evi::insert_text`, `Evi::set_draft`)
 /// - `Typing`: reading what they type (`DRAFT_CHANGE`)
 /// - `Sending`: changing messages they send (`MESSAGE_SEND`)
@@ -398,6 +399,7 @@ pub const fn covers(size: u32, offset: usize, len: usize) -> bool {
 pub enum Permission {
     Discord,
     Voice,
+    ReturnToVoice,
     Writing,
     Typing,
     Sending,
@@ -411,6 +413,7 @@ impl Permission {
         match self {
             Permission::Discord => "discord",
             Permission::Voice => "voice",
+            Permission::ReturnToVoice => "voice-return",
             Permission::Writing => "writing",
             Permission::Typing => "typing",
             Permission::Sending => "sending",
@@ -1051,7 +1054,8 @@ impl Evi {
     }
     /// Requests a voice change. Check `Feature::Mute` separately from `Feature::Voice`.
     /// On hosts that ask first, true means queued for approval, not that the mic changed.
-    /// `Voice::Join` takes `Permission::Voice`, and then a reason to believe they want that channel,
+    /// `Voice::Join` takes `Permission::Voice`, or `Permission::ReturnToVoice` when it only ever does the
+    /// first of these, and then a reason to believe they want that channel,
     /// by Evi's own knowledge rather than the plugin's:
     /// - they were in it a few minutes ago and didn't leave by themselves, or
     /// - their press just now was about it: `Event::IconClick` with `double` on someone who is in it, or

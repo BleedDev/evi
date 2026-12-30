@@ -20,18 +20,23 @@ pub(crate) static VOICE: Consent = Consent {
     title: "Joining voice",
     icon: "mic",
     short: "Joins voice for you",
-    can: |_| {
-        [
-            "Bring you back after you're moved or disconnected",
-            "Join a channel you pick, where people can hear you",
-            "Disconnect you",
-        ]
-        .map(String::from)
-        .into()
-    },
+    can: |_| vec!["Join and leave voice channels, where people can hear you".into()],
     refused: "It can't bring you into a voice channel or disconnect you.",
     scope: |_| "",
     bit: 4,
+    answers: Mutex::new(None),
+};
+
+pub(crate) static RETURN: Consent = Consent {
+    file: "voice-return-access.json",
+    row: "evi.voice-return-access",
+    title: "Putting you back in voice",
+    icon: "mic",
+    short: "Puts you back in voice",
+    can: |_| vec!["Rejoin the channel you were just moved out of or disconnected from".into()],
+    refused: "It can't put you back in a voice channel.",
+    scope: |_| "",
+    bit: 256,
     answers: Mutex::new(None),
 };
 
@@ -107,15 +112,15 @@ pub(crate) fn request(ctx: &Arc<HostCtx>, change: Change) -> bool {
     }
 }
 
+fn needed(ctx: &HostCtx, just_in: bool) -> &'static Consent {
+    if just_in && RETURN.listed(ctx) { &RETURN } else { &VOICE }
+}
+
 fn start(ctx: &Arc<HostCtx>, change: Change) -> Result<(), &'static str> {
     if !client_ops::available() {
         return Err("it doesn't work on this Phoenix");
     }
     let account = crate::discord::confirmed().ok_or("no account is shown")?;
-    let answer = VOICE.answer(ctx);
-    if answer == Some(false) {
-        return Err("you turned that off in its settings");
-    }
     let current = stores::own_channel(account);
     let just_in = match change {
         Change::Join { channel } if current == Some(channel) => return Ok(()),
@@ -123,6 +128,11 @@ fn start(ctx: &Arc<HostCtx>, change: Change) -> Result<(), &'static str> {
         Change::Join { channel } => stores::just_in(account, channel),
         Change::Leave => false,
     };
+    let consent = needed(ctx, just_in);
+    let answer = consent.answer(ctx);
+    if answer == Some(false) {
+        return Err("you didn't allow it");
+    }
     let unknown = admit(ctx, just_in, change, stores::voice_channel)?;
     if let (Change::Join { channel }, true) = (change, unknown) {
         return ask_about(ctx, account, current, channel);
@@ -141,7 +151,7 @@ fn start(ctx: &Arc<HostCtx>, change: Change) -> Result<(), &'static str> {
             .map(|_| ())
             .map_err(|_| "no thread");
     }
-    VOICE
+    consent
         .ask(ctx, move |ctx, ticket, yes| {
             if yes {
                 run(ctx, ticket, account, current, change);
@@ -219,6 +229,21 @@ mod tests {
         assert_eq!(Change::parse(&Voice::Mute(true).line()), None);
         for bad in [Voice::join(Some("x"), "20"), Voice::join(None, ""), Voice::join(None, "0"), Voice::join(None, "2/../3")] {
             assert_eq!(Change::parse(&bad.line()), None);
+        }
+    }
+
+    #[test]
+    fn putting_you_back_allows_nothing_else() {
+        let plugin = |listed: &[&str]| {
+            let ctx = HostCtx::new("voice-return-test");
+            let _ = ctx.consent.set(listed.iter().map(|p| (p.to_string(), String::new())).collect());
+            ctx
+        };
+        let returns = plugin(&["voice-return"]);
+        assert!(std::ptr::eq(needed(&returns, true), &RETURN));
+        assert_eq!(needed(&returns, false).answer(&returns), Some(false), "any other channel, and leaving");
+        for joins in [plugin(&["voice"]), HostCtx::new("voice-legacy-test")] {
+            assert!(std::ptr::eq(needed(&joins, true), &VOICE) && std::ptr::eq(needed(&joins, false), &VOICE));
         }
     }
 

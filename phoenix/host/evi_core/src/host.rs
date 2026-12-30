@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -103,9 +103,9 @@ pub struct HostCtx {
     /// When you last ran a command of the plugin's
     ran: Mutex<Option<Instant>>,
     /// What it may ask you for (`Consent::bit`)
-    pub(crate) may_ask: AtomicU8,
+    pub(crate) may_ask: AtomicU16,
     pub(crate) consent: OnceLock<std::collections::BTreeMap<String, String>>,
-    pub(crate) unlisted: AtomicU8,
+    pub(crate) unlisted: AtomicU16,
     pub(crate) rest: crate::plugins::services::rest::State,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
@@ -164,7 +164,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), may_ask: AtomicU8::new(0), consent: OnceLock::new(), unlisted: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), may_ask: AtomicU16::new(0), consent: OnceLock::new(), unlisted: AtomicU16::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 

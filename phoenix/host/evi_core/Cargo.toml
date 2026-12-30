@@ -47,6 +47,8 @@ flate2 = "1"
 x11rb = { version = "0.13.2", features = ["cursor", "shm", "sync", "xinput", "xkb"] }
 # (rustls has it already)
 ring = "0.17"
+# Plugins' MP3s (own_sounds.rs)
+nanomp3 = { version = "0.2", default-features = false, features = ["std"] }
 
 # To press keys in tests
 [target.'cfg(target_os = "linux")'.dev-dependencies]

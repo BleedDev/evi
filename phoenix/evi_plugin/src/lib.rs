@@ -1973,6 +1973,11 @@ pub enum Notice {
     /// One of Discord's sounds at a volume, 0 to 100. False within a second of the last one; a name
     /// this Phoenix doesn't have plays nothing.
     Play { sound: Sound, volume: u8 },
+    /// A sound of the plugin's own at a volume, 0 to 100: an MP3, or a WAV with 16-bit PCM, kept
+    /// with `Evi::keep_file`. 1 MB at most and cut off after 5 seconds. False when it isn't kept,
+    /// within a second of the last sound, and on an Evi too old for it, so `Play` can stand in. The
+    /// store refuses `include_bytes!`: write the sound into the source as `b"\x49\x44\x33..."`.
+    PlayFile { name: String, volume: u8 },
     /// A Windows notification about someone, in front or not: their picture beside it, and a click
     /// opens your DM with them (their profile when you have none). A new one takes the place of your
     /// last with the same `tag`. Silent. False on Do Not Disturb, unless `busy_too`.
@@ -1994,6 +1999,9 @@ impl Notice {
     }
     pub fn play(sound: Sound, volume: u8) -> Notice {
         Notice::Play { sound, volume }
+    }
+    pub fn play_file(name: &str, volume: u8) -> Notice {
+        Notice::PlayFile { name: name.into(), volume }
     }
     pub fn person(user: &str, tag: &str, title: &str, text: &str) -> Notice {
         Notice::Person { user: user.into(), tag: tag.into(), title: title.into(), text: text.into(), busy_too: false }
@@ -2023,6 +2031,7 @@ impl Notice {
             Notice::Sound(s) => ui_line(&["sound", s.name()]),
             Notice::Status { text, tone, ms } => ui_line(&["status", tone.name(), &ms.to_string(), text]),
             Notice::Play { sound, volume } => ui_line(&["play", sound.name(), &volume.to_string()]),
+            Notice::PlayFile { name, volume } => ui_line(&["play_file", name, &volume.to_string()]),
             Notice::Person { user, tag, title, text, busy_too } => ui_line(&["person", user, tag, title, text, if *busy_too { "1" } else { "" }]),
             Notice::OnlyYou { channel, text } => ui_line(&["only_you", channel, text]),
         }
@@ -2698,10 +2707,11 @@ mod tests {
         assert_eq!(told, [vec!["toast", "success", "CircleCheck", "Saved twice"], vec!["system", "Removed", "Five left Evi"], vec!["sound", "mention2"]]);
         evi.notice(Notice::status(&format!("Five{LABEL_SEP}is online"), Tone::Info, 5000));
         evi.notice(Notice::play(Sound::MESSAGE, 40));
+        evi.notice(Notice::play_file("removed.mp3", 60));
         evi.notice(Notice::person("5", "online", "Five", "is online"));
         evi.notice(Notice::person("5", "game", "Five", "is playing").busy_too(true));
         let told: Vec<Vec<String>> = Evi::notices_for_tests().iter().map(|l| l.split(LABEL_SEP).map(String::from).collect()).collect();
-        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["person", "5", "online", "Five", "is online", ""], vec!["person", "5", "game", "Five", "is playing", "1"]]);
+        assert_eq!(told, [vec!["status", Tone::Info.name(), "5000", "Five is online"], vec!["play", "message1", "40"], vec!["play_file", "removed.mp3", "60"], vec!["person", "5", "online", "Five", "is online", ""], vec!["person", "5", "game", "Five", "is playing", "1"]]);
         assert_eq!(Sound::named("stream_started").map(Sound::name), Some("stream_started"));
         assert_eq!(Sound::named("../x.mp3"), None);
     }

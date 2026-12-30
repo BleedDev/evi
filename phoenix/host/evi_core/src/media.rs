@@ -106,11 +106,17 @@ pub fn keep(plugin: &str, name: &str, data: Option<&[u8]>) -> Result<(), String>
     Ok(())
 }
 
-/// A kept file's address for Phoenix; None when it isn't kept or the server isn't running
-pub fn url(plugin: &str, name: &str) -> Option<String> {
-    if !valid_name(name) || !files_dir(plugin)?.join(name).is_file() {
+/// Where a kept file is; None when it isn't kept
+pub(crate) fn path(plugin: &str, name: &str) -> Option<PathBuf> {
+    if !valid_name(name) {
         return None;
     }
+    Some(files_dir(plugin)?.join(name)).filter(|p| p.is_file())
+}
+
+/// A kept file's address for Phoenix; None when it isn't kept or the server isn't running
+pub fn url(plugin: &str, name: &str) -> Option<String> {
+    path(plugin, name)?;
     Some(format!("http://127.0.0.1:{}/evi/{plugin}/{name}", port()?))
 }
 
@@ -255,6 +261,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("evi-media-test-{}", std::process::id()));
         let _env = crate::data::EnvGuard::set(&[(crate::sys::EVI_DIR_VAR, dir.as_path())]);
         keep("media-test", "a.png", Some(b"0123456789")).unwrap();
+        assert!(path("media-test", "a.png").is_some());
+        assert!(path("media-test", "b.png").is_none() && path("other-plugin", "a.png").is_none() && path("media-test", "../files/a.png").is_none());
         let url = url("media-test", "a.png").unwrap();
         let addr = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
         let get = |req: &str| {

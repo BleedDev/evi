@@ -100,6 +100,7 @@ mod on_screen;
 mod page_body;
 #[cfg(windows)]
 mod page_element;
+mod own_sounds;
 pub mod preview;
 #[cfg(windows)]
 mod redraw;

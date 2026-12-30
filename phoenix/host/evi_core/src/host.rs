@@ -452,6 +452,10 @@ unsafe extern "C" fn h_notice(c: *mut c_void, line: Str) -> bool {
             let (Some(name), Some(volume)) = (parts.next(), parts.next()) else { return false };
             crate::sounds::play(&ctx(c).id, name, volume)
         }
+        Some("play_file") => {
+            let (Some(name), Some(volume)) = (parts.next(), parts.next()) else { return false };
+            crate::own_sounds::play_file(&ctx(c).id, name, volume)
+        }
         Some("person") => {
             let (Some(user), Some(tag), Some(title), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
             crate::notices::system::person(&ctx(c).id, user, tag, title, text, parts.next() == Some("1"))

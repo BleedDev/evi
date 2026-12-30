@@ -81,11 +81,8 @@ pub(crate) fn mount_icon_pressed(
     let (tag, node) = {
         let state = crate::lock(&plugin.ctx.people);
         if state.scope != icon.scope || !state.current() { return None; }
-        let found = state.registry.entries().find_map(|(key, tag, resource)| match resource {
-            Resource::View { at, root } if *at == mount && key == icon.key => Some((tag, root.tag)),
-            _ => None,
-        })?;
-        found
+        let view = icon.view(&mount, state.registry.entries())?;
+        view
     };
     let (_call, vt) = plugin.enter()?;
     if plugin.ctx.steady() {

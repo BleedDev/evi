@@ -65,11 +65,11 @@ pub(super) fn supported(resource: &Resource) -> bool {
         }
         Resource::View { at: Mount::HeaderActions, root } => {
             (crate::native_ui::header::available() || crate::preview::shows_windows() || cfg!(test))
-                && lone_icon(root).is_some()
+                && bar_icon(root).is_some()
         }
         Resource::View { at: Mount::ComposerActions, root } => {
             (crate::native_ui::composer_actions::available() || cfg!(test))
-                && lone_icon(root).is_some()
+                && bar_icon(root).is_some()
         }
         Resource::View { at: Mount::AboveComposer, root } => {
             (crate::native_ui::above_composer::available() || cfg!(test)) && bar(root).is_some()
@@ -140,6 +140,7 @@ pub(super) fn local(image: &Image) -> bool {
 #[derive(Clone, PartialEq)]
 pub(crate) struct HeaderIcon {
     pub id: String,
+    pub face: Face,
     pub image: Image,
     scope: super::people::Scope,
     key: NonZeroU64,
@@ -150,14 +151,83 @@ fn unstyled(node: &Node) -> Option<&Widget> {
     node.widget.style().is_none_or(|s| *s == Style::default()).then(|| node.widget.plain())
 }
 
-fn lone_icon(root: &Node) -> Option<&Image> {
-    match unstyled(root)? {
-        Widget::Icon(image) if local(image) => Some(image),
-        _ => None,
+/// What a plugin says of how its icon in the toolbar or the message box looks. The rest is as Discord's
+/// own there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Face {
+    pub label: Option<String>,
+    /// At rest and under the mouse
+    pub back: [Option<Paint>; 2],
+    pub ink: [Option<Paint>; 2],
+    pub radius: Option<f32>,
+    pub selected: bool,
+    pub disabled: bool,
+    pub badge: Option<Badge>,
+}
+
+/// What `Face` is read from, for the plugin's author
+const ICON_TAKES: &str = "tip, colour, background, hover (its background and colour), one radius, selected, disabled and badge";
+
+/// Whatever else its node says is left out, so that place keeps Discord's look: `icon_leaves_out` has its names
+fn bar_icon(root: &Node) -> Option<(&Image, Face)> {
+    read_bar_icon(root).map(|(image, face, _)| (image, face))
+}
+
+fn read_bar_icon(root: &Node) -> Option<(&Image, Face, Vec<String>)> {
+    let Widget::Icon(image) = root.widget.plain() else { return None };
+    if !local(image) || !root.children.is_empty() {
+        return None;
     }
+    let mut rest = root.widget.style().cloned().unwrap_or_default();
+    let mut hover = rest.hover.take().unwrap_or_default();
+    let pair = |rest: Option<Paint>, hover: Option<Paint>| { let lit = hover.or_else(|| rest.clone()); [rest, lit] };
+    let round = std::mem::take(&mut rest.radius);
+    let even = round == Corners::from(round.top_left);
+    let tip = rest.tip.take();
+    let label = tip.clone().filter(|t| is_label(t));
+    let mut left_out = Vec::new();
+    left_out.extend((tip != label).then(|| "tip (one short line)".to_string()));
+    left_out.extend((!even).then(|| "radius (one for all corners)".to_string()));
+    let face = Face {
+        label,
+        back: pair(rest.background.take(), hover.background.take()),
+        ink: pair(rest.font.colour.take(), hover.colour.take()),
+        radius: (even && round != Corners::default()).then_some(round.top_left),
+        selected: std::mem::take(&mut rest.selected),
+        disabled: std::mem::take(&mut rest.disabled),
+        badge: rest.badge.take().filter(|b| *b != Badge::Count(0)),
+    };
+    rest.press = false;
+    // Only what's set is written out, under the name it's set by
+    let set = |value: Value, of: &str| value.as_object().map(|o| o.keys().map(|k| format!("{of}{k}")).collect::<Vec<_>>()).unwrap_or_default();
+    // This runs for every drawing of a toolbar too, and hardly any icon has something left
+    if rest != Style::default() || hover != Change::default() {
+        left_out.extend(set(json!(std::mem::take(&mut rest.font)), ""));
+        left_out.extend(set(json!(rest), ""));
+        left_out.extend(set(json!(hover), "hover's "));
+    }
+    Some((image, face, left_out))
+}
+
+/// Why an icon in the toolbar or the message box won't look as its node says, or None when it will
+fn icon_leaves_out(resource: &Resource) -> Option<String> {
+    let Resource::View { at: at @ (Mount::HeaderActions | Mount::ComposerActions), root } = resource else { return None };
+    let (.., left_out) = read_bar_icon(root)?;
+    let place = if *at == Mount::HeaderActions { "toolbar" } else { "message box" };
+    (!left_out.is_empty()).then(|| format!("an icon in the {place} can't set {}. It takes {ICON_TAKES}", left_out.join(", ")))
 }
 
 impl HeaderIcon {
+    /// The tag of its view and of the node in it, while the plugin still has it there to be pressed
+    fn view<'a>(&self, mount: &Mount, entries: impl IntoIterator<Item = (NonZeroU64, u32, &'a Resource)>) -> Option<(u32, u32)> {
+        entries.into_iter().find_map(|(key, tag, resource)| match resource {
+            Resource::View { at, root } if at == mount && key == self.key => {
+                bar_icon(root).filter(|(_, face)| !face.disabled).map(|_| (tag, root.tag))
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn owner(&self) -> motion::Owner<'_> {
         motion::Owner { plugin: &self.id, piece: Piece { scope: self.scope.0, key: self.key, nth: 0 } }
     }
@@ -168,8 +238,10 @@ fn mount_icons(target: Mount) -> Option<Vec<HeaderIcon>> {
     for_current_plugins(|plugin, state| {
         for (key, _, resource) in state.registry.entries() {
             let Resource::View { at, root } = resource else { continue };
-            if let Some(image) = lone_icon(root).filter(|_| *at == target) {
-                icons.push(HeaderIcon { id: plugin.id.clone(), image: image.clone(), scope: state.scope, key });
+            if let Some((image, face)) = bar_icon(root).filter(|_| *at == target) {
+                let mut face = face;
+                face.label.get_or_insert_with(|| plugin.ctx.name.get().unwrap_or(&plugin.id).clone());
+                icons.push(HeaderIcon { id: plugin.id.clone(), face, image: image.clone(), scope: state.scope, key });
                 break;
             }
         }
@@ -320,6 +392,10 @@ fn empty(root: &Node) -> bool {
     matches!(root.widget.plain(), Widget::Stack { .. }) && root.children.is_empty()
 }
 
+pub(super) fn is_label(text: &str) -> bool {
+    !text.is_empty() && text.chars().count() <= 100 && review::plain(text) && !text.contains('\n')
+}
+
 /// The icon, tooltip and colours of a button in the server list. Anything else a node can say is refused,
 /// as Evi wouldn't draw it.
 fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
@@ -334,7 +410,7 @@ fn list_button(root: &Node) -> Option<(&Image, &str, [Paint; 4])> {
     let hovered = [hover.background.take().unwrap_or_else(|| back.clone()), hover.colour.take().unwrap_or_else(|| ink.clone())];
     let pressed = std::mem::take(&mut rest.press);
     rest.tip.take();
-    let label = style.tip.as_deref().filter(|t| t.chars().count() <= 100 && review::plain(t) && !t.contains('\n'))?;
+    let label = style.tip.as_deref().filter(|t| is_label(t))?;
     let [back_hovered, ink_hovered] = hovered;
     (pressed && rest == Style::default() && hover == Change::default() && root.children.is_empty()).then_some((image, label, [back, ink, back_hovered, ink_hovered]))
 }
@@ -563,8 +639,13 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
     if let Some(integration) = call.as_ref().and_then(crate::native_ui::needed_by) {
         crate::native_ui::asked(&ctx.id, integration);
     }
+    let left_out = match &call {
+        Some(Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) => icon_leaves_out(r),
+        _ => None,
+    };
     let mut dropped_hotkey = None;
     let answer = match call {
+        Some(Call::Probe(ref resource)) if left_out.is_some() && supported(resource) => Answer::Error(Error::Invalid(left_out.clone().unwrap_or_default())),
         Some(Call::ProbeAction(action)) => {
             if !supports_action(&action) {
                 Answer::Error(Error::Unsupported)
@@ -667,6 +748,11 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
         None => Answer::Error(Error::Protocol),
     };
     drop(dropped_hotkey);
+    if let (Some(why), Answer::Registered(_) | Answer::Ok) = (left_out, &answer) {
+        if crate::lock(&ctx.said_icons).insert(why.clone()) {
+            crate::log(&format!("{}: {why}. The rest looks as Discord's own", ctx.id));
+        }
+    }
     serde_json::to_string(&answer).expect("extension answer")
 }
 

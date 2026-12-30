@@ -39,7 +39,7 @@ const STRING_INTO_ANY: usize = 0x0ce9_dfe0;
 /// 0x28 bytes for each of Phoenix's text styles
 const TEXT_STYLES: usize = 0x1759_9d88;
 pub(super) const BODY_XS_MEDIUM: u16 = 13;
-const BODY_XS_SEMIBOLD: u16 = 14;
+pub(super) const BODY_XS_SEMIBOLD: u16 = 14;
 pub(super) const BODY_SM_MEDIUM: u16 = 16;
 const BODY_SM_SEMIBOLD: u16 = 17;
 const BODY_MD_SEMIBOLD: u16 = 20;

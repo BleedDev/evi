@@ -70,6 +70,11 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && header::available()
 }
 
+/// Whether `hovering`, `swapped` and `tipped` can be called
+pub(super) fn lights_up() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
 pub(super) fn group() -> Group {
     Group {
         name: "native_rail_button",
@@ -339,18 +344,7 @@ unsafe fn button(arena: &Arena, d: &Drawn, name: &'static str, zoom: f32) -> [u6
     corners(s, side / 2.0);
     fill(s, argb_hsla(back));
     let mut circle = hovering(circle, name, back_hovered, |s| corners(s, side * 0.3));
-    // One over the other: a picture can't change its colour, so one goes as the other comes
-    for (art, [resting, hovered]) in d.pictures.iter().zip([[1.0, 0.0], [0.0, 1.0]]) {
-        let mut layer = arena.cell(picture, picture);
-        let s = arena.style_mut(&mut layer);
-        *s.add(0x275) = 1; // Position::Absolute
-        px(s, 0x1c8, (side - picture) / 2.0);
-        px(s, 0x1e0, (side - picture) / 2.0);
-        opacity(s, resting);
-        arena.child((&mut layer as *mut Div).cast(), &mut art.icon(arena));
-        let mut layer = hovering(layer, name, 0, |s| opacity(s, hovered));
-        arena.child((&mut circle as *mut Div).cast(), &mut layer);
-    }
+    swapped(arena, &mut circle, &d.pictures, name, side, picture);
 
     let mut whole = arena.cell(side, side);
     let s = arena.style_mut(&mut whole);
@@ -362,9 +356,23 @@ unsafe fn button(arena: &Arena, d: &Drawn, name: &'static str, zoom: f32) -> [u6
     }
     let button = d.button.clone();
     attach_mouse_up(&mut whole, Box::new(move |_| button.press()));
-    let set_group: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize) -> *mut Div = transmute(at(SET_GROUP_FN));
-    let whole = made(|out| { set_group(out, &mut whole, name.as_ptr(), name.len()); });
-    tipped(whole, name, &d.button.label)
+    tipped(whole, name, &d.button.label, RIGHT)
+}
+
+/// The icon as it is and as it is under the mouse, one over the other in the middle of `into`: a picture
+/// can't change its colour, so one goes as the other comes
+pub(super) unsafe fn swapped(arena: &Arena, into: &mut Div, pictures: &[motion::Art; 2], name: &str, side: f32, picture: f32) {
+    for (art, [resting, hovered]) in pictures.iter().zip([[1.0, 0.0], [0.0, 1.0]]) {
+        let mut layer = arena.cell(picture, picture);
+        let s = arena.style_mut(&mut layer);
+        *s.add(0x275) = 1; // Position::Absolute
+        px(s, 0x1c8, (side - picture) / 2.0);
+        px(s, 0x1e0, (side - picture) / 2.0);
+        opacity(s, resting);
+        arena.child((&mut layer as *mut Div).cast(), &mut art.icon(arena));
+        let mut layer = hovering(layer, name, 0, |s| opacity(s, hovered));
+        arena.child((into as *mut Div).cast(), &mut layer);
+    }
 }
 
 fn argb_hsla(argb: u32) -> [f32; 4] {
@@ -392,21 +400,28 @@ struct NameId {
 struct TipHow([u8; 0x88]);
 
 impl TipHow {
-    fn right() -> Self {
+    fn on(side: u8) -> Self {
         let mut how = [0; 0x88];
         // None of what there could be one of
         (how[0x38], how[0x40], how[0x58]) = (2, 0xff, 0xff);
         how[0x81] = 1;
-        how[0x82] = 3;
+        how[0x82] = side;
         Self(how)
     }
 }
 
 const _: () = assert!(std::mem::size_of::<NameId>() == 0x28 && std::mem::size_of::<TipHow>() == 0x88);
 
-/// With Phoenix's own tooltip on the right, as the servers have. Without its id it wouldn't know the
-/// mouse has been on it.
-unsafe fn tipped(mut div: Div, name: &'static str, label: &str) -> [u64; 4] {
+/// `BELOW` is what the channel header's own buttons say, `RIGHT` the servers
+pub(super) const ABOVE: u8 = 0;
+pub(super) const BELOW: u8 = 1;
+const RIGHT: u8 = 3;
+
+/// The group `name` for what's `hovering` in it, with Phoenix's own tooltip. Without its id it wouldn't
+/// know the mouse has been on it.
+pub(super) unsafe fn tipped(mut div: Div, name: &'static str, label: &str, side: u8) -> [u64; 4] {
+    let set_group: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize) -> *mut Div = transmute(at(SET_GROUP_FN));
+    let mut div = made(|out| { set_group(out, &mut div, name.as_ptr(), name.len()); });
     let set_id: unsafe extern "C" fn(*mut Div, *mut Div, *const NameId) -> *mut Div = transmute(at(SET_ID_FN));
     let text: unsafe extern "C" fn(*mut [u64; 3], *const u8, usize) -> *mut u8 = transmute(at(SHARED_STR_NEW));
     let tooltip: unsafe extern "C" fn(*mut [u64; 0x1f], *mut Div, *const [u64; 3], *const TipHow) -> *mut u8 = transmute(at(TIP_FN));
@@ -417,7 +432,7 @@ unsafe fn tipped(mut div: Div, name: &'static str, label: &str) -> [u64; 4] {
     text(&mut words, label.as_ptr(), label.len());
     // (The div and the text are the tooltip's from here)
     let mut tip = MaybeUninit::<[u64; 0x1f]>::uninit();
-    tooltip(tip.as_mut_ptr(), &mut div, &words, &TipHow::right());
+    tooltip(tip.as_mut_ptr(), &mut div, &words, &TipHow::on(side));
     let mut element = [0; 4];
     tip_any(&mut element, tip.as_mut_ptr());
     element
@@ -449,7 +464,7 @@ mod tests {
 
     #[test]
     fn what_phoenix_is_told_is_laid_out_as_it_writes_it() {
-        let how = TipHow::right().0;
+        let how = TipHow::on(RIGHT).0;
         assert_eq!(u16::from_le_bytes([how[0x80], how[0x81]]), 0x100);
         assert_eq!(how.iter().filter(|b| **b != 0).count(), 5);
         assert_eq!((std::mem::offset_of!(NameId, hash), std::mem::offset_of!(NameId, name)), (8, 0x10));

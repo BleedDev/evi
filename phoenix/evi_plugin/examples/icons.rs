@@ -1,7 +1,7 @@
 //! One view in each of Phoenix's places: a joined bar above the message box, a styled line, and icons that move,
 //! either always or while they're pointed at or the plugin's window is open.
 use evi_plugin::extensions::{
-    ui::{ButtonStyle, Image, Justify, Mount, Node, TextStyle, Widget},
+    ui::{Badge, ButtonStyle, Change, Image, Justify, Mount, Node, TextStyle, Widget},
     Event, Handle, Input, Reply, Resource,
 };
 use evi_plugin::{Evi, Plugin};
@@ -48,7 +48,7 @@ impl Plugin for Icons {
         let window = Node::column(0).pad(24.0).child(Node::icon(1, spinner()).size(48.0, 48.0));
         let views = [
             (Mount::HeaderActions, Node::icon(2, lid())),
-            (Mount::ComposerActions, Node::icon(2, spinner())),
+            (Mount::ComposerActions, Node::icon(2, spinner()).tip("A look of its own").hover(Change::text(0xff23_a55a)).badge(Badge::Count(3))),
             (Mount::AboveComposer, bar()),
             (Mount::MemberList, line()),
             (Mount::UserPanel, line()),

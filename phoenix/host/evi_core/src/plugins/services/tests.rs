@@ -40,6 +40,71 @@ fn header_accepts_only_local_icons() {
 }
 
 #[test]
+fn an_icon_in_a_bar_can_have_a_look_of_its_own() {
+    let icon = || Node::icon(1, Image::Named("Clock".into()));
+    let accepts = |root: Node| [Mount::HeaderActions, Mount::ComposerActions].map(|at| supported(&Resource::View { at, root: root.clone() }));
+    assert_eq!(bar_icon(&icon()).unwrap().1, Face::default());
+    let green = Paint::from(0xff23_a55a);
+    let own = icon().press().tip("Clean up").colour(green.clone()).background(1).hover(Change::fill(2)).radius(16.0).selected(true).badge(Badge::Count(3));
+    assert_eq!(accepts(own.clone()), [true; 2]);
+    let whole = Face {
+        label: Some("Clean up".into()), back: [Some(1.into()), Some(2.into())], ink: [Some(green.clone()), Some(green)],
+        radius: Some(16.0), selected: true, disabled: false, badge: Some(Badge::Count(3)),
+    };
+    assert_eq!(bar_icon(&own).unwrap().1, whole);
+    assert_eq!(bar_icon(&icon().badge(Badge::Count(0))).unwrap().1.badge, None);
+    assert_eq!(accepts(icon().child(icon())), [false; 2]);
+    let in_a_dialog = |root| supported(&Resource::View { at: Mount::Dialog { id: "a".into() }, root });
+    assert!(in_a_dialog(icon().tip("x")) && !in_a_dialog(icon().badge(Badge::Dot)) && !in_a_dialog(icon().selected(true)));
+}
+
+#[test]
+fn an_icon_shows_without_what_it_cant_have_and_says_what_that_is() {
+    let icon = || Node::icon(1, Image::Named("Clock".into()));
+    let ctx = HostCtx::new("bar-icon-left-out");
+    let ask = |call: Call| serde_json::from_str::<Answer>(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap();
+    let green = || Paint::from(0xff23_a55a);
+    for (at, place) in [(Mount::HeaderActions, "toolbar"), (Mount::ComposerActions, "message box")] {
+        for (odd, named) in [
+            (icon().tip("two\nlines"), "tip (one short line)"), (icon().size(40.0, 40.0), "height, rigid, width"),
+            (icon().font(12.0, 400, 16.0), "line, size, weight"), (icon().hover(Change::scaled(1.1)), "hover's scale"),
+            (icon().radius((1.0, 2.0, 3.0, 4.0)), "radius (one for all corners)"), (icon().down(Change::fill(1)), "down"),
+        ] {
+            let view = |root| Resource::View { at: at.clone(), root };
+            let Answer::Error(Error::Invalid(why)) = ask(Call::Probe(view(odd.clone()))) else { panic!("{odd:?}") };
+            assert!(why.starts_with(&format!("an icon in the {place} can't set {named}. It takes tip, ")), "{why}");
+            assert!(!ctx.said_icons.lock().unwrap().contains(&why), "asking isn't using it");
+
+            assert_eq!(bar_icon(&odd).unwrap().1, Face::default(), "as Discord's own");
+            assert_eq!(bar_icon(&odd.clone().colour(green())).unwrap().1.ink, [Some(green()), Some(green())], "but for what it may have");
+            let Answer::Registered(id) = ask(Call::Register { tag: 3, resource: view(odd.clone()) }) else { panic!("{odd:?}") };
+            assert!(ctx.said_icons.lock().unwrap().contains(&why));
+            assert_eq!(ask(Call::Update { id, resource: view(odd) }), Answer::Ok);
+            assert_eq!(ask(Call::Release(id)), Answer::Ok);
+        }
+        assert_eq!(ask(Call::Probe(Resource::View { at, root: icon().tip("Clean up").colour(green()) })), Answer::Ok);
+    }
+    assert_eq!(ctx.said_icons.lock().unwrap().len(), 12, "each once");
+    let picture = Node::icon(1, Image::Url("https://example.org/icon.png".into())).size(40.0, 40.0);
+    assert!(matches!(ask(Call::Register { tag: 3, resource: Resource::View { at: Mount::HeaderActions, root: picture } }), Answer::Error(_)), "there'd be nothing to draw");
+}
+
+#[test]
+fn an_icon_with_a_look_takes_presses_unless_disabled() {
+    let ctx = HostCtx::new("bar-icon-press");
+    let image = Image::Named("Clock".into());
+    let presses = |disabled| {
+        let root = Node::icon(7, image.clone()).tip("Clean up").disabled(disabled);
+        let call = Call::Register { tag: 3, resource: Resource::View { at: Mount::HeaderActions, root } };
+        let Answer::Registered(key) = serde_json::from_str(&exchange(&ctx, &serde_json::to_string(&call).unwrap())).unwrap() else { panic!() };
+        let state = ctx.people.lock().unwrap();
+        let icon = HeaderIcon { id: ctx.id.clone(), image: image.clone(), face: Face::default(), scope: state.scope, key };
+        icon.view(&Mount::HeaderActions, state.registry.entries())
+    };
+    assert_eq!((presses(false), presses(true)), (Some((3, 7)), None));
+}
+
+#[test]
 fn only_a_button_that_changed_draws_phoenix_again() {
     let view = |at: Mount, icon: &str| Resource::View { at, root: Node::new(1, Widget::Icon(Image::Named(icon.into()))) };
     let mut now = crate::plugins::registry::Registry::default();

@@ -34,8 +34,9 @@ pub(super) fn style_of(node: &Node) -> Option<&Style> {
 
 /// What `probe` says about a view whose root has a style
 pub(crate) fn supported(node: &Node) -> bool {
-    if style_of(node).is_none() {
-        return crate::plugins::services::dialog_supported(node);
+    let Some(style) = style_of(node) else { return crate::plugins::services::dialog_supported(node) };
+    if style.selected || style.badge.is_some() {
+        return false;
     }
     match node.widget.plain() {
         Widget::Stack { .. } => node.parts().all(supported),

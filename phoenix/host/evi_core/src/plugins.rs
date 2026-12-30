@@ -382,6 +382,12 @@ fn join(loaded: Loaded) -> Option<Loaded> {
     None
 }
 
+fn manifest_name(dll: &Path) -> Option<String> {
+    let text = crate::data::read_text(&dll.with_file_name("manifest.json"), crate::data::MOST_MANIFEST)?;
+    let name = serde_json::from_str::<Value>(&text).ok()?["name"].as_str()?.trim().to_string();
+    services::is_label(&name).then_some(name)
+}
+
 fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
     if by_id(id).is_some() {
         return Ok(());
@@ -411,6 +417,9 @@ fn load_locked(id: &str, dll: &Path, ctx: Arc<HostCtx>) -> Result<(), String> {
             log(&format!("plugins: {id} may reach {}", hosts.join(", ")));
         }
         let _ = ctx.hosts.set(hosts);
+        if let Some(name) = manifest_name(dll) {
+            let _ = ctx.name.set(name);
+        }
         if evi_plugin::covers((*vt).size, std::mem::offset_of!(Vtable, api), std::mem::size_of::<Str>()) {
             ctx.rest.declare(id, (*vt).api.get());
         }

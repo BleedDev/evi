@@ -271,10 +271,14 @@ pub(crate) fn forget(strips: &[u32]) {
     }
 }
 
+pub(super) fn has_window(plugin: &str) -> bool {
+    motion().open.iter().any(|p| p == plugin)
+}
+
 pub(crate) fn windows(open: Vec<String>) {
     let mut motion = motion();
     if motion.open != open {
         motion.open = open;
-        redraw::replay();
+        redraw::everything();
     }
 }

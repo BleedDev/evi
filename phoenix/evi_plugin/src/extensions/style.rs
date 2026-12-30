@@ -357,7 +357,20 @@ sparse! {
         limit: u16,
         /// The ring around it while it has the focus, otherwise in Discord's `border-focus`
         ring: Option<Paint>,
+        /// What it opens is open: see `Node::selected`
+        selected: bool,
+        badge: Option<Badge>,
     }
+}
+
+/// On the corner of an icon in the toolbar or the message box, in Discord's red
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Badge {
+    Dot,
+    /// Nothing for 0, "99+" from 100 on
+    Count(u32),
 }
 
 const MAX_PX: f32 = 8192.0;
@@ -658,6 +671,11 @@ impl Node {
     /// their profile and a right click Evi's menu for them. The plugin hears of none of it.
     pub fn person(self, id: u64) -> Self { self.with(|s| s.person = Some(id)) }
     pub fn disabled(self, disabled: bool) -> Self { self.with(|s| s.disabled = disabled) }
+    /// Looks as Discord's own do while what they open is open. An icon in `Mount::HeaderActions` or
+    /// `Mount::ComposerActions` only, which also does by itself while a dialog or popout of the plugin's is open.
+    pub fn selected(self, selected: bool) -> Self { self.with(|s| s.selected = selected) }
+    /// For the same icons as `selected`
+    pub fn badge(self, badge: impl Into<Option<Badge>>) -> Self { let badge = badge.into(); self.with(|s| s.badge = badge) }
     pub fn ease(self, ms: u16) -> Self { self.with(|s| s.ease = ms) }
     /// Discord's own buttons take `.ease(150).ease_back(50)`
     pub fn ease_back(self, ms: u16) -> Self { self.with(|s| s.ease_back = Some(ms)) }

@@ -341,7 +341,7 @@ impl Ui {
         let tw = right - 12.0 - tx;
         self.p.text_lines(&p.name, tx, r.y + 11.0, tw, &ts(16.0, 600, self.c.strong, 20.0), 1);
         let summary = if asks {
-            needs.iter().enumerate().map(|(i, n)| if i == 0 { n.summary() } else { consent::uncapital(&n.summary()) }).collect::<Vec<_>>().join(", ")
+            consent::summary(needs)
         } else if consent::needs(&p.id).is_none() {
             "Turn it on to see what it asks for".into()
         } else {
@@ -537,11 +537,9 @@ impl Ui {
             }
             let (tx, tw) = (x + 15.0 + 32.0, w - 15.0 - 32.0 - 15.0);
             let bullets: Vec<_> = (need.of.can)(&need.scope).iter().map(|c| self.p.layout(c, &line_s, tw - 16.0, true)).collect();
-            let without = format!("Without it, {}", consent::uncapital(need.of.refused));
-            let (without, _, without_h) = self.p.layout(&without, &quiet_s, tw, true);
             let why = (!need.why.is_empty()).then(|| self.p.layout(&format!("Why: {}", need.why), &line_s, tw, true));
             let why_h = why.as_ref().map_or(0.0, |w| w.2 + 4.0);
-            let h = 14.0 + 24.0 + 8.0 + bullets.iter().map(|b| b.2 + 4.0).sum::<f32>() + 4.0 + why_h + without_h + 14.0;
+            let h = 14.0 + 24.0 + 8.0 + bullets.iter().map(|b| b.2 + 4.0).sum::<f32>() + why_h + 10.0;
             if let Some(body) = body {
                 let card = Rect::new(x, cy, w, h);
                 self.p.fill(card, 12.0, self.c.group);
@@ -563,9 +561,8 @@ impl Ui {
                     ty += h + 4.0;
                 }
                 if let Some((why, ..)) = &why {
-                    self.p.draw_layout(why, tx, ty + 4.0, line_s.colour);
+                    self.p.draw_layout(why, tx, ty + 4.0, quiet_s.colour);
                 }
-                self.p.draw_layout(&without, tx, ty + 4.0 + why_h, quiet_s.colour);
             }
             cy += h;
         }

@@ -30,9 +30,8 @@ pub(crate) struct Consent {
     pub(crate) title: &'static str,
     pub(crate) icon: &'static str,
     pub(crate) short: &'static str,
-    pub(super) allowed: fn(&HostCtx) -> String,
     pub(crate) can: fn(&str) -> Vec<String>,
-    pub(crate) refused: &'static str,
+    pub(super) refused: &'static str,
     pub(super) scope: fn(&HostCtx) -> &str,
     pub(super) bit: u8,
     pub(super) answers: Mutex<Option<BTreeMap<String, bool>>>,
@@ -192,19 +191,21 @@ pub(crate) struct Need {
     pub(crate) why: String,
 }
 
-pub(crate) fn uncapital(s: &str) -> String {
+pub(super) fn uncapital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |first| first.to_lowercase().chain(c).collect())
 }
 
 impl Need {
-    pub(crate) fn summary(&self) -> String {
-        if !std::ptr::eq(self.of, &rest::REQUESTS) {
-            return self.of.short.into();
-        }
-        let what: Vec<String> = (self.of.can)(&self.scope).iter().map(|c| uncapital(c)).collect();
-        format!("{}: {}", self.of.short, what.join("; "))
+    fn summary(&self) -> String {
+        if std::ptr::eq(self.of, &rest::REQUESTS) { rest::summary(&self.scope) } else { uncapital(self.of.short) }
     }
+}
+
+pub(crate) fn summary(needs: &[Need]) -> String {
+    let all = needs.iter().map(Need::summary).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    let mut c = all.chars();
+    c.next().map_or(String::new(), |first| first.to_uppercase().chain(c).collect())
 }
 
 /// None until the plugin has run once.
@@ -442,7 +443,7 @@ impl Consent {
         if answer.is_none() && ctx.may_ask.load(Ordering::Acquire) & self.bit == 0 {
             return None;
         }
-        let (text, button) = if answer == Some(true) { ((self.allowed)(ctx), "Turn off") } else { (self.refused.into(), "Allow") };
+        let (text, button) = if answer == Some(true) { (format!("{}.", (self.can)((self.scope)(ctx)).join(". ")), "Turn off") } else { (self.refused.into(), "Allow") };
         Some(UiItem::Row { id: self.row.into(), title: self.title.into(), text, button: Some(button.into()), danger: false, enabled: true })
     }
 }

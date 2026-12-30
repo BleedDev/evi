@@ -42,9 +42,8 @@ pub(super) static STATUS: Consent = Consent {
     title: "Changing your status",
     icon: "clock",
     short: "Changes your status",
-    allowed: |_| "It can set online, idle, do not disturb or invisible, and your custom status, also while you're away. Others see it.".into(),
     can: |_| {
-        ["Set online, idle, do not disturb or invisible", "Set or clear your custom status, also while you're away", "Other people see these changes"].map(String::from).into()
+        vec!["Set your status and custom status, also while you're away".into()]
     },
     refused: "It can't change your status.",
     // A yes to "" didn't cover custom statuses
@@ -59,9 +58,8 @@ pub(super) static SPOTIFY: Consent = Consent {
     title: "Seeing what your Spotify plays",
     icon: "music",
     short: "Sees what your Spotify plays",
-    allowed: |_| "It can check what's playing on the Spotify account connected to your Discord, on any of your devices, also while you're away. It never gets access to the account itself.".into(),
     can: |_| {
-        ["See what's playing on the Spotify account connected to your Discord, also while you're away", "It never gets access to the account itself"].map(String::from).into()
+        vec!["See what's playing on your connected Spotify, also while you're away".into()]
     },
     refused: "It can't see what your Spotify is playing.",
     scope: |_| "",

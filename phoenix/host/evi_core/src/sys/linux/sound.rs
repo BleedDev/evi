@@ -37,6 +37,28 @@ pub(crate) fn play_wav(wav: &[u8]) {
     }
 }
 
+/// Plays 16-bit samples and waits for their end
+pub(crate) fn play_samples(samples: &[i16], channels: u8, rate: u32) -> Result<(), String> {
+    let samples: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    simple(&samples, channels, rate).or_else(|e| player(&with_header(&samples, channels, rate)).ok_or(e))
+}
+
+fn with_header(samples: &[u8], channels: u8, rate: u32) -> Vec<u8> {
+    let (size, each) = (samples.len() as u32, u16::from(channels) * 2);
+    let mut wav = Vec::with_capacity(44 + samples.len());
+    wav.extend(b"RIFF");
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+    wav.extend(u16::from(channels).to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * u32::from(each)).to_le_bytes());
+    wav.extend(each.to_le_bytes());
+    wav.extend(b"\x10\0data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(samples);
+    wav
+}
+
 /// `pa_sample_spec`
 #[repr(C)]
 struct Spec {

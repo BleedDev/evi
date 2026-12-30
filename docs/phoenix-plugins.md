@@ -69,6 +69,7 @@ Discord and Evi both change, so ask at run time and have something simpler ready
 | Have an icon move | `Image::Frames` (over and over), `Image::Cued` (while it's pointed at, or your window is open) | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |
 | Put icons beside people's names, with a popup | `Resource::Decorator` with `Decorate::Person`; `Rendered::popup` | [people.rs](../phoenix/evi_plugin/examples/people.rs) |
 | Open a window of your own design | `Mount::Dialog`, `Mount::Popout`, `Mount::Card` | [window.rs](../phoenix/evi_plugin/examples/window.rs) |
+| Play a sound, Discord's or your own | `Notice::play`; `Evi::keep_file`, then `Notice::play_file` | |
 | Add to a right-click menu | `Plugin::menu`, `Resource::Menu` | [counter.rs](../phoenix/evi_plugin/examples/counter.rs) |
 | Add settings, a slash command or a shortcut | `Plugin::fields`, `Resource::Command`, `Resource::Shortcut` | [counter.rs](../phoenix/evi_plugin/examples/counter.rs) |
 

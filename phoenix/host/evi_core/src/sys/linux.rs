@@ -29,7 +29,7 @@ pub(crate) use fonts::font_families;
 pub(crate) use notify::notify;
 pub(crate) use secrets::{protect, unprotect};
 pub(crate) use shortcuts::Hotkey;
-pub(crate) use sound::{play_notification, play_wav};
+pub(crate) use sound::{play_notification, play_samples, play_wav};
 pub(crate) use x11::{discord_in_front, foreground, held_modifiers, watch_foreground};
 
 /// Not yet: Evi has a window of its own, so what's seen or heard in Phoenix's is refused. (Tests go

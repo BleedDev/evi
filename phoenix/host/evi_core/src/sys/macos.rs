@@ -315,6 +315,17 @@ pub(crate) fn play_wav(wav: &[u8]) {
     let _ = std::fs::remove_file(&file);
 }
 
+/// Plays a file and waits for its end. (afplay's volume is 1 as the file has it)
+pub(crate) fn play_file(file: &Path, volume: u8, longest: std::time::Duration) -> Result<(), String> {
+    let mut c = std::process::Command::new("/usr/bin/afplay");
+    c.arg("-v").arg((f32::from(volume.min(100)) / 100.0).to_string()).arg("-t").arg(longest.as_secs().to_string()).arg(file);
+    let status = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    match status.map_err(|e| e.to_string())? {
+        s if s.success() => Ok(()),
+        s => Err(format!("afplay: {s}")),
+    }
+}
+
 pub(crate) fn play_notification() -> bool {
     std::thread::spawn(|| play(Path::new("/System/Library/Sounds/Ping.aiff")));
     true

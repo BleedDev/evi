@@ -32,7 +32,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evi_store_build)'] }
 ```rust
 use evi_plugin::{export, Evi, Plugin};
 
-struct Hello { evi: Evi }
+pub struct Hello { evi: Evi }
 
 impl Plugin for Hello {
     const EVENTS: &'static str = "MESSAGE_CREATE";
@@ -44,7 +44,30 @@ impl Plugin for Hello {
 export!(Hello);
 ```
 
+The type in `export!` has to be `pub`: the store builds a crate of its own around yours.
+
 To try it, run `cargo build --release` and put the DLL and the manifest into `%APPDATA%\Evi\phoenix-plugins\<id>`, with the DLL's file name as `"dll"` in that copy of the manifest. Then turn the plugin on in Evi, after a restart of Discord if it isn't listed yet. Turn it off before you put in another build: Windows locks a DLL that's in use. What it logs is in `%TEMP%\evi_phoenix.log`.
+
+## Test and check it
+
+`Evi::for_tests()` is an Evi in memory for unit tests, with `Evi::timers_for_tests()`, `Evi::notices_for_tests()` and more to see what the plugin did. It refuses views and actions, as an old Evi does. `extensions::testing::TestEvi` takes them:
+
+```rust
+let test = TestEvi::new();
+let plugin = Hello::new(test.evi);
+test.registered(); // its views, commands and more, with their tags
+test.performed();  // its actions
+```
+
+It takes whatever is valid by itself. Only a real Evi knows what each place takes and how it looks.
+
+Before you upload, build it by the store's rules:
+
+```sh
+cargo run --manifest-path phoenix/dev/Cargo.toml -- plugins/my-plugin --check
+```
+
+This runs your tests, checks the files, runs the store's lints (no `unsafe`, files, network, processes or threads; only `serde` and `serde_json` besides the SDK) and builds the DLL through the store's wrapper. It installs nothing. evi.rest still does its own build and review.
 
 ## Ask before you count on something
 

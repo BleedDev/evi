@@ -255,7 +255,7 @@ The `ctx` object:
 cargo run --manifest-path phoenix/dev/Cargo.toml -- plugins/last-seen
 ```
 
-This builds the plugin's Phoenix part, installs it into `%APPDATA%\Evi\phoenix-plugins\<id>`, and does it again on every save (`--once`: only once). Turn the plugin on in Evi; a running Phoenix then swaps each new build in. A plugin installed from the store has to be removed first.
+This builds the plugin's Phoenix part, installs it into `%APPDATA%\Evi\phoenix-plugins\<id>`, and does it again on every save (`--once`: only once; `--check`: installs nothing, but tests and builds it by the store's rules). Turn the plugin on in Evi; a running Phoenix then swaps each new build in. A plugin installed from the store has to be removed first.
 
 - **What triggers a swap.** Evi watches the plugins folder and follows a changed `manifest.json`. Windows locks a loaded DLL, so every build needs a file name of its own, and the manifest naming it is written last, in one rename. Evi deletes the old DLL.
 - **Builds that don't work.** A DLL that isn't a plugin never stops the running one. If a new build can't start, the last one is started again.

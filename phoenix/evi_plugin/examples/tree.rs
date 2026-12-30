@@ -6,7 +6,7 @@ use evi_plugin::extensions::{ui::*, Event, Handle, Reply, Resource};
 use evi_plugin::{Evi, Plugin};
 use std::sync::Mutex;
 
-struct Tree { evi: Evi, view: Mutex<Option<Handle>> }
+pub struct Tree { evi: Evi, view: Mutex<Option<Handle>> }
 
 #[derive(serde::Deserialize)]
 struct Shown { #[serde(default)] popout: bool, #[serde(default)] page: bool, card: Option<u32>, #[serde(default)] corner: Corner, root: Node }

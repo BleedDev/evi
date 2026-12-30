@@ -3,58 +3,8 @@ use crate::{__export, push_string, InlineRow, Place, Slot, Vtable, ABI};
 use commands::{Argument, Branch, Children, Kind, Parameter, Shape, Subcommand};
 use serde_json::json;
 use settings::{Control, Field};
-use std::{collections::BTreeMap, mem::{offset_of, size_of}, sync::Mutex};
-
-#[derive(Default)]
-struct MockHost {
-    last: u64,
-    entries: BTreeMap<NonZeroU64, (u32, Resource)>,
-}
-
-impl MockHost {
-    fn check(&self, id: Option<NonZeroU64>, resource: &Resource) -> Result<(), Error> {
-        resource.validate()?;
-        if let Resource::Command(cmd) = resource {
-            if self.entries.iter().any(|(&k, (_, r))| Some(k) != id && matches!(r, Resource::Command(c) if c.name == cmd.name)) {
-                return Err(Error::Taken);
-            }
-        }
-        Ok(())
-    }
-
-    fn apply(&mut self, call: Call, granted: impl FnOnce(Capability) -> bool) -> Answer {
-        if call.capability().is_some_and(|cap| !granted(cap)) {
-            return Answer::Error(Error::Refused);
-        }
-        match call {
-            Call::Probe(r) => self.check(None, &r).map_or_else(Answer::Error, |_| Answer::Ok),
-            Call::Register { tag, resource } => match self.check(None, &resource) {
-                Err(e) => Answer::Error(e),
-                Ok(()) => {
-                    self.last += 1;
-                    let id = NonZeroU64::new(self.last).unwrap();
-                    self.entries.insert(id, (tag, resource));
-                    Answer::Registered(id)
-                }
-            },
-            Call::Update { id, resource } => {
-                if let Err(e) = self.check(Some(id), &resource) { return Answer::Error(e); }
-                let Some((_, old)) = self.entries.get_mut(&id) else { return Answer::Error(Error::Missing) };
-                if old.capability() != resource.capability() || std::mem::discriminant(old) != std::mem::discriminant(&resource) {
-                    return Answer::Error(Error::Refused);
-                }
-                *old = resource;
-                Answer::Ok
-            }
-            Call::Invalidate { id, .. } => match self.entries.get(&id) {
-                Some((_, Resource::Decorator { .. })) => Answer::Ok,
-                _ => Answer::Error(Error::Missing),
-            },
-            Call::Release(id) => if self.entries.remove(&id).is_some() { Answer::Ok } else { Answer::Error(Error::Missing) },
-            _ => Answer::Error(Error::Unsupported),
-        }
-    }
-}
+use testing::Registry as MockHost;
+use std::{mem::{offset_of, size_of}, sync::Mutex};
 
 unsafe extern "C" fn mock_has(_: *mut c_void, name: Str) -> bool {
     matches!(name.get(), "extensions_v1" | "fields_v1" | "ext.commands" | "ext.decorations" | "ext.system" | "ext.views")
@@ -937,4 +887,36 @@ fn cards_take_no_style() {
     let boxed = Node::column(1).child(card().child(Node::text(3, "Song")));
     assert!(boxed.widget.style().is_some());
     boxed.validate().unwrap();
+}
+
+#[test]
+fn a_plugins_views_and_actions_are_kept_for_its_tests() {
+    let test = testing::TestEvi::new();
+    let evi = test.evi;
+    assert!(evi.has(Feature::Extensions) && evi.has(Feature::ChannelSelect) && evi.has(Feature::Storage) && !evi.has(Feature::Fetch));
+    assert!(evi.supports(Capability::Views));
+
+    let view = |text: &str| Resource::View { at: Mount::Popout { id: "a".into() }, root: Node::column(1).child(Node::text(2, text)) };
+    assert_eq!(evi.probe(&view("one")), Ok(()));
+    let handle = evi.register(7, view("one")).unwrap();
+    handle.update(view("two")).unwrap();
+    assert_eq!(test.registered(), [(7, view("two"))]);
+    assert!(testing::TestEvi::new().registered().is_empty(), "each has its own");
+    drop(handle);
+    assert!(test.registered().is_empty());
+
+    let copy = Action::Copy("abc".into());
+    assert_eq!(evi.probe_action(&copy), Ok(()));
+    assert!(test.performed().is_empty(), "asking does nothing");
+    evi.perform(3, copy.clone()).unwrap();
+    assert_eq!(test.performed(), [(3, copy)]);
+    assert!(test.performed().is_empty());
+    assert!(evi.query::<String>(Query::Version).is_err());
+
+    for here in [Here { channel: "5".into(), guild: Some("6".into()), dm: false }, Here { channel: "7".into(), guild: None, dm: true }] {
+        test.open(Some(here.clone()));
+        assert_eq!(evi.here(), Some(here));
+    }
+    test.open(None);
+    assert_eq!(evi.here(), None);
 }

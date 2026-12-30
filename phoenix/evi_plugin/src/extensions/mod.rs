@@ -5,7 +5,7 @@
 //! use evi_plugin::{Evi, Plugin};
 //! use evi_plugin::extensions::{commands::*, Event, Handle, Reply, Resource};
 //!
-//! struct Clock { _command: Option<Handle>, evi: Evi }
+//! pub struct Clock { _command: Option<Handle>, evi: Evi }
 //! impl Plugin for Clock {
 //!     fn new(evi: Evi) -> Self {
 //!         let cmd = Command { name: "time".into(), description: "Show the local time".into(), icon: None, shape: Shape::Raw };
@@ -36,6 +36,7 @@ pub mod on_screen;
 pub mod settings;
 pub mod stores;
 mod style;
+pub mod testing;
 pub mod ui;
 
 /// The host can support one part of the interface without taking on the rest.

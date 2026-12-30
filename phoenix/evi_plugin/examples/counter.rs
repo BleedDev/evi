@@ -9,7 +9,7 @@ use evi_plugin::extensions::{
 use evi_plugin::{Evi, Plugin};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-struct Counter {
+pub struct Counter {
     evi: Evi,
     count: AtomicUsize,
     _registrations: Vec<Handle>,

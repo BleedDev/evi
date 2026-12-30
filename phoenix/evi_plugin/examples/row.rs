@@ -6,7 +6,7 @@ use evi_plugin::extensions::{
 };
 use evi_plugin::{Evi, Place, Plugin, Slot};
 
-struct Inspector {
+pub struct Inspector {
     evi: Evi,
     _command: Option<Handle>,
     panel: Option<Handle>,

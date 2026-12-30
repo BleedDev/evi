@@ -38,7 +38,7 @@ fn line() -> Node {
         .child(Node::icon(2, lid()).size(20.0, 20.0))
 }
 
-struct Icons {
+pub struct Icons {
     evi: Evi,
     _views: Vec<Handle>,
 }

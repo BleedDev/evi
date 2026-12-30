@@ -50,7 +50,7 @@
 //! ```ignore
 //! use evi_plugin::*;
 //!
-//! struct Hello { evi: Evi }
+//! pub struct Hello { evi: Evi }
 //! impl Plugin for Hello {
 //!     const EVENTS: &'static str = "MESSAGE_CREATE";
 //!     fn new(evi: Evi) -> Self { Hello { evi } }
@@ -1082,7 +1082,8 @@ impl Evi {
     }
     /// For tests: an Evi that logs nowhere, at local time = UTC, 1:05 AM, with storage in memory
     /// (shared by every test Evi), you as user "1", no chat open and no web requests. Requests to
-    /// Discord wait for `answer_discord_for_tests`.
+    /// Discord wait for `answer_discord_for_tests`. Views and actions are refused: `extensions::testing::TestEvi`
+    /// takes them.
     #[doc(hidden)]
     pub fn for_tests() -> Evi {
         use std::collections::HashMap;
@@ -2447,7 +2448,7 @@ pub unsafe fn __export<P: Plugin>(host: *const Host) -> *const Vtable {
     }))
 }
 
-/// Makes the type the DLL's plugin: `export!(MyPlugin);`
+/// Makes the type the DLL's plugin: `export!(MyPlugin);` The type has to be `pub`, or the store can't build it.
 ///
 /// In the store's builds (`--cfg evi_store_build`) it only names the type: evi.rest's own wrapper
 /// crate makes the export, so the plugin's code needs no `unsafe` at all (the store forbids it).

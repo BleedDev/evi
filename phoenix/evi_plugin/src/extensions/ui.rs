@@ -339,9 +339,15 @@ pub(super) fn choices_valid<'a>(choices: &[(String, String)], selected: impl Ite
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Mount {
-    /// One icon in the channel or DM toolbar: named, SVG or moving, without a style. The first view of each
-    /// plugin shows, for up to eight plugins. A press is `Input::Header`; an unanswered one opens the plugin's
-    /// settings.
+    /// One icon in the channel or DM toolbar: named, SVG or moving. The first view of each plugin shows, for up
+    /// to eight plugins. A press is `Input::Header`; an unanswered one opens the plugin's settings.
+    ///
+    /// As it is, it looks as Discord's own icons there: their colours at rest, under the mouse and while a
+    /// dialog or popout of the plugin's is open, with the plugin's name as its tooltip. For a look of its own it
+    /// takes `tip`, `colour`, `background`, `hover` (its background and colour), one `radius`, `selected`,
+    /// `disabled` and `badge`; an SVG's own colours stay. Anything else it sets is left out, so that stays as
+    /// Discord's: `Evi::probe` answers with what (`Error::Invalid`), and once it's registered Evi's log says it
+    /// too. An older Evi has only the plain icon and refuses any other.
     HeaderActions,
     /// In the plugin's settings dialog, under its settings. A `Widget::Styled` root is a design of your own, as
     /// wide as the dialog's inside and as high as it is; it's cut off where its place ends, scrolls with the
@@ -350,7 +356,7 @@ pub enum Mount {
     SettingsPage,
     /// Interactive banner bar at the top of the open chat (e.g. unread/catch-up bar).
     ChatBanner,
-    /// As `HeaderActions`, beside the controls in the message box.
+    /// As `HeaderActions`, beside the controls in the message box, with those controls' look.
     ComposerActions,
     /// A row of buttons above the message box, laid out by Phoenix: one `Widget::Button` or
     /// `Widget::Icon`, or a horizontal `Widget::Stack` of up to four. Labels are one line of up to

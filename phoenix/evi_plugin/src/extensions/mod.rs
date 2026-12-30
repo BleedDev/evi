@@ -675,7 +675,8 @@ impl Evi {
 
     /// Check whether a concrete registration is accepted without installing it. An older Evi answers
     /// `Error::Protocol` for a resource, a field or a size it doesn't know, and `Error::Unsupported` for
-    /// what it knows but can't do here: take either as no.
+    /// what it knows but can't do here: take either as no. `Error::Invalid` says what's wrong with it. For an
+    /// icon in `Mount::HeaderActions` or `Mount::ComposerActions` that's what Evi would leave out of its look.
     pub fn probe(self, resource: &Resource) -> Result<(), Error> {
         resource.validate()?;
         self.expect_ok(Call::Probe(resource.clone()))

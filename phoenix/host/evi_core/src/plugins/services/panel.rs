@@ -77,16 +77,12 @@ pub(crate) fn mount_icon_pressed(
     icon: &HeaderIcon,
     anchor: evi_plugin::extensions::HeaderAnchor,
 ) -> Option<Reply> {
-    let plugin = try_by_id(&icon.id)?;
+    let plugin = by_id(&icon.id)?;
     let (tag, node) = {
-        let state = plugin.ctx.people.try_lock().ok()?;
+        let state = crate::lock(&plugin.ctx.people);
         if state.scope != icon.scope || !state.current() { return None; }
-        let found = state.registry.entries().find_map(|(key, tag, resource)| match resource {
-            Resource::View { at, root }
-                if *at == mount && key == icon.key && matches!(&root.widget, Widget::Icon(image) if *image == icon.image) => Some((tag, root.tag)),
-            _ => None,
-        })?;
-        found
+        let view = icon.view(&mount, state.registry.entries())?;
+        view
     };
     let (_call, vt) = plugin.enter()?;
     if plugin.ctx.steady() {
@@ -103,9 +99,9 @@ pub(crate) fn header_pressed(icon: &HeaderIcon, anchor: evi_plugin::extensions::
 
 /// `meant`: a click on what had been there long enough, or Enter on what Tab had got to that long before
 pub(crate) fn window_input(id: &str, scope: u64, key: NonZeroU64, node: u32, input: Input, meant: bool) {
-    let Some(l) = try_by_id(id) else { return };
+    let Some(l) = by_id(id) else { return };
     let tag = {
-        let Ok(s) = l.ctx.people.lock() else { return };
+        let s = crate::lock(&l.ctx.people);
         if !s.current() || s.scope.0 != scope { return; }
         let found = s.registry.entries().find_map(|(k, tag, r)| {
             match r {

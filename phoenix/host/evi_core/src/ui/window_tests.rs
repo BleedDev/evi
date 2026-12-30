@@ -121,6 +121,27 @@ fn a_click_beside_a_popout_closes_it_and_still_counts() {
 }
 
 #[test]
+fn an_icon_in_a_window_takes_a_click() {
+    let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };
+    let _guard = dialogs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dialogs::clear_all();
+    let icon = Node::icon(2, evi_plugin::extensions::ui::Image::Named("Clock".into())).size(80.0, 32.0).press();
+    open_for_tests("a", "dialog", false, NonZeroU64::MIN, Node::column(1).size(600.0, 300.0).pad(20.0).child(icon));
+    ui.open_dialog(Dialog::Plugin);
+    let mut frame = |input: Input| {
+        canvas.begin(&mut ui);
+        ui.chat_dialog(WINDOW, &input, 0.05);
+        canvas.end(&mut ui);
+        state_for_tests().1
+    };
+    let at = (130.0, 180.0);
+    assert!(!frame(Input::new()));
+    assert!(!frame(Input { mouse: Some(at), press_at: at, pressed: true, down: true, ..Input::new() }));
+    assert!(frame(Input { mouse: Some(at), press_at: at, released: true, ..Input::new() }));
+    dialogs::clear_all();
+}
+
+#[test]
 fn an_icon_in_a_row_shows_its_plugins_design() {
     use crate::{native_rows::tips::Heard, plugins::people::{Click, Popup, Scope, Tree}};
     let Some((canvas, mut ui)) = (unsafe { bare() }) else { return eprintln!("no graphics here") };

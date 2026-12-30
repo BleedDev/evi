@@ -337,13 +337,12 @@ unsafe fn deliver_popup(ctx: &HostCtx, vt: *const Vtable, from: Click, user: u64
 
 /// What you did in the popup over `user`'s icon
 pub(crate) fn popup_said(from: Click, user: u64, said: &(u32, Input, bool)) {
-    let Some(loaded) = try_snapshot() else { return };
-    loaded.iter().any(|l| l.enter().is_some_and(|(_call, vt)| unsafe { deliver_popup(&l.ctx, vt, from, user, said) }));
+    super::snapshot().iter().any(|l| l.enter().is_some_and(|(_call, vt)| unsafe { deliver_popup(&l.ctx, vt, from, user, said) }));
 }
 
 /// `at` is where the icon is, in client pixels
 pub(crate) fn clicked(click: Click, user: u64, double: bool, at: [f32; 4]) {
-    let Some(loaded) = try_snapshot() else { return };
+    let loaded = super::snapshot();
     let Some(l) = loaded.iter().find(|l| heard_by(&l.ctx, click).is_some()) else { return };
     let Some((_call, vt)) = l.enter() else { return };
     // Before it hears of the click: it may open a popout there

@@ -63,6 +63,7 @@ Discord and Evi both change, so ask at run time and have something simpler ready
 | Put text into the message box | `Evi::insert_text`, `Evi::set_draft`; with word of how it went: `Action::InsertComposer`, `Action::ReplaceComposer` | [messages.rs](../phoenix/evi_plugin/examples/messages.rs) |
 | Send, edit or delete a message | `DiscordOp::SendMessage`, `EditMessage`, `DeleteMessage`, with their routes in `Plugin::API` | [messages.rs](../phoenix/evi_plugin/examples/messages.rs) |
 | Put an icon in the toolbar, or in the message box | `Mount::HeaderActions`, `Mount::ComposerActions` | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |
+| Give that icon a look of its own | It looks as Discord's own there, with your plugin's name as its tooltip, unless you set `tip`, `colour`, `background`, `hover`, `radius`, `selected`, `disabled` or `badge` on its node. Anything else stays as Discord's: `evi.probe` tells you what, and so does the log | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |
 | Put buttons above the message box, apart or as one bar | `Mount::AboveComposer`; without a gap it's one bar | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |
 | Put a line at the top of the member list, or above your name | `Mount::MemberList`, `Mount::UserPanel` | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |
 | Put a button in the server list | `Mount::ServerList` | [icons.rs](../phoenix/evi_plugin/examples/icons.rs) |

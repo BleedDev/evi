@@ -86,6 +86,8 @@ pub struct HostCtx {
     gate: CallGate,
     /// Sites its web requests may reach (from its table, once it's loaded)
     pub hosts: OnceLock<Vec<String>>,
+    /// Its manifest's name
+    pub(crate) name: OnceLock<String>,
     pub(crate) preview_rows: bool,
     pub(crate) people: Mutex<crate::plugins::people::People>,
     pub(crate) hotkeys: Mutex<crate::plugins::services::hotkeys::Hotkeys>,
@@ -110,6 +112,8 @@ pub struct HostCtx {
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
     said_slow: AtomicBool,
+    /// What its icons set in vain, each said once: an icon may change many times a second
+    pub(crate) said_icons: Mutex<std::collections::HashSet<String>>,
 }
 
 /// What Evi keeps only for plugins that use it. Each is counted once per plugin, until it stops.
@@ -164,7 +168,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), name: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false), said_icons: Mutex::default() })
     }
 }
 

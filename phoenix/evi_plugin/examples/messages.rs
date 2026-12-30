@@ -31,7 +31,7 @@ struct State {
     sent: Option<(NonZeroU64, NonZeroU64)>,
 }
 
-struct Messages {
+pub struct Messages {
     evi: Evi,
     state: Mutex<State>,
     _icon: Option<Handle>,

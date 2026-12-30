@@ -5,7 +5,7 @@ use evi_plugin::{Evi, Place, Plugin};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, RwLock, TryLockError}};
 
-struct Devices {
+pub struct Devices {
     rows: Vec<Handle>,
     users: RwLock<HashMap<u64, Clients>>,
     account: AtomicU64,

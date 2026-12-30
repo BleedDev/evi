@@ -33,7 +33,7 @@ fn row(n: usize, name: &str) -> Node {
 
 struct State { query: String, page: usize, rows: usize }
 
-struct Contacts { evi: Evi, state: Mutex<State>, window: Mutex<Option<Handle>>, _settings: Option<Handle> }
+pub struct Contacts { evi: Evi, state: Mutex<State>, window: Mutex<Option<Handle>>, _settings: Option<Handle> }
 
 impl Contacts {
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }

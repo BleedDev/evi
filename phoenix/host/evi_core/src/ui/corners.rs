@@ -2,7 +2,6 @@
 //! Each goes when its time is up, which stands still while someone looks at it or at another program.
 use super::boxes::{bezier, EASE_OUT};
 use super::layout::blinks;
-use super::plugin_windows::Label;
 use super::{Dialog, Input, Rect, Ui};
 use crate::paint;
 use crate::plugins::services;
@@ -18,9 +17,7 @@ const MOST: usize = 4;
 const SIDE: f32 = 16.0;
 const BOTTOM: f32 = 24.0;
 const TOP: f32 = 88.0;
-/// Around a card's name, which is outside it
-const NAME_GAP: f32 = 3.0;
-const NAME_H: f32 = 18.0;
+const GAP: f32 = 8.0;
 const APPEAR: f32 = 0.2;
 const LEAVE: f32 = 0.1;
 
@@ -220,8 +217,7 @@ fn place(window: Rect, corner: Corner, (w, h): (f32, f32), taken: &[Rect]) -> Re
     let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
     let x = if left { window.x + SIDE } else { window.right() - SIDE - w };
     let in_the_way = taken.iter().filter(|r| r.x < x + w && x < r.right() && (r.y + r.h / 2.0 < window.y + window.h / 2.0) == top);
-    let gap = 2.0 * NAME_GAP + NAME_H;
-    let y = if top { in_the_way.map(|r| r.bottom() + gap).fold(window.y + TOP, f32::max) } else { in_the_way.map(|r| r.y - gap).fold(window.bottom() - BOTTOM, f32::min) - h };
+    let y = if top { in_the_way.map(|r| r.bottom() + GAP).fold(window.y + TOP, f32::max) } else { in_the_way.map(|r| r.y - GAP).fold(window.bottom() - BOTTOM, f32::min) - h };
     Rect::new(blinks(x), blinks(y), w, h)
 }
 
@@ -304,9 +300,6 @@ impl Ui {
                 super::plugin_windows::pressed_in_card(&c.plugin, r);
             }
             told.extend(out.into_iter().map(|(node, said, meant)| (c.plugin.clone(), c.scope, c.key, node, said, meant)));
-            let label = Label { pill: true, opacity, ..self.name_for(window, &c.plugin, at, true, opacity) };
-            let y = if top { at.y - NAME_GAP - NAME_H + 1.0 } else { at.bottom() + NAME_GAP + 1.0 };
-            self.draw_label(&Label { at: Rect::new(label.at.x, y, label.at.w, label.at.h), ..label });
             if live {
                 rects.push(at);
             }
@@ -396,9 +389,9 @@ mod tests {
         let at = |corner, taken: &[Rect]| place(window, corner, (400.0, 98.0), taken);
         let first = at(Corner::BottomRight, &[]);
         assert_eq!(first, Rect::new(864.0, 778.0, 400.0, 98.0));
-        assert_eq!(at(Corner::BottomRight, &[first]).bottom(), 778.0 - 24.0);
+        assert_eq!(at(Corner::BottomRight, &[first]).bottom(), 778.0 - GAP);
         assert_eq!(at(Corner::BottomLeft, &[first]), Rect::new(16.0, 778.0, 400.0, 98.0));
         let top = at(Corner::TopRight, &[first]);
-        assert_eq!((top.y, at(Corner::TopRight, &[top]).y), (88.0, 88.0 + 98.0 + 24.0));
+        assert_eq!((top.y, at(Corner::TopRight, &[top]).y), (88.0, 88.0 + 98.0 + GAP));
     }
 }

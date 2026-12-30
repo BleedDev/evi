@@ -43,6 +43,10 @@ pub(crate) fn dialog_opened() {
     wake();
 }
 
+pub(crate) fn consent_wanted() {
+    wake();
+}
+
 pub(crate) fn close_chat_dialog() {
     CLOSE_DIALOG.store(true, Ordering::Release);
     wake();
@@ -680,6 +684,9 @@ unsafe fn run(base: usize) -> windows::core::Result<()> {
                 ui.focus = None;
                 ui.menu = None;
                 chat_dialog = ui.windows_gone();
+            } else if !chat_dialog && ui.consent_next() {
+                chat_dialog = true;
+                *lock(&INPUT) = Input::new();
             }
         }
         let dialog_on = chat_dialog.then(|| *lock(&pages::MAIN)).flatten();

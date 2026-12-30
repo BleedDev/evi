@@ -207,6 +207,11 @@ impl Data {
         self.settings == other.settings && self.plugins == other.plugins && self.themes == other.themes
     }
 
+    /// Unlike `load`, starts and stops no plugins.
+    pub(crate) fn reread(&mut self) {
+        *self = Data { read_only: self.read_only, error: self.error.take(), ..Self::read_all() };
+    }
+
     /// What's on disk now, without starting or stopping anything (any thread)
     fn read_all() -> Data {
         let dir = dir();

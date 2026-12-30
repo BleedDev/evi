@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -102,10 +102,10 @@ pub struct HostCtx {
     moved: Mutex<Option<Instant>>,
     /// When you last ran a command of the plugin's
     ran: Mutex<Option<Instant>>,
-    /// Questions asked since it started, or since you last pressed something of its (`Consent::bit`)
-    pub(crate) asked: AtomicU8,
     /// What it may ask you for (`Consent::bit`)
-    pub(crate) may_ask: AtomicU8,
+    pub(crate) may_ask: AtomicU16,
+    pub(crate) consent: OnceLock<std::collections::BTreeMap<String, String>>,
+    pub(crate) unlisted: AtomicU16,
     pub(crate) rest: crate::plugins::services::rest::State,
     inflight: AtomicUsize,
     /// It saved something on Phoenix's UI thread, said once
@@ -164,7 +164,7 @@ impl HostCtx {
     }
 
     pub(crate) fn with_rows(id: &str, preview_rows: bool) -> Arc<HostCtx> {
-        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), asked: AtomicU8::new(0), may_ask: AtomicU8::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
+        Arc::new(HostCtx { preview_rows, id: id.to_string(), gate: CallGate::new(), hosts: OnceLock::new(), people: Mutex::default(), hotkeys: Mutex::default(), viewer: Mutex::default(), review: Mutex::default(), tiles: Mutex::default(), choices: Mutex::default(), sound: Mutex::default(), uses: Uses::default(), press: Mutex::new(None), moved: Mutex::new(None), ran: Mutex::new(None), may_ask: AtomicU16::new(0), consent: OnceLock::new(), unlisted: AtomicU16::new(0), rest: Default::default(), inflight: AtomicUsize::new(0), said_slow: AtomicBool::new(false) })
     }
 }
 
@@ -210,7 +210,6 @@ impl HostCtx {
 
     pub(crate) fn pressed_about(&self, about: Option<Subject>) {
         *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press { at: Instant::now(), about });
-        self.asked.store(0, Ordering::Release);
         crate::plugins::services::rest::pressed(self);
     }
 
@@ -218,7 +217,6 @@ impl HostCtx {
     /// stand for a yes.
     pub(crate) fn ran_command(&self) {
         *self.ran.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        self.asked.store(0, Ordering::Release);
         crate::plugins::services::rest::pressed(self);
     }
 
@@ -523,8 +521,12 @@ unsafe extern "C" fn h_has(c: *mut c_void, name: Str) -> bool {
             crate::native_ui::asked(&ctx(c).id, "native_rest");
         }
     }
-    if name == "voice" && has(name) {
-        crate::plugins::services::voice::VOICE.may_ask(ctx(c));
+    if has(name) {
+        match name {
+            "voice" => crate::plugins::services::voice::VOICE.may_ask(ctx(c)),
+            "compose" => crate::plugins::services::compose::WRITING.may_ask(ctx(c)),
+            _ => {}
+        }
     }
     has(name) || (ctx(c).preview_rows && evi_plugin::Place::ALL.iter().any(|p| p.feature().name() == name))
 }

@@ -36,103 +36,144 @@ struct Route {
     methods: &'static str,
     /// `#` is an id, `*` a word or an emoji
     path: &'static str,
-    /// What it does, as the question says it
-    does: &'static str,
+    does: &'static Does,
 }
 
-const fn route(methods: &'static str, path: &'static str, does: &'static str) -> Route {
+const fn route(methods: &'static str, path: &'static str, does: &'static Does) -> Route {
     Route { methods, path, does }
 }
 
-const READ_MESSAGES: &str = "read and search messages in any chat you're in, DMs included";
-const DELETE_MESSAGES: &str = "delete messages: yours, and others' where you may";
-const REACT: &str = "add and remove your reactions";
-const PIN: &str = "pin and unpin messages";
-const MARK_READ: &str = "mark chats as read";
-const SERVERS: &str = "see your servers, their channels, roles, members and expressions";
-const MODERATE: &str = "manage members where you may: roles, nicknames, timeouts, kicks and bans";
-const EXPRESSIONS: &str = "add, change and remove emojis, stickers and sounds where you may";
-const PEOPLE: &str = "see people's profiles";
-const FRIENDS: &str = "send, accept and remove friend requests, and unfriend, block or rename people";
-const NOTES: &str = "read and change your notes about people";
-const PUBLIC: &str = "look up public things such as invites, GIFs, stickers and apps";
+/// `full` stands on its own; `verb` and `object` are joined with those of other routes.
+#[derive(Debug, PartialEq)]
+struct Does {
+    verb: &'static str,
+    object: &'static str,
+    full: &'static str,
+}
 
-const ROUTES: &[Route] = &[
-    route("GET", "/channels/#", SERVERS),
-    route("PATCH", "/channels/#", "change channels where you may"),
-    route("DELETE", "/channels/#", "close DMs, leave group chats, and delete channels where you may"),
-    route("GET", "/channels/#/messages", READ_MESSAGES),
-    route("GET", "/channels/#/messages/#", READ_MESSAGES),
-    route("GET", "/channels/#/messages/search", READ_MESSAGES),
-    route("GET", "/guilds/#/messages/search", READ_MESSAGES),
-    route("GET", "/channels/#/messages/pins", READ_MESSAGES),
-    route("GET", "/channels/#/pins", READ_MESSAGES),
-    route("GET", "/channels/#/messages/#/reactions/*", READ_MESSAGES),
-    route("GET", "/users/@me/mentions", READ_MESSAGES),
-    route("POST", "/attachments/refresh-urls", READ_MESSAGES),
-    route("POST", "/channels/#/messages", "send messages as you"),
-    route("POST", "/channels/#/typing", "show you as typing"),
-    route("PATCH", "/channels/#/messages/#", "edit or empty your messages"),
-    route("DELETE", "/channels/#/messages/#", DELETE_MESSAGES),
-    route("PUT DELETE", "/channels/#/messages/#/reactions/*/@me", REACT),
-    route("PUT DELETE", "/channels/#/messages/#/reactions/*/#/@me", REACT),
-    route("PUT DELETE", "/channels/#/messages/pins/#", PIN),
-    route("PUT DELETE", "/channels/#/pins/#", PIN),
-    route("POST", "/channels/#/messages/#/ack", MARK_READ),
-    route("POST", "/guilds/#/ack", MARK_READ),
-    route("POST", "/read-states/ack-bulk", MARK_READ),
-    route("POST", "/channels/#/threads", "start and join threads"),
-    route("POST", "/channels/#/messages/#/threads", "start and join threads"),
-    route("PUT DELETE", "/channels/#/thread-members/@me", "start and join threads"),
-    route("GET", "/guilds/#", SERVERS),
-    route("GET", "/guilds/#/preview", SERVERS),
-    route("GET", "/guilds/#/profile", SERVERS),
-    route("GET", "/guilds/#/channels", SERVERS),
-    route("GET", "/guilds/#/roles", SERVERS),
-    route("GET", "/guilds/#/members/#", SERVERS),
-    route("GET", "/guilds/#/emojis", SERVERS),
-    route("GET", "/guilds/#/stickers", SERVERS),
-    route("GET", "/guilds/#/soundboard-sounds", SERVERS),
-    route("GET", "/guilds/#/scheduled-events", SERVERS),
-    route("GET", "/users/@me/guilds", SERVERS),
-    route("GET", "/guilds/#/audit-logs", "read servers' audit logs and ban lists where you may"),
-    route("GET", "/guilds/#/bans", "read servers' audit logs and ban lists where you may"),
-    route("GET", "/guilds/#/bans/#", "read servers' audit logs and ban lists where you may"),
-    route("DELETE", "/users/@me/guilds/#", "leave servers"),
-    route("PATCH", "/guilds/#/members/@me", "change your nickname, picture and bio in servers"),
-    route("PATCH DELETE", "/guilds/#/members/#", MODERATE),
-    route("PUT DELETE", "/guilds/#/members/#/roles/#", MODERATE),
-    route("PUT DELETE", "/guilds/#/bans/#", MODERATE),
-    route("POST", "/guilds/#/emojis", EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/emojis/#", EXPRESSIONS),
-    route("POST", "/guilds/#/stickers", EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/stickers/#", EXPRESSIONS),
-    route("POST", "/guilds/#/soundboard-sounds", EXPRESSIONS),
-    route("PATCH DELETE", "/guilds/#/soundboard-sounds/#", EXPRESSIONS),
-    route("GET", "/users/#", PEOPLE),
-    route("GET", "/users/#/profile", PEOPLE),
-    route("GET", "/users/@me/relationships", "see your friends list"),
-    route("GET", "/users/@me/notification-center/items", "see your inbox, mentions included"),
-    route("PUT PATCH DELETE", "/users/@me/relationships/#", FRIENDS),
-    route("GET", "/users/@me/channels", "see and open your DMs"),
-    route("POST", "/users/@me/channels", "see and open your DMs"),
-    route("GET", "/users/@me/notes", NOTES),
-    route("GET PUT", "/users/@me/notes/#", NOTES),
-    route("GET", "/invites/*", PUBLIC),
-    route("GET", "/gifs/search", PUBLIC),
-    route("GET", "/gifs/trending", PUBLIC),
-    route("GET", "/sticker-packs", PUBLIC),
-    route("GET", "/stickers/#", PUBLIC),
-    route("GET", "/applications/#/public", PUBLIC),
-    route("GET", "/voice/regions", PUBLIC),
+const fn does(verb: &'static str, object: &'static str, full: &'static str) -> Does {
+    Does { verb, object, full }
+}
+
+static READ_MESSAGES: Does = does("reads", "messages", "Read messages, DMs included");
+static SEND_MESSAGES: Does = does("sends", "messages", "Send messages as you");
+static EDIT_MESSAGES: Does = does("edits", "messages", "Edit your messages");
+static DELETE_MESSAGES: Does = does("deletes", "messages", "Delete messages, others' too where you can");
+static REACT: Does = does("reacts to", "messages", "Add and remove your reactions");
+static PIN: Does = does("pins", "messages", "Pin and unpin messages");
+static MARK_READ: Does = does("marks", "chats as read", "Mark chats as read");
+static SHOW_TYPING: Does = does("shows", "you typing", "Show you as typing");
+static THREADS: Does = does("joins", "threads", "Start and join threads");
+static CHANNELS: Does = does("manages", "channels", "Change channels where you can");
+static CLOSE: Does = does("closes", "DMs", "Close DMs, leave groups, delete channels where you can");
+static SERVERS: Does = does("sees", "your servers", "See your servers");
+static SERVER_INFO: Does = does("sees", "server details", "See a server's details, channels and roles");
+static SERVER_MEMBERS: Does = does("sees", "server members", "See server members");
+static LOGS: Does = does("sees", "audit logs", "See audit logs and bans where you can");
+static LEAVE: Does = does("leaves", "servers", "Leave servers");
+static SERVER_PROFILE: Does = does("changes", "your server profile", "Change your nickname, picture and bio in servers");
+static EDIT_MEMBERS: Does = does("changes", "members", "Change members' roles, nicknames and timeouts where you can");
+static ROLES: Does = does("changes", "members' roles", "Give and take members' roles where you can");
+static KICK: Does = does("kicks", "members", "Kick members where you can");
+static BAN: Does = does("bans", "members", "Ban members where you can");
+static UNBAN: Does = does("unbans", "members", "Unban members where you can");
+static EMOJIS: Does = does("manages", "emojis", "Manage emojis where you can");
+static STICKERS: Does = does("manages", "stickers", "Manage stickers where you can");
+static SOUNDS: Does = does("manages", "sounds", "Manage soundboard sounds where you can");
+static PEOPLE: Does = does("sees", "profiles", "See people's profiles");
+static FRIENDS_LIST: Does = does("sees", "your friends", "See your friends list");
+static ADD_FRIENDS: Does = does("adds and blocks", "people", "Add friends and block people");
+static RENAME_FRIENDS: Does = does("renames", "friends", "Give friends nicknames");
+static REMOVE_FRIENDS: Does = does("removes", "friends", "Remove friends, requests and blocks");
+static INBOX: Does = does("sees", "your inbox", "See your inbox and mentions");
+static DMS: Does = does("sees", "your DMs list", "See who your DMs are with");
+static OPEN_DMS: Does = does("opens", "DMs", "Open DMs");
+static NOTES: Does = does("reads", "your notes", "Read your notes about people");
+static WRITE_NOTES: Does = does("changes", "your notes", "Change your notes about people");
+static PUBLIC: Does = does("looks up", "invites and GIFs", "Look up public things, like invites and GIFs");
+
+static ROUTES: &[Route] = &[
+    route("GET", "/channels/#", &SERVERS),
+    route("PATCH", "/channels/#", &CHANNELS),
+    route("DELETE", "/channels/#", &CLOSE),
+    route("GET", "/channels/#/messages", &READ_MESSAGES),
+    route("GET", "/channels/#/messages/#", &READ_MESSAGES),
+    route("GET", "/channels/#/messages/search", &READ_MESSAGES),
+    route("GET", "/guilds/#/messages/search", &READ_MESSAGES),
+    route("GET", "/channels/#/messages/pins", &READ_MESSAGES),
+    route("GET", "/channels/#/pins", &READ_MESSAGES),
+    route("GET", "/channels/#/messages/#/reactions/*", &READ_MESSAGES),
+    route("GET", "/users/@me/mentions", &READ_MESSAGES),
+    route("POST", "/attachments/refresh-urls", &READ_MESSAGES),
+    route("POST", "/channels/#/messages", &SEND_MESSAGES),
+    route("POST", "/channels/#/typing", &SHOW_TYPING),
+    route("PATCH", "/channels/#/messages/#", &EDIT_MESSAGES),
+    route("DELETE", "/channels/#/messages/#", &DELETE_MESSAGES),
+    route("PUT DELETE", "/channels/#/messages/#/reactions/*/@me", &REACT),
+    route("PUT DELETE", "/channels/#/messages/#/reactions/*/#/@me", &REACT),
+    route("PUT DELETE", "/channels/#/messages/pins/#", &PIN),
+    route("PUT DELETE", "/channels/#/pins/#", &PIN),
+    route("POST", "/channels/#/messages/#/ack", &MARK_READ),
+    route("POST", "/guilds/#/ack", &MARK_READ),
+    route("POST", "/read-states/ack-bulk", &MARK_READ),
+    route("POST", "/channels/#/threads", &THREADS),
+    route("POST", "/channels/#/messages/#/threads", &THREADS),
+    route("PUT DELETE", "/channels/#/thread-members/@me", &THREADS),
+    route("GET", "/guilds/#", &SERVER_INFO),
+    route("GET", "/guilds/#/preview", &SERVER_INFO),
+    route("GET", "/guilds/#/profile", &SERVER_INFO),
+    route("GET", "/guilds/#/channels", &SERVER_INFO),
+    route("GET", "/guilds/#/roles", &SERVER_INFO),
+    route("GET", "/guilds/#/members/#", &SERVER_MEMBERS),
+    route("GET", "/guilds/#/emojis", &SERVER_INFO),
+    route("GET", "/guilds/#/stickers", &SERVER_INFO),
+    route("GET", "/guilds/#/soundboard-sounds", &SERVER_INFO),
+    route("GET", "/guilds/#/scheduled-events", &SERVER_INFO),
+    route("GET", "/users/@me/guilds", &SERVERS),
+    route("GET", "/guilds/#/audit-logs", &LOGS),
+    route("GET", "/guilds/#/bans", &LOGS),
+    route("GET", "/guilds/#/bans/#", &LOGS),
+    route("DELETE", "/users/@me/guilds/#", &LEAVE),
+    route("PATCH", "/guilds/#/members/@me", &SERVER_PROFILE),
+    route("PATCH", "/guilds/#/members/#", &EDIT_MEMBERS),
+    route("DELETE", "/guilds/#/members/#", &KICK),
+    route("PUT DELETE", "/guilds/#/members/#/roles/#", &ROLES),
+    route("PUT", "/guilds/#/bans/#", &BAN),
+    route("DELETE", "/guilds/#/bans/#", &UNBAN),
+    route("POST", "/guilds/#/emojis", &EMOJIS),
+    route("PATCH DELETE", "/guilds/#/emojis/#", &EMOJIS),
+    route("POST", "/guilds/#/stickers", &STICKERS),
+    route("PATCH DELETE", "/guilds/#/stickers/#", &STICKERS),
+    route("POST", "/guilds/#/soundboard-sounds", &SOUNDS),
+    route("PATCH DELETE", "/guilds/#/soundboard-sounds/#", &SOUNDS),
+    route("GET", "/users/#", &PEOPLE),
+    route("GET", "/users/#/profile", &PEOPLE),
+    route("GET", "/users/@me/relationships", &FRIENDS_LIST),
+    route("GET", "/users/@me/notification-center/items", &INBOX),
+    route("PUT", "/users/@me/relationships/#", &ADD_FRIENDS),
+    route("PATCH", "/users/@me/relationships/#", &RENAME_FRIENDS),
+    route("DELETE", "/users/@me/relationships/#", &REMOVE_FRIENDS),
+    route("GET", "/users/@me/channels", &DMS),
+    route("POST", "/users/@me/channels", &OPEN_DMS),
+    route("GET", "/users/@me/notes", &NOTES),
+    route("GET", "/users/@me/notes/#", &NOTES),
+    route("PUT", "/users/@me/notes/#", &WRITE_NOTES),
+    route("GET", "/invites/*", &PUBLIC),
+    route("GET", "/gifs/search", &PUBLIC),
+    route("GET", "/gifs/trending", &PUBLIC),
+    route("GET", "/sticker-packs", &PUBLIC),
+    route("GET", "/stickers/#", &PUBLIC),
+    route("GET", "/applications/#/public", &PUBLIC),
+    route("GET", "/voice/regions", &PUBLIC),
 ];
 
 pub(super) static SENDING: Consent = Consent {
     file: "sending-access.json",
     row: "evi.sending-access",
     title: "Changing messages you send",
-    asks: "change messages you send?",
-    allowed: |_| "It sees the text of each message as you send it, and can change it before Discord gets it.".into(),
+    icon: "chat",
+    short: "Changes messages you send",
+    can: |_| vec!["See and change your messages before they're sent".into()],
     refused: "It can't see or change the messages you send.",
     scope: |_| "",
     bit: 16,
@@ -143,21 +184,20 @@ pub(super) static REQUESTS: Consent = Consent {
     file: "discord-access.json",
     row: "evi.discord-access",
     title: "Using Discord as you",
-    asks: "use Discord as you?",
-    allowed: |ctx| {
-        let api = ctx.rest.api();
-        let deletes = if declared(api).any(|(m, p)| ROUTES.iter().any(|r| lasting(&m, r, "/0") && meant(r, &m, p))) {
-            " It can only delete, kick, ban, block, change roles and channels, or edit messages over an hour old after you press something of its."
-        } else {
-            ""
-        };
-        format!("Without asking each time, it can {}.{deletes}", words(api).join("; "))
-    },
+    icon: "people",
+    short: "Uses Discord as you",
+    can: |api| words(api).iter().map(|d| d.full).chain(lasts(api).then_some(LASTING)).map(String::from).collect(),
     refused: "It can't use Discord as you.",
     scope: |ctx| ctx.rest.opened.get().map_or("", String::as_str),
     bit: 8,
     answers: Mutex::new(None),
 };
+
+const LASTING: &str = "Permanent actions, like deleting, only when you start them";
+
+fn lasts(api: &str) -> bool {
+    declared(api).any(|(m, p)| ROUTES.iter().any(|r| lasting(&m, r, "/0") && meant(r, &m, p)))
+}
 
 /// What Evi keeps of a running plugin's use of Discord's API
 #[derive(Default)]
@@ -295,15 +335,42 @@ fn meant(r: &Route, method: &str, path: &str) -> bool {
 }
 
 /// What a plugin's `API` list lets it do, each thing once
-fn words(api: &str) -> Vec<&'static str> {
+fn words(api: &str) -> Vec<&'static Does> {
     let list: Vec<(String, &str)> = declared(api).collect();
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<&Does> = Vec::new();
     for r in ROUTES {
         if list.iter().any(|(method, path)| meant(r, method, path)) && !out.contains(&r.does) {
             out.push(r.does);
         }
     }
     out
+}
+
+fn and(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
+/// "reads and deletes messages, sees profiles and your inbox"
+pub(super) fn summary(api: &str) -> String {
+    let mut by_object: Vec<(Vec<&str>, &str)> = Vec::new();
+    for d in words(api) {
+        match by_object.iter_mut().find(|(_, object)| *object == d.object) {
+            Some((verbs, _)) => verbs.push(d.verb),
+            None => by_object.push((vec![d.verb], d.object)),
+        }
+    }
+    let mut by_verbs: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
+    for (verbs, object) in by_object {
+        match by_verbs.iter_mut().find(|(v, _)| *v == verbs) {
+            Some((_, objects)) => objects.push(object),
+            None => by_verbs.push((verbs, vec![object])),
+        }
+    }
+    by_verbs.iter().map(|(verbs, objects)| format!("{} {}", and(verbs), and(objects))).collect::<Vec<_>>().join(", ")
 }
 
 /// The part of an address Phoenix asks that names the route, when it's on Discord's API
@@ -423,7 +490,6 @@ fn change(channel: &str, content: &str) -> Option<String> {
     let mut text = content.to_owned();
     each(SEND, |l, legacy| {
         if SENDING.answer(&l.ctx) != Some(true) {
-            ask_sending(&l.ctx);
             return;
         }
         let mut buf = event(SEND, json!({ "channel_id": channel, "content": text }));
@@ -440,17 +506,12 @@ fn change(channel: &str, content: &str) -> Option<String> {
     (text != content).then_some(text)
 }
 
-fn ask_sending(ctx: &Arc<HostCtx>) {
-    if SENDING.answer(ctx).is_none() {
-        SENDING.may_ask(ctx);
-        let _ = SENDING.ask(ctx, |_, _, _| ());
-    }
-}
-
-/// Asks about changing messages as the plugin starts, rather than while you write the first one
-pub(crate) fn started(ctx: &Arc<HostCtx>, events: &[String]) {
+pub(crate) fn started(ctx: &HostCtx, events: &[String]) {
     if host::has("sending") && events.iter().any(|e| e == SEND) {
-        ask_sending(ctx);
+        SENDING.may_ask(ctx);
+    }
+    if ctx.rest.opened.get().is_some_and(|o| !o.is_empty()) {
+        REQUESTS.may_ask(ctx);
     }
 }
 
@@ -810,6 +871,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_list_of_requests_reads_as_one_short_line() {
+        let said = |api, words: &str| assert_eq!(summary(api), words);
+        said("GET /users/*/profile,GET /users/@me/notification-center/items", "sees profiles and your inbox");
+        said("GET /channels/*/messages/search,GET /guilds/*/messages/search,DELETE /channels/*/messages/*,GET /users/*/profile", "reads and deletes messages, sees profiles");
+        said(
+            "POST /users/@me/channels,POST /channels/*/messages,DELETE /users/@me/relationships/*,GET /channels/*/messages",
+            "reads and sends messages, removes friends, opens DMs",
+        );
+        said("GET /guilds/*/profile", "sees server details");
+        said("", "");
+        for r in ROUTES {
+            assert!(r.does.full.len() <= 60, "{}", r.does.full);
+        }
+    }
+
+    #[test]
     fn a_yes_is_for_the_routes_evi_has() {
         let state = State::default();
         state.declare("a", " post /channels/*/messages, GET /auth/mfa/totp,GET /channels/*, GET /channels/*");
@@ -917,9 +994,9 @@ mod tests {
     #[test]
     fn a_plugins_routes_in_plain_words() {
         let api = "POST /users/@me/channels,POST /channels/*/messages, delete /users/@me/relationships/*,GET /channels/*/messages,GET /channels/*/messages/search";
-        assert_eq!(words(api), [READ_MESSAGES, "send messages as you", FRIENDS, "see and open your DMs"]);
+        assert_eq!(words(api), [&READ_MESSAGES, &SEND_MESSAGES, &REMOVE_FRIENDS, &OPEN_DMS]);
         assert!(words("POST /auth/login,GET /users/@me,PATCH /guilds/*").is_empty());
-        assert_eq!(words("DELETE /channels/*/messages/*/reactions/*/@me"), [REACT]);
+        assert_eq!(words("DELETE /channels/*/messages/*/reactions/*/@me"), [&REACT]);
     }
 
     fn may(api: &str) -> Arc<HostCtx> {
@@ -982,7 +1059,7 @@ mod tests {
             ("PUT", "/users/@me/relationships/6", r#"{"type":2}"#),
         ];
         assert!(lasting.iter().all(|&(m, p, b)| !asks(m, p, b)));
-        assert!((REQUESTS.allowed)(&staff).contains("only delete, kick, ban, block, change roles"));
+        assert!((REQUESTS.can)((REQUESTS.scope)(&staff)).contains(&LASTING.to_string()));
         pressed(&staff);
         assert!(lasting.iter().all(|&(m, p, b)| asks(m, p, b)));
         // A forum post says something as you
@@ -1151,16 +1228,9 @@ mod tests {
         // The first one waits for your yes, and nothing leaves meanwhile
         assert_eq!(ask(), Ok(()));
         assert!(ask().is_err(), "one at a time");
-        let question = loop {
-            if let Some(r) = &*ctx.review.lock().unwrap() {
-                break (r.token, r.title.clone(), r.body.clone());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
         assert!(ANSWERS.lock().unwrap().is_empty());
-        assert_eq!(question.1, "Let rest-test use Discord as you?");
-        assert!(question.2.contains(READ_MESSAGES), "{}", question.2);
-        super::super::review::reply(question.0, true);
+        assert_eq!((REQUESTS.can)((REQUESTS.scope)(&ctx)), ["Read messages, DMs included"]);
+        consent::reply(&ctx, &REQUESTS, Some(true));
         while ANSWERS.lock().unwrap().is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }

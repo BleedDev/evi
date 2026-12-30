@@ -356,7 +356,6 @@ pub(crate) struct Boxes {
     pub(super) scrolls_here: bool,
     pub(super) cards: Vec<super::cards::Card>,
     /// Whose window is on top
-    pub(super) label: Option<super::plugin_windows::Label>,
     /// Pictures at a half, a quarter and so on of their size
     halves: Vec<(Arc<Pixmap>, u32, Arc<Pixmap>)>,
     /// Whose name was looked up last: that reads their server's list
@@ -367,7 +366,7 @@ pub(crate) struct Boxes {
 impl Boxes {
     pub(crate) fn new(tokens: Tokens) -> Box<Self> {
         Box::new(Self {
-            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, panels: HashMap::new(), captured: false, scrolls_here: false, cards: vec![], label: None, halves: vec![], named: None, still: reduced_motion(),
+            tokens, texts: Texts::default(), views: HashMap::new(), held: None, ring: None, edit: Default::default(), resting: None, drop: None, shut: None, panels: HashMap::new(), captured: false, scrolls_here: false, cards: vec![], halves: vec![], named: None, still: reduced_motion(),
         })
     }
 
@@ -629,10 +628,6 @@ impl Ui {
                 out.push(format!("== {key}"));
                 add(&laid.root, 0, view.at, laid, &view.motions, &mut out);
             }
-        }
-        if let Some(label) = self.boxes.as_ref().and_then(|b| b.label.as_ref()).filter(|_| super::plugin_windows::any()) {
-            let r = label.at;
-            out.push(format!("== {} | {} {} {} {}", label.text, r.x, r.y, r.w, r.h));
         }
         out
     }

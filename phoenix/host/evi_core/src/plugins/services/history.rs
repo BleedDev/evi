@@ -2576,18 +2576,8 @@ mod tests {
                         backfill(&ctx, &req, &mut cached(&[]), &AtomicBool::new(false), |_, _, _| Ok(Loaded::Whole(Vec::new()))).map(|net| net.is_some())
                     })
                 };
-                let token = loop {
-                    if let Some(r) = &*ctx.review.lock().unwrap() {
-                        assert_eq!(r.title, "Let history-ask-test use Discord as you?");
-                        break r.token;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                crate::plugins::services::review::reply(token, yes);
+                consent::reply(&ctx, &rest::REQUESTS, Some(yes));
                 assert_eq!(worker.join().unwrap(), if yes { Ok(true) } else { Err(Error::Refused) });
-                while consent::ASKING.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
                 consent::forget(&ctx.id);
             }
         });

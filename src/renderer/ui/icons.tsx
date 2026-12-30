@@ -101,6 +101,9 @@ const defs = {
     mic: { discord: "MicrophoneIcon", paths: ["M12 2a4 4 0 0 0-4 4v4a4 4 0 0 0 8 0V6a4 4 0 0 0-4-4Z", "M6 10a1 1 0 1 0-2 0 8 8 0 0 0 7 7.94V21H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3v-3.06A8 8 0 0 0 20 10a1 1 0 1 0-2 0 6 6 0 0 1-12 0Z"] },
     music: { discord: "MusicIcon", paths: ["M20 2.5a1 1 0 0 0-1.2-.98l-10 2A1 1 0 0 0 8 4.5v10.04A3.5 3.5 0 1 0 10 17.5V8.32l8-1.6v5.82A3.5 3.5 0 1 0 20 15.5v-13Z"] },
     tick: { discord: "CheckmarkLargeIcon", paths: ["M21.7 5.3a1 1 0 0 1 0 1.4l-12 12a1 1 0 0 1-1.4 0l-6-6a1 1 0 1 1 1.4-1.4L9 16.58l11.3-11.3a1 1 0 0 1 1.4 0Z"] },
+    eye: { discord: "(Evi's own)", evenOdd: true, paths: ["M12 5C6.5 5 2.7 9.2 1.3 11.4a1.2 1.2 0 0 0 0 1.2C2.7 14.8 6.5 19 12 19s9.3-4.2 10.7-6.4a1.2 1.2 0 0 0 0-1.2C21.3 9.2 17.5 5 12 5Zm0 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"] },
+    chat: { discord: "(Evi's own)", paths: ["M12 2a10 10 0 0 0-8.6 15.1L2.1 20.7a1 1 0 0 0 1.2 1.2l3.6-1.3A10 10 0 1 0 12 2Z"] },
+    shield: { discord: "(Evi's own)", evenOdd: true, paths: ["M12 1.5 3.5 4.7v6.6c0 5.2 3.6 9.6 8.5 11.2 4.9-1.6 8.5-6 8.5-11.2V4.7L12 1.5Zm5 8.2-5.9 5.9a1 1 0 0 1-1.4 0l-2.9-2.9 1.4-1.4 2.2 2.2 5.2-5.2 1.4 1.4Z"] },
 } satisfies Record<string, IconDef>;
 
 /** Names Evi used before switching to Discord's set, kept so existing callers keep working */

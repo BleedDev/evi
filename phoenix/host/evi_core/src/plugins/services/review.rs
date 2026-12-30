@@ -165,11 +165,6 @@ pub(crate) fn pending(plugin: &str) -> Option<Option<u64>> {
     Some(token)
 }
 
-#[cfg(test)]
-pub(crate) fn reply(token: u64, yes: bool) {
-    CONFIRMS.lock().unwrap().remove(&token).unwrap().try_send(yes).unwrap();
-}
-
 pub(crate) fn cancel_confirms() {
     if let Ok(mut map) = CONFIRMS.lock() {
         for (_, tx) in map.drain() {

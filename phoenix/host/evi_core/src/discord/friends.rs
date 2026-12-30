@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn friends_only_and_only_one_account() {
         let mut s = State::default();
-        let account = |n: u64| super::super::User { id: n.to_string(), seq: n, names: vec![] };
+        let account = |n: u64| super::super::User { id: n.to_string(), seq: n, names: vec![] , avatar: None };
         s.users.push(account(1));
         let online = br#"{"d":{"user":{"id":"5"},"status":"online"}}"#;
         update(&mut s, "PRESENCE_UPDATE", online).unwrap();

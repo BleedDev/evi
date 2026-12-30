@@ -846,6 +846,9 @@ impl Ui {
 
     /// The tab bar's pill (Evi's dl-tabbar-count): things waiting on you in a tab
     pub(crate) fn tab_count(&mut self, page: &str, tab: &str) -> u64 {
+        if (page, tab) == ("plugins", "consent") {
+            return self.consent_count();
+        }
         if page != "developers" || tab != "review" {
             return 0;
         }

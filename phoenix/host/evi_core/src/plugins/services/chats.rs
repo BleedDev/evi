@@ -10,8 +10,9 @@ pub(super) static SAVED: Consent = Consent {
     file: "chat-access.json",
     row: "evi.chat-access",
     title: "Reading your chats",
-    asks: "read your chats?",
-    allowed: |_| "It can read and search the messages saved on this PC, DMs included, and your drafts.".into(),
+    icon: "search",
+    short: "Reads your chats",
+    can: |_| vec!["Read messages saved on this PC, DMs included".into(), "Read your drafts".into()],
     refused: "It can't read the messages saved on this PC or your drafts.",
     scope: |_| "",
     bit: 1,
@@ -36,25 +37,20 @@ pub(super) static TYPING: Consent = Consent {
     file: "typing-access.json",
     row: "evi.typing-access",
     title: "Reading what you type",
-    asks: "read what you type?",
-    allowed: |_| "It sees what's in the message box as you type it, also what you never send.".into(),
+    icon: "eye",
+    short: "Reads what you type",
+    can: |_| vec!["See your text as you type, even if you never send it".into()],
     refused: "It can't see what you type.",
     scope: |_| "",
     bit: 2,
     answers: Mutex::new(None),
 };
 
-/// Whether a plugin gets an event. Events come by themselves, so an unanswered question isn't asked
-/// again with every key.
 pub(in crate::plugins) fn may_hear(ctx: &Arc<HostCtx>, event: &str) -> bool {
     if !private(event) {
         return true;
     }
-    TYPING.answer(ctx).unwrap_or_else(|| {
-        TYPING.may_ask(ctx);
-        let _ = TYPING.ask(ctx, |_, _, _| ());
-        false
-    })
+    TYPING.answer(ctx) == Some(true)
 }
 
 /// For a query, which can't wait: refused while Evi asks, answered once you allowed it
@@ -94,10 +90,10 @@ fn run(ctx: &Arc<HostCtx>, tag: u32, action: Action) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::{consent, review}, *};
+    use super::{super::consent, *};
     use crate::plugins::UiItem;
     use evi_plugin::extensions::{history::*, stores::*};
-    use std::{num::NonZeroU64, sync::atomic::Ordering, time::Duration};
+    use std::num::NonZeroU64;
 
     #[test]
     fn chats_need_your_yes() {
@@ -126,13 +122,8 @@ mod tests {
         assert!(row().is_none());
         // Unanswered: it's asked, and nothing is read meanwhile
         assert_eq!(check(&ctx), Err(Error::Refused));
-        let token = loop {
-            if let Some(r) = &*ctx.review.lock().unwrap() { break r.token; }
-            std::thread::sleep(Duration::from_millis(5));
-        };
         assert_eq!(start(&ctx, 1, Action::HistorySearch(search.clone())), Err(Error::Refused), "one question at a time");
-        review::reply(token, true);
-        while consent::ASKING.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
+        consent::reply(&ctx, &SAVED, Some(true));
         assert_eq!(check(&ctx), Ok(()));
         let saved = std::fs::read_to_string(crate::data::dir().join("chat-access.json")).unwrap();
         assert_eq!(saved, format!(r#"{{"{} 0":true}}"#, ctx.id), "kept with the account it's for");

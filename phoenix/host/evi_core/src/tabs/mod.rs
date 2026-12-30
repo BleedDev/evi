@@ -2,6 +2,7 @@
 
 pub mod store;
 pub mod inbox;
+pub mod consent;
 pub mod themes;
 pub mod quickcss;
 pub mod editor;
@@ -16,6 +17,7 @@ pub mod advanced;
 pub struct Tabs {
     pub store: store::State,
     pub inbox: inbox::State,
+    pub consent: consent::State,
     pub themes: themes::State,
     pub quickcss: quickcss::State,
     pub editor: editor::State,
